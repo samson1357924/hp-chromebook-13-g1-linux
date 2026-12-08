@@ -25,6 +25,7 @@ on:
       - 'README.zh-TW.md'
       - '.github/workflows/distro-matrix.yml'
       - '.github/workflows/pages.yml'
+      - '.github/workflows/release-packages.yml'
   workflow_dispatch:
 
 permissions:
