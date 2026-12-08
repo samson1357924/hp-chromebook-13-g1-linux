@@ -75,6 +75,7 @@ section_lines() {
 section_lines '[ids]' "$CONFIG" > "$SANDBOX/ids.conf"
 section_lines '[main]' "$CONFIG" > "$SANDBOX/main.conf"
 section_lines '[meta:M]' "$CONFIG" > "$SANDBOX/meta.conf"
+section_lines '[global]' "$CONFIG" > "$SANDBOX/global.conf"
 
 # ---------------------------------------------------------------------------
 # 1. [ids] must be scoped to the internal Chell AT keyboard only
@@ -93,12 +94,17 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 2. [main]: Search uses overloadt2 and top-row media keys keep identity
+# 2. [main]: Search uses overload and top-row media keys keep identity
 # ---------------------------------------------------------------------------
 assert_eq "1" "$(grep -c '^leftmeta[[:space:]]*=' "$SANDBOX/main.conf" || true)" "[main] must define leftmeta exactly once"
-assert_eq "leftmeta = overloadt2(meta, capslock, 200)" "$(grep '^leftmeta[[:space:]]*=' "$SANDBOX/main.conf" || true)" "[main] leftmeta must use exactly overloadt2(meta, capslock, 200)"
-if grep -qE 'overload\(' "$SANDBOX/main.conf"; then
-    fail "[main] must not use plain overload(...) for Search"
+assert_eq "leftmeta = overload(meta, capslock)" "$(grep '^leftmeta[[:space:]]*=' "$SANDBOX/main.conf" || true)" "[main] leftmeta must use exactly overload(meta, capslock)"
+if grep -qE 'overloadt2\(' "$SANDBOX/main.conf"; then
+    fail "[main] must not use overloadt2(...) for Search"
+else
+    ok
+fi
+if grep -qE 'overloadt\(' "$SANDBOX/main.conf"; then
+    fail "[main] must not use overloadt(...) for Search"
 else
     ok
 fi
@@ -122,7 +128,14 @@ done
 assert_eq "1" "$(grep -cE '^[[:space:]]+KEYBOARD_KEY_91=f11[[:space:]]*$' "$HWDB" || true)" "hwdb must map 0x91 to f11 (f11 = f4 depends on it)"
 
 # ---------------------------------------------------------------------------
-# 4. No legacy device references
+# 4. [global]: Search tap timeout used by overload()
+# ---------------------------------------------------------------------------
+assert_eq "1" "$(grep -cE '^[[:space:]]*\[global\][[:space:]]*$' "$CONFIG" || true)" "config must contain exactly one [global] section"
+assert_eq "1" "$(wc -l < "$SANDBOX/global.conf")" "[global] must contain exactly one line"
+assert_eq "overload_tap_timeout = 200" "$(cat "$SANDBOX/global.conf")" "[global] must set overload_tap_timeout = 200"
+
+# ---------------------------------------------------------------------------
+# 5. No legacy device references
 # ---------------------------------------------------------------------------
 assert_absent "Dratini" "$CONFIG" "config must not reference Dratini"
 assert_absent "C640" "$CONFIG" "config must not reference C640"

@@ -30,11 +30,15 @@ it does not emit F1-F10 by itself; those come from the optional `keyd` config.
 
 The "Single press (default)" column is the `hwdb` action without `keyd`:
 top-row keys stay ChromeOS/media actions and Search is plain Super/Meta.
-The optional `keyd` config changes Search to `overloadt2(meta, capslock, 200)`
-(200 ms): a tap produces CapsLock, while holding Search activates the Meta
-layer. Pressing a top-row key while Search is held is resolved by `overloadt2`
-as the hold (Meta) layer — giving F1-F10 rather than a plain modifier plus a
-separate key press.
+The optional `keyd` config makes Search Meta/Super immediately from key-down
+while it is held, so Search+top-row emits F1-F10 in either release order (fast
+chords included) with no CapsLock and no media key. A Search tap shorter than
+200 ms with no other key pressed while Search is down also emits CapsLock; at
+200 ms or longer, or after any other key press, it does not. Such a tap still
+emits a transient Super/Meta press+release before CapsLock, so keyd interposes
+a Ctrl tap (modifier guard) to keep desktops from seeing a bare Super tap; the
+guard cannot apply if Ctrl is already held, but the tap still emits CapsLock.
+A top-row key pressed alone keeps its media/action key.
 
 ---
 
@@ -63,9 +67,14 @@ chmod +x keyboard/install-keyboard.sh
 ### Option 2: `keyd` Daemon (optional — F1-F10 via Search/Meta hold)
 
 `keyboard/keyd/cros.conf` makes the **Search key** act as **CapsLock on tap**
-and **Super/Meta on hold** (`overloadt2(meta, capslock, 200)` — 200 ms). While
-Search/Meta is held, the top row produces `F1-F10` as listed in the table above;
-a single press still produces the normal ChromeOS/media action. F11 is outside
+and **Super/Meta on hold**. Search is Meta/Super immediately from key-down
+while held, and Search+top-row produces `F1-F10` as listed in the table above
+in either release order (fast chords included), with no CapsLock and no media
+key. A tap shorter than 200 ms with no other key pressed while Search is down
+also emits CapsLock; at 200 ms or longer, or after any other key press, it
+does not. The tap's transient Super/Meta press+release is followed by a Ctrl
+tap (modifier guard) so desktops do not see a bare Super tap; the guard cannot
+apply if Ctrl is already held, but the tap still emits CapsLock. F11 is outside
 this F1-F10 implementation: a single press keeps the Fullscreen action (hwdb
 reports `KEY_F11`), and the same key yields `F4` only while Search/Meta is held.
 
@@ -154,5 +163,6 @@ sudo evtest
 ```
 
 Once `keyd` grabs the internal keyboard, those events no longer appear on
-`AT Translated Set 2 keyboard`. With `overloadt2`, a top-row key pressed while
-Search is held resolves to the Meta hold layer, so it produces F1-F10.
+`AT Translated Set 2 keyboard`. Search is Meta/Super immediately from key-down
+while held, and Search+top-row produces F1-F10 in either release order (fast
+chords included), with no CapsLock and no media key.

@@ -115,5 +115,8 @@ jobs:
           make -C /tmp/keyd-src
           sudo make -C /tmp/keyd-src install
           keyd check keyboard/keyd/cros.conf
+          # Builds the daemon-free event harness; the target also runs upstream's own t/*.t suite at the pinned commit.
+          make -C /tmp/keyd-src test-io
+          KEYD_TEST_IO=/tmp/keyd-src/bin/test-io bash tests/keyd-behavior-test.sh
           bash tests/keyboard-keyd-test.sh
           echo "keyd configuration valid."
