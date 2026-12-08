@@ -138,6 +138,18 @@ if [ "${#unlisted_fixtures[@]}" -ne 0 ]; then
     exit 1
 fi
 
+# The reverse direction: a required fixture must actually be discovered as a
+# regular file. `[ -f ]` follows symlinks, but `find -type f` does not, so a
+# fixture replaced by a symlink would otherwise stop running silently.
+mapfile -t undiscovered_fixtures < <(comm -23 \
+    <(printf '%s\n' "${REQUIRED_FIXTURES[@]}" | LC_ALL=C sort) \
+    <(printf '%s\n' "${discovered_fixtures[@]}" | LC_ALL=C sort))
+if [ "${#undiscovered_fixtures[@]}" -ne 0 ]; then
+    echo "FAIL: required fixture(s) not discovered as regular files in $FIXTURE_DIR (symlink?):" >&2
+    printf '      - %s\n' "${undiscovered_fixtures[@]}" >&2
+    exit 1
+fi
+
 # Reject empty or truncated fixtures: test-io would silently pass 0-vs-0.
 fixtures_ok=1
 for fixture in "${fixtures[@]}"; do
