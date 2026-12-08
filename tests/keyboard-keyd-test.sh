@@ -333,7 +333,14 @@ while IFS= read -r pattern; do
     if [ "$covered" -eq 0 ]; then
         uncovered+="$pattern "
     fi
-done < <(awk '/^[[:space:]]*#/ || /^[[:space:]]*$/ { next } !/^[[:space:]]/ { print }' "$HWDB" | sort -u)
+done < <(awk '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    !/^[[:space:]]/ {
+        line = $0
+        sub(/[[:space:]]+$/, "", line)
+        print line
+    }
+' "$HWDB" | sort -u)
 assert_eq "" "$uncovered" "every hwdb match line must be covered by a DMI in the test matrix"
 
 # ---------------------------------------------------------------------------
