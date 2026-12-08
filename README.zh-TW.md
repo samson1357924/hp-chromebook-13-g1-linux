@@ -77,18 +77,9 @@ chmod +x setup.sh
 
 安裝後：`aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`（PCM device `0`）；`arecord -l` → `AVS DMIC`（PCM device `0`）；`wpctl status` → `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`，`lsmod | grep i915` → 已載入，`cat /sys/kernel/debug/dri/1/i915_display_info | grep CDCLK` → `450000`。
 
-> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時，將選用的 `keyd` 設定安裝為 `/etc/keyd/chell.conf` — 絕不覆寫 `/etc/keyd/default.conf`：
+> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時，先執行 `./setup.sh --keyboard`（keyd 設定綁定 hwdb 鍵名），再依 [keyboard/README.zh-TW.md](keyboard/README.zh-TW.md) 的正式流程操作（唯讀檢查、決策關卡、唯一快照、啟用前驗證、現行 invocation 驗證、完整還原）。該流程將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；`chell.conf` 已存在時應停止，只有萬用字元的 `default.conf` 則不衝突，遷移時會先備份相符檔案並只移除 Chell 的 id 行。
 >
-> 1. 先執行 `./setup.sh --keyboard`（keyd 設定綁定 hwdb 鍵名）。
-> 2. 安裝前檢查（唯讀）：`ls -l /etc/keyd/` 與 `sudo grep -rn --include='*.conf' -e '0001' -e '^\s*\*' /etc/keyd/ 2>/dev/null || true`；逐一檢視每個相符項，並檢查 `include <file>` 指示（可能從 `/etc/keyd` 以外的檔案載入 `[ids]`）。keyd 每個裝置只套用「一份」設定（不合併）；不同檔案中的明確 id 地位相同，由 readdir 順序決定誰生效，`keyd check` 無法偵測。
-> 3. 修改任何內容前先快照整個目錄：`sudo rm -rf /etc/keyd.bak && sudo cp -a /etc/keyd /etc/keyd.bak`（會刷新／覆蓋先前的快照）。
-> 4. 啟用前先明確解決衝突：若內建鍵盤被其他檔案明確匹配（例如 `default.conf` 含 `k:0001:0001`），以 `sudo mv /etc/keyd/default.conf /etc/keyd/default.conf.bak` 移開，或將仍需要的綁定合併進 `chell.conf`。
-> 5. 驗證：Debian/Ubuntu 套件使用 `keyd.rvaiya check keyboard/keyd/cros.conf`（服務仍名為 `keyd`），原始碼編譯（`/usr/local/bin/keyd`）或其他發行版使用 `keyd check keyboard/keyd/cros.conf`（皆需 keyd >= 2.6）。keyd 2.5.0（Ubuntu 26.04）會印出用法並以 0 結束，但不會驗證任何內容。
-> 6. 安裝並啟用：`sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf && sudo systemctl enable keyd && sudo systemctl restart keyd`。
-> 7. 驗證：`journalctl -b -u keyd | grep -E 'DEVICE: (match|ignoring)'` 應顯示 `match 0001:0001:... /etc/keyd/chell.conf (AT Translated Set 2 keyboard)`；若日誌顯示其他檔案匹配 `0001:0001`，將該檔案移出 `/etc/keyd/` 並 `sudo systemctl restart keyd`。
-> 8. 還原：`sudo rm -f /etc/keyd/chell.conf`；若本程序曾將 `default.conf` 移開，以 `if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf; fi` 還原；再 `sudo systemctl restart keyd`（精確還原的替代方案為 `sudo rsync -a --delete /etc/keyd.bak/ /etc/keyd/`，會刪除快照後新增的檔案；見 [docs/UNINSTALL.md](docs/UNINSTALL.md)）。
->
-> 按住 Search 時會立即作為 Meta/Super；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤）— 這不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（任何宣稱 `0001:0001` 的其他 AT 鍵盤，例如 PS/2 或 uinput，也會符合）。詳見 [keyboard/README.md](keyboard/README.md)。
+> 按住 Search 時會立即作為 Meta/Super；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤）— 這不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（任何宣稱 `0001:0001` 的其他 AT 鍵盤，例如 PS/2 或 uinput，也會符合）。
 
 ---
 

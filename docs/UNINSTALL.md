@@ -26,32 +26,51 @@ Removes:
 
 The keyboard installer and `setup.sh --uninstall` only handle the `hwdb` file;
 the optional `keyd` config is managed separately. If you followed
-[keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md), `/etc/keyd.bak` is the snapshot
-taken before installation:
+[keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md),
+use the snapshot path it printed (`/etc/keyd.bak.XXXXXXXX`) and the service
+state you recorded before installing:
 
 ```bash
-# Remove the Chell config
-sudo rm -f /etc/keyd/chell.conf
+snap=/etc/keyd.bak.XXXXXXXX   # snapshot printed during install
+[ -d "$snap" ] || { echo "snapshot not found: $snap" >&2; exit 1; }
 
-# Restore default.conf only if this procedure moved it aside and it is
-# still missing; if it was edited afterwards, merge instead of overwriting:
-if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then
-  sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf
-fi
+# Restore chell.conf from the snapshot; append every file the procedure
+# edited to the list (e.g. /etc/keyd/default.conf)
+for f in /etc/keyd/chell.conf; do
+  case "$f" in
+    /etc/keyd/*)
+      rel=${f#/etc/keyd/}
+      if [ -e "$snap/$rel" ]; then
+        sudo cp -a "$snap/$rel" "$f"
+      else
+        sudo rm -f "$f"   # did not exist before -> remove
+      fi
+      ;;
+    *)
+      echo "SKIP $f: outside the snapshot; restore its .pre-* copy" >&2
+      ;;
+  esac
+done
+sudo rm -f /etc/keyd/chell.conf.staged
 
-# Apply the rollback
-sudo systemctl restart keyd
-# or stop and disable keyd entirely:
-sudo systemctl disable --now keyd
-
-# Optional exact-state alternative: this also deletes files created after
-# the snapshot, so review it first.
-# sudo rsync -a --delete /etc/keyd.bak/ /etc/keyd/
+# Restore the prior service state (all four cases)
+was_enabled=enabled   # from `systemctl is-enabled keyd`
+was_active=active     # from `systemctl is-active keyd`
+case "${was_enabled}-${was_active}" in
+  enabled-active)    sudo systemctl enable keyd && sudo systemctl restart keyd ;;
+  enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
+  disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
+  disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
+esac
 ```
 
-If no snapshot exists (e.g. keyd was installed by another procedure), remove
-`/etc/keyd/chell.conf` and restart `keyd`; if you moved `default.conf` aside,
-move it back with `sudo mv /etc/keyd/default.conf.bak /etc/keyd/default.conf`.
+Do not delete an older snapshot. `sudo rsync -a --delete "${snap:?set snapshot path}" /etc/keyd/`
+is a last resort only: it deletes files created after the snapshot, so review
+it first (it is not required).
+
+Without a snapshot, do **not** delete anything: remove `/etc/keyd/chell.conf`
+only if you created it, and restore the manual copies from the migration
+(`default.conf.pre-chell`, `chell.conf.pre-migration`) by hand.
 
 If a bad config makes typing unusable, keyd's panic sequence (hold
 `Backspace` + `Escape` + `Enter`) is an **emergency stop only**: it does not

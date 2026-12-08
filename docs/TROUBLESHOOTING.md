@@ -99,64 +99,29 @@
 
 * **Solution**: The default `hwdb` mapping (item 6) is a prerequisite: install it
   first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
-  names. Then install the optional `keyd` config as `/etc/keyd/chell.conf` —
-  never overwrite `/etc/keyd/default.conf`:
-
-  ```bash
-  # 1. Pre-flight (read-only): inspect existing configs and every match
-  ls -l /etc/keyd/
-  sudo grep -rn --include='*.conf' -e '0001' -e '^\s*\*' /etc/keyd/ 2>/dev/null || true
-  # also inspect `include <file>` directives: they can pull [ids] from outside /etc/keyd
-
-  # 2. Snapshot the whole directory BEFORE any modification
-  #    (refreshes/overwrites any earlier snapshot)
-  sudo rm -rf /etc/keyd.bak && sudo cp -a /etc/keyd /etc/keyd.bak
-
-  # 3. Resolve conflicts explicitly before activation, e.g. if default.conf
-  #    explicitly matches the internal keyboard (k:0001:0001):
-  sudo mv /etc/keyd/default.conf /etc/keyd/default.conf.bak
-  #    ...or merge the bindings you still need into /etc/keyd/chell.conf
-
-  # 4. Validate BEFORE activation (see the binary/version caveats below)
-  keyd.rvaiya check keyboard/keyd/cros.conf   # Debian/Ubuntu package; service is `keyd`
-  keyd check keyboard/keyd/cros.conf          # source build (/usr/local/bin/keyd) or other distros
-
-  # 5. Install and activate
-  sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf
-  sudo systemctl enable keyd
-  sudo systemctl restart keyd
-
-  # 6. Verify the matched config
-  journalctl -b -u keyd | grep -E 'DEVICE: (match|ignoring)'
-  # expect: match 0001:0001:... /etc/keyd/chell.conf (AT Translated Set 2 keyboard)
-  # if another file matched 0001:0001, move it out of /etc/keyd/ and restart keyd
-  ```
-
-* keyd applies exactly **one** config per device (no merging across files), and
-  explicit device ids from different files have equal rank: the winner depends
-  on readdir order. `keyd check` cannot detect this, so resolve it before
-  installing (step 3 above).
-* `keyd check` requires keyd >= 2.6. `keyd.rvaiya` is the Debian/Ubuntu
-  **package** binary (the service is still `keyd`); a source build installs
-  `keyd` at `/usr/local/bin/keyd`, so `keyd check ...` applies there. Ubuntu
-  26.04 ships 2.5.0, where the command prints usage and exits 0 **without
-  validating anything** — watch the service log instead.
+  names. Then follow the canonical `keyd` procedure in
+  [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
+  read-only inspection, decision gate (an existing `chell.conf` means STOP; a
+  wildcard-only `default.conf` does not conflict), unique snapshot, validation
+  before activation, current-invocation verification and full rollback. It
+  installs the optional config as `/etc/keyd/chell.conf` and never replaces
+  `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id
+  line.
 * **Behavior**: Search is Meta/Super immediately while held; a tap shorter than
-  200 ms with no other key pressed while Search is down also emits CapsLock.
-  Search+top-row emits F1-F10 in either release order; a top-row key pressed
-  alone keeps its media/action key.
+  200 ms with no other key pressed while Search is down also emits CapsLock (at
+  >=200 ms, or after another key press, it does not). Search+top-row emits
+  F1-F10 in either release order; a top-row key pressed alone keeps its
+  media/action key.
 * `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the
   internal keyboard on Chell) — not a Chell DMI identity. USB/Bluetooth
   external keyboards have different ids and keep their own config; any other
   AT keyboard advertising `0001:0001` (for example PS/2 or uinput) would also
   match.
-* **Rollback**: `sudo rm -f /etc/keyd/chell.conf`; if this procedure moved
-  `default.conf` aside, restore it only while it is still missing:
-  `if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf; fi`.
-  Then `sudo systemctl restart keyd` (or `sudo systemctl disable --now keyd`).
-  An exact-state alternative is `sudo rsync -a --delete /etc/keyd.bak/
-  /etc/keyd/`, but it deletes files created after the snapshot. See
-  [UNINSTALL.md](UNINSTALL.md).
+* `keyd check` requires keyd >= 2.6. `keyd.rvaiya` is the Debian/Ubuntu
+  **package** binary (the service is still `keyd`); a source build installs
+  `keyd` at `/usr/local/bin/keyd`, so `keyd check ...` applies there. Ubuntu
+  26.04 ships 2.5.0, where the command prints usage and exits 0 **without
+  validating anything** — the canonical procedure's fallback covers this.
 * X11 users may need to reapply `setxkbmap` after restarting `keyd`. If a bad
   config makes typing unusable, keyd's panic sequence (hold `Backspace` +
   `Escape` + `Enter`) is an **emergency stop only**: it does not restore files,

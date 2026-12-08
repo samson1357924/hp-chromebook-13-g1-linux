@@ -83,28 +83,45 @@
 
 ## ⌨️ keyd 還原（選用的 F1-F10 層）
 
-鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作，`/etc/keyd.bak` 是安裝前的快照：
+鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.zh-TW.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.zh-TW.md) 操作，請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態：
 
 ```bash
-# 移除 Chell 設定
-sudo rm -f /etc/keyd/chell.conf
+snap=/etc/keyd.bak.XXXXXXXX   # 安裝時印出的快照
+[ -d "$snap" ] || { echo "snapshot not found: $snap" >&2; exit 1; }
 
-# 僅在本程序曾將 default.conf 移開且它仍不存在時還原；
-# 若之後曾被編輯，請合併而非覆寫：
-if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then
-  sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf
-fi
+# 從快照還原 chell.conf；請將每個曾編輯的檔案附加到清單
+# （例如 /etc/keyd/default.conf）
+for f in /etc/keyd/chell.conf; do
+  case "$f" in
+    /etc/keyd/*)
+      rel=${f#/etc/keyd/}
+      if [ -e "$snap/$rel" ]; then
+        sudo cp -a "$snap/$rel" "$f"
+      else
+        sudo rm -f "$f"   # 原本不存在 -> 移除
+      fi
+      ;;
+    *)
+      echo "SKIP $f: outside the snapshot; restore its .pre-* copy" >&2
+      ;;
+  esac
+done
+sudo rm -f /etc/keyd/chell.conf.staged
 
-# 套用還原
-sudo systemctl restart keyd
-# 或完全停止並停用 keyd：
-sudo systemctl disable --now keyd
-
-# 精確還原的替代方案：也會刪除快照後新增的檔案，請先確認。
-# sudo rsync -a --delete /etc/keyd.bak/ /etc/keyd/
+# 還原先前的服務狀態（四種情況）
+was_enabled=enabled   # 來自 `systemctl is-enabled keyd`
+was_active=active     # 來自 `systemctl is-active keyd`
+case "${was_enabled}-${was_active}" in
+  enabled-active)    sudo systemctl enable keyd && sudo systemctl restart keyd ;;
+  enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
+  disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
+  disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
+esac
 ```
 
-若沒有快照（例如 keyd 是其他程序安裝的），移除 `/etc/keyd/chell.conf` 並重啟 `keyd`；若曾將 `default.conf` 移開，以 `sudo mv /etc/keyd/default.conf.bak /etc/keyd/default.conf` 移回。
+不要刪除較舊的快照。`sudo rsync -a --delete "${snap:?set snapshot path}" /etc/keyd/` 僅限最後手段：它會刪除快照後新增的檔案，請先確認（並非必要步驟）。
+
+沒有快照時**不要刪除任何東西**：只在你曾建立時移除 `/etc/keyd/chell.conf`，並手動還原遷移時的副本（`default.conf.pre-chell`、`chell.conf.pre-migration`）。
 
 若設定錯誤導致無法打字，keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）**只是緊急停止**：不會還原檔案，且服務仍啟用時，下次啟動／開機仍會載入壞設定。請先保留 root shell 或第二個 TTY。X11 使用者在重啟 keyd 後可能需重新套用 `setxkbmap`。
 
