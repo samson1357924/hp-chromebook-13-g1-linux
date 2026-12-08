@@ -8,7 +8,7 @@
 | :--- | :--- |
 | **Device** | HP Chromebook 13 G1 (board `chell`, SKU 10467908) |
 | **Board** | `chell` 1.0, MrChromebox 2606.1, m7-6Y75 |
-| **OS** | Ubuntu 26.04.1 LTS, Wayland, kernel 7.0.0-38-generic (2026-10-19 audio), 7.0.0-30-generic (2026-08-29), 7.0.0-14-generic (2026-08-15 baseline) |
+| **OS** | Ubuntu 26.04.1 LTS, Wayland, kernel 7.0.0-44-generic (2026-12-08 keyboard), 7.0.0-38-generic (2026-10-19 audio), 7.0.0-30-generic (2026-08-29), 7.0.0-14-generic (2026-08-15 baseline) |
 | **Graphics** | `i915` active (CDCLK 450MHz, FIFO near-zero — 0 in last 3 boots, occasional single `FIFO`/`Atomic` in 9 boots), `nomodeset` removed via `scripts/fix-graphics.sh` |
 | **Audio** | AVS SSM4567/NAU8825/DMIC, PipeWire 1.6.2 / WirePlumber 0.5.13, alsa-ucm-conf 1.2.15.3-1ubuntu1.7 |
 | **Network** | 7265 AC, wlp1s0 |
@@ -16,8 +16,18 @@
 
 ## Verified (2026-12-08)
 
-* **Keyboard top row** - EVIOCGKEYCODE keycode-table check on this Chell unit using the C640 reference `check-top-row-hwdb.py --device /dev/input/event2 --fixture ...` (not `evtest`; no physical keypress capture): all 11 scancodes PASS - `0xea`→`KEY_BACK`, `0xe9`→`KEY_FORWARD`, `0xe7`→`KEY_REFRESH`, `0x91`→`KEY_F11`, `0x92`→`KEY_SCALE`, `0xee`→`KEY_BRIGHTNESSDOWN`, `0xef`→`KEY_BRIGHTNESSUP`, `0xa0`→`KEY_MUTE`, `0xae`→`KEY_VOLUMEDOWN`, `0xb0`→`KEY_VOLUMEUP`, `0xdb`→`KEY_LEFTMETA`
-* **keyd F1-F10** - static test only (`bash tests/keyboard-keyd-test.sh`: 34 passed); no keyd daemon or physical-key test
+* **Keyboard top row** - EVIOCGKEYCODE keycode-table check on this Chell unit (Ubuntu 26.04.1 LTS, kernel `7.0.0-44-generic`, DMI Google/Chell; root required for EVIOCGKEYCODE). The checker lives in the separate C640 project ([hp-pro-c640-chromebook-linux](https://github.com/samson1357924/hp-pro-c640-chromebook-linux), pinned commit `8806261099aaa040114d91d876ceb30698d445dc`, file `keyboard/tests/check-top-row-hwdb.py`). Run from this repo root:
+
+  ```bash
+  sudo python3 <c640-repo>/keyboard/tests/check-top-row-hwdb.py \
+    --device /dev/input/by-path/platform-i8042-serio-0-event-kbd \
+    --fixture keyboard/tests/hwdb-top-row-scancodes-chell.tsv
+  ```
+
+  Outcome: all ten rows of `keyboard/tests/hwdb-top-row-scancodes-chell.tsv` OK (`0xea`→`KEY_BACK`, `0xe9`→`KEY_FORWARD`, `0xe7`→`KEY_REFRESH`, `0x91`→`KEY_F11`, `0x92`→`KEY_SCALE`, `0xee`→`KEY_BRIGHTNESSDOWN`, `0xef`→`KEY_BRIGHTNESSUP`, `0xa0`→`KEY_MUTE`, `0xae`→`KEY_VOLUMEDOWN`, `0xb0`→`KEY_VOLUMEUP`) - `MAPPING_CHECK=PASS`, `RESULT=PASS`, exit 0. `udevadm info /dev/input/by-path/platform-i8042-serio-0-event-kbd | grep KEYBOARD_KEY` shows all ten hwdb properties applied: `KEYBOARD_KEY_91=f11`, `KEYBOARD_KEY_92=scale`, `KEYBOARD_KEY_a0=mute`, `KEYBOARD_KEY_ae=volumedown`, `KEYBOARD_KEY_b0=volumeup`, `KEYBOARD_KEY_e7=refresh`, `KEYBOARD_KEY_e9=forward`, `KEYBOARD_KEY_ea=back`, `KEYBOARD_KEY_ee=brightnessdown`, `KEYBOARD_KEY_ef=brightnessup`.
+
+  What this does and does not prove: it checks the kernel/udev translation table, not `evtest`, and it is not a physical keypress capture - it does not prove what the firmware emits on a real press. Seven of the eleven top-row/Search entries already equal the kernel `atkbd` defaults (`0xea`, `0xe9`, `0xe7`, `0xa0`, `0xae`, `0xb0`, and `0xdb`→`KEY_LEFTMETA`); the hwdb-dependent mappings are `0x91`, `0x92`, `0xee` and `0xef`. `0xdb` (Search) comes from the kernel `atkbd` default table, not this repository's hwdb (EVIOCGKEYCODE reads `0xdb`→keycode 125 = `KEY_LEFTMETA`). For raw `MSC_SCAN` (what the firmware actually emits), stop `keyd` and use the checker's `--scan` mode (or plain `evtest` without `--grab`).
+* **keyd F1-F10** - static config test (`bash tests/keyboard-keyd-test.sh`) plus the keyd v2.6.0 `test-io` behavior fixtures in `tests/keyd/`; still no keyd daemon or physical-key test.
 
 ## Verified (2026-10-19)
 

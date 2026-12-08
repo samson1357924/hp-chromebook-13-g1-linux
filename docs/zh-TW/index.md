@@ -44,13 +44,13 @@
 | ** Wi-Fi 5 & 藍牙 5.0** | ⚠️ **驅動已綁定** | Intel 7265 (`iwlwifi` / `btusb`) | 驅動開箱即綁定；**WPA3/吞吐量尚未量測**（見 [verification.md](verification.md)）。 |
 | **觸控螢幕 & 觸控板** | ⚠️ **驅動已綁定** | `i2c_hid` / `elan_i2c` | 模組存在；**手勢/防掌觸未納入證據**（見 [verification.md](verification.md)）。 |
 | **Intel UHD 顯示與硬解** | 🟢 **已驗證 (2026-08-29)** | `i915` (`psr=0 fbc=0 dc=0`) | `i915` 已綁定 `card1`、`Mesa HD 515` `direct rendering: Yes`、FIFO 近零（近 3 次啟動 0 次，9 boots 內偶發單次）、CDCLK 450MHz — 見 [verification.md](verification.md)。 |
-| **鍵盤背光 & 頂排功能鍵** | 🟢 **背光已驗證 (2026-08-29)；頂排 keycode 已檢查 (2026-12-08)** | `cros_ec` + `udev hwdb` / `keyd` + `leds_cros_ec` / `ec/61-chromeos-kbd-backlight.rules` | 預設頂排由 `90-chromebook-keyboard.hwdb` 映射為 ChromeOS/多媒體動作鍵（不是 F1-F10）；選用 `keyd` 後按住 Search/Meta 再按頂排，`overloadt2` 判定為長按（Meta 層）才會產生 F1-F10 — keyd 設定僅經靜態測試（`tests/keyboard-keyd-test.sh`），未經 evtest 驗證。頂排 scancode→keycode 表已於 2026-12-08 在 Chell 以 EVIOCGKEYCODE 檢查（11/11 scancode 通過，未擷取實體按鍵）。鍵盤背光 `/sys/class/leds/chromeos::kbd_backlight` (max 100) 經 sysfs 與 GNOME `Power.Keyboard` `StepUp/Down/Toggle` 已實測，支援 `c640-ec-control kblight` — 見 [verification.md](verification.md)。 |
+| **鍵盤背光 & 頂排功能鍵** | 🟢 / ⚠️ **背光已驗證；頂排表已檢查；keyd 僅經測試套件** | `cros_ec` + `udev hwdb` / `keyd` + `leds_cros_ec` / `ec/61-chromeos-kbd-backlight.rules` | 預設頂排由 `90-chromebook-keyboard.hwdb` 映射為 ChromeOS/多媒體動作鍵（不是 F1-F10）；選用 `keyd` 後，按住 Search/Meta 期間會立即作為 Meta/Super，Search+頂排無論放開順序都會產生 F1-F10，短於 200 ms 的輕觸則送出 CapsLock，單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分：USB/藍牙外接鍵盤會保有自己的設定，宣稱 `0001:0001` 的 PS/2 或 uinput 裝置也會符合。keyd F1-F10 僅經測試套件驗證（`tests/keyboard-keyd-test.sh` 加上 `tests/keyd/` 的 keyd v2.6.0 `test-io` 行為測試），未經 keyd daemon 或實體按鍵驗證。頂排 scancode→keycode 表已於 2026-12-08 在 Chell 以 EVIOCGKEYCODE 檢查（10/10 fixture 列通過，未擷取實體按鍵；依賴 hwdb 的列為 `0x91`/`0x92`/`0xee`/`0xef`，`0xdb` 則為 kernel `atkbd` 預設）。鍵盤背光 `/sys/class/leds/chromeos::kbd_backlight` (max 100) 經 sysfs 與 GNOME `Power.Keyboard` `StepUp/Down/Toggle` 已實測，支援 `c640-ec-control kblight` — 見 [verification.md](verification.md)。 |
 | **EC 電池保護與風扇控制** | 🟢 **正常運作** | ChromeOS EC LPC (`c640-ec-control` + `c640-battery-limit`, `BATTERY_LIMIT=85` 本機/預設 90%) | 85% 上限守護服務、0 mA AC 旁路、休眠喚醒鉤子、風扇靜音模式。 |
 | **待機休眠** | ⚠️ **驅動已綁定** | ACPI `[s2idle] deep`（s2idle 預設，deep 可用，無硬體 S0ix） | `s2idle` 預設，`deep` 可用；上蓋週期待完整驗證 — 見 [verification.md](verification.md)。 |
 | **雙 Type-C 輸出與快充** | ⚠️ **充電正常** | USB-PD + DP 1.2 Alt Mode | PD 充電正常；**Type-C 外接螢幕未驗證**（見 [verification.md](verification.md)）。 |
 
 !!! note "最後驗證"
-    完整驗證 **2026-08-29** 於 Ubuntu 26.04 LTS（kernel `7.0.0-30-generic` / `7.0.0-14` baseline、PipeWire `1.6.2`、MrChromebox `2606.1`）：`i915` 已修復（FIFO 近零、CDCLK 450MHz）、鍵盤背光 `chromeos::kbd_backlight`（max 100）經 GNOME 與 sysfs 實測、EC 守護服務。鍵盤頂排 keycode 表另於 **2026-12-08** 檢查（EVIOCGKEYCODE，11/11 scancode 通過，未擷取實體按鍵；keyd F1-F10 靜態測試 34 項通過）— 見 [verification.md](verification.md) 的重現步驟。
+    完整驗證 **2026-08-29** 於 Ubuntu 26.04 LTS（kernel `7.0.0-30-generic` / `7.0.0-14` baseline、PipeWire `1.6.2`、MrChromebox `2606.1`）：`i915` 已修復（FIFO 近零、CDCLK 450MHz）、鍵盤背光 `chromeos::kbd_backlight`（max 100）經 GNOME 與 sysfs 實測、EC 守護服務。鍵盤頂排 keycode 表另於 **2026-12-08** 檢查（EVIOCGKEYCODE，10/10 fixture 列通過，未擷取實體按鍵；依賴 hwdb 的列 `0x91`/`0x92`/`0xee`/`0xef`，`0xdb` 為 kernel 預設；keyd F1-F10 僅經測試套件）— 見 [verification.md](verification.md) 的重現步驟。
 
 ---
 
@@ -140,7 +140,7 @@ Skylake AVS (`avs_ssm4567` / `avs_nau8825` / `avs_dmic`) 經 ALSA UCM2：
 ### ⌨️ 鍵盤 (`keyboard/`)
 
 - **方案 A（預設）**：`systemd-hwdb` 零開銷，TTY/X11/Wayland 通用；頂排為 Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量鍵，本身不產生 F1-F10
-- **方案 B（選用）**：`keyd` 雙模 `Search`（`overloadt2(meta, capslock, 200)` — 200 ms；短按 → CapsLock、長按 → Super/Meta）；**按住 Search/Meta 時按頂排，`overloadt2` 判定為長按（Meta 層）→ F1-F10**，單按頂排仍是原動作鍵，且僅作用於內建 Chell 鍵盤（`k:0001:0001`）— 見 [keyboard/keyd/cros.conf](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/keyd/cros.conf)
+- **方案 B（選用）**：`keyd` 讓 Search 在按住期間立即作為 Meta/Super；短於 200 ms 的輕觸送出 CapsLock，Search+頂排無論放開順序都會產生 F1-F10，單按頂排鍵則保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分：USB/藍牙外接鍵盤會保有自己的設定，宣稱 `0001:0001` 的 PS/2 或 uinput 裝置也會符合。keyd F1-F10 僅經測試套件驗證（`tests/keyboard-keyd-test.sh` 加上 keyd v2.6.0 `test-io` 行為測試 fixture）— 見 [keyboard/keyd/cros.conf](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/keyd/cros.conf)
 
 ---
 
