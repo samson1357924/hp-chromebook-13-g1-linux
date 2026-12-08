@@ -115,4 +115,5 @@ jobs:
           make -C /tmp/keyd-src
           sudo make -C /tmp/keyd-src install
           keyd check keyboard/keyd/cros.conf
+          bash tests/keyboard-keyd-test.sh
           echo "keyd configuration valid."
