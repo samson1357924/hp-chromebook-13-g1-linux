@@ -46,13 +46,13 @@ Complete Linux support for **HP Chromebook 13 G1** (Board: `chell` / Baseboard: 
 | **Wi-Fi 5 & Bluetooth** | ⚠️ **Driver bound** | Intel 7265 (`iwlwifi` / `btusb`) | Driver binds out of box; **WPA3/throughput not measured** (see [verification.md](verification.md)). |
 | **Touchscreen & Touchpad** | ⚠️ **Driver bound** | `i2c_hid` / `elan_i2c` | Module present; **gesture/palm rejection not evidenced** (see [verification.md](verification.md)). |
 | **Intel Graphics** | 🟢 **Verified (2026-08-29)** | `i915` (`psr=0 fbc=0 dc=0`) | `i915` bound, `Mesa HD 515` `direct rendering: Yes`, FIFO near-zero, CDCLK 450MHz — see [verification.md](verification.md). |
-| **Keyboard Backlight & Top Row** | 🟢 **Verified (2026-08-29)** | `cros_ec` + `udev hwdb` / `keyd` | Top row maps to ChromeOS/media actions by default (not F1-F10); optional `keyd` adds F1-F10 via the Search/Meta hold layer (`overloadt2`). Backlight `/sys/class/leds/chromeos::kbd_backlight` (max 100) verified — see [verification.md](verification.md). |
+| **Keyboard Backlight & Top Row** | 🟢 **Backlight verified (2026-08-29); top-row keycodes checked (2026-12-08)** | `cros_ec` + `udev hwdb` / `keyd` + `leds_cros_ec` / `ec/61-chromeos-kbd-backlight.rules` | Default top row maps to ChromeOS/media actions via `90-chromebook-keyboard.hwdb` (not F1-F10); optional `keyd` adds F1-F10 via the Search/Meta hold layer (`overloadt2`) — keyd config static-tested only (`tests/keyboard-keyd-test.sh`), not evtest-verified. Top-row scancode→keycode table checked on Chell 2026-12-08 via EVIOCGKEYCODE (11/11 scancodes pass, no physical keypress capture). Backlight `/sys/class/leds/chromeos::kbd_backlight` (max 100) verified via sysfs and GNOME `Power.Keyboard` `StepUp/Down/Toggle`; `c640-ec-control kblight` supported — see [verification.md](verification.md). |
 | **EC Battery & Fan** | 🟢 **Working** | ChromeOS EC LPC (`c640-ec-control` + `c640-battery-limit`, `BATTERY_LIMIT=85` local / 90 default) | 85% limit daemon, AC bypass, suspend hook, fan silent mode. |
 | **Suspend** | ⚠️ **Driver bound** | ACPI `[s2idle] deep` (s2idle default, deep available, no HW S0ix) | `s2idle` default, `deep` available; lid cycle pending full verification — see [verification.md](verification.md). |
 | **Dual Type-C** | ⚠️ **Charging OK** | USB-PD + DP 1.2 Alt Mode | PD charging OK; **Type-C display not verified** (see [verification.md](verification.md)). |
 
 !!! note "Last verified"
-    **2026-08-29** on Ubuntu 26.04 LTS (kernel `7.0.0-30-generic` / `7.0.0-14` baseline, PipeWire `1.6.2`, MrChromebox `2606.1`). `i915` fixed (FIFO near-zero, CDCLK 450MHz), keyboard backlight verified, EC daemon — see [verification.md](verification.md).
+    Full pass **2026-08-29** on Ubuntu 26.04 LTS (kernel `7.0.0-30-generic` / `7.0.0-14` baseline, PipeWire `1.6.2`, MrChromebox `2606.1`): `i915` fixed (FIFO near-zero, CDCLK 450MHz), keyboard backlight verified, EC daemon. Keyboard top-row keycode table checked **2026-12-08** (EVIOCGKEYCODE, 11/11 scancodes pass, no physical keypress capture; keyd F1-F10 static test 34 passed) — see [verification.md](verification.md).
 
 ---
 

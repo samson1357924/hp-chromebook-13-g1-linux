@@ -34,7 +34,7 @@
 | :--- | :---: | :--- | :--- |
 | **顯示 / GPU** | 🟢 已驗證 | `i915` `psr=0 fbc=0 dc=0` | `3200x1800@60 361.31 MHz` CDCLK 450 MHz，FIFO 近零 — [深度解析](docs/zh-TW/deep-dive/i915-graphics-cdclk.md) |
 | **喇叭 / 麥克風 / 耳機** | 🟢 正常 | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)`，麥克風已驗證 2026-10-19；`alsa-ucm-conf` 更新後請重跑 `audio/install-audio.sh` — [AVS 深度解析](docs/zh-TW/deep-dive/intel-avs-audio.md) |
-| **鍵盤頂排 + 背光** | 🟢 已驗證 | `hwdb` / `keyd` + `cros_ec` | `evtest` 已映射，`chromeos::kbd_backlight` max 100 |
+| **鍵盤頂排 + 背光** | 🟢 已驗證 | `hwdb` / `keyd` + `cros_ec` | hwdb 頂排 keycode 檢查 + 背光 sysfs/GNOME；keyd F1-F10 靜態測試 |
 | **電源 / EC / 電池 85%** | 🟢 正常 | `cros_ec` + `c640-battery-limit` | `BATTERY_LIMIT=85` 本機，AC 旁路 |
 | **休眠** | ⚠️ 驅動已綁定 | `[s2idle] deep` | `s2idle` 預設，`deep` 可用；上蓋週期待完整驗證 — [實測驗證](docs/zh-TW/verification.md) |
 | **Wi-Fi 7265 AC / 藍牙** | ⚠️ 驅動已綁定 | `iwlwifi` / `btusb` | `wlp1s0` 存在、已連線 — 吞吐量測試有限 |
@@ -77,7 +77,7 @@ chmod +x setup.sh
 
 安裝後：`aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`（PCM device `0`）；`arecord -l` → `AVS DMIC`（PCM device `0`）；`wpctl status` → `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`，`lsmod | grep i915` → 已載入，`cat /sys/kernel/debug/dri/1/i915_display_info | grep CDCLK` → `450000`。
 
-> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時請安裝選用的 `keyd`，將 `keyboard/keyd/cros.conf` 複製到 `/etc/keyd/default.conf`，再 `systemctl enable` 與 `restart keyd`；按住 Search 時按頂排鍵即可（`overloadt2` 會判定為長按 Meta 層；短按 Search → CapsLock）。詳見 [keyboard/README.md](keyboard/README.md)。
+> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時請安裝選用的 `keyd`，將 `keyboard/keyd/cros.conf` 複製到 `/etc/keyd/default.conf`，再 `sudo systemctl enable keyd` 與 `sudo systemctl restart keyd`；按住 Search 時按頂排鍵即可（`overloadt2` 會判定為長按 Meta 層；短按 Search → CapsLock）。詳見 [keyboard/README.md](keyboard/README.md)。
 
 ---
 

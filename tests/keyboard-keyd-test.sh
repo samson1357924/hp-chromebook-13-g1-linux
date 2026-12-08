@@ -4,7 +4,7 @@
 # tests/keyboard-keyd-test.sh - Hermetic static regression test for the keyd
 # config in keyboard/keyd/cros.conf.
 #
-# Only the checked-in config is read: no keyd daemon, no /etc and no installs
+# Only checked-in config files are read: no keyd daemon, no /etc and no installs
 # are involved. The test is section-aware, so a mapping moved into the wrong
 # section cannot accidentally satisfy an assertion.
 #
@@ -13,6 +13,7 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG="$REPO_ROOT/keyboard/keyd/cros.conf"
+HWDB="$REPO_ROOT/keyboard/90-chromebook-keyboard.hwdb"
 
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/keyboard-keyd-test.XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
@@ -105,6 +106,8 @@ fi
 for key in back forward refresh f11 scale brightnessdown brightnessup mute volumedown volumeup; do
     assert_eq "1" "$(grep -cFx -- "$key = $key" "$SANDBOX/main.conf" || true)" "[main] must preserve identity mapping: $key = $key"
 done
+assert_eq "11" "$(grep -c '=' "$SANDBOX/main.conf" || true)" "[main] must contain exactly 11 mappings"
+assert_eq "0" "$(grep -vcE '^[A-Za-z0-9_]+[[:space:]]*=' "$SANDBOX/main.conf" || true)" "[main] must contain only key = value bindings"
 
 # ---------------------------------------------------------------------------
 # 3. [meta:M]: exactly the ten Search+top-row F1-F10 mappings
@@ -116,6 +119,7 @@ assert_eq "10" "$(grep -c '=' "$SANDBOX/meta.conf" || true)" "[meta:M] must cont
 for i in "${!top_row_keys[@]}"; do
     assert_eq "1" "$(grep -cFx -- "${top_row_keys[$i]} = ${function_keys[$i]}" "$SANDBOX/meta.conf" || true)" "[meta:M] must map ${top_row_keys[$i]} = ${function_keys[$i]}"
 done
+assert_eq "1" "$(grep -cE '^[[:space:]]+KEYBOARD_KEY_91=f11[[:space:]]*$' "$HWDB" || true)" "hwdb must map 0x91 to f11 (f11 = f4 depends on it)"
 
 # ---------------------------------------------------------------------------
 # 4. No legacy device references

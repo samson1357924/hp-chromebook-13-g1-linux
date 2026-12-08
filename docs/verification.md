@@ -14,6 +14,11 @@
 | **Network** | 7265 AC, wlp1s0 |
 | **EC** | `/dev/cros_ec` + `/dev/cros_pd` present, `chell_v1.9.425` |
 
+## Verified (2026-12-08)
+
+* **Keyboard top row** - EVIOCGKEYCODE keycode-table check on this Chell unit using the C640 reference `check-top-row-hwdb.py --device /dev/input/event2 --fixture ...` (not `evtest`; no physical keypress capture): all 11 scancodes PASS - `0xea`→`KEY_BACK`, `0xe9`→`KEY_FORWARD`, `0xe7`→`KEY_REFRESH`, `0x91`→`KEY_F11`, `0x92`→`KEY_SCALE`, `0xee`→`KEY_BRIGHTNESSDOWN`, `0xef`→`KEY_BRIGHTNESSUP`, `0xa0`→`KEY_MUTE`, `0xae`→`KEY_VOLUMEDOWN`, `0xb0`→`KEY_VOLUMEUP`, `0xdb`→`KEY_LEFTMETA`
+* **keyd F1-F10** - static test only (`bash tests/keyboard-keyd-test.sh`: 34 passed); no keyd daemon or physical-key test
+
 ## Verified (2026-10-19)
 
 * **Audio (speakers + microphone)** - after `audio/install-audio.sh` patched the distro UCM (PCM indices `,1`/`,2` -> `,0` for the kernel >= 6.16 AVS renumbering): `wpctl status` sink `* Built-in Speakers (SSM4567)` (vol 0.50) + source `* Internal Digital Mic (DMIC)` (vol 0.55); `pw-link -io` shows `avs_ssm4567 ...HiFi__Speaker__sink:playback_FL/FR` and `avs_dmic ...HiFi__Mic__source:capture_FL/FR`; `pw-dump` active profiles `HiFi: Speaker: sink` / `HiFi: Mic: source`; `aplay -D hw:SSM4567,1` fails ENOENT (this ENOENT happens on both fixed and unfixed systems because kernel >= 6.16 exposes only device 0, so it is not the discriminator; check `wpctl status` and the UCM `hw:\\${CardId},` lines instead); DMIC `pw-record` capture non-silent (`max_volume` ≈ -15 dB, 2026-10-19 session; ambient-dependent); speakers user-confirmed audible; `aplay -l` shows `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI` (PCM device `0` only for the first two; HDMI keeps devices 0-2) and `arecord -l` shows `AVS DMIC` (PCM device `0`)

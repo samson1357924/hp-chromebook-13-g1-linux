@@ -99,8 +99,9 @@
 
 * **Solution**: Install optional `keyd`, copy `keyboard/keyd/cros.conf` to
   `/etc/keyd/default.conf`, then `sudo systemctl enable keyd` and
-  `sudo systemctl restart keyd`. Tap Search → CapsLock; hold Search (Meta) +
-  a top-row key → F1-F10 (`overloadt2` resolves the top-row press as the Meta
+  `sudo systemctl restart keyd`. Search uses `overloadt2(meta, capslock, 200)`
+  (200 ms timeout): tap → CapsLock, hold → Super/Meta. Hold Search/Meta + a
+  top-row key → F1-F10 (`overloadt2` resolves the top-row press as the Meta
   hold layer). Single-press top-row keys stay media/action keys, and the config
   is scoped to the internal Chell keyboard `k:0001:0001` (external keyboards
   are untouched).

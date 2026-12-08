@@ -16,6 +16,11 @@
 | **網路** | 7265 AC, wlp1s0 |
 | **EC** | `/dev/cros_ec` + `/dev/cros_pd` 存在，`chell_v1.9.425` |
 
+## 已驗證（2026-12-08）
+
+* **鍵盤頂排** — 於本機 Chell 以 EVIOCGKEYCODE 讀取 keycode 表（C640 參考專案 `check-top-row-hwdb.py --device /dev/input/event2 --fixture ...`；非 `evtest`，未擷取實體按鍵）：11 個 scancode 全數 PASS — `0xea`→`KEY_BACK`、`0xe9`→`KEY_FORWARD`、`0xe7`→`KEY_REFRESH`、`0x91`→`KEY_F11`、`0x92`→`KEY_SCALE`、`0xee`→`KEY_BRIGHTNESSDOWN`、`0xef`→`KEY_BRIGHTNESSUP`、`0xa0`→`KEY_MUTE`、`0xae`→`KEY_VOLUMEDOWN`、`0xb0`→`KEY_VOLUMEUP`、`0xdb`→`KEY_LEFTMETA`
+* **keyd F1-F10** — 僅靜態測試（`bash tests/keyboard-keyd-test.sh`：34 項通過）；未經 keyd daemon 或實體按鍵測試
+
 ## 已驗證（2026-10-19）
 
 * **音訊（喇叭 + 麥克風）** — `audio/install-audio.sh` 修補發行版 UCM 後（因應 kernel >= 6.16 AVS 重新編號的 PCM 索引 `,1`／`,2` -> `,0`）：`wpctl status` sink `* Built-in Speakers (SSM4567)`（vol 0.50）+ source `* Internal Digital Mic (DMIC)`（vol 0.55）；`pw-link -io` 顯示 `avs_ssm4567 ...HiFi__Speaker__sink:playback_FL/FR` 與 `avs_dmic ...HiFi__Mic__source:capture_FL/FR`；`pw-dump` 作用中 profile `HiFi: Speaker: sink` / `HiFi: Mic: source`；`aplay -D hw:SSM4567,1` 報 ENOENT（此 ENOENT 在修復前後都會出現，因為 kernel >= 6.16 只暴露 device 0，不能作為判別；請看 `wpctl status` 與 UCM 的 `hw:\\${CardId},`）；DMIC `pw-record` 錄音非靜音（`max_volume` ≈ -15 dB，2026-10-19 場次；隨環境而異）；喇叭經使用者確認可聽；`aplay -l` 顯示 `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`（前兩者僅 PCM device `0`；HDMI 保留 device `0`-`2`）與 `arecord -l` 顯示 `AVS DMIC`（PCM device `0`）
