@@ -147,8 +147,9 @@
   alone keeps its media/action key.
 * `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the
   internal keyboard on Chell) — not a Chell DMI identity. USB/Bluetooth
-  external keyboards have different ids and keep their own config; a device
-  advertising `0001:0001` (PS/2, uinput) would also match.
+  external keyboards have different ids and keep their own config; any other
+  AT keyboard advertising `0001:0001` (for example PS/2 or uinput) would also
+  match.
 * **Rollback**: `sudo rm -f /etc/keyd/chell.conf`; if this procedure moved
   `default.conf` aside, restore it only while it is still missing:
   `if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf; fi`.
