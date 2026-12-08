@@ -89,9 +89,14 @@
 snap=/etc/keyd.bak.XXXXXXXX   # 安裝時印出的快照
 [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap" >&2; exit 1; }
 
-# 從快照還原 chell.conf；請將每個曾編輯的檔案附加到清單
-# （例如 /etc/keyd/default.conf）
-for f in /etc/keyd/chell.conf; do
+# 還原暫存時持久化的變更清單：陣列本身不會在全新 shell 或重開機後保留。
+if sudo test -e "$snap/changed.list"; then
+  mapfile -t changed < <(sudo cat "$snap/changed.list")
+else
+  echo "WARNING: $snap/changed.list is missing: files you changed may NOT be restored" >&2
+fi
+files=(/etc/keyd/chell.conf ${changed[@]+"${changed[@]}"})
+for f in "${files[@]}"; do
   case "$f" in
     /etc/keyd/*)
       rel=${f#/etc/keyd/}
@@ -102,11 +107,13 @@ for f in /etc/keyd/chell.conf; do
       fi
       ;;
     *)
-      echo "SKIP $f: outside the snapshot; restore its .pre-* copy" >&2
+      echo "SKIP $f: outside the snapshot; restore it from your own backup" >&2
       ;;
   esac
 done
-sudo rm -f /etc/keyd/chell.conf.staged
+for f in "${files[@]}"; do
+  sudo rm -f "$f.staged"   # 暫存檔從未生效
+done
 
 # 還原先前的服務狀態（四種情況）
 : "${was_enabled:?record the prior state}"   # 來自 `systemctl is-enabled keyd`
@@ -122,7 +129,7 @@ esac
 
 不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` 僅限最後手段：它會刪除快照後新增的檔案，請先確認（並非必要步驟）。
 
-沒有快照時**不要刪除任何東西**：只在你曾建立時移除 `/etc/keyd/chell.conf`，並手動還原遷移時的副本（`default.conf.pre-chell`、`chell.conf.pre-migration`）。
+沒有可用的快照時，還原流程無法還原任何東西：**不要**以還原為名刪除生效中的檔案。只有在你曾建立 `/etc/keyd/chell.conf` 時，手動移除它才算還原保證之外的手動清理；否則請從自己的備份還原，並手動重建編輯過的 `[ids]` 行。`/etc/keyd` 以外的檔案永遠不在快照中（`SKIP` 分支）：請從自己的備份還原。
 
 若設定錯誤導致無法打字，keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）**只是緊急停止**：不會還原檔案，且服務仍啟用時，下次啟動／開機仍會載入壞設定。請先保留 root shell 或第二個 TTY。X11 使用者在重啟 keyd 後可能需重新套用 `setxkbmap`。
 

@@ -35,9 +35,15 @@ dedicated root shell: an `exit 1` closes the shell it runs in.
 snap=/etc/keyd.bak.XXXXXXXX   # snapshot printed during install
 [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap" >&2; exit 1; }
 
-# Restore chell.conf from the snapshot; append every file the procedure
-# edited to the list (e.g. /etc/keyd/default.conf)
-for f in /etc/keyd/chell.conf; do
+# Recover the changed-file list persisted at staging time: the array itself
+# does not survive a fresh shell or reboot.
+if sudo test -e "$snap/changed.list"; then
+  mapfile -t changed < <(sudo cat "$snap/changed.list")
+else
+  echo "WARNING: $snap/changed.list is missing: files you changed may NOT be restored" >&2
+fi
+files=(/etc/keyd/chell.conf ${changed[@]+"${changed[@]}"})
+for f in "${files[@]}"; do
   case "$f" in
     /etc/keyd/*)
       rel=${f#/etc/keyd/}
@@ -48,11 +54,13 @@ for f in /etc/keyd/chell.conf; do
       fi
       ;;
     *)
-      echo "SKIP $f: outside the snapshot; restore its .pre-* copy" >&2
+      echo "SKIP $f: outside the snapshot; restore it from your own backup" >&2
       ;;
   esac
 done
-sudo rm -f /etc/keyd/chell.conf.staged
+for f in "${files[@]}"; do
+  sudo rm -f "$f.staged"   # staged copies were never active
+done
 
 # Restore the prior service state (all four cases)
 : "${was_enabled:?record the prior state}"   # from `systemctl is-enabled keyd`
@@ -70,9 +78,12 @@ Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' 
 is a last resort only: it deletes files created after the snapshot, so review
 it first (it is not required).
 
-Without a snapshot, do **not** delete anything: remove `/etc/keyd/chell.conf`
-only if you created it, and restore the manual copies from the migration
-(`default.conf.pre-chell`, `chell.conf.pre-migration`) by hand.
+Without a usable snapshot the rollback cannot restore anything: do **not**
+delete live files as part of a rollback. Manually removing
+`/etc/keyd/chell.conf` (only if you created it) is cleanup outside the
+rollback guarantee; otherwise restore from your own backup and re-create the
+edited `[ids]` lines by hand. Files outside `/etc/keyd` are never in the
+snapshot (the `SKIP` branch): restore them from your own backup.
 
 If a bad config makes typing unusable, keyd's panic sequence (hold
 `Backspace` + `Escape` + `Enter`) is an **emergency stop only**: it does not

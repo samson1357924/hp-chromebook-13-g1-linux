@@ -133,10 +133,11 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
      place.
    * `include <file>` directives can pull `[ids]` from files outside
      `/etc/keyd`. If an included file explicitly matches `0001:0001`, prefer
-     editing that included file (remove only the matching id line). An override
-     such as `-0001:0001` in the including config only wins if it appears
-     BEFORE the `include` line (keyd returns on the first match); do not delete
-     the included file.
+     editing that included file (remove only the matching id line). An
+     exclusion such as `-<full-internal-id>` in the including config only wins
+     if it appears BEFORE the `include` line (keyd returns on the first
+     match); do not delete the included file. If you edit a file outside
+     `/etc/keyd`, back it up yourself: the snapshot covers only `/etc/keyd`.
 
 3. Snapshot the whole directory BEFORE any modification: both the simple and
    the migration path need it for rollback. Use a unique directory and abort if
@@ -165,10 +166,12 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 
      No output means it is already installed; any output means it is
      customized: keep the customization and merge deliberately (step 5b).
-   * No other file explicitly matches the internal keyboard (`0001:0001`) ->
-     simple install (step 5a).
-   * Another file explicitly matches `0001:0001` (or a shorter prefix such as
-     `0001`) -> deliberate migration (step 5b).
+   * No other file explicitly matches the internal keyboard (no `0001`
+     prefix entry and no include that supplies one) -> simple install
+     (step 5a).
+   * Another file explicitly matches `0001`, `0001:0001` or the full id (or
+     an included file does) -> deliberate migration (step 5b). An exclusion
+     line (`-<id>`) is not an ownership claim: inspect it, do not delete it.
 
 5. Install:
 
@@ -176,10 +179,25 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 
       ```bash
       [ ! -e /etc/keyd/chell.conf ] || { echo "chell.conf exists; use the migration path" >&2; exit 1; }
+      sudo -v || { echo "sudo failed" >&2; exit 1; }
 
-      # fail if any other config explicitly matches the internal keyboard
-      if sudo grep -rlE --include='*.conf' '^[[:space:]]*(k:)?0001(:0001)?([[:space:]]|$)' /etc/keyd/ 2>/dev/null | grep -v '/chell\.conf$' | grep -q .; then
-        echo "another file explicitly matches the internal keyboard; use the migration path" >&2; exit 1
+      # Supplementary preflight only: keyd monitor (step 5b(1)) and the
+      # current-invocation journal (step 6) are authoritative.
+      # An exclusion line (leading -) is reported for inspection, not removed.
+      if matches=$(sudo grep -rnE --include='*.conf' '^[[:space:]]*-?(k:)?0001(:0001(:[0-9a-fA-F]+)?)?([[:space:]]|$)' /etc/keyd/); then
+        printf '%s\n' "$matches"
+        echo "another config references the internal keyboard (inspect any - exclusion); use the migration path" >&2; exit 1
+      else
+        status=$?
+        [ "$status" -eq 1 ] || { echo "keyd config inspection failed (grep exit $status); stopping" >&2; exit 1; }
+      fi
+
+      if includes=$(sudo grep -rnE '^[[:space:]]*include[[:space:]]' /etc/keyd/); then
+        printf '%s\n' "$includes"
+        echo "include directives found: inspect the included files first; stopping" >&2; exit 1
+      else
+        status=$?
+        [ "$status" -eq 1 ] || { echo "keyd config inspection failed (grep exit $status); stopping" >&2; exit 1; }
       fi
 
       # package binary on Debian/Ubuntu (the service is still `keyd`), else a source build
@@ -191,7 +209,10 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
         echo "keyd not found" >&2; exit 1
       fi
 
-      sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf && sudo systemctl enable keyd && sudo systemctl restart keyd
+      sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf || { echo "install failed; not activating" >&2; exit 1; }
+      if ! sudo systemctl enable keyd || ! sudo systemctl restart keyd; then
+        echo "activation failed; roll back (step 7)" >&2; exit 1
+      fi
       ```
 
       `keyd check` is syntax-only: it cannot detect duplicate or equal-rank ids
@@ -200,55 +221,150 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
       **package** binary; a source build installs `keyd`
       (`/usr/local/bin/keyd`), so `keyd check ...` applies there. Ubuntu 26.04
       ships keyd 2.5.0: there the command prints usage and exits 0 **without
-      validating anything** - see the fallback in step 8.
+      validating anything** - see the fallback in step 8. The grep guard above
+      is supplementary: it recognizes bare, prefixed, full and exclusion ids
+      and stops on include directives or inspection errors, but it cannot
+      resolve includes or runtime ids. `keyd monitor` (step 5b(1)) and the
+      match line in the current invocation (step 6) are authoritative.
 
    b. Deliberate migration (another keyd config explicitly matches the
-      internal keyboard):
+      internal keyboard). This path changes several files: stage and validate
+      every change first, then apply them in one window. A failed
+      pre-activation check leaves the live files untouched; a failure after
+      activation needs the rollback in step 7.
 
-   **1) Preserve the other devices**: back up the matching file, then remove
-   or comment out ONLY the Chell-matching id line (for example `k:0001:0001`,
-   or the shorter prefix `k:0001`). Never delete the whole `[ids]` section or
-   the file: keep every other id and binding. Record every file you edit for
-   rollback:
+   **1) Identify the exact internal device id**: a broad id such as `0001` or
+   `0001:0001` can match other devices too, so record the FULL
+   `<vendor>:<product>:<uid>`:
 
    ```bash
-   changed=(/etc/keyd/default.conf)   # append every other file you edit
-   [ ! -e /etc/keyd/default.conf.pre-chell ] || { echo "default.conf.pre-chell exists; move it away first" >&2; exit 1; }
-   sudo cp -a /etc/keyd/default.conf /etc/keyd/default.conf.pre-chell || { echo "backup failed" >&2; exit 1; }
-   sudoedit /etc/keyd/default.conf   # remove ONLY the 0001:0001 line
+   sudo systemctl stop keyd
+   sudo keyd.rvaiya monitor   # Debian/Ubuntu package
+   # or: sudo keyd monitor    # source build or other distros
+   # press Search and a top-row key; record the FULL id, e.g. 0001:0001:1a2b3c4d
    ```
 
-   **2) Stage the Chell config**: if `/etc/keyd/chell.conf` already exists
-   (for example customized), preserve it first and merge the still-needed old
-   bindings into the STAGED file - never into the live one:
+   Exit `monitor` with Ctrl-C, then start the service in a SEPARATE block
+   (Ctrl-C can discard the rest of a pasted block):
 
    ```bash
+   sudo systemctl start keyd
+   ```
+
+   `keyd monitor` is authoritative for this id; the grep guard in step 5a is
+   only supplementary.
+
+   **2) Decide ownership without dropping other devices**: keep a broad entry
+   (e.g. `k:0001`) if another device may rely on it, and add an ORDERED
+   exclusion for the internal device BEFORE it in that file's `[ids]` (keyd
+   checks ids in order; an exclusion returns no-match for that config):
+
+   ```text
+   [ids]
+   # internal Chell keyboard, full id from step 1
+   -0001:0001:1a2b3c4d
+   # kept: other 0001 devices still match
+   k:0001
+   ```
+
+   keyd does not support trailing comments in `[ids]`: `#` is only a comment
+   at the start of a line. Use the full id: a shorter exclusion such as
+   `-0001:0001` would also drop any other device with that prefix, and the uid
+   is derived from the device name/capabilities, so re-verify the full id
+   after kernel or driver updates. Repeat for every other file that may
+   match. Only remove a single id line when it matches the internal device and
+   nothing else could depend on it.
+   Never delete the whole `[ids]` section or the file: keep every other id and
+   binding. If an `include` supplies the matching `[ids]`, edit the included
+   file, or put the exclusion BEFORE the `include` line (keyd returns on the
+   first match).
+
+   **3) Stage EVERY file that will change** - live files stay untouched:
+
+   ```bash
+   changed=(/etc/keyd/default.conf)   # every live file you will change
+   : "${snap:?set snap from step 3}"   # e.g. snap=/etc/keyd.bak.XXXXXXXX
+   printf '%s\n' "${changed[@]}" | sudo tee "$snap/changed.list" >/dev/null
+   for f in "${changed[@]}"; do
+     [ ! -e "$f.staged" ] || { echo "$f.staged exists; move it away first" >&2; exit 1; }
+     sudo cp -a "$f" "$f.staged" || { echo "staging $f failed; nothing changed" >&2; exit 1; }
+   done
+   sudoedit /etc/keyd/default.conf.staged   # add the exclusion line here
+   ```
+
+   Stage the Chell config too: start from an existing `chell.conf` (merge the
+   still-needed repo bindings) or from the repo config:
+
+   ```bash
+   [ ! -e /etc/keyd/chell.conf.staged ] || { echo "chell.conf.staged exists; move it away first" >&2; exit 1; }
    if [ -e /etc/keyd/chell.conf ]; then
-     [ ! -e /etc/keyd/chell.conf.pre-migration ] || { echo "chell.conf.pre-migration exists; move it away first" >&2; exit 1; }
-     sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-migration || { echo "backup failed" >&2; exit 1; }
+     sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.staged || { echo "staging chell.conf failed; nothing changed" >&2; exit 1; }
+   else
+     sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged
    fi
-   sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged
-   sudoedit /etc/keyd/chell.conf.staged   # merge the needed old bindings here
+   sudoedit /etc/keyd/chell.conf.staged   # merge the needed bindings here
    ```
 
-   If `chell.conf` did not exist, stage the repo config the same way:
-   `sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged`.
-
-   **3) Validate the EXACT staged candidate and activate only if it passes**:
+   **4) Validate EVERY staged candidate** - nothing live has changed yet:
 
    ```bash
-   if command -v keyd.rvaiya >/dev/null; then
-     keyd.rvaiya check /etc/keyd/chell.conf.staged || { echo "check failed; not activating" >&2; exit 1; }
-   elif command -v keyd >/dev/null; then
-     keyd check /etc/keyd/chell.conf.staged || { echo "check failed; not activating" >&2; exit 1; }
-   else
-     echo "keyd not found; not activating" >&2; exit 1
-   fi
-   sudo mv /etc/keyd/chell.conf.staged /etc/keyd/chell.conf && sudo systemctl enable keyd && sudo systemctl restart keyd
+   : "${changed[0]:?set changed=(...) from step 5b(3)}"
+
+   # keyd check only WARNS about an unresolved include and still exits 0:
+   # verify every include target exists before validating.
+   for f in "${changed[@]}" /etc/keyd/chell.conf; do
+     dir=$(dirname "$f")
+     while read -r inc; do
+       [ -n "$inc" ] || continue
+       if ! sudo test -e "$dir/$inc" \
+         && ! sudo test -e "/usr/share/keyd/$inc" \
+         && ! sudo test -e "/usr/local/share/keyd/$inc"; then
+         echo "unresolved include '$inc' in $f.staged; stopping" >&2; exit 1
+       fi
+     done < <(sudo awk '$1 == "include" { print $2 }' "$f.staged")
+   done
+
+   check_keyd() {
+     if command -v keyd.rvaiya >/dev/null; then keyd.rvaiya check "$1"
+     elif command -v keyd >/dev/null; then keyd check "$1"
+     else echo "keyd not found" >&2; return 1
+     fi
+   }
+   for f in "${changed[@]}" /etc/keyd/chell.conf; do
+     check_keyd "$f.staged" || { echo "check failed for $f.staged; nothing live changed" >&2; exit 1; }
+   done
    ```
 
-   A failed check aborts here: the live `chell.conf` is untouched and nothing
-   is activated.
+   `keyd check` is syntax-only: it cannot detect duplicate or equal-rank ids
+   across files (step 2), so step 6 is still required. It also only warns about
+   an unresolved `include` (exit 0), which is why the loop above checks the
+   targets first. Both forms require keyd >= 2.6; on keyd < 2.6 this gate
+   cannot validate anything - see step 8. If a file uses `include`, `keyd
+   check` resolves it relative to the checked file's directory, so validate
+   staged includes from a scratch copy of `/etc/keyd` with the staged names in
+   place, or treat them as post-activation.
+
+   **5) Apply all staged files in ONE window and restart**:
+
+   ```bash
+   : "${changed[0]:?record the files you changed}"
+   # fresh shell: mapfile -t changed < <(sudo cat "$snap/changed.list")
+   : "${snap:?set snap from step 3}"
+   printf '%s\n' "${changed[@]}" | sudo tee "$snap/changed.list" >/dev/null
+   for f in "${changed[@]}" /etc/keyd/chell.conf; do
+     [ -e "$f.staged" ] || continue   # e.g. chell.conf already handled via changed
+     sudo mv "$f.staged" "$f" || { echo "apply failed at $f; roll back (step 7)" >&2; exit 1; }
+   done
+   if ! sudo systemctl enable keyd || ! sudo systemctl restart keyd; then
+     echo "activation failed; roll back (step 7)" >&2; exit 1
+   fi
+   ```
+
+   **6) Verify and roll back on ANY failure**: run step 6. On a restart error,
+   a parse error, or a wrong match line, restore every changed file from the
+   snapshot immediately (step 7), restart, and verify again. Step 7 restores
+   `chell.conf` plus every file in `changed` that is under `/etc/keyd`;
+   files outside it are SKIPPED, so back them up yourself before editing.
 
 6. Verify the CURRENT invocation (not an old journal match):
 
@@ -268,10 +384,15 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 
       ```bash
       snap=/etc/keyd.bak.XXXXXXXX   # the path printed in step 3
-      [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap; restore the .pre-* copies by hand" >&2; exit 1; }
+      [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap; restore the live files from your own backup by hand" >&2; exit 1; }
 
-      # In a fresh shell set the files you edited, e.g.:
-      #   changed=(/etc/keyd/default.conf)
+      # The changed array does not survive a fresh shell or reboot: recover
+      # the list persisted during staging.
+      if sudo test -e "$snap/changed.list"; then
+        mapfile -t changed < <(sudo cat "$snap/changed.list")
+      else
+        echo "WARNING: $snap/changed.list is missing: files you changed may NOT be restored; inspect /etc/keyd by hand" >&2
+      fi
       restore_files=(/etc/keyd/chell.conf ${changed[@]+"${changed[@]}"})
       for f in "${restore_files[@]}"; do
         case "$f" in
@@ -284,17 +405,19 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
             fi
             ;;
           *)
-            echo "SKIP $f: outside the snapshot; restore its .pre-* copy" >&2
+            echo "SKIP $f: outside the snapshot; restore it from your own backup" >&2
             ;;
         esac
       done
-      sudo rm -f /etc/keyd/chell.conf.staged
+      for f in "${restore_files[@]}"; do
+        sudo rm -f "$f.staged"   # staged copies were never active
+      done
       ```
 
-      If there is no snapshot at all (for example the procedure was interrupted
-      before step 3), do **not** delete anything: restore the manual backups
-      from step 5b (`default.conf.pre-chell`, `chell.conf.pre-migration`) and
-      the service state by hand.
+      If there is no usable snapshot (for example it was deleted after the
+      procedure), do **not** delete anything: without one you cannot know the
+      original bytes. Restore the live files from your own backup or re-create
+      the edited `[ids]` lines by hand, then restore the service state by hand.
 
    b. Restore the service state recorded in step 1 (all four cases):
 
@@ -312,23 +435,21 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 
    c. Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` gives exact state as a last resort only: it deletes files created after the snapshot, so review it first (it is not required). See [docs/UNINSTALL.md](../docs/UNINSTALL.md) for the rollback section.
 
-8. keyd < 2.6 fallback (`check` is unavailable or does not validate): install
-   or stage as above, restart, and immediately inspect the current-invocation
-   journal for parse warnings plus the match line. This fallback is mandatory
-   on keyd 2.5: `check` exits 0 without validating, and in the migration path
-   (step 5b) the candidate has already been moved into place, so the check
-   gate cannot protect you there:
+8. keyd < 2.6 fallback (`check` does not validate): on keyd 2.5 `check`
+   prints usage and exits 0, so the pre-activation gate in step 5 cannot
+   protect you. This is an UNAVOIDABLE post-activation fallback: unlike keyd
+   >= 2.6, the config is live before you can find out whether it parses. Apply
+   every staged file, restart, and immediately inspect the current invocation;
+   roll back (step 7) on any error:
 
    ```bash
-   # a staged file is never read by keyd: move the candidate into place first
-   if [ -e /etc/keyd/chell.conf.staged ]; then
-     if [ -e /etc/keyd/chell.conf ]; then
-       [ ! -e /etc/keyd/chell.conf.pre-fallback ] || { echo "chell.conf.pre-fallback exists; move it away first" >&2; exit 1; }
-       sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-fallback || { echo "backup failed; not moving staged file" >&2; exit 1; }
-     fi
-     sudo mv /etc/keyd/chell.conf.staged /etc/keyd/chell.conf
-   fi
-   sudo systemctl restart keyd
+   # staged files are never read by keyd: move every candidate into place first
+   # (in a fresh shell, set changed=(...) as in step 5b)
+   for f in ${changed[@]+"${changed[@]}"} /etc/keyd/chell.conf; do
+     [ -e "$f.staged" ] || continue
+     sudo mv "$f.staged" "$f"
+   done
+   sudo systemctl restart keyd || { echo "activation failed; roll back (step 7)" >&2; exit 1; }
    journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"
    ```
 
@@ -337,23 +458,9 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
    **emergency stop only**: it does not restore files, and while the service
    stays enabled the bad config returns on the next start or boot.
 
-9. Device discovery with a stopped daemon (only if the device id is unclear):
-
-   ```bash
-   sudo systemctl stop keyd
-   sudo keyd.rvaiya monitor   # Debian/Ubuntu package
-   # or: sudo keyd monitor    # source build or other distros
-   # press Search and a top-row key; note the FULL printed device id
-   ```
-
-   Exit `monitor` with Ctrl-C, then start the service again in a SEPARATE block
-   (Ctrl-C can discard the rest of a pasted block):
-
-   ```bash
-   sudo systemctl start keyd
-   ```
-
-   Use the full id in `[ids]` only if strictly needed - it is
+9. Device discovery with a stopped daemon: the migration path does this first
+   (step 5b(1)) - it stops `keyd`, runs `keyd monitor`, and starts it again.
+   Use the FULL id it prints in `[ids]` only if strictly needed - it is
    hardware/kernel-specific.
 
 X11 users may need to reapply `setxkbmap` after restarting `keyd`.

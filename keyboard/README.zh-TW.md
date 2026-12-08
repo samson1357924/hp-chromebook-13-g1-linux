@@ -134,9 +134,10 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
    * `include <file>` 指示可能從 `/etc/keyd` 以外
      的檔案載入 `[ids]`。若被 include 的檔案明確匹配 `0001:0001`，請優先
      編輯該被 include 的檔案（只移除相符的 id 行）。在 include 它的設定中
-     覆寫（例如 `-0001:0001`）只有在 `include` 行**之前**出現才有效
+     的排除行（例如 `-<full-internal-id>`）只有在 `include` 行**之前**出現才有效
      （keyd 會在第一個相符項返回）；不要刪除
-     被 include 的檔案。
+     被 include 的檔案。若你編輯 `/etc/keyd` 以外的檔案，請自行備份：
+     快照只涵蓋 `/etc/keyd`。
 
 3. 在**任何修改前**先快照整個目錄：簡單安裝與遷移路徑都
    需要它來還原。請使用唯一目錄，若建立或複製失敗就
@@ -165,10 +166,11 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 
      無輸出表示已安裝；有任何輸出表示
      已客製化：保留客製內容並刻意合併（步驟 5b）。
-   * 沒有其他檔案明確匹配內建鍵盤（`0001:0001`）->
-     簡單安裝（步驟 5a）。
-   * 其他檔案明確匹配 `0001:0001`（或更短的 `0001` 前綴）
-     -> 刻意遷移（步驟 5b）。
+   * 沒有其他檔案明確匹配內建鍵盤（沒有 `0001` 前綴項目，也沒有
+     include 提供這種項目）-> 簡單安裝（步驟 5a）。
+   * 其他檔案明確匹配 `0001`、`0001:0001` 或完整 id（或被 include
+     的檔案如此）-> 刻意遷移（步驟 5b）。排除行（`-<id>`）不是
+     歸屬宣告：請檢視它，不要直接刪除。
 
 5. 安裝：
 
@@ -176,10 +178,25 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 
       ```bash
       [ ! -e /etc/keyd/chell.conf ] || { echo "chell.conf exists; use the migration path" >&2; exit 1; }
+      sudo -v || { echo "sudo failed" >&2; exit 1; }
 
-      # fail if any other config explicitly matches the internal keyboard
-      if sudo grep -rlE --include='*.conf' '^[[:space:]]*(k:)?0001(:0001)?([[:space:]]|$)' /etc/keyd/ 2>/dev/null | grep -v '/chell\.conf$' | grep -q .; then
-        echo "another file explicitly matches the internal keyboard; use the migration path" >&2; exit 1
+      # Supplementary preflight only: keyd monitor (step 5b(1)) and the
+      # current-invocation journal (step 6) are authoritative.
+      # An exclusion line (leading -) is reported for inspection, not removed.
+      if matches=$(sudo grep -rnE --include='*.conf' '^[[:space:]]*-?(k:)?0001(:0001(:[0-9a-fA-F]+)?)?([[:space:]]|$)' /etc/keyd/); then
+        printf '%s\n' "$matches"
+        echo "another config references the internal keyboard (inspect any - exclusion); use the migration path" >&2; exit 1
+      else
+        status=$?
+        [ "$status" -eq 1 ] || { echo "keyd config inspection failed (grep exit $status); stopping" >&2; exit 1; }
+      fi
+
+      if includes=$(sudo grep -rnE '^[[:space:]]*include[[:space:]]' /etc/keyd/); then
+        printf '%s\n' "$includes"
+        echo "include directives found: inspect the included files first; stopping" >&2; exit 1
+      else
+        status=$?
+        [ "$status" -eq 1 ] || { echo "keyd config inspection failed (grep exit $status); stopping" >&2; exit 1; }
       fi
 
       # package binary on Debian/Ubuntu (the service is still `keyd`), else a source build
@@ -191,7 +208,10 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
         echo "keyd not found" >&2; exit 1
       fi
 
-      sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf && sudo systemctl enable keyd && sudo systemctl restart keyd
+      sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf || { echo "install failed; not activating" >&2; exit 1; }
+      if ! sudo systemctl enable keyd || ! sudo systemctl restart keyd; then
+        echo "activation failed; roll back (step 7)" >&2; exit 1
+      fi
       ```
 
       `keyd check` 只檢查語法：無法偵測跨檔案的重複或同 rank id
@@ -200,55 +220,142 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
       的**套件**執行檔；原始碼編譯會安裝 `keyd`
       （`/usr/local/bin/keyd`），因此該處適用 `keyd check ...`。Ubuntu 26.04
       內建 keyd 2.5.0：該版本會印出用法並以 0 結束，但**不會驗證**
-      任何內容 — 見步驟 8 的備援。
+      任何內容 - 見步驟 8 的備援。上述 grep 防護只是輔助：
+      它認得裸 id、前綴、完整 id 與排除行，並會在發現 include 指示或
+      檢查錯誤時停止，但無法解析 include 或執行期 id。`keyd monitor`
+      （步驟 5b(1)）與現行 invocation 的匹配行（步驟 6）才是權威。
 
-   b. 刻意遷移（其他 keyd 設定明確
-      匹配內建鍵盤）：
+   b. 刻意遷移（其他 keyd 設定明確匹配內建鍵盤）。
+      此路徑會變更多個檔案：先暫存並驗證每一項變更，再於同一個
+      時間窗內套用。啟用前的檢查失敗不會動到生效中的檔案；
+      啟用後失敗則需要步驟 7 的還原。
 
-   **1) 保留其他裝置**：先備份相符的檔案，再只移除
-   或註解掉 Chell 相符的 id 行（例如 `k:0001:0001`，
-   或更短的前綴 `k:0001`）。絕不刪除整個 `[ids]` 段或
-   檔案：保留其他所有 id 與綁定。請記錄每個
-   編輯過的檔案以供還原：
+   **1) 先確認內建裝置的完整 id**：`0001` 或 `0001:0001` 這類寬鬆 id
+   也可能匹配其他裝置，因此請記錄完整的 `<vendor>:<product>:<uid>`：
 
    ```bash
-   changed=(/etc/keyd/default.conf)   # append every other file you edit
-   [ ! -e /etc/keyd/default.conf.pre-chell ] || { echo "default.conf.pre-chell exists; move it away first" >&2; exit 1; }
-   sudo cp -a /etc/keyd/default.conf /etc/keyd/default.conf.pre-chell || { echo "backup failed" >&2; exit 1; }
-   sudoedit /etc/keyd/default.conf   # remove ONLY the 0001:0001 line
+   sudo systemctl stop keyd
+   sudo keyd.rvaiya monitor   # Debian/Ubuntu package
+   # or: sudo keyd monitor    # source build or other distros
+   # press Search and a top-row key; record the FULL id, e.g. 0001:0001:1a2b3c4d
    ```
 
-   **2) 暫存 Chell 設定**：若 `/etc/keyd/chell.conf` 已存在
-   （例如已客製化），先保留它，並將仍需要的舊
-   綁定合併到**暫存檔**中 — 絕不直接改動生效中的檔案：
+   以 Ctrl-C 結束 `monitor`，再於**另一個**區塊啟動服務
+   （Ctrl-C 可能丟棄貼上區塊的其餘內容）：
 
    ```bash
+   sudo systemctl start keyd
+   ```
+
+   此 id 以 `keyd monitor` 為準；步驟 5a 的 grep 防護只是輔助。
+
+   **2) 決定歸屬，但不丟棄其他裝置**：若其他裝置可能依賴寬鬆項目
+   （例如 `k:0001`），請保留它，並在該檔案的 `[ids]` 中於它**之前**
+   加入**有順序的**排除行（keyd 會依序檢查 id；排除會讓該設定對
+   此裝置回報不匹配）：
+
+   ```text
+   [ids]
+   # internal Chell keyboard, full id from step 1
+   -0001:0001:1a2b3c4d
+   # kept: other 0001 devices still match
+   k:0001
+   ```
+
+   keyd 不支援 `[ids]` 中的行尾註解：`#` 只有在行首才是註解。
+   請使用完整 id：較短的排除行（例如 `-0001:0001`）也會排除任何具有
+   該前綴的其他裝置，且 uid 是從裝置名稱/能力推導而來，因此在 kernel 或
+   驅動程式更新後請重新確認完整 id。對每個可能匹配的其他檔案重複此步驟。只有在單一 id 行匹配內建
+   裝置、且不可能有其他裝置依賴它時才移除該行。
+   絕不刪除整個 `[ids]` 段或檔案：保留其他所有 id 與
+   綁定。若 `[ids]` 來自 `include`，請編輯被 include 的檔案，或將排除行放在
+   `include` 行**之前**（keyd 會在第一個相符項返回）。
+
+   **3) 暫存每一個將變更的檔案** - 生效中的檔案保持不動：
+
+   ```bash
+   changed=(/etc/keyd/default.conf)   # every live file you will change
+   : "${snap:?set snap from step 3}"   # e.g. snap=/etc/keyd.bak.XXXXXXXX
+   printf '%s\n' "${changed[@]}" | sudo tee "$snap/changed.list" >/dev/null
+   for f in "${changed[@]}"; do
+     [ ! -e "$f.staged" ] || { echo "$f.staged exists; move it away first" >&2; exit 1; }
+     sudo cp -a "$f" "$f.staged" || { echo "staging $f failed; nothing changed" >&2; exit 1; }
+   done
+   sudoedit /etc/keyd/default.conf.staged   # add the exclusion line here
+   ```
+
+   Chell 設定也要暫存：從既有的 `chell.conf` 開始（合併仍需要的
+   repo 綁定），或從 repo 設定開始：
+
+   ```bash
+   [ ! -e /etc/keyd/chell.conf.staged ] || { echo "chell.conf.staged exists; move it away first" >&2; exit 1; }
    if [ -e /etc/keyd/chell.conf ]; then
-     [ ! -e /etc/keyd/chell.conf.pre-migration ] || { echo "chell.conf.pre-migration exists; move it away first" >&2; exit 1; }
-     sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-migration || { echo "backup failed" >&2; exit 1; }
+     sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.staged || { echo "staging chell.conf failed; nothing changed" >&2; exit 1; }
+   else
+     sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged
    fi
-   sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged
-   sudoedit /etc/keyd/chell.conf.staged   # merge the needed old bindings here
+   sudoedit /etc/keyd/chell.conf.staged   # merge the needed bindings here
    ```
 
-   若 `chell.conf` 不存在，以相同方式暫存 repo 設定：
-   `sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged`。
-
-   **3) 驗證實際的暫存候選檔，只有通過才啟用**：
+   **4) 驗證每一個暫存候選檔** - 此時生效中的檔案尚未變更：
 
    ```bash
-   if command -v keyd.rvaiya >/dev/null; then
-     keyd.rvaiya check /etc/keyd/chell.conf.staged || { echo "check failed; not activating" >&2; exit 1; }
-   elif command -v keyd >/dev/null; then
-     keyd check /etc/keyd/chell.conf.staged || { echo "check failed; not activating" >&2; exit 1; }
-   else
-     echo "keyd not found; not activating" >&2; exit 1
-   fi
-   sudo mv /etc/keyd/chell.conf.staged /etc/keyd/chell.conf && sudo systemctl enable keyd && sudo systemctl restart keyd
+   : "${changed[0]:?set changed=(...) from step 5b(3)}"
+
+   # keyd check only WARNS about an unresolved include and still exits 0:
+   # verify every include target exists before validating.
+   for f in "${changed[@]}" /etc/keyd/chell.conf; do
+     dir=$(dirname "$f")
+     while read -r inc; do
+       [ -n "$inc" ] || continue
+       if ! sudo test -e "$dir/$inc" \
+         && ! sudo test -e "/usr/share/keyd/$inc" \
+         && ! sudo test -e "/usr/local/share/keyd/$inc"; then
+         echo "unresolved include '$inc' in $f.staged; stopping" >&2; exit 1
+       fi
+     done < <(sudo awk '$1 == "include" { print $2 }' "$f.staged")
+   done
+
+   check_keyd() {
+     if command -v keyd.rvaiya >/dev/null; then keyd.rvaiya check "$1"
+     elif command -v keyd >/dev/null; then keyd check "$1"
+     else echo "keyd not found" >&2; return 1
+     fi
+   }
+   for f in "${changed[@]}" /etc/keyd/chell.conf; do
+     check_keyd "$f.staged" || { echo "check failed for $f.staged; nothing live changed" >&2; exit 1; }
+   done
    ```
 
-   檢查失敗會在此中止：生效中的 `chell.conf` 未被更動，
-   也沒有任何東西被啟用。
+   `keyd check` 只檢查語法：無法偵測跨檔案的重複或同 rank id
+   （步驟 2），因此步驟 6 仍不可省略。它也只會對無法解析的 `include`
+   發出警告（exit 0），因此上方的迴圈會先確認目標存在。兩種形式都需 keyd
+   >= 2.6；在 keyd < 2.6 上此關卡無法驗證任何內容 - 見步驟 8。若
+   檔案使用 `include`，`keyd check` 會相對於被檢查檔案所在目錄
+   解析它，因此請在暫存檔名就位的 `/etc/keyd` 暫存副本中驗證，
+   或將其視為啟用後驗證。
+
+   **5) 在同一個時間窗內套用所有暫存檔並重啟**：
+
+   ```bash
+   : "${changed[0]:?record the files you changed}"
+   # fresh shell: mapfile -t changed < <(sudo cat "$snap/changed.list")
+   : "${snap:?set snap from step 3}"
+   printf '%s\n' "${changed[@]}" | sudo tee "$snap/changed.list" >/dev/null
+   for f in "${changed[@]}" /etc/keyd/chell.conf; do
+     [ -e "$f.staged" ] || continue   # e.g. chell.conf already handled via changed
+     sudo mv "$f.staged" "$f" || { echo "apply failed at $f; roll back (step 7)" >&2; exit 1; }
+   done
+   if ! sudo systemctl enable keyd || ! sudo systemctl restart keyd; then
+     echo "activation failed; roll back (step 7)" >&2; exit 1
+   fi
+   ```
+
+   **6) 驗證並在任何失敗時還原**：執行步驟 6。若重啟錯誤、
+   解析錯誤或匹配行不正確，立即從快照還原每個曾變更的檔案
+   （步驟 7），重啟後再次驗證。步驟 7 會還原 `chell.conf`
+   與 `changed` 中位於 `/etc/keyd` 下的每個檔案；在 `/etc/keyd`
+   之外的檔案會被略過，請在編輯前自行備份。
 
 6. 驗證**現行 invocation**（不要看舊的日誌相符項）：
 
@@ -268,10 +375,15 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 
       ```bash
       snap=/etc/keyd.bak.XXXXXXXX   # the path printed in step 3
-      [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap; restore the .pre-* copies by hand" >&2; exit 1; }
+      [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap; restore the live files from your own backup by hand" >&2; exit 1; }
 
-      # In a fresh shell set the files you edited, e.g.:
-      #   changed=(/etc/keyd/default.conf)
+      # The changed array does not survive a fresh shell or reboot: recover
+      # the list persisted during staging.
+      if sudo test -e "$snap/changed.list"; then
+        mapfile -t changed < <(sudo cat "$snap/changed.list")
+      else
+        echo "WARNING: $snap/changed.list is missing: files you changed may NOT be restored; inspect /etc/keyd by hand" >&2
+      fi
       restore_files=(/etc/keyd/chell.conf ${changed[@]+"${changed[@]}"})
       for f in "${restore_files[@]}"; do
         case "$f" in
@@ -284,17 +396,19 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
             fi
             ;;
           *)
-            echo "SKIP $f: outside the snapshot; restore its .pre-* copy" >&2
+            echo "SKIP $f: outside the snapshot; restore it from your own backup" >&2
             ;;
         esac
       done
-      sudo rm -f /etc/keyd/chell.conf.staged
+      for f in "${restore_files[@]}"; do
+        sudo rm -f "$f.staged"   # staged copies were never active
+      done
       ```
 
-      若完全沒有快照（例如程序在步驟 3 前就中斷），
-      **不要刪除任何東西**：以手動備份
-      （步驟 5b 的 `default.conf.pre-chell`、`chell.conf.pre-migration`）
-      還原，並手動恢復服務狀態。
+      若沒有可用的快照（例如程序結束後被刪除），
+      **不要刪除任何東西**：沒有快照就無法得知原始內容。
+      請從自己的備份還原生效中的檔案，或手動重建編輯過的 `[ids]` 行，
+      再手動恢復服務狀態。
 
    b. 還原步驟 1 記錄的服務狀態（四種情況）：
 
@@ -312,23 +426,21 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 
    c. 不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` 僅作為最後手段提供精確狀態：它會刪除快照後建立的檔案，請先確認（並非必要）。見 [docs/zh-TW/UNINSTALL.md](../docs/zh-TW/UNINSTALL.md) 的還原章節。
 
-8. keyd < 2.6 備援（`check` 不可用或不會驗證）：如上述安裝
-   或暫存，重啟後立即檢查現行 invocation 的
-   日誌，確認解析警告與匹配行。在 keyd 2.5 上此備援是**必要**的：
-   `check` 會在不驗證的情況下以 0 結束，而遷移路徑
-   （步驟 5b）已將候選檔移到定位，因此
-   檢查關卡無法保護你：
+8. keyd < 2.6 備援（`check` 不會驗證）：在 keyd 2.5 上 `check`
+   會印出用法並以 0 結束，因此步驟 5 的啟用前關卡無法
+   保護你。這是**不可避免的啟用後備援**：與 keyd >= 2.6 不同，
+   設定在你能得知它是否可解析之前就已生效。請套用
+   每個暫存檔、重啟，並立即檢查現行 invocation；
+   任何錯誤都還原（步驟 7）：
 
    ```bash
-   # a staged file is never read by keyd: move the candidate into place first
-   if [ -e /etc/keyd/chell.conf.staged ]; then
-     if [ -e /etc/keyd/chell.conf ]; then
-       [ ! -e /etc/keyd/chell.conf.pre-fallback ] || { echo "chell.conf.pre-fallback exists; move it away first" >&2; exit 1; }
-       sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-fallback || { echo "backup failed; not moving staged file" >&2; exit 1; }
-     fi
-     sudo mv /etc/keyd/chell.conf.staged /etc/keyd/chell.conf
-   fi
-   sudo systemctl restart keyd
+   # staged files are never read by keyd: move every candidate into place first
+   # (in a fresh shell, set changed=(...) as in step 5b)
+   for f in ${changed[@]+"${changed[@]}"} /etc/keyd/chell.conf; do
+     [ -e "$f.staged" ] || continue
+     sudo mv "$f.staged" "$f"
+   done
+   sudo systemctl restart keyd || { echo "activation failed; roll back (step 7)" >&2; exit 1; }
    journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"
    ```
 
@@ -337,23 +449,9 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
    只是**緊急停止**：不會還原檔案，且服務仍啟用時
    壞設定會在下次啟動／開機時回來。
 
-9. 停止守護程式後的裝置探索（僅在裝置 id 不清楚時）：
-
-   ```bash
-   sudo systemctl stop keyd
-   sudo keyd.rvaiya monitor   # Debian/Ubuntu package
-   # or: sudo keyd monitor    # source build or other distros
-   # press Search and a top-row key; note the FULL printed device id
-   ```
-
-   以 Ctrl-C 結束 `monitor`，再於**另一個**區塊啟動服務
-   （Ctrl-C 可能丟棄貼上區塊的其餘內容）：
-
-   ```bash
-   sudo systemctl start keyd
-   ```
-
-   僅在確有必要時才將完整 id 放入 `[ids]` — 它與
+9. 停止守護程式後的裝置探索：遷移路徑會先執行此步驟
+   （步驟 5b(1)）- 它會停止 `keyd`、執行 `keyd monitor`，再啟動服務。
+   僅在確有必要時才將它印出的完整 id 放入 `[ids]` - 它與
    硬體/kernel 相關。
 
 X11 使用者可能需要在重啟 `keyd` 後重新套用 `setxkbmap`。
