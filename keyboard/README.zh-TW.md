@@ -424,7 +424,7 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
       esac
       ```
 
-   c. 不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` 僅作為最後手段提供精確狀態：它會刪除快照後建立的檔案，請先確認（並非必要）。見 [docs/zh-TW/UNINSTALL.md](../docs/zh-TW/UNINSTALL.md) 的還原章節。
+   c. 不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' --exclude='/changed.list' "${snap:?set snapshot path}/" /etc/keyd/` 僅作為最後手段提供精確狀態：它會刪除快照後建立的檔案，請先確認（並非必要）。見 [docs/zh-TW/UNINSTALL.md](../docs/zh-TW/UNINSTALL.md) 的還原章節。
 
 8. keyd < 2.6 備援（`check` 不會驗證）：在 keyd 2.5 上 `check`
    會印出用法並以 0 結束，因此步驟 5 的啟用前關卡無法

@@ -433,7 +433,7 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
       esac
       ```
 
-   c. Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` gives exact state as a last resort only: it deletes files created after the snapshot, so review it first (it is not required). See [docs/UNINSTALL.md](../docs/UNINSTALL.md) for the rollback section.
+   c. Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' --exclude='/changed.list' "${snap:?set snapshot path}/" /etc/keyd/` gives exact state as a last resort only: it deletes files created after the snapshot, so review it first (it is not required). See [docs/UNINSTALL.md](../docs/UNINSTALL.md) for the rollback section.
 
 8. keyd < 2.6 fallback (`check` does not validate): on keyd 2.5 `check`
    prints usage and exits 0, so the pre-activation gate in step 5 cannot

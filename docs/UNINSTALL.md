@@ -74,7 +74,7 @@ case "${was_enabled}-${was_active}" in
 esac
 ```
 
-Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/`
+Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' --exclude='/changed.list' "${snap:?set snapshot path}/" /etc/keyd/`
 is a last resort only: it deletes files created after the snapshot, so review
 it first (it is not required).
 
