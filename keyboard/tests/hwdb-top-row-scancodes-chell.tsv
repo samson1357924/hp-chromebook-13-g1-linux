@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: CC0-1.0
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
+#
+# Physical AT scancode -> hwdb key name for the HP Chromebook 13 G1 (Chell)
+# top row, as mapped by keyboard/90-chromebook-keyboard.hwdb.
+# 0xdb (Search) is deliberately NOT in this fixture: it comes from the
+# kernel atkbd default table (KEY_LEFTMETA), not this repository's hwdb.
+# The checker's EVIOCGKEYCODE mode proves the kernel/udev translation table,
+# NOT what the firmware physically emits. For raw MSC_SCAN, stop keyd and use
+# `--scan` (or plain evtest without --grab).
+#
+# scancode	hwdb-key	name
+ea	back		Back
+e9	forward	Forward
+e7	refresh	Refresh
+91	f11		Fullscreen
+92	scale		Overview
+ee	brightnessdown	Brightness down
+ef	brightnessup	Brightness up
+a0	mute		Mute
+ae	volumedown	Volume down
+b0	volumeup	Volume up

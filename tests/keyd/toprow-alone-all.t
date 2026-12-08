@@ -1,0 +1,43 @@
+# Each top-row key pressed alone in sequence: its media/action key is
+# unaffected - no F-key, no CapsLock, no Meta.
+back down
+back up
+forward down
+forward up
+refresh down
+refresh up
+f11 down
+f11 up
+scale down
+scale up
+brightnessdown down
+brightnessdown up
+brightnessup down
+brightnessup up
+mute down
+mute up
+volumedown down
+volumedown up
+volumeup down
+volumeup up
+
+back down
+back up
+forward down
+forward up
+refresh down
+refresh up
+f11 down
+f11 up
+scale down
+scale up
+brightnessdown down
+brightnessdown up
+brightnessup down
+brightnessup up
+mute down
+mute up
+volumedown down
+volumedown up
+volumeup down
+volumeup up

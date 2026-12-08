@@ -18,7 +18,7 @@
 
 - **顯示** — 修復 `i915` 黑屏陷阱（`CDCLK 337.5 → 450 MHz`，`FIFO underrun` 近零）`i915.enable_psr=0 fbc=0 dc=0` + `chell-cdclk-fix.service`
 - **音訊** — Intel AVS（`snd_soc_avs`）三卡分流：`SSM4567` 喇叭 + `NAU8825` 耳機 + `DMIC`；安裝器就地修補發行版 UCM（PCM 索引 `,1`／`,2` → `,0` + `conf.d` fallback）+ WirePlumber `50-avs-chell.conf`
-- **鍵盤** — ChromeOS EC 頂排透過 `systemd-hwdb` `90-chromebook-keyboard.hwdb`（零開銷）與選用 `keyd` `cros.conf`；背光 `chromeos::kbd_backlight`（max 100）經 `61-chromeos-kbd-backlight.rules`
+- **鍵盤** — AT 鍵盤頂排透過 `atkbd` + `systemd-hwdb` `90-chromebook-keyboard.hwdb`（預設為多媒體/動作鍵，不含 F1-F10）與選用 `keyd` `cros.conf`（按住 Search/Meta + 頂排 → F1-F10）；背光 `chromeos::kbd_backlight`（max 100）經 `61-chromeos-kbd-backlight.rules`（`cros_ec` 是鍵盤控制器/背光路徑，不是頂排）
 - **電源與 EC** — TLP `99-hp-chell.conf`、`cros_ec` 電池上限 `85%`（本機）/ `90%`（預設）`c640-battery-limit.service`、風扇 `c640-ec-control`、`[s2idle] deep` 休眠
 - **自動化與安全** — `setup.sh --all/--dry-run/--uninstall` 含備份/manifest、`detect-hardware.sh` / `diagnose-audio.sh` / `sysreport.sh`
 
@@ -34,7 +34,7 @@
 | :--- | :---: | :--- | :--- |
 | **顯示 / GPU** | 🟢 已驗證 | `i915` `psr=0 fbc=0 dc=0` | `3200x1800@60 361.31 MHz` CDCLK 450 MHz，FIFO 近零 — [深度解析](docs/zh-TW/deep-dive/i915-graphics-cdclk.md) |
 | **喇叭 / 麥克風 / 耳機** | 🟢 正常 | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)`，麥克風已驗證 2026-10-19；`alsa-ucm-conf` 更新後請重跑 `audio/install-audio.sh` — [AVS 深度解析](docs/zh-TW/deep-dive/intel-avs-audio.md) |
-| **鍵盤頂排 + 背光** | 🟢 已驗證 | `hwdb` / `keyd` + `cros_ec` | `evtest` 已映射，`chromeos::kbd_backlight` max 100 |
+| **鍵盤頂排 + 背光** | 🟢 / ⚠️ | `hwdb` / `keyd` + `cros_ec` | 背光已驗證；頂排表已檢查；keyd F1-F10 僅經測試套件 |
 | **電源 / EC / 電池 85%** | 🟢 正常 | `cros_ec` + `c640-battery-limit` | `BATTERY_LIMIT=85` 本機，AC 旁路 |
 | **休眠** | ⚠️ 驅動已綁定 | `[s2idle] deep` | `s2idle` 預設，`deep` 可用；上蓋週期待完整驗證 — [實測驗證](docs/zh-TW/verification.md) |
 | **Wi-Fi 7265 AC / 藍牙** | ⚠️ 驅動已綁定 | `iwlwifi` / `btusb` | `wlp1s0` 存在、已連線 — 吞吐量測試有限 |
@@ -76,6 +76,10 @@ chmod +x setup.sh
 | 解除安裝與還原 | `./setup.sh --uninstall` |
 
 安裝後：`aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`（PCM device `0`）；`arecord -l` → `AVS DMIC`（PCM device `0`）；`wpctl status` → `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`，`lsmod | grep i915` → 已載入，`cat /sys/kernel/debug/dri/1/i915_display_info | grep CDCLK` → `450000`。
+
+> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時，先執行 `./setup.sh --keyboard`（keyd 設定綁定 hwdb 鍵名），再依 [keyboard/README.zh-TW.md](keyboard/README.zh-TW.md) 的正式流程操作（唯讀檢查、決策關卡、唯一快照、啟用前驗證、現行 invocation 驗證、完整還原）。該流程將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；`chell.conf` 已存在時應停止，只有萬用字元的 `default.conf` 則不衝突，遷移時會先備份該檔案並只移除 Chell 的 id 行。
+>
+> 按住 Search 時會立即作為 Meta/Super；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤）— 這不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（任何宣稱 `0001:0001` 的其他 AT 鍵盤，例如 PS/2 或 uinput，也會符合）。
 
 ---
 

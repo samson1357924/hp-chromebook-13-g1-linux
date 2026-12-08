@@ -89,7 +89,50 @@
 
 ### 6. Top-row ChromeOS keys not mapped
 
-* **Solution**: `./setup.sh --keyboard` installs `hwdb` 90-cros-keyboard
+* **Solution**: `./setup.sh --keyboard` installs
+  `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`. The default `systemd-hwdb`
+  mapping provides ChromeOS/media actions (Back, Forward, Refresh,
+  Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it does **not**
+  emit F1-F10 by itself.
+
+### 6.1 Need F1-F10 from the top row?
+
+* **Solution**: The default `hwdb` mapping (item 6) is a prerequisite: install it
+  first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
+  names. Then follow the canonical `keyd` procedure in
+  [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
+  read-only inspection, decision gate (an existing `chell.conf` means STOP; a
+  wildcard-only `default.conf` does not conflict), unique snapshot, validation
+  before activation, current-invocation verification and full rollback. It
+  installs the optional config as `/etc/keyd/chell.conf` and never replaces
+  `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id
+  line.
+* **Behavior**: Search is Meta/Super immediately while held; a tap shorter than
+  200 ms with no other key pressed while Search is down also emits CapsLock (at
+  >=200 ms, or after another key press, it does not). Search+top-row emits
+  F1-F10 in either release order; a top-row key pressed alone keeps its
+  media/action key.
+* `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the
+  internal keyboard on Chell) — not a Chell DMI identity. USB/Bluetooth
+  external keyboards have different ids and keep their own config; any other
+  AT keyboard advertising `0001:0001` (for example PS/2 or uinput) would also
+  match.
+* **Device discovery / journal evidence**: if the internal keyboard id is
+  unclear, stop `keyd` (`sudo systemctl stop keyd`), run
+  `sudo keyd.rvaiya monitor` (Debian/Ubuntu package) or `sudo keyd monitor`
+  (source build), press Search and a top-row key, note the FULL printed device
+  id, then `sudo systemctl start keyd`. For the current service run, inspect
+  `journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"`.
+* `keyd check` requires keyd >= 2.6. `keyd.rvaiya` is the Debian/Ubuntu
+  **package** binary (the service is still `keyd`); a source build installs
+  `keyd` at `/usr/local/bin/keyd`, so `keyd check ...` applies there. Ubuntu
+  26.04 ships 2.5.0, where the command prints usage and exits 0 **without
+  validating anything** — the canonical procedure's fallback covers this.
+* X11 users may need to reapply `setxkbmap` after restarting `keyd`. If a bad
+  config makes typing unusable, keyd's panic sequence (hold `Backspace` +
+  `Escape` + `Enter`) is an **emergency stop only**: it does not restore files,
+  and while the service stays enabled the bad config returns on the next start
+  or boot. Keep a root shell or a second TTY open.
 
 ---
 

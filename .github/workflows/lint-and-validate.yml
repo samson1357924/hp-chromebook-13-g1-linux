@@ -59,38 +59,70 @@ jobs:
 
       - name: Validate systemd-hwdb & Test DMI Queries
         run: |
+          set -euo pipefail
           SANDBOX_DIR=$(mktemp -d)
+          trap 'rm -rf -- "${SANDBOX_DIR}"' EXIT
           mkdir -p "${SANDBOX_DIR}/etc/udev/hwdb.d"
           cp keyboard/90-chromebook-keyboard.hwdb "${SANDBOX_DIR}/etc/udev/hwdb.d/"
 
-          # Strict compilation of hwdb binary
-          systemd-hwdb --root="${SANDBOX_DIR}" --strict update
+          # Compile the hwdb binary. --strict still exits 0 on malformed
+          # records, so inspect its diagnostics and fail on any ignored or
+          # invalid record instead of trusting the exit code.
+          hwdb_output=$(systemd-hwdb --root="${SANDBOX_DIR}" --strict update 2>&1)
+          if [ -n "${hwdb_output}" ]; then
+            printf '%s\n' "${hwdb_output}"
+          fi
+          if grep -qiE 'ignoring|invalid' <<< "${hwdb_output}"; then
+            echo "ERROR: systemd-hwdb reported malformed hwdb records" >&2
+            exit 1
+          fi
+
+          # Query one DMI modalias and assert the exact effective map: all ten
+          # top-row pairs as whole lines, Search (0xdb) not remapped.
+          assert_hwdb_query() {
+            local name="$1"
+            local dmi="$2"
+            local out pair
+            out=$(systemd-hwdb --root="${SANDBOX_DIR}" query "${dmi}")
+            echo "Query Output for ${name}:"
+            echo "${out}"
+            for pair in \
+              KEYBOARD_KEY_ea=back \
+              KEYBOARD_KEY_e9=forward \
+              KEYBOARD_KEY_e7=refresh \
+              KEYBOARD_KEY_91=f11 \
+              KEYBOARD_KEY_92=scale \
+              KEYBOARD_KEY_a0=mute \
+              KEYBOARD_KEY_ae=volumedown \
+              KEYBOARD_KEY_b0=volumeup \
+              KEYBOARD_KEY_ee=brightnessdown \
+              KEYBOARD_KEY_ef=brightnessup; do
+              grep -qxF "${pair}" <<< "${out}"
+            done
+            if grep -qE '^KEYBOARD_KEY_db[[:space:]]*=' <<< "${out}"; then
+              echo "ERROR: ${name} must not remap Search (0xdb)" >&2
+              return 1
+            fi
+          }
 
           # Query assertion 1: Google Coreboot DMI (Chell - primary)
-          QUERY_DMI1="evdev:atkbd:dmi:bvnGoogle:bvr13579:bd01/01/2021:svnGoogle:pnChell:pvr1.0"
-          HWDB_OUT1=$(systemd-hwdb --root="${SANDBOX_DIR}" query "${QUERY_DMI1}")
-          echo "Query Output for Chell (Coreboot):"
-          echo "${HWDB_OUT1}"
-          echo "${HWDB_OUT1}" | grep -q "KEYBOARD_KEY_ea=back"
-          echo "${HWDB_OUT1}" | grep -q "KEYBOARD_KEY_e7=refresh"
-          echo "${HWDB_OUT1}" | grep -q "KEYBOARD_KEY_a0=mute"
+          assert_hwdb_query "Chell (Coreboot)" \
+            "evdev:atkbd:dmi:bvnGoogle:bvr13579:bd01/01/2021:svnGoogle:pnChell:pvr1.0"
 
           # Query assertion 1b: Legacy Dratini DMI (compatibility)
-          QUERY_DMI1B="evdev:atkbd:dmi:bvnGoogle:bvr13579:bd01/01/2021:svnGoogle:pnDratini:pvr1.0"
-          HWDB_OUT1B=$(systemd-hwdb --root="${SANDBOX_DIR}" query "${QUERY_DMI1B}")
-          echo "Query Output for Dratini (legacy compat):"
-          echo "${HWDB_OUT1B}"
-          echo "${HWDB_OUT1B}" | grep -q "KEYBOARD_KEY_ea=back"
+          assert_hwdb_query "Dratini (legacy compat)" \
+            "evdev:atkbd:dmi:bvnGoogle:bvr13579:bd01/01/2021:svnGoogle:pnDratini:pvr1.0"
 
           # Query assertion 2: HP OEM DMI (HP Chromebook 13 G1)
-          QUERY_DMI2="evdev:atkbd:dmi:bvnHP:bvr13579:bd01/01/2021:svnHP:pnHP Chromebook 13 G1:pvr1.0"
-          HWDB_OUT2=$(systemd-hwdb --root="${SANDBOX_DIR}" query "${QUERY_DMI2}")
-          echo "Query Output for HP Chromebook 13 G1 (OEM):"
-          echo "${HWDB_OUT2}"
-          echo "${HWDB_OUT2}" | grep -q "KEYBOARD_KEY_ea=back"
-          echo "${HWDB_OUT2}" | grep -q "KEYBOARD_KEY_a0=mute"
+          assert_hwdb_query "HP Chromebook 13 G1 (OEM)" \
+            "evdev:atkbd:dmi:bvnHP:bvr13579:bd01/01/2021:svnHP:pnHP Chromebook 13 G1:pvr1.0"
 
-          echo "All hwdb key mappings verified across Chell/Coreboot & OEM DMI strings!"
+          # Query assertion 3: HP OEM DMI exposing the real Hewlett-Packard
+          # sys_vendor string instead of the short "HP" one.
+          assert_hwdb_query "HP Chromebook 13 G1 (Hewlett-Packard vendor)" \
+            "evdev:atkbd:dmi:bvnHewlett-Packard:bvr13579:bd01/01/2021:svnHewlett-Packard:pnHP Chromebook 13 G1:pvr1.0"
+
+          echo "All hwdb key mappings verified across Chell/Coreboot, OEM HP, Hewlett-Packard & legacy Dratini DMI strings!"
 
       - name: Validate udev Rules Syntax
         shell: bash
@@ -115,4 +147,8 @@ jobs:
           make -C /tmp/keyd-src
           sudo make -C /tmp/keyd-src install
           keyd check keyboard/keyd/cros.conf
+          # Builds the daemon-free event harness; the target also runs upstream's own t/*.t suite at the pinned commit.
+          make -C /tmp/keyd-src test-io
+          KEYD_TEST_IO=/tmp/keyd-src/bin/test-io bash tests/keyd-behavior-test.sh
+          bash tests/keyboard-keyd-test.sh
           echo "keyd configuration valid."

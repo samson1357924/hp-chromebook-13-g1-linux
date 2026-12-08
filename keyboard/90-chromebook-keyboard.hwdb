@@ -11,11 +11,15 @@ evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*glados*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Lars*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pn*HP*Chromebook*13*G1*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pn*Chell*:pvr*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pn*HP*Chromebook*13*G1*:pvr*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pn*Chell*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Dratini*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*dratini*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Hatch*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pnHP*Pro*c640*Chromebook*:pvr*
 evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pn*c640*:pvr*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pnHP*Pro*c640*Chromebook*:pvr*
+evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pn*c640*:pvr*
  KEYBOARD_KEY_ea=back
  KEYBOARD_KEY_e9=forward
  KEYBOARD_KEY_e7=refresh

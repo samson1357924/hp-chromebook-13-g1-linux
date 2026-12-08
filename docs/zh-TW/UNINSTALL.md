@@ -81,6 +81,60 @@
 
 ---
 
+## ⌨️ keyd 還原（選用的 F1-F10 層）
+
+鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作（中文版：`keyboard/README.zh-TW.md`），請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態。請在子 shell 或專用的 root shell 中執行下列區塊：`exit 1` 會關閉執行它的 shell。
+
+```bash
+snap=/etc/keyd.bak.XXXXXXXX   # 安裝時印出的快照
+[ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap" >&2; exit 1; }
+
+# 還原暫存時持久化的變更清單：陣列本身不會在全新 shell 或重開機後保留。
+if sudo test -e "$snap/changed.list"; then
+  mapfile -t changed < <(sudo cat "$snap/changed.list")
+else
+  echo "WARNING: $snap/changed.list is missing: files you changed may NOT be restored" >&2
+fi
+files=(/etc/keyd/chell.conf ${changed[@]+"${changed[@]}"})
+for f in "${files[@]}"; do
+  case "$f" in
+    /etc/keyd/*)
+      rel=${f#/etc/keyd/}
+      if sudo test -e "$snap/$rel"; then
+        sudo cp -a "$snap/$rel" "$f"
+      else
+        sudo rm -f "$f"   # 原本不存在 -> 移除
+      fi
+      ;;
+    *)
+      echo "SKIP $f: outside the snapshot; restore it from your own backup" >&2
+      ;;
+  esac
+done
+for f in "${files[@]}"; do
+  sudo rm -f "$f.staged"   # 暫存檔從未生效
+done
+
+# 還原先前的服務狀態（四種情況）
+: "${was_enabled:?record the prior state}"   # 來自 `systemctl is-enabled keyd`
+: "${was_active:?record the prior state}"    # 來自 `systemctl is-active keyd`
+case "${was_enabled}-${was_active}" in
+  enabled-active)    sudo systemctl enable keyd && sudo systemctl restart keyd ;;
+  enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
+  disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
+  disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
+  *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2 ;;
+esac
+```
+
+不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' --exclude='/changed.list' "${snap:?set snapshot path}/" /etc/keyd/` 僅限最後手段：它會刪除快照後新增的檔案，請先確認（並非必要步驟）。
+
+沒有可用的快照時，還原流程無法還原任何東西：**不要**以還原為名刪除生效中的檔案。只有在你曾建立 `/etc/keyd/chell.conf` 時，手動移除它才算還原保證之外的手動清理；否則請從自己的備份還原，並手動重建編輯過的 `[ids]` 行。`/etc/keyd` 以外的檔案永遠不在快照中（`SKIP` 分支）：請從自己的備份還原。
+
+若設定錯誤導致無法打字，keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）**只是緊急停止**：不會還原檔案，且服務仍啟用時，下次啟動／開機仍會載入壞設定。請先保留 root shell 或第二個 TTY。X11 使用者在重啟 keyd 後可能需重新套用 `setxkbmap`。
+
+---
+
 ## 🔋 附註：電池保護服務（本機 85%，預設 90%）
 
 `./ec/install-ec.sh --enable-battery-limit` 會安裝並啟動 `c640-battery-limit.service`，

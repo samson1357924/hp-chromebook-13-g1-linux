@@ -32,6 +32,12 @@ path = "keyboard/90-chromebook-keyboard.hwdb"
 SPDX-FileCopyrightText = "2026 Samson <https://github.com/samson1357924>"
 SPDX-License-Identifier = "CC0-1.0"
 
+# Chell top-row scancode fixture (same CC0 data as the hwdb above)
+[[annotations]]
+path = "keyboard/tests/hwdb-top-row-scancodes-chell.tsv"
+SPDX-FileCopyrightText = "2026 Samson <https://github.com/samson1357924>"
+SPDX-License-Identifier = "CC0-1.0"
+
 # CI workflows and issue templates
 [[annotations]]
 path = ".github/**"
