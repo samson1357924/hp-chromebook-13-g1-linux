@@ -77,7 +77,7 @@ chmod +x setup.sh
 
 安裝後：`aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`（PCM device `0`）；`arecord -l` → `AVS DMIC`（PCM device `0`）；`wpctl status` → `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`，`lsmod | grep i915` → 已載入，`cat /sys/kernel/debug/dri/1/i915_display_info | grep CDCLK` → `450000`。
 
-> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時，先執行 `./setup.sh --keyboard`（keyd 設定綁定 hwdb 鍵名），再依 [keyboard/README.zh-TW.md](keyboard/README.zh-TW.md) 的正式流程操作（唯讀檢查、決策關卡、唯一快照、啟用前驗證、現行 invocation 驗證、完整還原）。該流程將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；`chell.conf` 已存在時應停止，只有萬用字元的 `default.conf` 則不衝突，遷移時會先備份相符檔案並只移除 Chell 的 id 行。
+> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時，先執行 `./setup.sh --keyboard`（keyd 設定綁定 hwdb 鍵名），再依 [keyboard/README.zh-TW.md](keyboard/README.zh-TW.md) 的正式流程操作（唯讀檢查、決策關卡、唯一快照、啟用前驗證、現行 invocation 驗證、完整還原）。該流程將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；`chell.conf` 已存在時應停止，只有萬用字元的 `default.conf` 則不衝突，遷移時會先備份該檔案並只移除 Chell 的 id 行。
 >
 > 按住 Search 時會立即作為 Meta/Super；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤）— 這不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（任何宣稱 `0001:0001` 的其他 AT 鍵盤，例如 PS/2 或 uinput，也會符合）。
 

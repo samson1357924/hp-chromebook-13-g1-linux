@@ -37,7 +37,7 @@ chords included) with no CapsLock and no media key. A Search tap shorter than
 200 ms or longer, or after any other key press, it does not. Such a tap still
 emits a transient Super/Meta press+release before CapsLock, so keyd wraps the
 Meta release in a Ctrl press/release (modifier guard: Ctrl down → Meta up →
-Ctrl up) to keep desktops from seeing a bare Super tap; the guard cannot apply
+Ctrl up) which reduces the chance a desktop treats it as a bare Super tap; the guard cannot apply
 if Ctrl is already held, but the tap still emits CapsLock.
 A top-row key pressed alone keeps its media/action key.
 
@@ -75,7 +75,7 @@ key. A tap shorter than 200 ms with no other key pressed while Search is down
 also emits CapsLock; at 200 ms or longer, or after any other key press, it
 does not. The tap's transient Super/Meta press+release has its Meta release
 wrapped in a Ctrl press/release (modifier guard: Ctrl down → Meta up → Ctrl up)
-so desktops do not see a bare Super tap; the guard cannot apply if Ctrl is
+which reduces the chance a desktop treats it as a bare Super tap; the guard cannot apply if Ctrl is
 already held, but the tap still emits CapsLock. F11 is outside
 this F1-F10 implementation: a single press keeps the Fullscreen action (hwdb
 reports `KEY_F11`), and the same key yields `F4` only while Search/Meta is held.
@@ -93,26 +93,32 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
    ```bash
    # Ubuntu / Debian
    sudo apt install -y keyd  # or build from https://github.com/rvaiya/keyd
-   # Fedora
-   sudo dnf install -y keyd
    # Arch Linux
    sudo pacman -S keyd
+   # Fedora / other distros: no official keyd package - check your distro
+   # repo or build from source: https://github.com/rvaiya/keyd
 
    ./setup.sh --keyboard   # or ./keyboard/install-keyboard.sh
    ```
 
+   Run these blocks in a subshell (`( ... )`) or a dedicated root shell: an
+   `exit 1` (for example after a failed check) closes the shell it runs in.
+
 1. Record the prior service state - rollback (step 7) needs it:
 
    ```bash
-   systemctl is-enabled keyd; systemctl is-active keyd   # note both answers
+   was_enabled=$(systemctl is-enabled keyd 2>/dev/null || true)
+   was_active=$(systemctl is-active keyd 2>/dev/null || true)
+   printf 'was_enabled=%s was_active=%s\n' "$was_enabled" "$was_active"
    # one of: enabled+active, enabled+inactive, disabled+active, disabled+inactive
+   # in a fresh shell, re-enter the printed values before the rollback
    ```
 
 2. Read-only inspection:
 
    ```bash
    ls -l /etc/keyd/
-   sudo grep -rn --include='*.conf' -e '\[ids\]' -e '0001:0001' -e '^[[:space:]]*\*' /etc/keyd/ || true
+   sudo grep -rn --include='*.conf' -e '\[ids\]' -e '0001' -e '^[[:space:]]*\*' /etc/keyd/ || true
    sudo grep -rn '^[[:space:]]*include ' /etc/keyd/ || true
    ```
 
@@ -126,9 +132,11 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
      conflict: an explicit id (rank 2) beats a wildcard (rank 1) - leave it in
      place.
    * `include <file>` directives can pull `[ids]` from files outside
-     `/etc/keyd`. If an included file explicitly matches `0001:0001`, edit that
-     included file (remove only the matching id line) or override its ids in
-     the including config; do not delete the included file.
+     `/etc/keyd`. If an included file explicitly matches `0001:0001`, prefer
+     editing that included file (remove only the matching id line). An override
+     such as `-0001:0001` in the including config only wins if it appears
+     BEFORE the `include` line (keyd returns on the first match); do not delete
+     the included file.
 
 3. Snapshot the whole directory BEFORE any modification: both the simple and
    the migration path need it for rollback. Use a unique directory and abort if
@@ -136,13 +144,15 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 
    ```bash
    snap=$(sudo mktemp -d /etc/keyd.bak.XXXXXXXX) || { echo "snapshot dir failed; nothing changed" >&2; exit 1; }
-   sudo cp -aT /etc/keyd "$snap" || { echo "snapshot failed; nothing changed" >&2; exit 1; }
+   sudo cp -aT /etc/keyd "$snap" || { sudo rm -rf "$snap"; echo "snapshot failed; nothing changed" >&2; exit 1; }
+   sudo touch "$snap/.complete"
    echo "Snapshot: $snap"   # record this path for rollback
    ```
 
    `mktemp` guarantees a unique path; a timestamp can repeat within the same
    second, and `cp -a` would then nest a second copy. Never `rm -rf` an older
-   snapshot.
+   snapshot. The `.complete` marker is written only after a successful copy;
+   rollback refuses a snapshot without it.
 
 4. Decision gate:
 
@@ -166,6 +176,11 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 
       ```bash
       [ ! -e /etc/keyd/chell.conf ] || { echo "chell.conf exists; use the migration path" >&2; exit 1; }
+
+      # fail if any other config explicitly matches the internal keyboard
+      if sudo grep -rlE --include='*.conf' '^[[:space:]]*(k:)?0001(:0001)?([[:space:]]|$)' /etc/keyd/ 2>/dev/null | grep -v '/chell\.conf$' | grep -q .; then
+        echo "another file explicitly matches the internal keyboard; use the migration path" >&2; exit 1
+      fi
 
       # package binary on Debian/Ubuntu (the service is still `keyd`), else a source build
       if command -v keyd.rvaiya >/dev/null; then
@@ -197,8 +212,9 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
    rollback:
 
    ```bash
-   changed="/etc/keyd/default.conf"   # append every other file you edit
-   sudo cp -a /etc/keyd/default.conf /etc/keyd/default.conf.pre-chell
+   changed=(/etc/keyd/default.conf)   # append every other file you edit
+   [ ! -e /etc/keyd/default.conf.pre-chell ] || { echo "default.conf.pre-chell exists; move it away first" >&2; exit 1; }
+   sudo cp -a /etc/keyd/default.conf /etc/keyd/default.conf.pre-chell || { echo "backup failed" >&2; exit 1; }
    sudoedit /etc/keyd/default.conf   # remove ONLY the 0001:0001 line
    ```
 
@@ -207,7 +223,10 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
    bindings into the STAGED file - never into the live one:
 
    ```bash
-   [ -e /etc/keyd/chell.conf ] && sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-migration
+   if [ -e /etc/keyd/chell.conf ]; then
+     [ ! -e /etc/keyd/chell.conf.pre-migration ] || { echo "chell.conf.pre-migration exists; move it away first" >&2; exit 1; }
+     sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-migration || { echo "backup failed" >&2; exit 1; }
+   fi
    sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged
    sudoedit /etc/keyd/chell.conf.staged   # merge the needed old bindings here
    ```
@@ -249,15 +268,16 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 
       ```bash
       snap=/etc/keyd.bak.XXXXXXXX   # the path printed in step 3
-      [ -d "$snap" ] || { echo "snapshot not found: $snap; restore the .pre-chell/.pre-migration copies by hand" >&2; exit 1; }
+      [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap; restore the .pre-* copies by hand" >&2; exit 1; }
 
-      # re-assign here: chell.conf plus every file the procedure edited
-      changed="/etc/keyd/default.conf"
-      for f in /etc/keyd/chell.conf $changed; do
+      # In a fresh shell set the files you edited, e.g.:
+      #   changed=(/etc/keyd/default.conf)
+      restore_files=(/etc/keyd/chell.conf ${changed[@]+"${changed[@]}"})
+      for f in "${restore_files[@]}"; do
         case "$f" in
           /etc/keyd/*)
             rel=${f#/etc/keyd/}
-            if [ -e "$snap/$rel" ]; then
+            if sudo test -e "$snap/$rel"; then
               sudo cp -a "$snap/$rel" "$f"
             else
               sudo rm -f "$f"
@@ -279,27 +299,32 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
    b. Restore the service state recorded in step 1 (all four cases):
 
       ```bash
-      was_enabled=enabled   # from `systemctl is-enabled keyd`
-      was_active=active     # from `systemctl is-active keyd`
+      : "${was_enabled:?record it in step 1}"   # from `systemctl is-enabled keyd`
+      : "${was_active:?record it in step 1}"    # from `systemctl is-active keyd`
       case "${was_enabled}-${was_active}" in
         enabled-active)    sudo systemctl enable keyd && sudo systemctl restart keyd ;;
         enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
         disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
         disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
+        *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2 ;;
       esac
       ```
 
-   c. Do not delete an older snapshot. `sudo rsync -a --delete "${snap:?set snapshot path}" /etc/keyd/` gives exact state as a last resort only: it deletes files created after the snapshot, so review it first (it is not required). See [docs/UNINSTALL.md](../docs/UNINSTALL.md) for the rollback section.
+   c. Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` gives exact state as a last resort only: it deletes files created after the snapshot, so review it first (it is not required). See [docs/UNINSTALL.md](../docs/UNINSTALL.md) for the rollback section.
 
 8. keyd < 2.6 fallback (`check` is unavailable or does not validate): install
    or stage as above, restart, and immediately inspect the current-invocation
-   journal for parse warnings plus the match line:
+   journal for parse warnings plus the match line. This fallback is mandatory
+   on keyd 2.5: `check` exits 0 without validating, and in the migration path
+   (step 5b) the candidate has already been moved into place, so the check
+   gate cannot protect you there:
 
    ```bash
    # a staged file is never read by keyd: move the candidate into place first
    if [ -e /etc/keyd/chell.conf.staged ]; then
      if [ -e /etc/keyd/chell.conf ]; then
-       sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-fallback
+       [ ! -e /etc/keyd/chell.conf.pre-fallback ] || { echo "chell.conf.pre-fallback exists; move it away first" >&2; exit 1; }
+       sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-fallback || { echo "backup failed; not moving staged file" >&2; exit 1; }
      fi
      sudo mv /etc/keyd/chell.conf.staged /etc/keyd/chell.conf
    fi
@@ -319,6 +344,12 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
    sudo keyd.rvaiya monitor   # Debian/Ubuntu package
    # or: sudo keyd monitor    # source build or other distros
    # press Search and a top-row key; note the FULL printed device id
+   ```
+
+   Exit `monitor` with Ctrl-C, then start the service again in a SEPARATE block
+   (Ctrl-C can discard the rest of a pasted block):
+
+   ```bash
    sudo systemctl start keyd
    ```
 

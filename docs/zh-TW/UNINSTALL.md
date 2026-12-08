@@ -83,11 +83,11 @@
 
 ## ⌨️ keyd 還原（選用的 F1-F10 層）
 
-鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.zh-TW.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.zh-TW.md) 操作，請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態：
+鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作（中文版：`keyboard/README.zh-TW.md`），請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態。請在子 shell 或專用的 root shell 中執行下列區塊：`exit 1` 會關閉執行它的 shell。
 
 ```bash
 snap=/etc/keyd.bak.XXXXXXXX   # 安裝時印出的快照
-[ -d "$snap" ] || { echo "snapshot not found: $snap" >&2; exit 1; }
+[ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap" >&2; exit 1; }
 
 # 從快照還原 chell.conf；請將每個曾編輯的檔案附加到清單
 # （例如 /etc/keyd/default.conf）
@@ -95,7 +95,7 @@ for f in /etc/keyd/chell.conf; do
   case "$f" in
     /etc/keyd/*)
       rel=${f#/etc/keyd/}
-      if [ -e "$snap/$rel" ]; then
+      if sudo test -e "$snap/$rel"; then
         sudo cp -a "$snap/$rel" "$f"
       else
         sudo rm -f "$f"   # 原本不存在 -> 移除
@@ -109,17 +109,18 @@ done
 sudo rm -f /etc/keyd/chell.conf.staged
 
 # 還原先前的服務狀態（四種情況）
-was_enabled=enabled   # 來自 `systemctl is-enabled keyd`
-was_active=active     # 來自 `systemctl is-active keyd`
+: "${was_enabled:?record the prior state}"   # 來自 `systemctl is-enabled keyd`
+: "${was_active:?record the prior state}"    # 來自 `systemctl is-active keyd`
 case "${was_enabled}-${was_active}" in
   enabled-active)    sudo systemctl enable keyd && sudo systemctl restart keyd ;;
   enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
   disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
   disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
+  *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2 ;;
 esac
 ```
 
-不要刪除較舊的快照。`sudo rsync -a --delete "${snap:?set snapshot path}" /etc/keyd/` 僅限最後手段：它會刪除快照後新增的檔案，請先確認（並非必要步驟）。
+不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` 僅限最後手段：它會刪除快照後新增的檔案，請先確認（並非必要步驟）。
 
 沒有快照時**不要刪除任何東西**：只在你曾建立時移除 `/etc/keyd/chell.conf`，並手動還原遷移時的副本（`default.conf.pre-chell`、`chell.conf.pre-migration`）。
 

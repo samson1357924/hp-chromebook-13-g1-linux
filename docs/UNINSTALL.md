@@ -28,11 +28,12 @@ The keyboard installer and `setup.sh --uninstall` only handle the `hwdb` file;
 the optional `keyd` config is managed separately. If you followed
 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md),
 use the snapshot path it printed (`/etc/keyd.bak.XXXXXXXX`) and the service
-state you recorded before installing:
+state you recorded before installing. Run the blocks below in a subshell or a
+dedicated root shell: an `exit 1` closes the shell it runs in.
 
 ```bash
 snap=/etc/keyd.bak.XXXXXXXX   # snapshot printed during install
-[ -d "$snap" ] || { echo "snapshot not found: $snap" >&2; exit 1; }
+[ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap" >&2; exit 1; }
 
 # Restore chell.conf from the snapshot; append every file the procedure
 # edited to the list (e.g. /etc/keyd/default.conf)
@@ -40,7 +41,7 @@ for f in /etc/keyd/chell.conf; do
   case "$f" in
     /etc/keyd/*)
       rel=${f#/etc/keyd/}
-      if [ -e "$snap/$rel" ]; then
+      if sudo test -e "$snap/$rel"; then
         sudo cp -a "$snap/$rel" "$f"
       else
         sudo rm -f "$f"   # did not exist before -> remove
@@ -54,17 +55,18 @@ done
 sudo rm -f /etc/keyd/chell.conf.staged
 
 # Restore the prior service state (all four cases)
-was_enabled=enabled   # from `systemctl is-enabled keyd`
-was_active=active     # from `systemctl is-active keyd`
+: "${was_enabled:?record the prior state}"   # from `systemctl is-enabled keyd`
+: "${was_active:?record the prior state}"    # from `systemctl is-active keyd`
 case "${was_enabled}-${was_active}" in
   enabled-active)    sudo systemctl enable keyd && sudo systemctl restart keyd ;;
   enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
   disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
   disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
+  *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2 ;;
 esac
 ```
 
-Do not delete an older snapshot. `sudo rsync -a --delete "${snap:?set snapshot path}" /etc/keyd/`
+Do not delete an older snapshot. `sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/`
 is a last resort only: it deletes files created after the snapshot, so review
 it first (it is not required).
 

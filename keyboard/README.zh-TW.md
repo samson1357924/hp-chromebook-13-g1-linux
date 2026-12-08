@@ -37,7 +37,7 @@ kernel/硬體層以 `systemd-hwdb` 映射，或在輸入守護程式層以
 達 200 ms 或期間按過其他鍵則不會。這種輕觸仍會
 在 CapsLock 前送出短暫的 Super/Meta 按下+放開，因此 keyd 將
 Meta 放開包在 Ctrl 按下/放開中（修飾鍵防護：Ctrl down → Meta up →
-Ctrl up），避免桌面環境看到單純的 Super 輕觸；若 Ctrl 已
+Ctrl up），降低桌面環境把它視為單純 Super 輕觸的機會；若 Ctrl 已
 按住，防護無法套用，但輕觸仍會送出 CapsLock。
 單按頂排鍵則保留其多媒體/動作鍵。
 
@@ -75,7 +75,7 @@ chmod +x keyboard/install-keyboard.sh
 也會送出 CapsLock；達 200 ms 或期間按過其他鍵則
 不會。輕觸的短暫 Super/Meta 按下+放開中，Meta 放開會
 被包在 Ctrl 按下/放開中（修飾鍵防護：Ctrl down → Meta up → Ctrl up），
-讓桌面環境看不到單純的 Super 輕觸；若 Ctrl 已
+降低桌面環境把它視為單純 Super 輕觸的機會；若 Ctrl 已
 按住則防護無法套用，但輕觸仍會送出 CapsLock。F11 不在
 本 F1-F10 實作內：單按仍保留全螢幕動作（hwdb
 回報 `KEY_F11`），該鍵只在按住 Search/Meta 時產生 `F4`。
@@ -93,26 +93,32 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
    ```bash
    # Ubuntu / Debian
    sudo apt install -y keyd  # or build from https://github.com/rvaiya/keyd
-   # Fedora
-   sudo dnf install -y keyd
    # Arch Linux
    sudo pacman -S keyd
+   # Fedora / other distros: no official keyd package - check your distro
+   # repo or build from source: https://github.com/rvaiya/keyd
 
    ./setup.sh --keyboard   # or ./keyboard/install-keyboard.sh
    ```
 
+   請在子 shell（`( ... )`）或專用的 root shell 中執行這些區塊：`exit 1`
+   （例如檢查失敗後）會關閉執行它的 shell。
+
 1. 記錄先前的服務狀態 — 還原（步驟 7）會用到：
 
    ```bash
-   systemctl is-enabled keyd; systemctl is-active keyd   # note both answers
+   was_enabled=$(systemctl is-enabled keyd 2>/dev/null || true)
+   was_active=$(systemctl is-active keyd 2>/dev/null || true)
+   printf 'was_enabled=%s was_active=%s\n' "$was_enabled" "$was_active"
    # one of: enabled+active, enabled+inactive, disabled+active, disabled+inactive
+   # in a fresh shell, re-enter the printed values before the rollback
    ```
 
 2. 唯讀檢查：
 
    ```bash
    ls -l /etc/keyd/
-   sudo grep -rn --include='*.conf' -e '\[ids\]' -e '0001:0001' -e '^[[:space:]]*\*' /etc/keyd/ || true
+   sudo grep -rn --include='*.conf' -e '\[ids\]' -e '0001' -e '^[[:space:]]*\*' /etc/keyd/ || true
    sudo grep -rn '^[[:space:]]*include ' /etc/keyd/ || true
    ```
 
@@ -126,9 +132,11 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
      衝突：明確 id（rank 2）優先於萬用字元（rank 1）— 保留
      它，不要移動。
    * `include <file>` 指示可能從 `/etc/keyd` 以外
-     的檔案載入 `[ids]`。若被 include 的檔案明確匹配 `0001:0001`，
-     請編輯該被 include 的檔案（只移除相符的 id 行），或在 include 它的
-     設定中覆寫其 ids；不要刪除被 include 的檔案。
+     的檔案載入 `[ids]`。若被 include 的檔案明確匹配 `0001:0001`，請優先
+     編輯該被 include 的檔案（只移除相符的 id 行）。在 include 它的設定中
+     覆寫（例如 `-0001:0001`）只有在 `include` 行**之前**出現才有效
+     （keyd 會在第一個相符項返回）；不要刪除
+     被 include 的檔案。
 
 3. 在**任何修改前**先快照整個目錄：簡單安裝與遷移路徑都
    需要它來還原。請使用唯一目錄，若建立或複製失敗就
@@ -136,13 +144,15 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 
    ```bash
    snap=$(sudo mktemp -d /etc/keyd.bak.XXXXXXXX) || { echo "snapshot dir failed; nothing changed" >&2; exit 1; }
-   sudo cp -aT /etc/keyd "$snap" || { echo "snapshot failed; nothing changed" >&2; exit 1; }
+   sudo cp -aT /etc/keyd "$snap" || { sudo rm -rf "$snap"; echo "snapshot failed; nothing changed" >&2; exit 1; }
+   sudo touch "$snap/.complete"
    echo "Snapshot: $snap"   # record this path for rollback
    ```
 
    `mktemp` 保證路徑唯一；時間戳可能在同一秒內重複，
    而 `cp -a` 會因此再巢狀複製一份。絕不 `rm -rf` 較舊的
-   快照。
+   快照。`.complete` 標記只在複製成功後寫入；
+   沒有它的快照會被還原流程拒絕。
 
 4. 決策關卡：
 
@@ -166,6 +176,11 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 
       ```bash
       [ ! -e /etc/keyd/chell.conf ] || { echo "chell.conf exists; use the migration path" >&2; exit 1; }
+
+      # fail if any other config explicitly matches the internal keyboard
+      if sudo grep -rlE --include='*.conf' '^[[:space:]]*(k:)?0001(:0001)?([[:space:]]|$)' /etc/keyd/ 2>/dev/null | grep -v '/chell\.conf$' | grep -q .; then
+        echo "another file explicitly matches the internal keyboard; use the migration path" >&2; exit 1
+      fi
 
       # package binary on Debian/Ubuntu (the service is still `keyd`), else a source build
       if command -v keyd.rvaiya >/dev/null; then
@@ -197,8 +212,9 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
    編輯過的檔案以供還原：
 
    ```bash
-   changed="/etc/keyd/default.conf"   # append every other file you edit
-   sudo cp -a /etc/keyd/default.conf /etc/keyd/default.conf.pre-chell
+   changed=(/etc/keyd/default.conf)   # append every other file you edit
+   [ ! -e /etc/keyd/default.conf.pre-chell ] || { echo "default.conf.pre-chell exists; move it away first" >&2; exit 1; }
+   sudo cp -a /etc/keyd/default.conf /etc/keyd/default.conf.pre-chell || { echo "backup failed" >&2; exit 1; }
    sudoedit /etc/keyd/default.conf   # remove ONLY the 0001:0001 line
    ```
 
@@ -207,7 +223,10 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
    綁定合併到**暫存檔**中 — 絕不直接改動生效中的檔案：
 
    ```bash
-   [ -e /etc/keyd/chell.conf ] && sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-migration
+   if [ -e /etc/keyd/chell.conf ]; then
+     [ ! -e /etc/keyd/chell.conf.pre-migration ] || { echo "chell.conf.pre-migration exists; move it away first" >&2; exit 1; }
+     sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-migration || { echo "backup failed" >&2; exit 1; }
+   fi
    sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf.staged
    sudoedit /etc/keyd/chell.conf.staged   # merge the needed old bindings here
    ```
@@ -249,15 +268,16 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 
       ```bash
       snap=/etc/keyd.bak.XXXXXXXX   # the path printed in step 3
-      [ -d "$snap" ] || { echo "snapshot not found: $snap; restore the .pre-chell/.pre-migration copies by hand" >&2; exit 1; }
+      [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap; restore the .pre-* copies by hand" >&2; exit 1; }
 
-      # re-assign here: chell.conf plus every file the procedure edited
-      changed="/etc/keyd/default.conf"
-      for f in /etc/keyd/chell.conf $changed; do
+      # In a fresh shell set the files you edited, e.g.:
+      #   changed=(/etc/keyd/default.conf)
+      restore_files=(/etc/keyd/chell.conf ${changed[@]+"${changed[@]}"})
+      for f in "${restore_files[@]}"; do
         case "$f" in
           /etc/keyd/*)
             rel=${f#/etc/keyd/}
-            if [ -e "$snap/$rel" ]; then
+            if sudo test -e "$snap/$rel"; then
               sudo cp -a "$snap/$rel" "$f"
             else
               sudo rm -f "$f"
@@ -279,27 +299,32 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
    b. 還原步驟 1 記錄的服務狀態（四種情況）：
 
       ```bash
-      was_enabled=enabled   # from `systemctl is-enabled keyd`
-      was_active=active     # from `systemctl is-active keyd`
+      : "${was_enabled:?record it in step 1}"   # from `systemctl is-enabled keyd`
+      : "${was_active:?record it in step 1}"    # from `systemctl is-active keyd`
       case "${was_enabled}-${was_active}" in
         enabled-active)    sudo systemctl enable keyd && sudo systemctl restart keyd ;;
         enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
         disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
         disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
+        *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2 ;;
       esac
       ```
 
-   c. 不要刪除較舊的快照。`sudo rsync -a --delete "${snap:?set snapshot path}" /etc/keyd/` 僅作為最後手段提供精確狀態：它會刪除快照後建立的檔案，請先確認（並非必要）。見 [docs/zh-TW/UNINSTALL.md](../docs/zh-TW/UNINSTALL.md) 的還原章節。
+   c. 不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' "${snap:?set snapshot path}/" /etc/keyd/` 僅作為最後手段提供精確狀態：它會刪除快照後建立的檔案，請先確認（並非必要）。見 [docs/zh-TW/UNINSTALL.md](../docs/zh-TW/UNINSTALL.md) 的還原章節。
 
 8. keyd < 2.6 備援（`check` 不可用或不會驗證）：如上述安裝
    或暫存，重啟後立即檢查現行 invocation 的
-   日誌，確認解析警告與匹配行：
+   日誌，確認解析警告與匹配行。在 keyd 2.5 上此備援是**必要**的：
+   `check` 會在不驗證的情況下以 0 結束，而遷移路徑
+   （步驟 5b）已將候選檔移到定位，因此
+   檢查關卡無法保護你：
 
    ```bash
    # a staged file is never read by keyd: move the candidate into place first
    if [ -e /etc/keyd/chell.conf.staged ]; then
      if [ -e /etc/keyd/chell.conf ]; then
-       sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-fallback
+       [ ! -e /etc/keyd/chell.conf.pre-fallback ] || { echo "chell.conf.pre-fallback exists; move it away first" >&2; exit 1; }
+       sudo cp -a /etc/keyd/chell.conf /etc/keyd/chell.conf.pre-fallback || { echo "backup failed; not moving staged file" >&2; exit 1; }
      fi
      sudo mv /etc/keyd/chell.conf.staged /etc/keyd/chell.conf
    fi
@@ -319,6 +344,12 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
    sudo keyd.rvaiya monitor   # Debian/Ubuntu package
    # or: sudo keyd monitor    # source build or other distros
    # press Search and a top-row key; note the FULL printed device id
+   ```
+
+   以 Ctrl-C 結束 `monitor`，再於**另一個**區塊啟動服務
+   （Ctrl-C 可能丟棄貼上區塊的其餘內容）：
+
+   ```bash
    sudo systemctl start keyd
    ```
 
