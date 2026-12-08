@@ -25,6 +25,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG="$REPO_ROOT/keyboard/keyd/cros.conf"
 HWDB="$REPO_ROOT/keyboard/90-chromebook-keyboard.hwdb"
+TOP_ROW_TSV="$REPO_ROOT/keyboard/tests/hwdb-top-row-scancodes-chell.tsv"
 
 if ! SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/keyboard-keyd-test.XXXXXX")"; then
     echo "FAIL: could not create a temporary sandbox with mktemp" >&2
@@ -60,7 +61,7 @@ line_count() {
 }
 
 inputs_ok=1
-for path in "$CONFIG" "$HWDB"; do
+for path in "$CONFIG" "$HWDB" "$TOP_ROW_TSV"; do
     if [ ! -f "$path" ]; then
         echo "FAIL: missing required file: $path" >&2
         inputs_ok=0
@@ -169,7 +170,10 @@ assert_eq "" "$legacy_refs" "config must not reference legacy devices (Dratini/C
 # 7. hwdb structure: parse records with systemd semantics
 # ---------------------------------------------------------------------------
 # Emit "match<TAB>property" pairs. Consecutive match lines accumulate and
-# share the property block that follows them.
+# share the property block that follows them. A blank line ends a record. A
+# match line after a property block (no blank line) is ignored by systemd with
+# a warning: the previous record is complete and the new match line is
+# dropped, so model the same behavior here.
 parse_pairs() {
     awk '
         function flush(   i, j) {
@@ -191,15 +195,21 @@ parse_pairs() {
             next
         }
         {
-            if (np > 0) flush()
-            m[++nm] = $0
+            line = $0
+            sub(/[[:space:]]+$/, "", line)
+            if (np > 0) {
+                flush()
+                next
+            }
+            m[++nm] = line
         }
         END { flush() }
     ' "$HWDB"
 }
 
-# Bash pattern matching uses the same glob syntax as systemd's hwdb fnmatch():
-# *, ?, [...] including [first-last], [^...] and [!...].
+# Bash pattern matching covers the documented hwdb(7) wildcards: *, ?, and
+# [...] including [first-last] and [^...]. Bash also accepts [!...], which
+# hwdb(7) does not document, so use [^...] in hwdb match lines.
 glob_match() {
     # $1=string $2=glob pattern
     # shellcheck disable=SC2053 # $2 is a glob pattern by design
@@ -302,6 +312,12 @@ for name in chell_google chell_google_lower glados_google glados_google_lower la
     done
     assert_eq "10" "$(printf '%s\n' "$out" | grep -c '^KEYBOARD_KEY_' || true)" "hwdb[$name] must expose exactly ten KEYBOARD_KEY_* mappings"
 done
+
+# The committed scancode fixture must match the Chell effective hwdb map, so
+# the TSV cannot drift from the hwdb silently.
+tsv_pairs="$(awk -F'\t' '/^[[:space:]]*#/ || /^[[:space:]]*$/ { next } NF >= 2 { print "KEYBOARD_KEY_" $1 "=" $2 }' "$TOP_ROW_TSV" | sort)"
+chell_pairs="$(lookup "${DMI[chell_google]}" | grep '^KEYBOARD_KEY_' | sort || true)"
+assert_eq "$tsv_pairs" "$chell_pairs" "keyboard/tests TSV fixture must match the Chell effective hwdb map"
 
 # Every hwdb match line must be exercised by at least one DMI above, so a new
 # match line cannot silently go untested.

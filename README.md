@@ -18,7 +18,7 @@ Turn a stock HP Chromebook 13 G1 (MrChromebox UEFI `2606.1` / Coreboot) into a d
 
 - **Display** — fixes the `i915` black-screen trap (`CDCLK 337.5 → 450 MHz`, `FIFO underrun` → near-zero) with `i915.enable_psr=0 fbc=0 dc=0` + `chell-cdclk-fix.service`
 - **Audio** — Intel AVS (`snd_soc_avs`) 3-card split: `SSM4567` speaker + `NAU8825` headset + `DMIC`; installer patches the distro UCM (PCM indices `,1`/`,2` → `,0` + `conf.d` fallbacks) + WirePlumber `50-avs-chell.conf`
-- **Keyboard** — ChromeOS EC top-row via `systemd-hwdb` `90-chromebook-keyboard.hwdb` (media/action keys by default, no F1-F10) + optional `keyd` `cros.conf` (hold Search/Meta + top-row → F1-F10); backlight `chromeos::kbd_backlight` (max 100) via `61-chromeos-kbd-backlight.rules`
+- **Keyboard** — AT keyboard top-row via `atkbd` + `systemd-hwdb` `90-chromebook-keyboard.hwdb` (media/action keys by default, no F1-F10) + optional `keyd` `cros.conf` (hold Search/Meta + top-row → F1-F10); backlight `chromeos::kbd_backlight` (max 100) via `61-chromeos-kbd-backlight.rules` (`cros_ec` is the keyboard controller/backlight path, not the top row)
 - **Power & EC** — TLP `99-hp-chell.conf`, `cros_ec` battery limit `85%` (local) / `90%` (default) via `c640-battery-limit.service`, fan control `c640-ec-control`, `[s2idle] deep` suspend
 - **Automation & Safety** — `setup.sh --all/--dry-run/--uninstall` with backup/manifest, `detect-hardware.sh` / `diagnose-audio.sh` / `sysreport.sh`
 
@@ -34,7 +34,7 @@ Turn a stock HP Chromebook 13 G1 (MrChromebox UEFI `2606.1` / Coreboot) into a d
 | :--- | :---: | :--- | :--- |
 | **Display / GPU** | 🟢 Verified | `i915` `psr=0 fbc=0 dc=0` | `3200x1800@60 361.31 MHz` CDCLK 450 MHz, FIFO near-zero — [Deep Dive](docs/deep-dive/i915-graphics-cdclk.md) |
 | **Speakers / Mic / Headset** | 🟢 Working | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)`, mic verified 2026-10-19; re-run `audio/install-audio.sh` after `alsa-ucm-conf` updates — [AVS Deep Dive](docs/deep-dive/intel-avs-audio.md) |
-| **Keyboard top-row + backlight** | 🟢 Verified | `hwdb` / `keyd` + `cros_ec` | hwdb top-row keycode check + backlight sysfs/GNOME; keyd F1-F10 static test |
+| **Keyboard top-row + backlight** | 🟢 / ⚠️ | `hwdb` / `keyd` + `cros_ec` | Backlight verified; top-row table-checked; keyd F1-F10 harness-tested only |
 | **Power / EC / Battery 85%** | 🟢 Working | `cros_ec` + `c640-battery-limit` | `BATTERY_LIMIT=85` local, AC bypass |
 | **Sleep** | ⚠️ Driver bound | `[s2idle] deep` | `s2idle` default, `deep` available; lid cycle pending full verification — [Verification](docs/verification.md) |
 | **Wi-Fi 7265 AC / BT** | ⚠️ Driver bound | `iwlwifi` / `btusb` | `wlp1s0` present, connected — limited throughput test |
@@ -88,7 +88,7 @@ After install: `aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`
 > 7. Verify: `journalctl -b -u keyd | grep -E 'DEVICE: (match|ignoring)'` should show `match 0001:0001:... /etc/keyd/chell.conf (AT Translated Set 2 keyboard)`; if another file matched `0001:0001`, move it out of `/etc/keyd/` and `sudo systemctl restart keyd`.
 > 8. Rollback: `sudo rm -f /etc/keyd/chell.conf`; if this procedure moved `default.conf` aside, restore it with `if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf; fi`; then `sudo systemctl restart keyd` (an exact-state alternative is `sudo rsync -a --delete /etc/keyd.bak/ /etc/keyd/`, which deletes post-snapshot files; see [docs/UNINSTALL.md](docs/UNINSTALL.md)).
 >
-> Search is Meta/Super immediately while held; a tap under 200 ms with no other key pressed also emits CapsLock. Search+top-row emits F1-F10 in either release order; a top-row key alone keeps its media/action key. `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the internal Chell keyboard) — not a Chell DMI identity; USB/Bluetooth external keyboards keep their own config (a device advertising `0001:0001`, e.g. PS/2 or uinput, would also match). See [keyboard/README.md](keyboard/README.md).
+> Search is Meta/Super immediately while held; a tap under 200 ms with no other key pressed also emits CapsLock. Search+top-row emits F1-F10 in either release order; a top-row key alone keeps its media/action key. `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the internal Chell keyboard) — not a Chell DMI identity; USB/Bluetooth external keyboards keep their own config (any other AT keyboard advertising `0001:0001`, e.g. PS/2 or uinput, would also match). See [keyboard/README.md](keyboard/README.md).
 
 ---
 

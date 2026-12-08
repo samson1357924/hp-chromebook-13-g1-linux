@@ -65,8 +65,17 @@ jobs:
           mkdir -p "${SANDBOX_DIR}/etc/udev/hwdb.d"
           cp keyboard/90-chromebook-keyboard.hwdb "${SANDBOX_DIR}/etc/udev/hwdb.d/"
 
-          # Strict compilation of hwdb binary
-          systemd-hwdb --root="${SANDBOX_DIR}" --strict update
+          # Compile the hwdb binary. --strict still exits 0 on malformed
+          # records, so inspect its diagnostics and fail on any ignored or
+          # invalid record instead of trusting the exit code.
+          hwdb_output=$(systemd-hwdb --root="${SANDBOX_DIR}" --strict update 2>&1)
+          if [ -n "${hwdb_output}" ]; then
+            printf '%s\n' "${hwdb_output}"
+          fi
+          if grep -qiE 'ignoring|invalid' <<< "${hwdb_output}"; then
+            echo "ERROR: systemd-hwdb reported malformed hwdb records" >&2
+            exit 1
+          fi
 
           # Query one DMI modalias and assert the exact effective map: all ten
           # top-row pairs as whole lines, Search (0xdb) not remapped.
@@ -88,9 +97,9 @@ jobs:
               KEYBOARD_KEY_b0=volumeup \
               KEYBOARD_KEY_ee=brightnessdown \
               KEYBOARD_KEY_ef=brightnessup; do
-              echo "${out}" | grep -qxF "${pair}"
+              grep -qxF "${pair}" <<< "${out}"
             done
-            if echo "${out}" | grep -qE '^KEYBOARD_KEY_db[[:space:]]*='; then
+            if grep -qE '^KEYBOARD_KEY_db[[:space:]]*=' <<< "${out}"; then
               echo "ERROR: ${name} must not remap Search (0xdb)" >&2
               return 1
             fi

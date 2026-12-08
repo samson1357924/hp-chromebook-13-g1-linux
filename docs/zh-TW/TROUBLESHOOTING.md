@@ -190,7 +190,7 @@
 
 ### 10. 想要 F1-F10，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
-* **根本原因**：F1-F10 不是 `hwdb` 提供，需選用 `keyd`。按住 Search 時會立即作為 Meta/Super；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（宣稱 `0001:0001` 的裝置，例如 PS/2 或 uinput，也會符合）。
+* **根本原因**：F1-F10 不是 `hwdb` 提供，需選用 `keyd`。按住 Search 時會立即作為 Meta/Super；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（任何宣稱 `0001:0001` 的其他 AT 鍵盤，例如 PS/2 或 uinput，也會符合）。
 * **解決方法**：先安裝並套用 hwdb 頂排映射（`./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再將選用的 `keyd` 設定安裝為 `/etc/keyd/chell.conf`，絕不覆寫 `/etc/keyd/default.conf`：
 
   ```bash

@@ -16,6 +16,12 @@
 
 set -euo pipefail
 
+# mapfile needs bash 4.
+if ((BASH_VERSINFO[0] < 4)); then
+    echo "FAIL: bash >= 4 required" >&2
+    exit 1
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CONFIG="$REPO_ROOT/keyboard/keyd/cros.conf"
@@ -65,6 +71,22 @@ fi
 mapfile -t fixtures < <(find "$FIXTURE_DIR" -maxdepth 1 -type f -name '*.t' | LC_ALL=C sort)
 if [ "${#fixtures[@]}" -eq 0 ]; then
     echo "FAIL: no .t fixtures found in: $FIXTURE_DIR" >&2
+    exit 1
+fi
+
+# Reject empty or truncated fixtures: test-io would silently pass 0-vs-0.
+fixtures_ok=1
+for fixture in "${fixtures[@]}"; do
+    name="${fixture#"$FIXTURE_DIR"/}"
+    input_lines="$(awk 'seen { next } /^[[:space:]]*$/ { seen = 1; next } /^[[:space:]]*#/ { next } NF { n++ } END { print n + 0 }' "$fixture")"
+    expected_lines="$(awk 'seen { if ($0 !~ /^[[:space:]]*#/ && NF) n++; next } /^[[:space:]]*$/ { seen = 1 } END { print n + 0 }' "$fixture")"
+    if [ "$input_lines" -eq 0 ] || [ "$expected_lines" -eq 0 ]; then
+        echo "FAIL: fixture $name is empty or truncated (input lines: $input_lines, expected lines: $expected_lines)" >&2
+        fixtures_ok=0
+    fi
+done
+if [ "$fixtures_ok" -eq 0 ]; then
+    echo "FAIL: empty or truncated fixture(s) in: $FIXTURE_DIR" >&2
     exit 1
 fi
 

@@ -26,7 +26,7 @@ Removes:
 
 The keyboard installer and `setup.sh --uninstall` only handle the `hwdb` file;
 the optional `keyd` config is managed separately. If you followed
-[keyboard/README.md](../keyboard/README.md), `/etc/keyd.bak` is the snapshot
+[keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md), `/etc/keyd.bak` is the snapshot
 taken before installation:
 
 ```bash

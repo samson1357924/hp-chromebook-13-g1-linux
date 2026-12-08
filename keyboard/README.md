@@ -35,9 +35,10 @@ while it is held, so Search+top-row emits F1-F10 in either release order (fast
 chords included) with no CapsLock and no media key. A Search tap shorter than
 200 ms with no other key pressed while Search is down also emits CapsLock; at
 200 ms or longer, or after any other key press, it does not. Such a tap still
-emits a transient Super/Meta press+release before CapsLock, so keyd interposes
-a Ctrl tap (modifier guard) to keep desktops from seeing a bare Super tap; the
-guard cannot apply if Ctrl is already held, but the tap still emits CapsLock.
+emits a transient Super/Meta press+release before CapsLock, so keyd wraps the
+Meta release in a Ctrl press/release (modifier guard: Ctrl down → Meta up →
+Ctrl up) to keep desktops from seeing a bare Super tap; the guard cannot apply
+if Ctrl is already held, but the tap still emits CapsLock.
 A top-row key pressed alone keeps its media/action key.
 
 ---
@@ -72,16 +73,17 @@ while held, and Search+top-row produces `F1-F10` as listed in the table above
 in either release order (fast chords included), with no CapsLock and no media
 key. A tap shorter than 200 ms with no other key pressed while Search is down
 also emits CapsLock; at 200 ms or longer, or after any other key press, it
-does not. The tap's transient Super/Meta press+release is followed by a Ctrl
-tap (modifier guard) so desktops do not see a bare Super tap; the guard cannot
-apply if Ctrl is already held, but the tap still emits CapsLock. F11 is outside
+does not. The tap's transient Super/Meta press+release has its Meta release
+wrapped in a Ctrl press/release (modifier guard: Ctrl down → Meta up → Ctrl up)
+so desktops do not see a bare Super tap; the guard cannot apply if Ctrl is
+already held, but the tap still emits CapsLock. F11 is outside
 this F1-F10 implementation: a single press keeps the Fullscreen action (hwdb
 reports `KEY_F11`), and the same key yields `F4` only while Search/Meta is held.
 
 `k:0001:0001` in `[ids]` scopes keyd to the AT keyboard vendor/product pair
 (the internal keyboard on Chell). It is not a Chell DMI identity: USB/Bluetooth
-external keyboards have different ids and keep their own config. A device
-advertising `0001:0001` (PS/2, uinput) would also match. Because the hwdb maps
+external keyboards have different ids and keep their own config. Any other AT
+keyboard advertising `0001:0001` (PS/2, uinput, ...) would also match. Because the hwdb maps
 scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 `f11 = f4` in the `[meta:M]` section instead of a name like `fullscreen`.
 
@@ -243,7 +245,9 @@ while Search/Meta is held:
 sudo systemctl start keyd
 sudo evtest
 # Select "keyd virtual keyboard", hold Search/Meta and press a top-row key → F1-F10.
-# Alternatively: sudo keyd monitor
+# Alternatively:
+#   keyd.rvaiya monitor   # Debian/Ubuntu package
+#   keyd monitor         # source build or other distros
 ```
 
 Once `keyd` grabs the internal keyboard, those events no longer appear on

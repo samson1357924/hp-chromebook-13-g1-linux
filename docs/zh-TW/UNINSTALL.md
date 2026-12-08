@@ -83,7 +83,7 @@
 
 ## ⌨️ keyd 還原（選用的 F1-F10 層）
 
-鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](../../keyboard/README.md) 操作，`/etc/keyd.bak` 是安裝前的快照：
+鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作，`/etc/keyd.bak` 是安裝前的快照：
 
 ```bash
 # 移除 Chell 設定
