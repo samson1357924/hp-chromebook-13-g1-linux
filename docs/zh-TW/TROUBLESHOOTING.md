@@ -190,17 +190,42 @@
 
 ### 10. 想要 F1-F10，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
-* **根本原因**：F1-F10 不是 `hwdb` 提供，需選用 `keyd`。短按 Search → CapsLock、長按 → Super/Meta（`overloadt2` 200 ms）；按住 Search/Meta 時再按頂排鍵，`overloadt2` 會判定為長按（Meta 層）→ F1-F10，單按頂排仍是原動作鍵。設定僅作用於內建 Chell 鍵盤 `k:0001:0001`，外接鍵盤不受影響。
-* **解決方法**：安裝並啟用 `keyd`：
+* **根本原因**：F1-F10 不是 `hwdb` 提供，需選用 `keyd`。按住 Search 時會立即作為 Meta/Super；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（宣稱 `0001:0001` 的裝置，例如 PS/2 或 uinput，也會符合）。
+* **解決方法**：先安裝並套用 hwdb 頂排映射（`./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再將選用的 `keyd` 設定安裝為 `/etc/keyd/chell.conf`，絕不覆寫 `/etc/keyd/default.conf`：
 
   ```bash
-  sudo apt install -y keyd   # (或 dnf/pacman)
-  sudo cp keyboard/keyd/cros.conf /etc/keyd/default.conf
+  # 1. 安裝前檢查（唯讀）：檢視既有設定與每個相符項
+  ls -l /etc/keyd/
+  sudo grep -rn --include='*.conf' -e '0001' -e '^\s*\*' /etc/keyd/ 2>/dev/null || true
+  # 也請檢查 `include <file>` 指示：可能從 /etc/keyd 以外載入 [ids]
+
+  # 2. 修改任何內容前，先快照整個目錄（會刷新先前的快照）
+  sudo rm -rf /etc/keyd.bak && sudo cp -a /etc/keyd /etc/keyd.bak
+
+  # 3. 啟用前先明確解決衝突，例如 default.conf 明確匹配內建鍵盤
+  #    （k:0001:0001）時：
+  sudo mv /etc/keyd/default.conf /etc/keyd/default.conf.bak
+  #    ……或將仍需要的綁定合併進 /etc/keyd/chell.conf
+
+  # 4. 啟用前先驗證（執行檔/版本注意事項見下方）
+  keyd.rvaiya check keyboard/keyd/cros.conf   # Debian/Ubuntu 套件；服務名為 keyd
+  keyd check keyboard/keyd/cros.conf          # 原始碼編譯 (/usr/local/bin/keyd) 或其他發行版
+
+  # 5. 安裝並啟用
+  sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf
   sudo systemctl enable keyd
   sudo systemctl restart keyd
+
+  # 6. 驗證實際載入的設定
+  journalctl -b -u keyd | grep -E 'DEVICE: (match|ignoring)'
+  # 應顯示: match 0001:0001:... /etc/keyd/chell.conf (AT Translated Set 2 keyboard)
+  # 若顯示其他檔案匹配 0001:0001，將它移出 /etc/keyd/ 並重啟 keyd
   ```
 
-* `keyd check` 僅 `keyd >= 2.6` 提供；X11 使用者在重啟 `keyd` 後可能需重新套用 `setxkbmap`。若設定錯誤導致無法打字，可用 keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）強制終止 keyd，以便修正設定檔。
+* keyd 每個裝置只套用**一份**設定（不會合併檔案），不同檔案中的明確裝置 id 地位相同：由 readdir 順序決定誰生效。`keyd check` 無法偵測，請在安裝前解決（上述步驟 3）。
+* `keyd check` 需 keyd >= 2.6。`keyd.rvaiya` 是 Debian/Ubuntu 的**套件**執行檔（服務仍名為 `keyd`）；原始碼編譯會安裝 `keyd` 於 `/usr/local/bin/keyd`，因此該處適用 `keyd check ...`。Ubuntu 26.04 內建 2.5.0，指令會印出用法並以 0 結束，但**不會驗證任何內容**，此時請改看服務日誌。
+* **還原**：`sudo rm -f /etc/keyd/chell.conf`；若本程序曾將 `default.conf` 移開，僅在它仍不存在時還原：`if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf; fi`。再 `sudo systemctl restart keyd`（或 `sudo systemctl disable --now keyd`）。精確還原的替代方案為 `sudo rsync -a --delete /etc/keyd.bak/ /etc/keyd/`，但會刪除快照後新增的檔案。見 [UNINSTALL.md](UNINSTALL.md)。
+* X11 使用者在重啟 `keyd` 後可能需重新套用 `setxkbmap`。若設定錯誤導致無法打字，keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）**只是緊急停止**：不會還原檔案，且服務仍啟用時，下次啟動／開機仍會載入壞設定。請先保留 root shell 或第二個 TTY。
 
 ---
 

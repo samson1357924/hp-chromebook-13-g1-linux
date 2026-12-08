@@ -81,6 +81,35 @@
 
 ---
 
+## ⌨️ keyd 還原（選用的 F1-F10 層）
+
+鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](../../keyboard/README.md) 操作，`/etc/keyd.bak` 是安裝前的快照：
+
+```bash
+# 移除 Chell 設定
+sudo rm -f /etc/keyd/chell.conf
+
+# 僅在本程序曾將 default.conf 移開且它仍不存在時還原；
+# 若之後曾被編輯，請合併而非覆寫：
+if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then
+  sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf
+fi
+
+# 套用還原
+sudo systemctl restart keyd
+# 或完全停止並停用 keyd：
+sudo systemctl disable --now keyd
+
+# 精確還原的替代方案：也會刪除快照後新增的檔案，請先確認。
+# sudo rsync -a --delete /etc/keyd.bak/ /etc/keyd/
+```
+
+若沒有快照（例如 keyd 是其他程序安裝的），移除 `/etc/keyd/chell.conf` 並重啟 `keyd`；若曾將 `default.conf` 移開，以 `sudo mv /etc/keyd/default.conf.bak /etc/keyd/default.conf` 移回。
+
+若設定錯誤導致無法打字，keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）**只是緊急停止**：不會還原檔案，且服務仍啟用時，下次啟動／開機仍會載入壞設定。請先保留 root shell 或第二個 TTY。X11 使用者在重啟 keyd 後可能需重新套用 `setxkbmap`。
+
+---
+
 ## 🔋 附註：電池保護服務（本機 85%，預設 90%）
 
 `./ec/install-ec.sh --enable-battery-limit` 會安裝並啟動 `c640-battery-limit.service`，

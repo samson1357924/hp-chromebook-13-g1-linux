@@ -78,10 +78,12 @@ apply if Ctrl is already held, but the tap still emits CapsLock. F11 is outside
 this F1-F10 implementation: a single press keeps the Fullscreen action (hwdb
 reports `KEY_F11`), and the same key yields `F4` only while Search/Meta is held.
 
-The config is scoped to the internal Chell keyboard (`k:0001:0001` in `[ids]`);
-external keyboards are not remapped. Because the hwdb maps scancode `0x91` to
-`KEY_F11`, keyd sees the Fullscreen key as `f11` — hence `f11 = f4` in the
-`[meta:M]` section instead of a name like `fullscreen`.
+`k:0001:0001` in `[ids]` scopes keyd to the AT keyboard vendor/product pair
+(the internal keyboard on Chell). It is not a Chell DMI identity: USB/Bluetooth
+external keyboards have different ids and keep their own config. A device
+advertising `0001:0001` (PS/2, uinput) would also match. Because the hwdb maps
+scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
+`f11 = f4` in the `[meta:M]` section instead of a name like `fullscreen`.
 
 1. Install `keyd`:
 
@@ -94,18 +96,100 @@ external keyboards are not remapped. Because the hwdb maps scancode `0x91` to
    sudo pacman -S keyd
    ```
 
-2. Copy and enable the configuration:
+2. Install and apply the hwdb top-row mapping first: the keyd config binds
+   hwdb key names.
 
    ```bash
-   sudo cp keyboard/keyd/cros.conf /etc/keyd/default.conf
+   ./setup.sh --keyboard
+   # or
+   ./keyboard/install-keyboard.sh
+   ```
+
+3. Pre-flight conflict check (read-only):
+
+   ```bash
+   ls -l /etc/keyd/
+   sudo grep -rn --include='*.conf' -e '0001' -e '^\s*\*' /etc/keyd/ 2>/dev/null || true
+   ```
+
+   Inspect every match. keyd applies exactly **one** config per device (there is
+   no merging across files), and explicit device ids from different files have
+   equal rank: the winner depends on readdir order. `keyd check` cannot detect
+   this. Also inspect `include <file>` directives, which can pull `[ids]` from
+   files outside `/etc/keyd`.
+
+4. Snapshot the whole directory before modifying anything:
+
+   ```bash
+   sudo rm -rf /etc/keyd.bak && sudo cp -a /etc/keyd /etc/keyd.bak
+   ```
+
+   This refreshes/overwrites any earlier snapshot.
+
+5. Resolve conflicts explicitly before activation. If the pre-flight grep shows
+   the internal keyboard is explicitly matched by another file (for example
+   `/etc/keyd/default.conf` containing `k:0001:0001`):
+
+   ```bash
+   sudo mv /etc/keyd/default.conf /etc/keyd/default.conf.bak
+   # or merge the bindings you still need into /etc/keyd/chell.conf
+   ```
+
+6. Validate **before** activating:
+
+   ```bash
+   # Debian/Ubuntu package (the service is still `keyd`):
+   keyd.rvaiya check keyboard/keyd/cros.conf
+   # source build or other distros:
+   keyd check keyboard/keyd/cros.conf
+   ```
+
+   Both forms require keyd >= 2.6. `keyd.rvaiya` is the Debian/Ubuntu **package**
+   binary; a source build installs `keyd` (`/usr/local/bin/keyd`), so
+   `keyd check ...` applies there. Ubuntu 26.04 ships keyd 2.5.0: there the
+   command prints usage and exits 0 **without validating anything** — watch the
+   service log instead (step 8).
+
+7. Install and activate:
+
+   ```bash
+   sudo install -Dm644 keyboard/keyd/cros.conf /etc/keyd/chell.conf
    sudo systemctl enable keyd
    sudo systemctl restart keyd
    ```
 
-3. Check the configuration with `keyd check` (only available in `keyd >= 2.6`).
-   X11 users may need to reapply `setxkbmap` after restarting `keyd`. If a bad
-   config makes typing unusable, keyd's panic sequence (hold
-   `Backspace` + `Escape` + `Enter`) terminates keyd so the file can be fixed.
+8. Verify that keyd matched the internal keyboard:
+
+   ```bash
+   journalctl -b -u keyd | grep -E 'DEVICE: (match|ignoring)'
+   ```
+
+   Expected: `match 0001:0001:... /etc/keyd/chell.conf (AT Translated Set 2 keyboard)`.
+   If the journal shows another file matched `0001:0001`, move that file out of
+   `/etc/keyd/` and `sudo systemctl restart keyd`.
+
+9. Roll back if needed:
+
+   ```bash
+   sudo rm -f /etc/keyd/chell.conf
+   # only if this procedure moved default.conf aside:
+   if [ -e /etc/keyd.bak/default.conf ] && [ ! -e /etc/keyd/default.conf ]; then
+     sudo cp -a /etc/keyd.bak/default.conf /etc/keyd/default.conf
+   fi
+   sudo systemctl restart keyd
+   # optional exact-state alternative (deletes files created after the snapshot):
+   # sudo rsync -a --delete /etc/keyd.bak/ /etc/keyd/
+   # or stop and disable keyd entirely:
+   sudo systemctl disable --now keyd
+   ```
+
+   See [docs/UNINSTALL.md](../docs/UNINSTALL.md) for the rollback section.
+
+X11 users may need to reapply `setxkbmap` after restarting `keyd`. If a bad
+config makes typing unusable, keyd's panic sequence (hold `Backspace` +
+`Escape` + `Enter`) is an **emergency stop only**: it does not restore files,
+and while the service stays enabled the bad config returns on the next start
+or boot. Keep a root shell or a second TTY open before activating.
 
 ---
 

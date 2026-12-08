@@ -46,7 +46,7 @@ If a claim cannot be grounded, write `NOT_ENOUGH_INFO`.
   - Check 1: Is `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` installed?
   - Check 2: Did the user run `sudo systemd-hwdb update && sudo udevadm trigger --subsystem-match=input`?
   - Check 3: DMI match verification: Coreboot DMI (`Google:pnChell` / `Google:pnLars`) vs OEM DMI (`HP:pnHP Chromebook 13 G1`).
-  - Check 4: For keyd users, is `keyd.service` active and `/etc/keyd/cros.conf` configured?
+  - Check 4: For keyd users, is `keyd.service` active and `/etc/keyd/chell.conf` configured?
 
 ### 4. ⚡ Power Management & Suspend (`[s2idle] deep` — s2idle default, deep available, no HW S0ix)
 - **Symptom: High battery drain during suspend or failed resume**:
