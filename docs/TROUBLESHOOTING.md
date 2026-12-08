@@ -117,6 +117,12 @@
   external keyboards have different ids and keep their own config; any other
   AT keyboard advertising `0001:0001` (for example PS/2 or uinput) would also
   match.
+* **Device discovery / journal evidence**: if the internal keyboard id is
+  unclear, stop `keyd` (`sudo systemctl stop keyd`), run
+  `sudo keyd.rvaiya monitor` (Debian/Ubuntu package) or `sudo keyd monitor`
+  (source build), press Search and a top-row key, note the FULL printed device
+  id, then `sudo systemctl start keyd`. For the current service run, inspect
+  `journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"`.
 * `keyd check` requires keyd >= 2.6. `keyd.rvaiya` is the Debian/Ubuntu
   **package** binary (the service is still `keyd`); a source build installs
   `keyd` at `/usr/local/bin/keyd`, so `keyd check ...` applies there. Ubuntu
