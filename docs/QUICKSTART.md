@@ -32,4 +32,4 @@ chmod +x setup.sh
 
 1. **Graphics**: If you installed via safe graphics, run `./scripts/fix-graphics.sh` then `sudo reboot` to enable `i915` acceleration (verify: `lsmod | grep i915`).
 2. **Audio**: `aplay -l` should show `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI` (PCM device `0`), `arecord -l` should show `AVS DMIC` (PCM device `0`); `wpctl status` should list `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)` — only `Dummy Output` means the UCM PCM index fix is missing (run `sudo ./audio/install-audio.sh --install`).
-3. **Keyboard**: Top-row maps to F1-F10/media via `hwdb`.
+3. **Keyboard**: The default `systemd-hwdb` maps the top row to ChromeOS/media actions (Back, Forward, Refresh, Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — not F1-F10. For F1-F10, install optional `keyd`, copy `keyboard/keyd/cros.conf` to `/etc/keyd/default.conf`, enable and restart `keyd`, then press a top-row key while holding Search (the `overloadt2` Meta hold layer) → F1-F10 (see `keyboard/README.md`).

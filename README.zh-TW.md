@@ -18,7 +18,7 @@
 
 - **顯示** — 修復 `i915` 黑屏陷阱（`CDCLK 337.5 → 450 MHz`，`FIFO underrun` 近零）`i915.enable_psr=0 fbc=0 dc=0` + `chell-cdclk-fix.service`
 - **音訊** — Intel AVS（`snd_soc_avs`）三卡分流：`SSM4567` 喇叭 + `NAU8825` 耳機 + `DMIC`；安裝器就地修補發行版 UCM（PCM 索引 `,1`／`,2` → `,0` + `conf.d` fallback）+ WirePlumber `50-avs-chell.conf`
-- **鍵盤** — ChromeOS EC 頂排透過 `systemd-hwdb` `90-chromebook-keyboard.hwdb`（零開銷）與選用 `keyd` `cros.conf`；背光 `chromeos::kbd_backlight`（max 100）經 `61-chromeos-kbd-backlight.rules`
+- **鍵盤** — ChromeOS EC 頂排透過 `systemd-hwdb` `90-chromebook-keyboard.hwdb`（預設為多媒體/動作鍵，不含 F1-F10）與選用 `keyd` `cros.conf`（按住 Search/Meta + 頂排 → F1-F10）；背光 `chromeos::kbd_backlight`（max 100）經 `61-chromeos-kbd-backlight.rules`
 - **電源與 EC** — TLP `99-hp-chell.conf`、`cros_ec` 電池上限 `85%`（本機）/ `90%`（預設）`c640-battery-limit.service`、風扇 `c640-ec-control`、`[s2idle] deep` 休眠
 - **自動化與安全** — `setup.sh --all/--dry-run/--uninstall` 含備份/manifest、`detect-hardware.sh` / `diagnose-audio.sh` / `sysreport.sh`
 
@@ -76,6 +76,8 @@ chmod +x setup.sh
 | 解除安裝與還原 | `./setup.sh --uninstall` |
 
 安裝後：`aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`（PCM device `0`）；`arecord -l` → `AVS DMIC`（PCM device `0`）；`wpctl status` → `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`，`lsmod | grep i915` → 已載入，`cat /sys/kernel/debug/dri/1/i915_display_info | grep CDCLK` → `450000`。
+
+> **鍵盤**：預設 `hwdb` 讓頂排維持 ChromeOS/多媒體鍵。需要 F1-F10 時請安裝選用的 `keyd`，將 `keyboard/keyd/cros.conf` 複製到 `/etc/keyd/default.conf`，再 `systemctl enable` 與 `restart keyd`；按住 Search 時按頂排鍵即可（`overloadt2` 會判定為長按 Meta 層；短按 Search → CapsLock）。詳見 [keyboard/README.md](keyboard/README.md)。
 
 ---
 

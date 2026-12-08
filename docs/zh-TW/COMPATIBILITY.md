@@ -23,7 +23,7 @@
 | **觸控板** | ELAN0000:00 I2C | `elan_i2c` / `i2c_hid` | ⚠️ **驅動已綁定** | `ELAN0000:00` + `Synopsys DesignWare` I2C 正常，手勢未驗證 |
 | **視訊鏡頭** | Quanta HP Truevision HD `0408:5060` | `uvcvideo` | 🟢 **存在** | `PipeWire` v4l2 節點 41/48 存在 |
 | **儲存** | eMMC 32GB + HFS256G39 via JMS567 USB | `sdhci` / `xhci` | 🟢 **正常** | SD `9d2b`, 外接 238GB 正常 |
-| **鍵盤頂排** | ChromeOS EC top-row | `cros_ec` + `hwdb`/`keyd` | 🟢 **正常** | `90-chromebook-keyboard.hwdb` + `keyd/cros.conf` 已映射，`evtest` 已驗證。 |
+| **鍵盤頂排** | ChromeOS EC top-row | `cros_ec` + `hwdb`/`keyd` | 🟢 **正常** | 預設 `90-chromebook-keyboard.hwdb` 映射 ChromeOS/多媒體動作鍵（不含 F1-F10）；選用 `keyd/cros.conf` 經 Search/Meta 長按層（`overloadt2`）提供 F1-F10（僅內建鍵盤）。`evtest` 驗證的是預設 ChromeOS/多媒體映射；`keyd` 的 F1-F10 設定僅由靜態設定測試（`tests/keyboard-keyd-test.sh`）驗證。 |
 | **螢幕背光** | `intel_backlight` max 187 | `i915` | 🟢 **存在** | `/sys/class/backlight/intel_backlight` 經 `i915` eDP-1 |
 | **EC / PD** | ChromeOS EC LPC + PD | `cros_ec` / `cros_pd` | 🟢 **存在** | `/dev/cros_ec` + `/dev/cros_pd` 正常 |
 | **待機休眠** | `[s2idle] deep`（s2idle 預設，deep 可用） | `s2idle` | ⚠️ **驅動已綁定** | `s2idle` 預設，`deep` 可用 — 上蓋週期待完整驗證（見[實測驗證](verification.md)） |

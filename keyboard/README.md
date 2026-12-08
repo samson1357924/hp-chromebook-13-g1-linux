@@ -3,27 +3,36 @@
 # Keyboard Top-Row Mapping (HP Chromebook 13 G1)
 
 ChromeOS devices feature dedicated top-row action keys instead of traditional
-F1-F12 keys. Under standard Linux, these keys can be remapped either at the
+F1-F12 keys. Under standard Linux, these keys can be mapped either at the
 kernel/hardware level using `systemd-hwdb` or at the input daemon level using
-`keyd`.
+`keyd`. The default `systemd-hwdb` mapping emits ChromeOS/media actions only —
+it does not emit F1-F10 by itself; those come from the optional `keyd` config.
 
 ---
 
 ## 🎹 Top-Row Key Mapping Reference
 
-| Physical Position | ChromeOS Icon | AT Scancode | Linux hwdb Keycode | Recommended Function |
-| :--- | :--- | :--- | :--- | :--- |
-| **Top 1 (F1)** | ◀ (Back) | `KEYBOARD_KEY_ea` | `KEY_BACK` | Browser / App Back |
-| **Top 2 (F2)** | ▶ (Forward) | `KEYBOARD_KEY_e9` | `KEY_FORWARD` | Browser / App Forward |
-| **Top 3 (F3)** | ⟳ (Refresh) | `KEYBOARD_KEY_e7` | `KEY_REFRESH` | Page Reload |
-| **Top 4 (F4)** | ⛶ (Fullscreen) | `KEYBOARD_KEY_91` | `KEY_F11` | Toggle Fullscreen |
-| **Top 5 (F5)** | ⧉ (Overview) | `KEYBOARD_KEY_92` | `KEY_SCALE` | GNOME / Desktop Task Switcher |
-| **Top 6 (F6)** | 🔅 (Brightness Down) | `KEYBOARD_KEY_ee` | `KEY_BRIGHTNESSDOWN` | Decrease Display Backlight |
-| **Top 7 (F7)** | 🔆 (Brightness Up) | `KEYBOARD_KEY_ef` | `KEY_BRIGHTNESSUP` | Increase Display Backlight |
-| **Top 8 (F8)** | 🔇 (Mute) | `KEYBOARD_KEY_a0` | `KEY_MUTE` | Audio Mute |
-| **Top 9 (F9)** | 🔉 (Volume Down) | `KEYBOARD_KEY_ae` | `KEY_VOLUMEDOWN` | Decrease Audio Volume |
-| **Top 10 (F10)** | 🔊 (Volume Up) | `KEYBOARD_KEY_b0` | `KEY_VOLUMEUP` | Increase Audio Volume |
-| **Search / Launcher** | 🔍 (Search) | `KEYBOARD_KEY_db` | `KEY_LEFTMETA` | Super (Meta) or CapsLock |
+| Physical Position | ChromeOS Icon | AT Scancode | Linux hwdb Keycode | Single press (default) | Hold Search/Meta (`keyd`) |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **Top 1** | ◀ (Back) | `KEYBOARD_KEY_ea` | `KEY_BACK` | Back | `F1` |
+| **Top 2** | ▶ (Forward) | `KEYBOARD_KEY_e9` | `KEY_FORWARD` | Forward | `F2` |
+| **Top 3** | ⟳ (Refresh) | `KEYBOARD_KEY_e7` | `KEY_REFRESH` | Refresh | `F3` |
+| **Top 4** | ⛶ (Fullscreen) | `KEYBOARD_KEY_91` | `KEY_F11` | Fullscreen (`F11`) | `F4` |
+| **Top 5** | ⧉ (Overview) | `KEYBOARD_KEY_92` | `KEY_SCALE` | Overview / Scale | `F5` |
+| **Top 6** | 🔅 (Brightness Down) | `KEYBOARD_KEY_ee` | `KEY_BRIGHTNESSDOWN` | Brightness Down | `F6` |
+| **Top 7** | 🔆 (Brightness Up) | `KEYBOARD_KEY_ef` | `KEY_BRIGHTNESSUP` | Brightness Up | `F7` |
+| **Top 8** | 🔇 (Mute) | `KEYBOARD_KEY_a0` | `KEY_MUTE` | Mute | `F8` |
+| **Top 9** | 🔉 (Volume Down) | `KEYBOARD_KEY_ae` | `KEY_VOLUMEDOWN` | Volume Down | `F9` |
+| **Top 10** | 🔊 (Volume Up) | `KEYBOARD_KEY_b0` | `KEY_VOLUMEUP` | Volume Up | `F10` |
+| **Search / Launcher** | 🔍 (Search) | `KEYBOARD_KEY_db` | `KEY_LEFTMETA` | Super/Meta | — (the modifier itself) |
+
+The "Single press (default)" column is the `hwdb` action without `keyd`:
+top-row keys stay ChromeOS/media actions and Search is plain Super/Meta.
+The optional `keyd` config changes Search to `overloadt2(meta, capslock, 200)`
+(200 ms): a tap produces CapsLock, while holding Search activates the Meta
+layer. Pressing a top-row key while Search is held is resolved by `overloadt2`
+as the hold (Meta) layer — giving F1-F10 rather than a plain modifier plus a
+separate key press.
 
 ---
 
@@ -31,7 +40,10 @@ kernel/hardware level using `systemd-hwdb` or at the input daemon level using
 
 ### Option 1: systemd-hwdb (Recommended & Default)
 
-Zero daemon overhead, low latency, native kernel input mapping.
+Zero daemon overhead, low latency, native kernel input mapping. This is the
+default mapping: Back, Forward, Refresh, Fullscreen (`KEY_F11`), Overview/Scale,
+Brightness Down/Up, Mute and Volume Down/Up — no F1-F10 are emitted by `hwdb`
+alone.
 
 ```bash
 chmod +x keyboard/install-keyboard.sh
@@ -46,10 +58,19 @@ chmod +x keyboard/install-keyboard.sh
 
 ---
 
-### Option 2: `keyd` Daemon (Advanced Multi-Layer & Dual-Role)
+### Option 2: `keyd` Daemon (optional — F1-F10 via Search/Meta hold)
 
-If you want the **Search key** to act as **CapsLock on tap** and **Super/Meta
-on hold**, or want `Search + Top-Row` to produce classic `F1-F10`:
+`keyboard/keyd/cros.conf` makes the **Search key** act as **CapsLock on tap**
+and **Super/Meta on hold** (`overloadt2(meta, capslock, 200)` — 200 ms). While
+Search/Meta is held, the top row produces `F1-F10` as listed in the table above;
+a single press still produces the normal ChromeOS/media action. F11 is outside
+this F1-F10 implementation: a single press keeps the Fullscreen action (hwdb
+reports `KEY_F11`), and the same key yields `F4` only while Search/Meta is held.
+
+The config is scoped to the internal Chell keyboard (`k:0001:0001` in `[ids]`);
+external keyboards are not remapped. Because the hwdb maps scancode `0x91` to
+`KEY_F11`, keyd sees the Fullscreen key as `f11` — hence `f11 = f4` in the
+`[meta:M]` section instead of a name like `fullscreen`.
 
 1. Install `keyd`:
 
@@ -62,12 +83,18 @@ on hold**, or want `Search + Top-Row` to produce classic `F1-F10`:
    sudo pacman -S keyd
    ```
 
-2. Copy configuration:
+2. Copy and enable the configuration:
 
    ```bash
    sudo cp keyboard/keyd/cros.conf /etc/keyd/default.conf
-   sudo systemctl enable --now keyd
+   sudo systemctl enable keyd
+   sudo systemctl restart keyd
    ```
+
+3. Check the configuration with `keyd check` (only available in `keyd >= 2.6`).
+   X11 users may need to reapply `setxkbmap` after restarting `keyd`. If a bad
+   config makes typing unusable, keyd's panic sequence (hold
+   `Backspace` + `Escape` + `Enter`) terminates keyd so the file can be fixed.
 
 ---
 
@@ -97,9 +124,33 @@ busctl --user call org.gnome.SettingsDaemon.Power /org/gnome/SettingsDaemon/Powe
 
 ## 🧪 Verification & Testing
 
-Verify that key events are properly recognized:
+The default `hwdb` mapping and the optional `keyd` F1-F10 layer appear on
+different input devices, so verify them separately.
+
+**1. Default `hwdb` top-row keycodes** — stop `keyd`, then use `evtest` on the
+physical keyboard:
 
 ```bash
+sudo systemctl stop keyd 2>/dev/null || true
 sudo evtest
-# Select "AT Translated Set 2 keyboard" and press the top-row keys.
+# Select "AT Translated Set 2 keyboard" and press the top-row keys:
+# KEY_BACK / KEY_FORWARD / KEY_REFRESH / KEY_F11 / KEY_SCALE / brightness / mute / volume.
 ```
+
+This confirms only the default ChromeOS/media mapping: `hwdb` alone does not
+emit F1-F10. The `2>/dev/null || true` suffix makes the stop harmless when
+`keyd` was never installed.
+
+**2. Optional `keyd` F1-F10** — start `keyd` and observe its virtual keyboard
+while Search/Meta is held:
+
+```bash
+sudo systemctl start keyd
+sudo evtest
+# Select "keyd virtual keyboard", hold Search/Meta and press a top-row key → F1-F10.
+# Alternatively: sudo keyd monitor
+```
+
+Once `keyd` grabs the internal keyboard, those events no longer appear on
+`AT Translated Set 2 keyboard`. With `overloadt2`, a top-row key pressed while
+Search is held resolves to the Meta hold layer, so it produces F1-F10.

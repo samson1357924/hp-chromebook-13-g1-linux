@@ -89,7 +89,25 @@
 
 ### 6. Top-row ChromeOS keys not mapped
 
-* **Solution**: `./setup.sh --keyboard` installs `hwdb` 90-cros-keyboard
+* **Solution**: `./setup.sh --keyboard` installs
+  `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`. The default `systemd-hwdb`
+  mapping provides ChromeOS/media actions (Back, Forward, Refresh,
+  Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it does **not**
+  emit F1-F10 by itself.
+
+### 6.1 Need F1-F10 from the top row?
+
+* **Solution**: Install optional `keyd`, copy `keyboard/keyd/cros.conf` to
+  `/etc/keyd/default.conf`, then `sudo systemctl enable keyd` and
+  `sudo systemctl restart keyd`. Tap Search → CapsLock; hold Search (Meta) +
+  a top-row key → F1-F10 (`overloadt2` resolves the top-row press as the Meta
+  hold layer). Single-press top-row keys stay media/action keys, and the config
+  is scoped to the internal Chell keyboard `k:0001:0001` (external keyboards
+  are untouched).
+* `keyd check` is available in `keyd >= 2.6` only; X11 users may need to
+  reapply `setxkbmap` after restarting `keyd`. If a bad config makes typing
+  unusable, use keyd's panic sequence (hold `Backspace` + `Escape` + `Enter`)
+  to terminate keyd.
 
 ---
 

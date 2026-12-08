@@ -18,7 +18,7 @@ Turn a stock HP Chromebook 13 G1 (MrChromebox UEFI `2606.1` / Coreboot) into a d
 
 - **Display** — fixes the `i915` black-screen trap (`CDCLK 337.5 → 450 MHz`, `FIFO underrun` → near-zero) with `i915.enable_psr=0 fbc=0 dc=0` + `chell-cdclk-fix.service`
 - **Audio** — Intel AVS (`snd_soc_avs`) 3-card split: `SSM4567` speaker + `NAU8825` headset + `DMIC`; installer patches the distro UCM (PCM indices `,1`/`,2` → `,0` + `conf.d` fallbacks) + WirePlumber `50-avs-chell.conf`
-- **Keyboard** — ChromeOS EC top-row via `systemd-hwdb` `90-chromebook-keyboard.hwdb` (zero overhead) + optional `keyd` `cros.conf`; backlight `chromeos::kbd_backlight` (max 100) via `61-chromeos-kbd-backlight.rules`
+- **Keyboard** — ChromeOS EC top-row via `systemd-hwdb` `90-chromebook-keyboard.hwdb` (media/action keys by default, no F1-F10) + optional `keyd` `cros.conf` (hold Search/Meta + top-row → F1-F10); backlight `chromeos::kbd_backlight` (max 100) via `61-chromeos-kbd-backlight.rules`
 - **Power & EC** — TLP `99-hp-chell.conf`, `cros_ec` battery limit `85%` (local) / `90%` (default) via `c640-battery-limit.service`, fan control `c640-ec-control`, `[s2idle] deep` suspend
 - **Automation & Safety** — `setup.sh --all/--dry-run/--uninstall` with backup/manifest, `detect-hardware.sh` / `diagnose-audio.sh` / `sysreport.sh`
 
@@ -76,6 +76,8 @@ chmod +x setup.sh
 | Uninstall & rollback | `./setup.sh --uninstall` |
 
 After install: `aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI` (PCM device `0`); `arecord -l` → `AVS DMIC` (PCM device `0`); `wpctl status` → `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`; `lsmod | grep i915` → bound; `cat /sys/kernel/debug/dri/1/i915_display_info | grep CDCLK` → `450000`.
+
+> **Keyboard**: the default `hwdb` keeps the top row as ChromeOS/media keys. For F1-F10, install optional `keyd`, copy `keyboard/keyd/cros.conf` to `/etc/keyd/default.conf`, then `systemctl enable` and `restart keyd`; press a top-row key while holding Search (the `overloadt2` Meta hold layer; a tap gives CapsLock) → F1-F10. See [keyboard/README.md](keyboard/README.md).
 
 ---
 

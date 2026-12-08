@@ -44,7 +44,7 @@
 | ** Wi-Fi 5 & 藍牙 5.0** | ⚠️ **驅動已綁定** | Intel 7265 (`iwlwifi` / `btusb`) | 驅動開箱即綁定；**WPA3/吞吐量尚未量測**（見 [verification.md](verification.md)）。 |
 | **觸控螢幕 & 觸控板** | ⚠️ **驅動已綁定** | `i2c_hid` / `elan_i2c` | 模組存在；**手勢/防掌觸未納入證據**（見 [verification.md](verification.md)）。 |
 | **Intel UHD 顯示與硬解** | 🟢 **已驗證 (2026-08-29)** | `i915` (`psr=0 fbc=0 dc=0`) | `i915` 已綁定 `card1`、`Mesa HD 515` `direct rendering: Yes`、FIFO 近零（近 3 次啟動 0 次，9 boots 內偶發單次）、CDCLK 450MHz — 見 [verification.md](verification.md)。 |
-| **鍵盤背光 & 頂排功能鍵** | 🟢 **已驗證 (2026-08-29)** | `cros_ec` + `udev hwdb` / `keyd` + `leds_cros_ec` / `61-kbd-backlight.rules` | 頂排已映射；鍵盤背光 `/sys/class/leds/chromeos::kbd_backlight` (max 100) 經 sysfs 與 GNOME `Power.Keyboard` `StepUp/Down/Toggle` 已實測，支援 `c640-ec-control kblight` — 見 [verification.md](verification.md)。 |
+| **鍵盤背光 & 頂排功能鍵** | 🟢 **已驗證 (2026-08-29)** | `cros_ec` + `udev hwdb` / `keyd` + `leds_cros_ec` / `61-kbd-backlight.rules` | 頂排預設映射為 ChromeOS/多媒體動作鍵（不是 F1-F10）；選用 `keyd` 後按住 Search/Meta 再按頂排，`overloadt2` 判定為長按（Meta 層）才會產生 F1-F10。鍵盤背光 `/sys/class/leds/chromeos::kbd_backlight` (max 100) 經 sysfs 與 GNOME `Power.Keyboard` `StepUp/Down/Toggle` 已實測，支援 `c640-ec-control kblight` — 見 [verification.md](verification.md)。 |
 | **EC 電池保護與風扇控制** | 🟢 **正常運作** | ChromeOS EC LPC (`c640-ec-control` + `c640-battery-limit`, `BATTERY_LIMIT=85` 本機/預設 90%) | 85% 上限守護服務、0 mA AC 旁路、休眠喚醒鉤子、風扇靜音模式。 |
 | **待機休眠** | ⚠️ **驅動已綁定** | ACPI `[s2idle] deep`（s2idle 預設，deep 可用，無硬體 S0ix） | `s2idle` 預設，`deep` 可用；上蓋週期待完整驗證 — 見 [verification.md](verification.md)。 |
 | **雙 Type-C 輸出與快充** | ⚠️ **充電正常** | USB-PD + DP 1.2 Alt Mode | PD 充電正常；**Type-C 外接螢幕未驗證**（見 [verification.md](verification.md)）。 |
@@ -139,8 +139,8 @@ Skylake AVS (`avs_ssm4567` / `avs_nau8825` / `avs_dmic`) 經 ALSA UCM2：
 
 ### ⌨️ 鍵盤 (`keyboard/`)
 
-- **方案 A（預設）**：`systemd-hwdb` 零開銷，TTY/X11/Wayland 通用
-- **方案 B**：`keyd` 雙模 `Search` → CapsLock / Super，Super+頂排 → F1–F10 — 見 [keyboard/keyd/cros.conf](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/keyd/cros.conf)
+- **方案 A（預設）**：`systemd-hwdb` 零開銷，TTY/X11/Wayland 通用；頂排為 Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量鍵，本身不產生 F1-F10
+- **方案 B（選用）**：`keyd` 雙模 `Search`（`overloadt2(meta, capslock, 200)` — 200 ms；短按 → CapsLock、長按 → Super/Meta）；**按住 Search/Meta 時按頂排，`overloadt2` 判定為長按（Meta 層）→ F1–F10**，單按頂排仍是原動作鍵，且僅作用於內建 Chell 鍵盤（`k:0001:0001`）— 見 [keyboard/keyd/cros.conf](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/keyd/cros.conf)
 
 ---
 

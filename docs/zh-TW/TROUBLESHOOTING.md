@@ -180,22 +180,27 @@
 
 ### 9. 頂排功能鍵（上一頁/重新整理/亮度/音量）按了無反應
 
-* **根本原因**：系統缺少 `90-chromebook-keyboard.hwdb` 掃描碼映射。
+* **根本原因**：系統缺少 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` 掃描碼映射。
+  預設映射提供 Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量鍵，本身不產生 F1-F10。
 * **解決方法**：
 
   ```bash
   ./setup.sh --keyboard
   ```
 
-### 10. 想要將 Search 鍵設定為「短按 CapsLock、長按 Super」
+### 10. 想要 F1-F10，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
+* **根本原因**：F1-F10 不是 `hwdb` 提供，需選用 `keyd`。短按 Search → CapsLock、長按 → Super/Meta（`overloadt2` 200 ms）；按住 Search/Meta 時再按頂排鍵，`overloadt2` 會判定為長按（Meta 層）→ F1-F10，單按頂排仍是原動作鍵。設定僅作用於內建 Chell 鍵盤 `k:0001:0001`，外接鍵盤不受影響。
 * **解決方法**：安裝並啟用 `keyd`：
 
   ```bash
   sudo apt install -y keyd   # (或 dnf/pacman)
   sudo cp keyboard/keyd/cros.conf /etc/keyd/default.conf
-  sudo systemctl enable --now keyd
+  sudo systemctl enable keyd
+  sudo systemctl restart keyd
   ```
+
+* `keyd check` 僅 `keyd >= 2.6` 提供；X11 使用者在重啟 `keyd` 後可能需重新套用 `setxkbmap`。若設定錯誤導致無法打字，可用 keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）強制終止 keyd，以便修正設定檔。
 
 ---
 

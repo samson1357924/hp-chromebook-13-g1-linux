@@ -46,7 +46,7 @@ Complete Linux support for **HP Chromebook 13 G1** (Board: `chell` / Baseboard: 
 | **Wi-Fi 5 & Bluetooth** | ⚠️ **Driver bound** | Intel 7265 (`iwlwifi` / `btusb`) | Driver binds out of box; **WPA3/throughput not measured** (see [verification.md](verification.md)). |
 | **Touchscreen & Touchpad** | ⚠️ **Driver bound** | `i2c_hid` / `elan_i2c` | Module present; **gesture/palm rejection not evidenced** (see [verification.md](verification.md)). |
 | **Intel Graphics** | 🟢 **Verified (2026-08-29)** | `i915` (`psr=0 fbc=0 dc=0`) | `i915` bound, `Mesa HD 515` `direct rendering: Yes`, FIFO near-zero, CDCLK 450MHz — see [verification.md](verification.md). |
-| **Keyboard Backlight & Top Row** | 🟢 **Verified (2026-08-29)** | `cros_ec` + `udev hwdb` / `keyd` | Top row mapped; backlight `/sys/class/leds/chromeos::kbd_backlight` (max 100) verified — see [verification.md](verification.md). |
+| **Keyboard Backlight & Top Row** | 🟢 **Verified (2026-08-29)** | `cros_ec` + `udev hwdb` / `keyd` | Top row maps to ChromeOS/media actions by default (not F1-F10); optional `keyd` adds F1-F10 via the Search/Meta hold layer (`overloadt2`). Backlight `/sys/class/leds/chromeos::kbd_backlight` (max 100) verified — see [verification.md](verification.md). |
 | **EC Battery & Fan** | 🟢 **Working** | ChromeOS EC LPC (`c640-ec-control` + `c640-battery-limit`, `BATTERY_LIMIT=85` local / 90 default) | 85% limit daemon, AC bypass, suspend hook, fan silent mode. |
 | **Suspend** | ⚠️ **Driver bound** | ACPI `[s2idle] deep` (s2idle default, deep available, no HW S0ix) | `s2idle` default, `deep` available; lid cycle pending full verification — see [verification.md](verification.md). |
 | **Dual Type-C** | ⚠️ **Charging OK** | USB-PD + DP 1.2 Alt Mode | PD charging OK; **Type-C display not verified** (see [verification.md](verification.md)). |
@@ -127,6 +127,22 @@ chmod +x setup.sh
     [:octicons-arrow-right-24: NixOS](distros/nixos.md)
 
 </div>
+
+---
+
+## 🧩 Module Highlights
+
+### 🔊 Audio (`audio/`)
+
+Skylake AVS (`avs_ssm4567` / `avs_nau8825` / `avs_dmic`) via ALSA UCM2:
+
+- Speaker PCM 0 (`avs_ssm4567`), headphone PCM 0 (`avs_nau8825`, jack auto-switch not fully verified), DMIC PCM 0 split
+- WirePlumber priorities 2000/1500/500 fix HDMI preemption — see [AVS Audio (Chell)](deep-dive/intel-avs-audio.md)
+
+### ⌨️ Keyboard (`keyboard/`)
+
+- **Option A (default)**: `systemd-hwdb`, zero daemon overhead, TTY/X11/Wayland; top row is Back, Forward, Refresh, Fullscreen/F11, Overview/Scale, brightness, mute and volume — no F1-F10 by itself
+- **Option B (optional)**: `keyd` dual-role Search (`overloadt2(meta, capslock, 200)` — 200 ms timeout; tap → CapsLock, hold → Super/Meta); pressing a top-row key while Search is held resolves to the Meta hold layer → F1-F10, a single press stays the media/action key, and it applies only to the internal Chell keyboard (`k:0001:0001`) — see [keyboard/keyd/cros.conf](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/keyd/cros.conf)
 
 ---
 
