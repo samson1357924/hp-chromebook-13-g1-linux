@@ -132,27 +132,40 @@ for key in back forward refresh f11 scale brightnessdown brightnessup mute volum
 done
 assert_eq "11" "$(grep -c '=' "$SANDBOX/main.conf" || true)" "[main] must contain exactly 11 mappings"
 assert_eq "0" "$(grep -vcE '^[A-Za-z0-9_]+[[:space:]]*=' "$SANDBOX/main.conf" || true)" "[main] must contain only key = value bindings"
+assert_eq "0" "$(grep -cE '^backspace[[:space:]]*=' "$SANDBOX/main.conf" || true)" "[main] must not contain a backspace binding (plain Backspace must stay Backspace)"
 
 # ---------------------------------------------------------------------------
-# 3. [meta:M]: exactly the ten Search+top-row F1-F10 mappings
+# 3. [meta:M]: eleven mappings - the ten Search+top-row F1-F10 mappings
+#    plus Search+Backspace -> Delete
 # ---------------------------------------------------------------------------
 top_row_keys=(back forward refresh f11 scale brightnessdown brightnessup mute volumedown volumeup)
 function_keys=(f1 f2 f3 f4 f5 f6 f7 f8 f9 f10)
 
-assert_eq "10" "$(grep -c '=' "$SANDBOX/meta.conf" || true)" "[meta:M] must contain exactly ten mappings"
+assert_eq "11" "$(grep -c '=' "$SANDBOX/meta.conf" || true)" "[meta:M] must contain exactly eleven mappings"
 for i in "${!top_row_keys[@]}"; do
     assert_eq "1" "$(grep -cFx -- "${top_row_keys[$i]} = ${function_keys[$i]}" "$SANDBOX/meta.conf" || true)" "[meta:M] must map ${top_row_keys[$i]} = ${function_keys[$i]}"
 done
+assert_eq "1" "$(grep -cFx -- 'backspace = delete' "$SANDBOX/meta.conf" || true)" "[meta:M] must map backspace = delete exactly once"
 
 # ---------------------------------------------------------------------------
-# 4. [global]: Search tap timeout used by overload()
+# 4. Optional Alt+Backspace -> Delete block: present but commented out, so
+#    Alt+Backspace keeps its normal behavior by default. The commented lines
+#    are checked on the whole config; the absence of an active [alt...]
+#    header checks that the block cannot take effect unless uncommented.
+# ---------------------------------------------------------------------------
+assert_eq "1" "$(grep -cE '^[[:space:]]*#[[:space:]]*\[alt:A\][[:space:]]*$' "$CONFIG" || true)" "config must contain the commented optional '# [alt:A]' header exactly once"
+assert_eq "1" "$(grep -cE '^[[:space:]]*#[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete[[:space:]]*$' "$CONFIG" || true)" "config must contain the commented optional '# backspace = delete' line exactly once"
+assert_eq "0" "$(grep -cE '^[[:space:]]*\[alt[^]]*\][[:space:]]*$' "$CONFIG" || true)" "config must not contain an active [alt...] section (optional Alt+Backspace must stay inactive by default)"
+
+# ---------------------------------------------------------------------------
+# 5. [global]: Search tap timeout used by overload()
 # ---------------------------------------------------------------------------
 assert_eq "1" "$(grep -cE '^[[:space:]]*\[global\][[:space:]]*$' "$CONFIG" || true)" "config must contain exactly one [global] section"
 assert_eq "1" "$(line_count "$SANDBOX/global.conf")" "[global] must contain exactly one line"
 assert_eq "overload_tap_timeout = 200" "$(cat "$SANDBOX/global.conf")" "[global] must set overload_tap_timeout = 200"
 
 # ---------------------------------------------------------------------------
-# 5. Exactly the expected sections: a mapping moved into an unread section
+# 6. Exactly the expected sections: a mapping moved into an unread section
 #    (or a duplicated section) must not pass unnoticed.
 # ---------------------------------------------------------------------------
 sections="$(grep -E '^[[:space:]]*\[[^]]+\][[:space:]]*$' "$CONFIG" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '\n' ' ' || true)"
@@ -160,14 +173,14 @@ sections="${sections% }"
 assert_eq "[ids] [main] [meta:M] [global]" "$sections" "config must contain exactly the sections [ids] [main] [meta:M] [global]"
 
 # ---------------------------------------------------------------------------
-# 6. No legacy device references (one combined check; the hwdb still covers
+# 7. No legacy device references (one combined check; the hwdb still covers
 #    Dratini/C640 hardware, the Chell-scoped keyd config must not).
 # ---------------------------------------------------------------------------
 legacy_refs="$(grep -oiE -- 'dratini|c640' "$CONFIG" || true)"
 assert_eq "" "$legacy_refs" "config must not reference legacy devices (Dratini/C640)"
 
 # ---------------------------------------------------------------------------
-# 7. hwdb structure: parse records with systemd semantics
+# 8. hwdb structure: parse records with systemd semantics
 # ---------------------------------------------------------------------------
 # Emit "match<TAB>property" pairs. Consecutive match lines accumulate and
 # share the property block that follows them. A blank line ends a record. A
@@ -278,7 +291,7 @@ assert_eq "" "$duplicates" "hwdb must not repeat a property key within one recor
 assert_eq "0" "$(parse_pairs | awk -F'\t' '$2 ~ /^KEYBOARD_KEY_db=/ { n++ } END { print n + 0 }')" "hwdb must not remap Search scancode 0xdb (kernel atkbd default)"
 
 # ---------------------------------------------------------------------------
-# 8. hwdb effective map per DMI: exactly the ten expected top-row mappings
+# 9. hwdb effective map per DMI: exactly the ten expected top-row mappings
 # ---------------------------------------------------------------------------
 scans=(ea e9 e7 91 92 a0 ae b0 ee ef)
 keys=(back forward refresh f11 scale mute volumedown volumeup brightnessdown brightnessup)
@@ -344,7 +357,7 @@ done < <(awk '
 assert_eq "" "$uncovered" "every hwdb match line must be covered by a DMI in the test matrix"
 
 # ---------------------------------------------------------------------------
-# 9. F11 chain: hwdb 0x91=f11 must feed keyd [main] f11=f11 and [meta:M] f11=f4
+# 10. F11 chain: hwdb 0x91=f11 must feed keyd [main] f11=f11 and [meta:M] f11=f4
 # ---------------------------------------------------------------------------
 assert_eq "KEYBOARD_KEY_91=f11" "$(lookup "${DMI[chell_google]}" | grep -x 'KEYBOARD_KEY_91=f11' || true)" "hwdb must expose 0x91 as f11 for the keyd f11=f4 layer"
 assert_eq "1" "$(grep -cFx -- 'f11 = f11' "$SANDBOX/main.conf" || true)" "[main] must keep f11 = f11 so the hwdb 0x91=f11 reaches [meta:M]"
