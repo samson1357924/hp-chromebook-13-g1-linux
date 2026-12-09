@@ -861,27 +861,44 @@ X11 使用者可能需要在重啟 `keyd` 後重新套用 `setxkbmap`。
   重新輸入 `was_active`）。
 
   ```bash
-  # Fresh shell: run the recovery block first (it sets owner). Re-enter was_active.
+  # Fresh shell: recovery first (sets owner). Re-enter was_active unchanged; never overwrite it.
   : "${owner:?set owner in setup or the recovery block}"
   : "${was_active:?record it in step 1}"
   case "$was_active" in
     active|inactive) ;;
     *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
   esac
-  if [ "$was_active" != active ]; then
-    echo "NOT verified: was_active is inactive, so this file is applied but has no current invocation to check; do not test chords yet"
-  else
-    inv=$(systemctl show -p InvocationID --value keyd 2>/dev/null || true)
-    if [ -z "$inv" ] || [ "$inv" = "(null)" ]; then
-      echo "no current invocation id for keyd; STOP, roll back (owner-only rollback below)" >&2; exit 1
-    fi
-    journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -E 'DEVICE: (match|ignoring)|[Ee]rror|failed'
-    match_line=$(journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -F "match" | grep -F "$owner" | grep -F " $owner " || true)
-    if [ -z "$match_line" ]; then
-      echo "no current-invocation match line naming $owner; STOP, roll back (owner-only rollback below)" >&2; exit 1
-    fi
-    printf '%s\n' "$match_line"
-  fi
+  now_active=$(systemctl is-active keyd 2>/dev/null || true)
+  case "$now_active" in
+    active)
+      inv=$(systemctl show -p InvocationID --value keyd 2>/dev/null || true)
+      if [ -z "$inv" ] || [ "$inv" = "(null)" ]; then
+        echo "keyd is active but has no current invocation id ('$inv'); STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      journal=$(journalctl -b _SYSTEMD_INVOCATION_ID="$inv" 2>/dev/null) || { echo "journalctl failed for current invocation $inv; STOP, roll back (owner-only rollback below)" >&2; exit 1; }
+      printf '%s\n' "$journal" | grep -iE 'DEVICE: (match|ignoring)|error|failed' || true
+      if printf '%s\n' "$journal" | grep -qiE 'error|failed'; then
+        echo "error or failed line(s) in the current invocation (see above); STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      match_lines=$(printf '%s\n' "$journal" | grep -F "match" | grep -F "0001:0001" | grep -F -e " $owner " -e " $owner"$'\t' || true)
+      match_count=$(printf '%s\n' "$match_lines" | grep -c . || true)
+      if [ "$match_count" -ne 1 ]; then
+        echo "expected exactly one current-invocation match line for 0001:0001 naming $owner, found $match_count; STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      printf '%s\n' "$match_lines"
+      echo "verified: the current invocation matched $owner for 0001:0001, with no error or failed lines"
+      ;;
+    inactive)
+      if [ "$was_active" = inactive ]; then
+        echo "NOT verified (deferred): was_active is inactive and keyd is still inactive, so this file is applied but has no current invocation to check; do not test chords yet; re-run this block after the next start"
+      else
+        echo "FAIL: was_active was active but keyd is now inactive; STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      ;;
+    *)
+      echo "FAIL: unexpected current keyd state '$now_active' (was_active=$was_active); this is not a deferral; STOP, investigate the service state, re-run this verify block if it becomes active, otherwise roll back (owner-only rollback below)" >&2; exit 1
+      ;;
+  esac
   ```
 
 * **還原（opt-in 還原，不是錯誤還原）：** 在暫存副本上使用相同流程——只暫存

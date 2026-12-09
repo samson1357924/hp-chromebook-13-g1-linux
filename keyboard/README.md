@@ -596,23 +596,43 @@ loops for an update (both loops also promote a stale
   `active`. The four recorded cases are:
 
   * `enabled` + `active`: restart in the activation block; ends
-    `enabled` + `active`; verify now (verify block below).
+    `enabled` + `active`; verify now (verify block below) — at
+    verify time, not on the recorded value alone: if `keyd` is no
+    longer active then, the verify block fails and you roll back.
   * `enabled` + `inactive`: checked move only, do not start; ends
-    `enabled` + `inactive`; verification deferred (NOT verified)
-    until the next start.
+    `enabled` + `inactive`; **NOT verified** at activation —
+    verification is deferred until the next start, where the
+    verify block judges the then-current state (see below).
   * `disabled` + `active`: restart only, never enable; ends
-    `disabled` + `active`; verify now (verify block below).
+    `disabled` + `active`; verify now (verify block below) — at
+    verify time, not on the recorded value alone: if `keyd` is no
+    longer active then, the verify block fails and you roll back.
   * `disabled` + `inactive`: checked move only, do not start or
-    enable; ends `disabled` + `inactive`; verification deferred
-    (NOT verified) until the next start.
+    enable; ends `disabled` + `inactive`; **NOT verified** at
+    activation — verification is deferred until the next start,
+    where the verify block judges the then-current state (see
+    below).
 
   Any other `was_enabled`/`was_active` value (`masked`, `static`,
   `failed`, empty, ...) is unexpected: STOP before staging or
-  activating and re-record the state (step 1) first. Deferred-case
+  activating and re-record the state (step 1) first. The recorded
+  `was_enabled`/`was_active` values are immutable historical
+  rollback state: never overwrite them to make a later check pass
+  (changing `was_active` to `active` to force verification would
+  corrupt the rollback state, and is not needed — the verify
+  block reads the current state separately). Deferred-case
   honesty: when the service was inactive, the file is applied but
-  **NOT verified** in any current invocation — do not test chords
-  yet; the first checks at the next start are the verify block
-  below, then the chords. On keyd < 2.6 an inactive service also
+  **NOT verified** at activation. Re-run the verify block after
+  the next start: it judges the then-current state. If `keyd` is
+  then active, it verifies the current invocation regardless of
+  `was_active`; if it is still inactive, exit 0 is a renewed
+  deferral, **not** a pass — do not test chords yet, and re-run
+  the block again after a later start; if `was_active` was
+  `active` but `keyd` is now inactive, the block fails and you
+  roll back; if the current state is `failed` or anything else
+  unexpected, the block fails as well (not a deferral) — only
+  after a pass do you test the chords, and the first checks after
+  the next start are the verify block below, then the chords. On keyd < 2.6 an inactive service also
   cannot be post-activation-tested without starting it, so the
   fallback block below STOPs before the move in that case: validate
   the candidate with a >= 2.6 binary and use the >= 2.6 path, or
@@ -935,40 +955,77 @@ loops for an update (both loops also promote a stale
 
 * **Verify the same owner in the current invocation.** Run this
   after a >= 2.6 activation, after a clean < 2.6 fallback dump,
-  or at the next start in the deferred (inactive) case. Eyeball
-  the `DEVICE` lines in the printed output: the match must be for
-  the internal AT keyboard (`0001:0001`, AT Translated Set 2
-  keyboard) and must name `$owner` — the bounded grep below is
-  necessary, not sufficient. If `was_active` is inactive, the
-  block prints NOT verified and exits 0: that is **not** a pass —
-  do not test chords yet; re-run this block after the next start,
-  then test Search+Backspace, Left Alt+Backspace (if enabled) and
-  plain Backspace. On any mismatch or error, roll back with the
-  owner-only rollback below. In a fresh shell, run the recovery
-  block first (and re-enter `was_active` as recorded in step 1).
+  or, in the deferred case, at the next start (re-run it then;
+  repeat after a later start for as long as it defers). The block
+  first validates `was_active` (`active`|`inactive`, anything else
+  STOPs), then reads the current state separately as
+  `now_active=$(systemctl is-active keyd ...)`. `was_active` (and
+  `was_enabled`) stay immutable historical rollback state — never
+  overwrite them to force a result. Unlike the activation
+  blocks' pre-move stale check, which requires `now_active` to
+  equal `was_active` *before* the move, this block does **not**
+  require that equality: it judges the then-current state, so an
+  initially inactive service is verified once it is active.
+  Cases: now `active` (whatever `was_active` was) verifies the
+  current invocation; now `inactive` with `was_active=inactive`
+  prints NOT verified (deferred) and exits 0 — **not** a pass, do
+  not test chords yet; now `inactive` with `was_active=active`
+  fails (exit 1, roll back); any other current state (`failed`,
+  `activating`, `deactivating`, empty, unknown) fails as well —
+  that is not a deferral: investigate, re-run this block if the
+  state becomes active, otherwise roll back. When verifying,
+  eyeball the printed `DEVICE` lines: the match must be for the
+  internal AT keyboard (`0001:0001`, AT Translated Set 2
+  keyboard) and must name `$owner` (exactly one such match line;
+  the bounded grep below is necessary, not sufficient), with no
+  `error`/`failed` lines in the current invocation. On any
+  mismatch or error, roll back with the owner-only rollback
+  below. Only after a pass, test Search+Backspace, Left
+  Alt+Backspace (if enabled) and plain Backspace — and, after a
+  deliberate revert re-verified this way, also test passthrough
+  of the reverted chord. In a fresh shell, run the recovery
+  block first and re-enter `was_active` unchanged, as recorded
+  in step 1.
 
   ```bash
-  # Fresh shell: run the recovery block first (it sets owner). Re-enter was_active.
+  # Fresh shell: recovery first (sets owner). Re-enter was_active unchanged; never overwrite it.
   : "${owner:?set owner in setup or the recovery block}"
   : "${was_active:?record it in step 1}"
   case "$was_active" in
     active|inactive) ;;
     *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
   esac
-  if [ "$was_active" != active ]; then
-    echo "NOT verified: was_active is inactive, so this file is applied but has no current invocation to check; do not test chords yet"
-  else
-    inv=$(systemctl show -p InvocationID --value keyd 2>/dev/null || true)
-    if [ -z "$inv" ] || [ "$inv" = "(null)" ]; then
-      echo "no current invocation id for keyd; STOP, roll back (owner-only rollback below)" >&2; exit 1
-    fi
-    journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -E 'DEVICE: (match|ignoring)|[Ee]rror|failed'
-    match_line=$(journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -F "match" | grep -F "$owner" | grep -F " $owner " || true)
-    if [ -z "$match_line" ]; then
-      echo "no current-invocation match line naming $owner; STOP, roll back (owner-only rollback below)" >&2; exit 1
-    fi
-    printf '%s\n' "$match_line"
-  fi
+  now_active=$(systemctl is-active keyd 2>/dev/null || true)
+  case "$now_active" in
+    active)
+      inv=$(systemctl show -p InvocationID --value keyd 2>/dev/null || true)
+      if [ -z "$inv" ] || [ "$inv" = "(null)" ]; then
+        echo "keyd is active but has no current invocation id ('$inv'); STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      journal=$(journalctl -b _SYSTEMD_INVOCATION_ID="$inv" 2>/dev/null) || { echo "journalctl failed for current invocation $inv; STOP, roll back (owner-only rollback below)" >&2; exit 1; }
+      printf '%s\n' "$journal" | grep -iE 'DEVICE: (match|ignoring)|error|failed' || true
+      if printf '%s\n' "$journal" | grep -qiE 'error|failed'; then
+        echo "error or failed line(s) in the current invocation (see above); STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      match_lines=$(printf '%s\n' "$journal" | grep -F "match" | grep -F "0001:0001" | grep -F -e " $owner " -e " $owner"$'\t' || true)
+      match_count=$(printf '%s\n' "$match_lines" | grep -c . || true)
+      if [ "$match_count" -ne 1 ]; then
+        echo "expected exactly one current-invocation match line for 0001:0001 naming $owner, found $match_count; STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      printf '%s\n' "$match_lines"
+      echo "verified: the current invocation matched $owner for 0001:0001, with no error or failed lines"
+      ;;
+    inactive)
+      if [ "$was_active" = inactive ]; then
+        echo "NOT verified (deferred): was_active is inactive and keyd is still inactive, so this file is applied but has no current invocation to check; do not test chords yet; re-run this block after the next start"
+      else
+        echo "FAIL: was_active was active but keyd is now inactive; STOP, roll back (owner-only rollback below)" >&2; exit 1
+      fi
+      ;;
+    *)
+      echo "FAIL: unexpected current keyd state '$now_active' (was_active=$was_active); this is not a deferral; STOP, investigate the service state, re-run this verify block if it becomes active, otherwise roll back (owner-only rollback below)" >&2; exit 1
+      ;;
+  esac
   ```
 
 * **To revert (opt-in revert, not error rollback):** use the same
@@ -1020,7 +1077,10 @@ loops for an update (both loops also promote a stale
   step 1 (an `enable` here only restores a previously enabled
   service; until the restart inside the service case, the old
   in-memory config is still running if `was_active` was `active`).
-  In a fresh shell, run the recovery block first.
+  The recorded `was_*` values are immutable historical state for
+  this rollback; the verify block above reads the current service
+  state separately (`now_active`) and never rewrites them. In a
+  fresh shell, run the recovery block first.
 
   ```bash
   # Fresh shell: run the recovery block first (it sets owner and snap).
