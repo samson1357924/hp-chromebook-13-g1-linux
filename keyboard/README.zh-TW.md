@@ -197,6 +197,8 @@ Search 和弦之所以有效：Search 是 `overload(meta, capslock)`，搭配
 
      無輸出表示已安裝；有任何輸出表示
      已客製化：保留客製內容並刻意合併（步驟 5b）。
+     （唯一的例外是下方「更新既有安裝」小節，且僅當 `chell.conf` 是被確認的
+     唯一擁有者、且更新是在暫存副本中進行時。）
    * 沒有其他檔案明確匹配內建鍵盤（沒有 `0001` 前綴項目，也沒有
      include 提供這種項目）-> 簡單安裝（步驟 5a）。
    * 其他檔案明確匹配 `0001`、`0001:0001` 或完整 id（或被 include
@@ -395,6 +397,8 @@ Search 和弦之所以有效：Search 是 `overload(meta, capslock)`，搭配
    ```
 
    預期 `match 0001:0001:... /etc/keyd/chell.conf (AT Translated Set 2 keyboard)`。
+   下方「更新既有安裝」小節會以 `$owner` 參數化此預期的相符檔案；
+   上方範例是 `chell.conf` 為擁有者的情況。
    若其他檔案匹配，檢查它並只移除衝突的相符項
    （與步驟 5b 相同的遷移方式）；不要盲目移動整個檔案。
 
@@ -487,35 +491,474 @@ Search 和弦之所以有效：Search 是 `overload(meta, capslock)`，搭配
 
 X11 使用者可能需要在重啟 `keyd` 後重新套用 `setxkbmap`。
 
-#### 更新既有安裝 — 將 Search+Backspace → `Delete` 與選用左側 Alt 區塊套用至既有安裝
+#### 更新既有安裝 — Search+Backspace → `Delete` 與選用的左側 Alt 區塊
 
-使用本小節，將 Search+Backspace → `Delete` 加入該綁定存在之前就已
-安裝的系統、啟用或還原選用左側 Alt 區塊，或兩者皆做。既有安裝**不會**
-自動取得新綁定。不要直接編輯 `/etc/keyd/` 下的任何生效中檔案，也不要
-將 repo 的 `cros.conf` 複製覆寫至既有或已客製化的設定：保留擁有者檔案
-中的本機綁定。
+使用本小節，將 Search+Backspace → `Delete` 加入該綁定存在之前就已建立的安裝、
+啟用或還原選用的左側 Alt 區塊，或兩者皆做。既有安裝**不會**自動取得新綁定。
+不要直接編輯 `/etc/keyd/` 下的任何生效中檔案，也不要將 repo 的 `cros.conf`
+複製覆寫既有或已客製化的設定：保留本機綁定於擁有者設定中。
+本小節是自包含且僅限擁有者的流程：它只會暫存、驗證、啟用、驗證現行 invocation，
+並（出錯時）還原**唯一**的擁有者檔案。它絕不會建立第二個 `chell.conf`，
+絕不會為了簡單更新而新增排除行，也絕不會在更新時執行步驟 5b(5) 或步驟 8 的
+啟用迴圈（這兩個迴圈也會一併提升過期的 `chell.conf.staged`）。
 
-* 先執行步驟 0–4：記錄先前的服務狀態（步驟 1）、檢查歸屬與 include
+* **步驟 4 決策關卡的更新例外，以及先執行步驟 0-3。** 先執行步驟
+  0-3（不是「0-4」）：記錄先前的服務狀態（步驟 1）、檢查歸屬、include
   以及唯一擁有者問題（步驟 2），並建立**新的**唯一快照（步驟 3；
-  安裝當時的快照涵蓋不了今天的檔案）。
-* 以步驟 6 的方法，確認現行 invocation 對 `0001:0001` 實際匹配的
-  唯一擁有者設定；只將該擁有者檔案暫存為 `<file>.staged`（步驟
-  5b(3)）。絕不新增第二個明確的裝置匹配或第二個宣稱同一裝置的檔案。
-* 僅在暫存副本中操作：若缺少 Search 和弦，在 `[meta:M]` 加入
-  `backspace = delete`；及／或取消註解恰好兩行 `# [alt:A]` 與
-  `# backspace = delete` 以啟用左側 Alt 選項（右側 Alt／AltGr 維持
-  不變）。
-* 以版本相符的執行檔驗證暫存候選檔：Debian/Ubuntu 用
-  `keyd.rvaiya check`、原始碼編譯用 `keyd check`，僅限 keyd >= 2.6。
-  在 keyd < 2.6（例如 Ubuntu 26.04／2.5.0，`check` 會以 0 結束卻
-  不驗證任何內容）時，改用步驟 8 的啟用後備援，手邊備妥新快照並
-  開啟第二個 TTY／root shell。
-* 啟用暫存檔案（步驟 5b(5)／步驟 8），驗證**現行** invocation 仍
-  匹配同一擁有者檔案（步驟 6），並測試 Search+Backspace、左側
-  Alt+Backspace（若已啟用）與單按 Backspace。任何錯誤都還原（步驟 7）。
-* 若要還原，以相同流程處理暫存副本：將左側 Alt 兩行重新註解，及／或
-  移除 `[meta:M]` 的 `backspace = delete` 行以停用 Search Delete；
-  驗證、啟用、重新驗證，任何錯誤都還原（步驟 7）。
+  安裝當時的快照涵蓋不了今天的檔案）。步驟 4 決策關卡仍適用於安裝、覆寫或
+  建立 `chell.conf`。唯一的例外是本小節，且僅限下方被確認的唯一擁有者的
+  暫存就地更新：絕不用步驟 5a 的安裝區塊來更新，也絕不為了簡單更新而
+  建立 `chell.conf` 或新增排除行。
+* **唯一擁有者。** 確認擁有內建鍵盤 `0001:0001` 的那一份檔案。若 `was_active`
+  為 `active`，使用即時證據（步驟 6 的方法）：現行 invocation 中針對內建鍵盤的
+  `match` 行必須恰好有一行指名 `$owner`。此類行有零行或多行，或相符行指名
+  `/etc/keyd/` 以外的檔案，都表示此處沒有唯一擁有者。若 `was_active` 為
+  `inactive`，使用靜態證據（步驟 2）：`/etc/keyd/` 中恰好有一份檔案以正面明確
+  方式宣稱內建鍵盤（`0001:0001`、`k:0001:0001` 或完整 id 項目，或提供此種項目的
+  `include`——但見下方 include 規則）；稱它為「靜態擁有者，即時結果未驗證」。
+  其他任何檔案都不得是同等優先權的競爭者：另一份檔案若對同一裝置有正面明確項目，
+  即為競爭者，因此就本小節而言停止，改用步驟 5b 遷移。只有萬用字元的
+  其他檔案與只有排除行的情況**不是**競爭者：檢查它們、讓它們保留原位，
+  兩者都不刪除。
+* **`chell.conf` 的情況。** 若 `chell.conf` 是 `$owner`，繼續套用本小節
+  （僅限暫存副本）。若 `chell.conf` 存在但不是 `$owner`，停止：使用刻意的裝置
+  範圍遷移（步驟 5b(1)-(2)，然後步驟 5b 的其餘部分）。若 `chell.conf`
+  不存在而另一份檔案是 `$owner`，僅在下方範圍檢查通過時才繼續；不要為了
+  此更新建立 `chell.conf`（或排除行）。若完全沒有擁有者，本小節不適用：
+  回到步驟 4（步驟 5a 全新安裝，或步驟 5b 遷移）。
+* **範圍前置條件（僅限擁有者檢查）。** 將 `owner` 設為暫定的唯一擁有者，
+  然後印出它的 `[ids]` 段與 `include` 行：
+
+  ```bash
+  owner=/etc/keyd/default.conf   # EDIT: tentative owner; quote if spaces
+  sudo awk '/^[[:space:]]*\[ids\][[:space:]]*$/{n=1; print; next} /^[[:space:]]*\[/{n=0} n' "$owner"
+  sudo grep -n '^[[:space:]]*include[[:space:]]' "$owner" || true
+  ```
+
+  以下方 include 規則判斷印出的 `[ids]` 段（註解行與空白行不是項目）。
+  **只有**在至少有一個正面項目、且**每個**正面項目都恰好是 `0001:0001`、
+  `k:0001:0001` 或完整內建 id `0001:0001:<uid>`（`<vendor>:<product>:<uid>`
+  形式，同理亦可為 `k:` 前綴）時才**通過**。排除行（`-<id>`）可以存在：
+  檢查它們，不要刪除它們；它們既不是正面項目，也不是競爭者。在下列情況
+  就本小節而言**停止**，改用步驟 5b 範圍遷移：`*` 項目、僅 vendor 的項目
+  （例如 `0001` 或 `k:0001`）、任何其他 vendor:product 或完整 id、任何無法辨識
+  的正面項目、沒有 `[ids]` 段，或沒有正面項目。repo 形式 `k:0001:0001`
+  在此已足夠限定範圍而能通過：它仍可能匹配任何其他宣稱 `0001:0001`
+  的 AT 鍵盤（PS/2、uinput 等）——上方選項 2 已重述此殘餘注意事項，而它**不是**
+  就地更新的停止理由。
+* **Include 規則。** 對於上方印出的每一行 `include`，若有任何被 include 的檔案
+  提供 `[ids]` 段或要編輯的段（`[main]`、`[meta:M]` 或任何 `[alt...]` 層），
+  或 include 無法解析，就本小節而言停止（改用步驟 5b 遷移／刻意處理）。
+  無關但可解析的 include 可以保留：例如只提供 `[global]` 且你不編輯的被 include
+  檔案——在相同目錄暫存可保留其解析結果，且在 >= 2.6 路徑上，下方驗證區塊
+  會檢查每個目標是否存在（< 2.6 路徑由上方的散文檢查把關，再加上下方啟用後
+  日誌檢查與還原）。`/etc/keyd/` 之外的擁有者，或擁有者為 symlink，同樣是
+  就本小節而言的停止（下方設定區塊會防護兩者）：此處的快照與還原都不涵蓋此種檔案。
+* **服務狀態保留——絕不在此 enable。** 此更新絕不會執行 `systemctl enable`。
+  僅在 `was_active` 為 `active` 時才重啟。四種已記錄情況為：
+
+  * `enabled` + `active`：在啟用區塊中重啟；結束時為 `enabled` + `active`；
+    立即驗證（下方驗證區塊）。
+  * `enabled` + `inactive`：僅進行已檢查的移動，不要啟動；結束時為
+    `enabled` + `inactive`；延後驗證（**未**驗證），驗證延至下次啟動。
+  * `disabled` + `active`：僅重啟，絕不 enable；結束時為
+    `disabled` + `active`；立即驗證（下方驗證區塊）。
+  * `disabled` + `inactive`：僅進行已檢查的移動，不要啟動也不要 enable；
+    結束時為 `disabled` + `inactive`；延後驗證（**未**驗證），
+    驗證延至下次啟動。
+
+  其他任何 `was_enabled`/`was_active` 值（`masked`、`static`、`failed`、
+  空值等）都是未預期的：在暫存或啟用前停止，先重新記錄狀態（步驟 1）。
+  延後驗證情況的誠實說明：服務為 inactive 時，檔案已套用，但**未在任何現行
+  invocation 中驗證**——還不要測試和弦；下次啟動時的第一次檢查是下方驗證區塊，
+  然後才是和弦。在 keyd < 2.6 上，inactive 服務若不啟動也無法在啟用後測試，
+  因此下方備援區塊會在該情況下於移動前停止：改用 >= 2.6 執行檔驗證候選檔並走
+  >= 2.6 路徑，或另行手動作出刻意的暫時啟動決定；絕不要留下未驗證的設定，
+  在下次啟動／開機時載入。
+* **全新 shell：先執行還原區塊。** 在拍攝快照並執行下方設定區塊的同一個 shell 中，
+  略過此區塊。在新 shell 中，先執行此區塊，並重新輸入 EDIT 值（步驟 3 印出的
+  快照路徑，以及步驟 1 記錄的 `was_enabled`/`was_active` 值）。若路徑含有空格，
+  請將指派加上引號。
+
+  ```bash
+  snap=/etc/keyd.bak.XXXXXXXX   # EDIT: the new snapshot path printed in step 3
+  if ! [ -d "$snap" ] || ! sudo test -e "$snap/changed.list"; then
+    echo "changed.list missing in $snap; STOP" >&2; exit 1
+  fi
+  mapfile -t changed < <(sudo cat "$snap/changed.list")
+  [ "${#changed[@]}" -eq 1 ] \
+    || { echo "changed.list must contain exactly one line (the owner); STOP" >&2; exit 1; }
+  owner="${changed[0]}"
+  candidate="$owner.staged"
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner from changed.list is outside /etc/keyd; STOP" >&2; exit 1 ;;
+  esac
+  # was_enabled/was_active are not persisted: re-enter the step 1 values, e.g.
+  # was_enabled=enabled; was_active=active   (EDIT to the recorded values)
+  : "${was_enabled:?re-enter was_enabled from step 1}"
+  : "${was_active:?re-enter was_active from step 1}"
+  ```
+
+* **只暫存擁有者。** 將 `owner` 設為上方確認的唯一擁有者（與範圍檢查相同的值；
+  若路徑含有空格，請將指派加上引號），重用步驟 3 的 `snap` 以及步驟 1 記錄的
+  `was_enabled`/`was_active`（不要現在重新記錄）。任何預先存在的 `*.staged`
+  檔案——包括過期的 `chell.conf.staged`——都會在暫存任何內容前停止此區塊；
+  請自行檢查它並將它移走（此處不會刪除或提升它）。精確的目標清單會以唯一一行
+  形式存入新快照的 `changed.list`，因此全新 shell 可以用上方還原區塊取回它。
+
+  ```bash
+  owner=/etc/keyd/default.conf   # EDIT: the one file the current invocation matched for 0001:0001 (step 6)
+  candidate="$owner.staged"
+  changed=( "$owner" )
+  snap=/etc/keyd.bak.XXXXXXXX   # EDIT: reuse the new snapshot path from step 3 (same shell)
+  # Reuse was_enabled/was_active recorded in step 1; do NOT re-record them now.
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd: the snapshot and rollback below do not cover it; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP: the snapshot and rollback do not cover its target" >&2; exit 1; }
+  if ! [ -d "$snap" ] || ! sudo test -e "$snap/.complete"; then
+    echo "new snapshot missing or incomplete: $snap; STOP (step 3)" >&2; exit 1
+  fi
+  # Reject every pre-existing staged file BEFORE creating ours: any *.staged
+  # file present now is stale or another attempt (incl. chell.conf.staged).
+  # Inspect it and move it away yourself; nothing here deletes or promotes it.
+  for s in /etc/keyd/*.staged; do
+    [ -e "$s" ] || continue
+    echo "stale staged file present: $s; inspect/move it away first; STOP" >&2; exit 1
+  done
+  for s in "$(dirname "$candidate")"/*.staged; do
+    [ -e "$s" ] || continue
+    echo "stale staged file present: $s; inspect/move it away first; STOP" >&2; exit 1
+  done
+  [ -e "$owner" ] || { echo "owner missing: $owner; STOP" >&2; exit 1; }
+  [ ! -e "$candidate" ] || { echo "$candidate exists; move it away first; STOP" >&2; exit 1; }
+  # Persist the exact target list: one element, one line, so a fresh shell
+  # can recover it via the recovery block above (changed.list: sole line).
+  printf '%s\n' "${changed[@]}" | sudo tee "$snap/changed.list" >/dev/null \
+    || { echo "could not persist $snap/changed.list; STOP" >&2; exit 1; }
+  sudo cp -a "$owner" "$candidate" || { echo "staging $owner failed; nothing live changed" >&2; exit 1; }
+  # Stage only: do not edit yet. Inspect "$candidate" with the next
+  # block first, then edit the staged copy by the branch it shows.
+  ```
+
+* **編輯前先檢查暫存副本。** 只在 `$candidate`（上方暫存副本，絕不是生效中的
+  `$owner`）上執行下一個區塊。`|| true` 後綴是刻意的：grep 沒有相符項
+  正是配對缺失分支的正面證據，而且它不能中斷 root shell。一起讀取輸出的
+  結果：第一個 grep 列出相關段落標頭與每一行 `backspace =`；awk 將每次此類行
+  歸屬到它上方最近的標頭——包括註解掉的 `# [alt:A]`，因此註解掉的配對不會
+  被誤讀為 `[meta:M]` 的一部分；最後一個 grep 列出作用中的 `[alt...` 標頭
+  （其中的 `[altgr:...]` 行是 AltGr，不是 `[alt:...]` 段）。
+
+  ```bash
+  sudo grep -nE '^[[:space:]]*#?[[:space:]]*\[(alt[^]]*|meta[^]]*|global)\]|^[[:space:]]*#?[[:space:]]*backspace[[:space:]]*=' "$candidate" || true
+  sudo awk '/^[[:space:]]*#?[[:space:]]*\[/ {sec=$0} /backspace[[:space:]]*=/ {print FNR ": " sec " => " $0}' "$candidate" || true
+  sudo grep -nE '^[[:space:]]*\[alt' "$candidate" || true
+  ```
+
+* **只編輯暫存副本，並依分支處理：** 執行 `sudoedit "$candidate"`。
+  僅在本次更新要加入 Search+Backspace 時才套用下方 Search Delete 項目
+  （並遵循其中的形狀／停止情況）；僅在本次更新要啟用左側 Alt 時才套用下方
+  恰好一個左側 Alt 分支——符合暫存形狀的那一個（若同時符合多個，遵循那些項目
+  中的停止／交叉參照）。若你沒有啟用左側 Alt，就不要做任何 Alt 編輯
+  （Alt 的停止分支不適用，但 Search／meta 與範圍／include 關卡仍然適用）。
+  若你是要還原左側 Alt 而非啟用它，不要使用正向分支——改用下方 opt-in 還原
+  分支（還原項目）。不要將 repo 的 `cros.conf` 複製覆寫至該暫存檔。
+
+  * **Search Delete：** 若 `[meta:M]` 沒有 `backspace` 綁定，
+    在其最後一個綁定之後，於 `[meta:M]` 內恰好加入 `backspace = delete`。
+    若 `[meta:M]` 已將 `backspace` 綁定至其他值，由於需要有意合併而停止——
+    不要默默覆寫它。若它已綁定 `backspace = delete`，則 Search Delete
+    不做任何事。
+  * **配對存在：** 連續的註解行 `# [alt:A]` 緊接著 `# backspace = delete`，
+    且沒有作用中的 `[alt:...]` 段（只有 `[altgr:G]` 不會阻擋此分支）：
+    取消恰好這兩行的註解。右側 Alt／AltGr 維持不變。
+  * **配對缺失，完全沒有 `[alt:...]` 段（pre-PR）：** 沒有註解配對，也沒有
+    `[alt:...]` 段（只有 `[altgr:G]` 段本身不是 `[alt:...]` 段——見下方
+    只有 AltGr 的項目）：恰好插入 `[alt:A]` 然後 `backspace = delete` 作為
+    新段，緊接在 `[meta:M]` 綁定之後、`[global]` 之前（鏡像出貨版版面；
+    若沒有 `[global]`，則在最後一個 `[meta:M]` 綁定之後）。絕不要為了左側 Alt
+    而在 `[meta:M]` 內單獨加入裸的 `backspace = delete`——那會變成第二個
+    Search 和弦。
+  * **已存在作用中的 `[alt:A]`，內部沒有 `backspace`：** 只在該段內部、
+    段落末尾加入 `backspace = delete`，不要新增第二個標頭，並保留所有其他綁定。
+    若它已有 `backspace = delete`，不做任何事。若它有
+    `backspace = <other>`，由於需要有意合併而停止——不要在此更新中覆寫該綁定。
+  * **只有 `[altgr:G]`：** 不要在 `[altgr:G]` 內新增或挪用綁定；改以上方
+    配對缺失項目新增獨立的 `[alt:A]` 區塊，並逐字保留 `[altgr:G]`。
+  * **含糊的 Alt 標頭：** `[alt:...]` 標頭不是恰好 `[alt:A]`，或有多個
+    作用中的 `[alt:A]` 標頭：由於需要有意合併而停止。
+  * **部分／漂移的配對：** 配對只有一行被註解，或配對不相鄰或間距已漂移
+    （例如 `#backspace=delete`）：將暫存副本正規化為恰好 `[alt:A]` 後接
+    `backspace = delete`——相鄰、`=` 兩側各一個空格、位在 `[meta:M]` 之後
+    與 `[global]` 之前屬於自己的段落內（若沒有 `[global]`，緊接在最後一個
+    `[meta:M]` 綁定之後）——並移除任何殘留的孤行重複行，使恰好只剩一個配對。
+  * **Alt 綁定在被 include 的檔案中：** 若擁有者 include 另一個檔案而 Alt 綁定
+    位在其中，由於需要有意合併而停止——不要在此僅限擁有者的分支下默默編輯
+    那第二個檔案（與上方 include 規則一致）。
+* **keyd >= 2.6：只驗證候選檔。** `keyd check` 只檢查語法，無法偵測重複或
+  同等優先權的 id（步驟 2），因此下方驗證區塊仍不可省略。候選檔中的每個
+  include 目標會先檢查是否存在（相對於候選檔所在目錄，或 share 目錄）；
+  上方 include 內容關卡仍適用。僅在本區塊通過後才啟用。在全新 shell 中，
+  先執行還原區塊。
+
+  ```bash
+  # keyd >= 2.6 only. Fresh shell: run the recovery block first.
+  : "${owner:?set owner in setup}"
+  candidate="$owner.staged"
+  [ -e "$candidate" ] || { echo "candidate missing: $candidate; STOP" >&2; exit 1; }
+  dir=$(dirname "$candidate")
+  while read -r inc; do
+    [ -n "$inc" ] || continue
+    case "$inc" in
+      /*) sudo test -e "$inc" || { echo "unresolved include '$inc' in $candidate; STOP" >&2; exit 1; } ;;
+      *) if ! sudo test -e "$dir/$inc" \
+          && ! sudo test -e "/usr/share/keyd/$inc" \
+          && ! sudo test -e "/usr/local/share/keyd/$inc"; then
+           echo "unresolved include '$inc' in $candidate; STOP" >&2; exit 1
+         fi ;;
+    esac
+  done < <(sudo awk '$1 == "include" { print $2 }' "$candidate")
+  check_keyd() {
+    if command -v keyd.rvaiya >/dev/null; then keyd.rvaiya check "$1"
+    elif command -v keyd >/dev/null; then keyd check "$1"
+    else echo "keyd not found" >&2; return 1
+    fi
+  }
+  check_keyd "$candidate" || { echo "check failed for $candidate; nothing live changed" >&2; exit 1; }
+  ```
+
+* **keyd >= 2.6：只啟用候選檔。** 僅將 `$candidate` 以一次已檢查的移動
+  移到 `$owner` 上，且僅在 `was_active` 為 `active` 時重啟（絕不 enable）。
+  若自設定以來出現任何其他 `*.staged` 檔案，此區塊會在移動前停止。
+  任何失敗都以下方僅限擁有者的還原處理。在全新 shell 中，先執行還原區塊。
+
+  ```bash
+  # keyd >= 2.6 only, after the validate block. Fresh shell: recovery first.
+  : "${owner:?set owner in setup}"
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP" >&2; exit 1; }
+  now_active=$(systemctl is-active keyd 2>/dev/null || true)
+  [ "$now_active" = "$was_active" ] || { echo "was_active is stale (now: $now_active); STOP, re-record step 1 before activating" >&2; exit 1; }
+  candidate="$owner.staged"
+  [ -e "$candidate" ] || { echo "candidate missing: $candidate; STOP" >&2; exit 1; }
+  found=()
+  for d in /etc/keyd "$(dirname "$candidate")"; do
+    for s in "$d"/*.staged; do
+      [ -e "$s" ] || continue
+      dup=
+      for f in ${found[@]+"${found[@]}"}; do
+        [ "$f" = "$s" ] && dup=1
+      done
+      [ -n "$dup" ] || found+=( "$s" )
+    done
+  done
+  if [ "${#found[@]}" -ne 1 ] || [ "${found[0]}" != "$candidate" ]; then
+    echo "staged files are not exactly $candidate; inspect every *.staged file; STOP" >&2; exit 1
+  fi
+  sudo mv "$candidate" "$owner" || { echo "activation move failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  if [ "$was_active" = active ]; then
+    sudo systemctl restart keyd || { echo "restart failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  else
+    echo "was_active is inactive: keyd not started or enabled here; file applied but NOT verified (see verify block)"
+  fi
+  ```
+
+* **keyd < 2.6：備援（無啟用前檢查）。** 在 keyd < 2.6（例如 Ubuntu 26.04 /
+  2.5.0，其中 `check` 會印出用法並以 0 結束，卻不驗證任何內容）上，
+  設定在你能得知它是否可解析之前就已生效：與 keyd >= 2.6 不同，這是
+  **不可避免的啟用後備援**。請保持第二個 TTY／root shell 開啟，並備妥新快照。
+  若 `was_active` 不是 `active`，下方區塊會在移動前停止（見上方服務狀態保留
+  項目）。在 active 的情況裡，有一次已檢查的移動、一次重啟，以及目前 invocation
+  的輸出傾印：檢查該傾印，任何錯誤都立即停止，並以下方僅限擁有者的還原處理；
+  若傾印無誤，下一步執行驗證區塊。在全新 shell 中，先執行還原區塊。
+
+  ```bash
+  # keyd < 2.6 fallback only. Fresh shell: recovery first. Keep a second TTY open.
+  : "${owner:?set owner in setup}"
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  if [ "$was_active" != active ]; then
+    echo "keyd < 2.6 with was_active=$was_active: STOP before moving $owner.staged; an inactive service cannot be post-activation-tested without starting it. Validate the candidate with a >= 2.6 binary and use the >= 2.6 path, or make a separate deliberate temporary-start decision; do not leave an unvalidated config to load at the next start or boot" >&2; exit 1
+  fi
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP" >&2; exit 1; }
+  now_active=$(systemctl is-active keyd 2>/dev/null || true)
+  [ "$now_active" = "$was_active" ] || { echo "was_active is stale (now: $now_active); STOP, re-record step 1 before activating" >&2; exit 1; }
+  candidate="$owner.staged"
+  [ -e "$candidate" ] || { echo "candidate missing: $candidate; STOP" >&2; exit 1; }
+  found=()
+  for d in /etc/keyd "$(dirname "$candidate")"; do
+    for s in "$d"/*.staged; do
+      [ -e "$s" ] || continue
+      dup=
+      for f in ${found[@]+"${found[@]}"}; do
+        [ "$f" = "$s" ] && dup=1
+      done
+      [ -n "$dup" ] || found+=( "$s" )
+    done
+  done
+  if [ "${#found[@]}" -ne 1 ] || [ "${found[0]}" != "$candidate" ]; then
+    echo "staged files are not exactly $candidate; inspect every *.staged file; STOP" >&2; exit 1
+  fi
+  sudo mv "$candidate" "$owner" || { echo "activation move failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  sudo systemctl restart keyd || { echo "restart failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"
+  ```
+
+* **在現行 invocation 中驗證同一擁有者。** 在 >= 2.6 啟用之後、< 2.6 備援傾印
+  無誤之後，或在延後（inactive）情況驗證延至下次啟動時執行此區塊。用肉眼檢查
+  印出輸出中的 `DEVICE` 行：相符必須針對內建 AT 鍵盤（`0001:0001`、AT Translated
+  Set 2 keyboard），且必須指名 `$owner`——下方有限定的 grep 是必要的，但不充分。
+  若 `was_active` 為 inactive，區塊會印出未驗證並以 0 結束：那**不是**通過——
+  還不要測試和弦；下次啟動後重新執行此區塊，然後測試 Search+Backspace、
+  左側 Alt+Backspace（若已啟用）與單按 Backspace。任何不符或錯誤都以下方
+  僅限擁有者的還原處理。在全新 shell 中，先執行還原區塊（並依步驟 1 記錄
+  重新輸入 `was_active`）。
+
+  ```bash
+  # Fresh shell: run the recovery block first (it sets owner). Re-enter was_active.
+  : "${owner:?set owner in setup or the recovery block}"
+  : "${was_active:?record it in step 1}"
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  if [ "$was_active" != active ]; then
+    echo "NOT verified: was_active is inactive, so this file is applied but has no current invocation to check; do not test chords yet"
+  else
+    inv=$(systemctl show -p InvocationID --value keyd 2>/dev/null || true)
+    if [ -z "$inv" ] || [ "$inv" = "(null)" ]; then
+      echo "no current invocation id for keyd; STOP, roll back (owner-only rollback below)" >&2; exit 1
+    fi
+    journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -E 'DEVICE: (match|ignoring)|[Ee]rror|failed'
+    match_line=$(journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -F "match" | grep -F "$owner" | grep -F " $owner " || true)
+    if [ -z "$match_line" ]; then
+      echo "no current-invocation match line naming $owner; STOP, roll back (owner-only rollback below)" >&2; exit 1
+    fi
+    printf '%s\n' "$match_line"
+  fi
+  ```
+
+* **還原（opt-in 還原，不是錯誤還原）：** 在暫存副本上使用相同流程——只暫存
+  擁有者，依下方分支編輯暫存副本，然後依上方區塊驗證、啟用並重新驗證，
+  任何錯誤都還原（下方僅限擁有者的還原）。此刻意的、重新驗證過的還原不同於
+  下方錯誤還原，後者會在任何錯誤時還原快照的精確位元組。只套用與本次更新
+  還原內容對應的還原子分支：只還原 Search 時不做任何 Alt 編輯（Alt 還原分支
+  不適用）；只還原 Alt 時不做任何 `[meta:M]` 編輯（已插入的 Search 行分支
+  不適用）。依分支，只還原本次更新新增或正規化的特定映射：
+
+  * **已取消註解的出貨版配對：** 將恰好兩行重新註解（`# [alt:A]` 與
+    `# backspace = delete`）。
+  * **新插入的 `[alt:A]` 段：** 移除恰好已插入的標頭與綁定行。
+    （這也涵蓋僅有 `[altgr:G]` 先存在時插入的段落：逐字保留 `[altgr:G]`。）
+  * **合併至先前已存在的作用中 `[alt:A]` 的綁定：** 只移除新增的
+    `backspace = delete` 行；標頭與所有先前已存在的綁定都保留。
+  * **已正規化的部分／漂移配對：** 依其原始形狀，只還原本次更新新增或
+    正規化的內容：
+    * 間距已漂移的註解配對（兩行都被註解、間距漂移或不相鄰）：將正規化
+      後的配對重新註解；
+    * 只有標頭被註解（`# [alt:A]`，綁定由正規化加入）：移除新增的綁定行，
+      只將標頭重新註解（回到原始狀態）；
+    * 只有綁定被註解（標頭由正規化插入）：移除已插入的標頭與綁定行——
+      原本孤留的註解綁定不會逐位元組還原；
+    * 作用中標頭（`[alt:A]` 原本即作用中）加上被註解的綁定：只將綁定
+      重新註解，絕不重新註解先前已存在的作用中標頭（如上合併綁定分支）。
+  * **已插入的 Search 行：** 若本次更新在 `[meta:M]` 中插入了
+    `backspace = delete`，只移除該 `[meta:M]` 行。
+  * **造成停止的先前已存在綁定：** 絕不刪除它。（停止分支在此處未做任何編輯；
+    將它視為有意合併，在本次更新之外處理。）
+* **任何錯誤時：只還原擁有者。** 在任何啟用、重啟、解析或驗證失敗時立即執行：
+  它只會從新快照還原 `$owner`、只移除 `$owner.staged`，並還原步驟 1 記錄的
+  服務狀態（此處的 `enable` 只還原先前已啟用的服務；在服務情況內的重啟之前，
+  若 `was_active` 是 `active`，舊的記憶體內設定仍在執行）。在全新 shell 中，
+  先執行還原區塊。
+
+  ```bash
+  # Fresh shell: run the recovery block first (it sets owner and snap).
+  : "${snap:?set snap from step 3}"
+  : "${owner:?set owner in setup or the recovery block}"
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP, restore nothing here" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP, restore nothing here" >&2; exit 1 ;;
+  esac
+  if ! [ -d "$snap" ] || ! sudo test -e "$snap/.complete"; then
+    echo "snapshot missing or incomplete: $snap; STOP, restore/delete nothing" >&2; exit 1
+  fi
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd; STOP, restore nothing" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP, restore nothing" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP, restore nothing" >&2; exit 1; }
+  rel=${owner#/etc/keyd/}
+  sudo test -e "$snap/$rel" || { echo "snapshot does not contain $rel ($snap/$rel); STOP, restore/delete nothing" >&2; exit 1; }
+  candidate="$owner.staged"
+  sudo cp -a "$snap/$rel" "$owner" || { echo "restore of $owner failed; STOP" >&2; exit 1; }
+  sudo rm -f "$candidate" || { echo "removing $candidate failed; STOP" >&2; exit 1; }
+  case "${was_enabled}-${was_active}" in
+    enabled-active) sudo systemctl enable keyd || exit 1; sudo systemctl restart keyd || exit 1 ;;
+    enabled-inactive) sudo systemctl enable keyd || exit 1; sudo systemctl stop keyd || exit 1 ;;
+    disabled-active) sudo systemctl disable keyd || exit 1; sudo systemctl restart keyd || exit 1 ;;
+    disabled-inactive) sudo systemctl stop keyd || exit 1; sudo systemctl disable keyd || exit 1 ;;
+    *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2; exit 1 ;;
+  esac
+  ```
+
+  在重啟 `keyd` 的還原之後，重新執行上方驗證區塊，確認還原後的擁有者
+  是現行相符項。
 
 ---
 

@@ -101,8 +101,11 @@
   first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
   names. Then follow the canonical `keyd` procedure in
   [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
-  read-only inspection, decision gate (an existing `chell.conf` means STOP; a
-  wildcard-only `default.conf` does not conflict), unique snapshot, validation
+  read-only inspection, decision gate (for a new install, an existing
+  `chell.conf` means STOP — do not overwrite it; an existing sole-owner
+  config is instead updated only via the "Updating an existing
+  installation" subsection; a wildcard-only `default.conf` does not
+  conflict), unique snapshot, validation
   before activation, current-invocation verification and full rollback. It
   installs the optional config as `/etc/keyd/chell.conf` and never replaces
   `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id
@@ -116,20 +119,23 @@
   media/action key. In the same `[meta:M]` layer, hold Search/Meta + Backspace
   → `Delete` (this is active by default in `cros.conf`); plain Backspace alone
   stays Backspace.
-* **Optional Left Alt+Backspace → `Delete` (inactive by default)**: do not
-  edit `/etc/keyd/chell.conf` directly. Follow the "Updating an existing
-  installation" subsection in
+* **Optional Left Alt+Backspace → `Delete` (inactive by default)**: never
+  edit a live file under `/etc/keyd/` directly, and never copy the repo
+  `cros.conf` over an existing or customized config. Follow only the
+  self-contained "Updating an existing installation" subsection in
   [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
-  record the service state (step 1), take a new snapshot (step 3), stage only
-  the owning config identified with the step 6 method for `0001:0001` while
-  preserving local bindings (step 5b(3)), uncomment both lines (`# [alt:A]` and
-  `# backspace = delete`) on the staged copy only, validate with the
-  distro-appropriate binary (>= 2.6) or use the step 8 fallback on < 2.6 (with
-  snapshot in hand and a second TTY/root shell), verify the current
-  invocation still matches the same owning file (step 6), and roll back with
-  step 7 on any error; revert the same way. It can coexist with the Search
-  binding, and Right Alt/AltGr (`rightalt`/`altgr`) is unchanged. Trade-off:
-  Left Alt+Backspace normally deletes the previous word in terminals, so
+  it stages and validates only the single owning config and activates only
+  that file; if the commented pair is present, uncomment both lines, and
+  if the pair is absent, add or merge the `[alt:A]` block as described
+  there (STOP on a conflicting local `backspace` binding); it preserves
+  the recorded service state (a stopped or disabled service is not enabled
+  or started for a mere update, and live verification is deferred to the
+  next start), verifies that the new current invocation still matches the
+  same owner, and rolls back only that owner on error. Do not substitute
+  the install or migration activation/rollback steps for it; revert via
+  the same subsection. It can coexist with the Search binding, and Right
+  Alt/AltGr (`rightalt`/`altgr`) is unchanged. Trade-off: Left
+  Alt+Backspace normally deletes the previous word in terminals, so
   enabling it overrides that system-wide on the internal keyboard.
 * `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the
   internal keyboard on Chell) — not a Chell DMI identity. USB/Bluetooth
