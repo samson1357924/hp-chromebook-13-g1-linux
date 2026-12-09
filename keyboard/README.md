@@ -732,11 +732,17 @@ loops for an update (both loops also promote a stale
   on `$candidate` only (the staged copy above, never the live
   `$owner`). The `|| true` suffixes are deliberate: a grep with no
   match is positive evidence for the absent-pair branch, and it
-  must not abort a root shell. Read the outputs together: the first
-  grep lists the relevant section headers and every `backspace =`
-  line; the awk attributes each such line to the most recent header
-  above it — including a commented `# [alt:A]`, so a commented pair
-  is not misread as part of `[meta:M]`; the `[alt` grep lists active
+  must not abort a root shell. Read the outputs together, keeping
+  their two jobs separate: the first grep is discovery only — it
+  lists the relevant section headers and every `backspace =` line,
+  including commented lines, so a commented template pair is
+  discoverable there with its `#` visible; commented lines are
+  inert (a commented header belongs to no active section, and a
+  commented binding never counts as an active binding). The awk is
+  active attribution only: it tracks only active headers and
+  active `backspace` bindings (skipping comment lines), and is
+  authoritative only for effective active section membership and
+  active binding counts. The `[alt` grep lists active
   `[alt...` headers (a `[altgr:...]` line there is AltGr, not an
   `[alt:...]` section). Count active headers by their exact name
   before any `:` (`alt`, `meta` and `altgr` separately): a bare
@@ -747,13 +753,11 @@ loops for an update (both loops also promote a stale
   and any custom `alt*` names, so eyeball the full header text
   rather than trusting that prefix; likewise judge the
   `[meta`/`[altgr` grep by the full header. Commented headers are
-  inert and never count as an existing layer; the awk attribution
-  above is authoritative for which section a `backspace` line
-  belongs to.
+  inert and never count as an existing layer.
 
   ```bash
   sudo grep -nE '^[[:space:]]*#?[[:space:]]*\[(alt[^]]*|meta[^]]*|global)\]|^[[:space:]]*#?[[:space:]]*backspace[[:space:]]*=' "$candidate" || true
-  sudo awk '/^[[:space:]]*#?[[:space:]]*\[/ {sec=$0} /backspace[[:space:]]*=/ {print FNR ": " sec " => " $0}' "$candidate" || true
+  sudo awk '/^[[:space:]]*#/ {next} /^[[:space:]]*\[/ {sec=$0} /^[[:space:]]*backspace[[:space:]]*=/ {print FNR ": " sec " => " $0}' "$candidate" || true
   sudo grep -nE '^[[:space:]]*\[alt' "$candidate" || true
   sudo grep -nE '^[[:space:]]*\[(meta|altgr)' "$candidate" || true
   ```
@@ -789,15 +793,16 @@ loops for an update (both loops also promote a stale
     has more than one active `backspace` binding, STOP for a
     deliberate merge — keyd takes the last binding, so neither
     doing nothing nor adding one is intent-safe. If it
-    has no `backspace` binding (awk attribution above), add
-    exactly `backspace = delete` inside that section, after its
-    last binding — a bare `[meta]` stays bare, with no new
-    header. If it already binds `backspace = delete`, do
-    nothing for Search Delete. If it binds `backspace` to
-    another value, STOP for a deliberate merge — do not silently
-    overwrite it. If there is no active meta-equivalent section
-    at all, STOP for deliberate placement — do not create a
-    meta section in this branch.
+    has no active `backspace` binding (active-attribution awk
+    above; commented lines are not bindings), add exactly
+    `backspace = delete` inside that section, after its last
+    binding — a bare `[meta]` stays bare, with no new header. If
+    its active binding is `backspace = delete`, do nothing for
+    Search Delete. If its active binding is another value, STOP
+    for a deliberate merge — do not silently overwrite it. If
+    there is no active meta-equivalent section at all, STOP for
+    deliberate placement — do not create a meta section in this
+    branch.
   * **Alt binding in an included file:** if the owner includes
     another file and the Alt binding lives there, STOP for a
     deliberate merge — do not silently edit that second file under
@@ -808,7 +813,7 @@ loops for an update (both loops also promote a stale
     multiple), or a single active alt-equivalent header that is
     not exact-form (for example `[alt:B]`, `[alt:AB]` or
     `[alt:A-C]`), or an alt-looking case-variant header (for
-    example `[Alt]`) that carries a `backspace` binding. Keyd
+    example `[Alt]`) that carries an active `backspace` binding. Keyd
     merges repeated headings for the same layer and the later
     `backspace` binding wins by position, so which section
     would be effective is an operator decision: do not pick a
@@ -822,16 +827,19 @@ loops for an update (both loops also promote a stale
     has more than one active `backspace` binding, STOP for a
     deliberate merge — keyd takes the last binding, so neither
     doing nothing nor adding one is intent-safe. If that section
-    has no active `backspace` binding (awk attribution above),
-    add only `backspace = delete` inside it, at the end of the
-    section, with no second header — a bare `[alt]` stays
-    bare — preserving all other bindings. If it already has
-    `backspace = delete`, do nothing. If it has
+    has no active `backspace` binding (active-attribution awk
+    above; commented lines are not bindings), add only
+    `backspace = delete` inside it, at the end of the section,
+    with no second header — a bare `[alt]` stays bare —
+    preserving all other bindings. If its active binding is
+    `backspace = delete`, do nothing. If its active binding is
     `backspace = <other>`, STOP for a deliberate merge — do not
     overwrite that binding in this update.
   * **Pair present:** alt-equivalent count is 0 and a consecutive
     commented `# [alt:A]` is immediately followed by
-    `# backspace = delete`: uncomment exactly those two lines.
+    `# backspace = delete` (shown by the first grep, with line
+    numbers and the `#` visible; the active-attribution awk does
+    not list commented lines): uncomment exactly those two lines.
     An altgr-equivalent section (`[altgr]` bare or `[altgr:G]`,
     in any count) does not block this branch: preserve it
     verbatim. Right Alt/AltGr stays unchanged.
@@ -839,7 +847,21 @@ loops for an update (both loops also promote a stale
     recognisable pair fragments are present (only the header or
     only the binding is commented, or the pair is non-adjacent
     or spacing-drifted, for example `#backspace=delete`):
-    normalize the staged copy to exactly `[alt:A]` followed by
+    normalize only commented (`#`) fragment lines. STOP for a
+    deliberate merge instead if normalization would delete, move,
+    uncomment or re-section any active line; or if the
+    active-attribution awk prints an active `backspace` binding
+    with an empty section (`:  =>`, before the first active
+    header — its layer cannot be established, and keyd rejects
+    such a file); or if an active `backspace` binding follows a
+    commented `# [alt:A]` fragment with no intervening active
+    header (the awk may attribute it to a preceding `[main]` or
+    `[meta:M]`, but whether it is a fragment or that section's
+    binding is an operator decision). Untouched active bindings
+    in other sections (for example the `[meta:M]` Search binding
+    above a commented header fragment) are not fragments and do
+    not block normalization. Normalize the staged copy to exactly
+    `[alt:A]` followed by
     `backspace = delete` — adjacent, single spaces around `=`,
     in their own section after the meta-equivalent section and
     before `[global]` (if there is no `[global]`, immediately
@@ -1103,8 +1125,10 @@ loops for an update (both loops also promote a stale
   does not apply). Revert only the specific mapping this update
   added or normalized, by branch:
 
-  * **Re-inspect first:** re-run the inspection greps/awk above
-    on the staged copy and count active alt-/meta-/
+  * **Re-inspect first:** re-run the inspection block above on
+    the staged copy — the first grep for commented-pair
+    discovery, the active-attribution awk only for active
+    membership/counts — and count active alt-/meta-/
     altgr-equivalent headers by exact name before `:`. Apply
     exactly the one sub-branch below matching the shape this
     update created. If you are reverting Alt and the Alt shape
