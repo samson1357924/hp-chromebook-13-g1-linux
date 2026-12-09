@@ -34,7 +34,7 @@ Turn a stock HP Chromebook 13 G1 (MrChromebox UEFI `2606.1` / Coreboot) into a d
 | :--- | :---: | :--- | :--- |
 | **Display / GPU** | 🟢 Verified | `i915` `psr=0 fbc=0 dc=0` | `3200x1800@60 361.31 MHz` CDCLK 450 MHz, FIFO near-zero — [Deep Dive](docs/deep-dive/i915-graphics-cdclk.md) |
 | **Speakers / Mic / Headset** | 🟢 Working | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)`, mic verified 2026-10-19; re-run `audio/install-audio.sh` after `alsa-ucm-conf` updates — [AVS Deep Dive](docs/deep-dive/intel-avs-audio.md) |
-| **Keyboard top-row + backlight** | 🟢 / ⚠️ | `hwdb` / `keyd` + `cros_ec` | Backlight verified; top-row table-checked; keyd F1-F10/Delete harness-tested only (Delete static-tested only) |
+| **Keyboard top-row + backlight** | 🟢 / ⚠️ | `hwdb` / `keyd` + `cros_ec` | Backlight verified; top-row table-checked; keyd F1-F10/Delete harness-tested only (test-io covers the F1-F10 layer and the Delete chords — `search-backspace-delete`, `backspace-alone`, `alt-backspace-passthrough`; behavior suite 17 passed locally/CI; Delete additionally static-tested, 230 checks; no `evtest` capture, physical-keypress, or live-daemon verification claimed for Delete) |
 | **Power / EC / Battery 85%** | 🟢 Working | `cros_ec` + `c640-battery-limit` | `BATTERY_LIMIT=85` local, AC bypass |
 | **Sleep** | ⚠️ Driver bound | `[s2idle] deep` | `s2idle` default, `deep` available; lid cycle pending full verification — [Verification](docs/verification.md) |
 | **Wi-Fi 7265 AC / BT** | ⚠️ Driver bound | `iwlwifi` / `btusb` | `wlp1s0` present, connected — limited throughput test |

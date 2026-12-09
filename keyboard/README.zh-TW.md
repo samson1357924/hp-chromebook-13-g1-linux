@@ -517,9 +517,14 @@ busctl --user call org.gnome.SettingsDaemon.Power /org/gnome/SettingsDaemon/Powe
 ## 🧪 驗證與測試
 
 預設 `hwdb` 映射與選用的 `keyd` F1-F10/Delete 層出現在
-不同的輸入裝置上，請分別驗證。Search+Backspace → `Delete`
-綁定僅經靜態測試涵蓋（`bash tests/keyboard-keyd-test.sh`，
-226 項檢查）；不主張 Delete 經 `evtest` 擷取或實體按鍵驗證。
+不同的輸入裝置上，請分別驗證。Delete 和弦同時由靜態
+設定測試（`bash tests/keyboard-keyd-test.sh`，230 項檢查；
+Delete 另外經靜態測試）與 `tests/keyd/` 中 keyd v2.6.0
+`test-io` 行為測試 fixture（`search-backspace-delete`、
+`backspace-alone`、`alt-backspace-passthrough`；行為測試套件
+本機/CI 17 項通過）涵蓋 — test-io 涵蓋 F1-F10 層與 Delete
+和弦；不主張 Delete 經 `evtest` 擷取、實體按鍵或即時
+daemon 驗證。
 
 **1. 預設 `hwdb` 頂排 keycode** — 停止 `keyd`，再對
 實體鍵盤使用 `evtest`：
@@ -535,9 +540,11 @@ sudo evtest
 送出 F1-F10。`2>/dev/null || true` 後綴讓未安裝 `keyd` 時
 的停止指令也無害。
 
-**2. 選用的 `keyd` F1-F10** — 啟動 `keyd` 並在按住
+**2. 選用的 `keyd` F1-F10/Delete** — 啟動 `keyd` 並在按住
 Search/Meta 時觀察其虛擬鍵盤（下方的 `evtest` 程序是觀察
-F1-F10 頂排層；依上述說明，Delete 僅經靜態測試）：
+F1-F10 頂排層；依上述說明，test-io 涵蓋 F1-F10 層與 Delete
+和弦，Delete 另外經靜態測試 — 不主張 Delete 經 `evtest`
+擷取、實體按鍵或即時 daemon 驗證）：
 
 ```bash
 sudo systemctl start keyd
