@@ -116,13 +116,21 @@
   media/action key. In the same `[meta:M]` layer, hold Search/Meta + Backspace
   → `Delete` (this is active by default in `cros.conf`); plain Backspace alone
   stays Backspace.
-* **Optional Alt+Backspace → `Delete` (inactive by default)**: uncomment the
-  `[alt:A]` block in the installed `cros.conf` (`/etc/keyd/chell.conf`) to also
-  get ChromeOS-style Alt+Backspace → `Delete`; it can coexist with the Search
-  binding. Trade-off: Alt+Backspace normally deletes the previous word in
-  terminals, so enabling it overrides that system-wide on the internal
-  keyboard. After editing, validate with `keyd check` (requires keyd >= 2.6
-  where available) and restart `keyd` (`sudo systemctl restart keyd`).
+* **Optional Left Alt+Backspace → `Delete` (inactive by default)**: do not
+  edit `/etc/keyd/chell.conf` directly. Follow the "Updating an existing
+  installation" subsection in
+  [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
+  record the service state (step 1), take a new snapshot (step 3), stage only
+  the owning config identified with the step 6 method for `0001:0001` while
+  preserving local bindings (step 5b(3)), uncomment both lines (`# [alt:A]` and
+  `# backspace = delete`) on the staged copy only, validate with the
+  distro-appropriate binary (>= 2.6) or use the step 8 fallback on < 2.6 (with
+  snapshot in hand and a second TTY/root shell), verify the current
+  invocation still matches the same owning file (step 6), and roll back with
+  step 7 on any error; revert the same way. It can coexist with the Search
+  binding, and Right Alt/AltGr (`rightalt`/`altgr`) is unchanged. Trade-off:
+  Left Alt+Backspace normally deletes the previous word in terminals, so
+  enabling it overrides that system-wide on the internal keyboard.
 * `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the
   internal keyboard on Chell) — not a Chell DMI identity. USB/Bluetooth
   external keyboards have different ids and keep their own config; any other

@@ -104,21 +104,20 @@ scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 | Chord | Result | Status in `keyboard/keyd/cros.conf` |
 | :--- | :--- | :--- |
 | Hold Search/Meta + Backspace | `Delete` (forward delete) | **Active by default** in the optional `keyd` config: `backspace = delete` in `[meta:M]`, alongside Search+top-row → F1-F10. Plain Backspace alone stays Backspace (`[main]` has no Backspace binding). |
-| Alt + Backspace | `Delete` (ChromeOS-style forward delete) | **Optional, inactive by default**: uncomment both lines, `# [alt:A]` and `# backspace = delete`. It can coexist with the Search binding above. |
+| **Left Alt + Backspace** | `Delete` (ChromeOS-style forward delete) | **Optional, inactive by default**: uncomment both lines, `# [alt:A]` and `# backspace = delete`. It can coexist with the Search binding above. Right Alt/AltGr is unchanged: `[alt:A]` binds `leftalt` only; `rightalt` is the `altgr` layer and is not enabled (the `rightalt-backspace-passthrough` fixture on the enabled config pins this). |
 
 Why the Search chord works: Search is `overload(meta, capslock)` with
 `[global] overload_tap_timeout = 200` — tap Search for CapsLock, hold it to
 enter the Meta layer (`[meta:M]`) where both the F1-F10 mappings and
 `backspace = delete` live.
 
-Trade-off of the optional Alt block: in terminals Alt+Backspace normally
-deletes the previous word; enabling it overrides that system-wide on the
-internal keyboard (the config is scoped to `k:0001:0001`). To enable it,
-uncomment both lines (`# [alt:A]` and `# backspace = delete`) in the
-installed config (`/etc/keyd/chell.conf`), validate it with `keyd check`
-(requires keyd >= 2.6 where available; see step 8 for the older-keyd
-fallback), then restart `keyd` (`sudo systemctl restart keyd`)
-before relying on the new chord.
+Trade-off of the optional Left Alt block: in terminals Left
+Alt+Backspace normally deletes the previous word; enabling it overrides
+that system-wide on the internal keyboard (the config is scoped to
+`k:0001:0001`). To enable or revert it (or to add the Search chord to an
+existing installation), follow "Updating an existing installation" in
+the new subsection below, after step 9 — never edit a live file under
+`/etc/keyd/` directly.
 
 0. Prerequisites: install `keyd`, apply the hwdb top-row mapping first (the
    keyd config binds hwdb key names), and run every command from the repo root:
@@ -498,6 +497,42 @@ before relying on the new chord.
 
 X11 users may need to reapply `setxkbmap` after restarting `keyd`.
 
+#### Updating an existing installation — Search+Backspace → `Delete` and the optional Left Alt block
+
+Use this subsection to add Search+Backspace → `Delete` to an
+installation made before that binding existed, to enable or revert the
+optional Left Alt block, or both. Existing installs do **not** get new
+bindings automatically. Do not edit any live file under `/etc/keyd/`
+directly, and do not copy the repo `cros.conf` over an existing or
+customized config: preserve the local bindings in the owning file.
+
+* Follow steps 0–4 first: record the prior service state (step 1),
+  inspect ownership, includes and the sole-owner question (step 2), and
+  take a **new** unique snapshot (step 3; an install-time snapshot does
+  not cover today's file).
+* Identify the one owning config the current invocation matches for
+  `0001:0001` (the method in step 6); stage only that owning file as
+  `<file>.staged` (step 5b(3)). Never create a second explicit device
+  match or a second file claiming the same device.
+* In the staged copy only: add `backspace = delete` to `[meta:M]` if the
+  Search chord is missing, and/or uncomment exactly the two lines
+  `# [alt:A]` and `# backspace = delete` for the Left Alt opt-in (Right
+  Alt/AltGr stays unchanged).
+* Validate the staged candidate with the version-appropriate binary:
+  `keyd.rvaiya check` on Debian/Ubuntu, `keyd check` for source builds,
+  keyd >= 2.6 only. On keyd < 2.6 (for example Ubuntu 26.04 / 2.5.0,
+  where `check` exits 0 without validating anything) use the step 8
+  post-activation fallback instead, with the new snapshot in hand and a
+  second TTY/root shell open.
+* Activate the staged file (step 5b(5) / step 8), verify the **current**
+  invocation still matches the same owning file (step 6), and test
+  Search+Backspace, Left Alt+Backspace (if enabled) and plain Backspace.
+  Roll back (step 7) on any error.
+* To revert, use the same workflow on a staged copy with the two Left Alt
+  lines re-commented and/or the `[meta:M]` `backspace = delete` line
+  removed to disable Search Delete: validate, activate, re-verify, and
+  roll back (step 7) on any error.
+
 ---
 
 ## 💡 Keyboard Backlight (Verified 2026-08-29)
@@ -530,12 +565,26 @@ The default `hwdb` mapping and the optional `keyd` F1-F10/Delete layer appear on
 different input devices, so verify them separately. The Delete chords are
 covered by both the static config test
 (`bash tests/keyboard-keyd-test.sh`, 230 checks; Delete is additionally
-static-tested) and the keyd v2.6.0 `test-io` behavior fixtures in
-`tests/keyd/` (`search-backspace-delete`, `backspace-alone`,
-`alt-backspace-passthrough`; behavior suite 17 passed locally/CI) —
-test-io covers the F1-F10 layer and the Delete chords; no `evtest`
-capture, physical-keypress, or live-daemon verification is claimed for
-Delete.
+static-tested) and the keyd `test-io` behavior fixtures. On the default
+config, the suite in `tests/keyd/` passes 20 fixtures on keyd v2.6.0
+(CI/local), including `search-backspace-delete`,
+`search-backspace-delete-fast`,
+`search-backspace-delete-search-released-first`,
+`search-backspace-delete-no-stuck-modifier`, `backspace-alone` and
+`alt-backspace-passthrough`. The last of these proves the inactive
+default only: on the default config Left Alt+Backspace passes through
+with no `Delete`. The enabled Left Alt block is exercised separately,
+on a temporary uncommented config, by the 5-fixture suite in
+`tests/keyd-alt-enabled/` (`alt-backspace-delete`,
+`alt-shortcut-passthrough`, `alt-backspace-delete-no-stuck`,
+`alt-backspace-delete-alt-released-first`,
+`rightalt-backspace-passthrough`) — reported separately and never merged
+into the default 20 — plus 2 coexistence re-runs on that enabled config
+(`search-backspace-delete`, `backspace-alone`). The same expanded matrix
+was also verified locally on 2026-12-09 on the keyd v2.5.0 harness (both
+suites); CI runs v2.6.0 only. Test-io covers the F1-F10 layer and the
+Delete chords as described above; no `evtest` capture,
+physical-keypress, or live-daemon verification is claimed for Delete.
 
 **1. Default `hwdb` top-row keycodes** — stop `keyd`, then use `evtest` on the
 physical keyboard:
@@ -554,7 +603,9 @@ emit F1-F10. The `2>/dev/null || true` suffix makes the stop harmless when
 **2. Optional `keyd` F1-F10/Delete** — start `keyd` and observe its virtual
 keyboard while Search/Meta is held (the `evtest` procedure below is for
 observing the F1-F10 top-row layer; per the note above, test-io covers the
-F1-F10 layer and the Delete chords, and Delete is additionally
+F1-F10 layer and the Delete chords on the default config (20 fixtures) and,
+separately, the enabled Left Alt block on a temporary uncommented config
+(5 fixtures, +2 coexistence re-runs), and Delete is additionally
 static-tested — no `evtest` capture, physical-keypress, or live-daemon
 verification is claimed for Delete):
 

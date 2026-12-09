@@ -105,19 +105,18 @@ scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — �
 | 和弦 | 結果 | 在 `keyboard/keyd/cros.conf` 中的狀態 |
 | :--- | :--- | :--- |
 | 按住 Search/Meta + Backspace | `Delete`（向前刪除） | 選用 `keyd` 設定中**預設啟用**：`[meta:M]` 中的 `backspace = delete`，與 Search+頂排 → F1-F10 並列。單按 Backspace 仍為 Backspace（`[main]` 沒有 Backspace 綁定）。 |
-| Alt + Backspace | `Delete`（ChromeOS 風格的向前刪除） | **選用，預設未啟用**：取消註解 `# [alt:A]`／`# backspace = delete` 區塊的兩行。它可與上方的 Search 綁定共存。 |
+| **左側 Alt + Backspace** | `Delete`（ChromeOS 風格的向前刪除） | **選用，預設未啟用**：取消註解兩行 `# [alt:A]` 與 `# backspace = delete`。它可與上方的 Search 綁定共存。右側 Alt／AltGr 維持不變：`[alt:A]` 只綁定 `leftalt`；`rightalt` 屬於 `altgr` 層，未啟用（啟用後設定上的 `rightalt-backspace-passthrough` fixture 固定此行為）。 |
 
 Search 和弦之所以有效：Search 是 `overload(meta, capslock)`，搭配
 `[global] overload_tap_timeout = 200` — 輕觸 Search 取得 CapsLock，
 按住則進入 Meta 層（`[meta:M]`），F1-F10 映射與
 `backspace = delete` 都在該層。
 
-選用 Alt 區塊的取捨：在終端機中，Alt+Backspace 通常是刪除前一個字；
-啟用它會在內建鍵盤上全系統取代該行為（設定範圍限定為
-`k:0001:0001`）。若要啟用，請編輯已安裝的設定
-（`/etc/keyd/chell.conf`），取消註解上述兩行，以 `keyd check` 驗證
-（適用時需 keyd >= 2.6；舊版 keyd 的備援見步驟 8），然後重新啟動
-`keyd`（`sudo systemctl restart keyd`），再使用新的和弦。
+選用左側 Alt 區塊的取捨：在終端機中，左側 Alt+Backspace 通常是刪除
+前一個字；啟用它會在內建鍵盤上全系統取代該行為（設定範圍限定為
+`k:0001:0001`）。若要啟用或還原它（或將 Search 和弦加入既有安裝），
+請依下方步驟 9 之後的「更新既有安裝」新小節操作 — 每次都修改暫存的
+擁有者設定副本，絕不直接編輯 `/etc/keyd/` 下的生效中檔案。
 
 0. 前置條件：安裝 `keyd`，先套用 hwdb 頂排映射（
    keyd 設定綁定 hwdb 鍵名），並在 repo 根目錄執行所有指令：
@@ -488,6 +487,36 @@ Search 和弦之所以有效：Search 是 `overload(meta, capslock)`，搭配
 
 X11 使用者可能需要在重啟 `keyd` 後重新套用 `setxkbmap`。
 
+#### 更新既有安裝 — 將 Search+Backspace → `Delete` 與選用左側 Alt 區塊套用至既有安裝
+
+使用本小節，將 Search+Backspace → `Delete` 加入該綁定存在之前就已
+安裝的系統、啟用或還原選用左側 Alt 區塊，或兩者皆做。既有安裝**不會**
+自動取得新綁定。不要直接編輯 `/etc/keyd/` 下的任何生效中檔案，也不要
+將 repo 的 `cros.conf` 複製覆寫至既有或已客製化的設定：保留擁有者檔案
+中的本機綁定。
+
+* 先執行步驟 0–4：記錄先前的服務狀態（步驟 1）、檢查歸屬與 include
+  以及唯一擁有者問題（步驟 2），並建立**新的**唯一快照（步驟 3；
+  安裝當時的快照涵蓋不了今天的檔案）。
+* 以步驟 6 的方法，確認現行 invocation 對 `0001:0001` 實際匹配的
+  唯一擁有者設定；只將該擁有者檔案暫存為 `<file>.staged`（步驟
+  5b(3)）。絕不新增第二個明確的裝置匹配或第二個宣稱同一裝置的檔案。
+* 僅在暫存副本中操作：若缺少 Search 和弦，在 `[meta:M]` 加入
+  `backspace = delete`；及／或取消註解恰好兩行 `# [alt:A]` 與
+  `# backspace = delete` 以啟用左側 Alt 選項（右側 Alt／AltGr 維持
+  不變）。
+* 以版本相符的執行檔驗證暫存候選檔：Debian/Ubuntu 用
+  `keyd.rvaiya check`、原始碼編譯用 `keyd check`，僅限 keyd >= 2.6。
+  在 keyd < 2.6（例如 Ubuntu 26.04／2.5.0，`check` 會以 0 結束卻
+  不驗證任何內容）時，改用步驟 8 的啟用後備援，手邊備妥新快照並
+  開啟第二個 TTY／root shell。
+* 啟用暫存檔案（步驟 5b(5)／步驟 8），驗證**現行** invocation 仍
+  匹配同一擁有者檔案（步驟 6），並測試 Search+Backspace、左側
+  Alt+Backspace（若已啟用）與單按 Backspace。任何錯誤都還原（步驟 7）。
+* 若要還原，以相同流程處理暫存副本：將左側 Alt 兩行重新註解，及／或
+  移除 `[meta:M]` 的 `backspace = delete` 行以停用 Search Delete；
+  驗證、啟用、重新驗證，任何錯誤都還原（步驟 7）。
+
 ---
 
 ## 💡 鍵盤背光（2026-08-29 驗證）
@@ -519,12 +548,26 @@ busctl --user call org.gnome.SettingsDaemon.Power /org/gnome/SettingsDaemon/Powe
 預設 `hwdb` 映射與選用的 `keyd` F1-F10/Delete 層出現在
 不同的輸入裝置上，請分別驗證。Delete 和弦同時由靜態
 設定測試（`bash tests/keyboard-keyd-test.sh`，230 項檢查；
-Delete 另外經靜態測試）與 `tests/keyd/` 中 keyd v2.6.0
-`test-io` 行為測試 fixture（`search-backspace-delete`、
-`backspace-alone`、`alt-backspace-passthrough`；行為測試套件
-本機/CI 17 項通過）涵蓋 — test-io 涵蓋 F1-F10 層與 Delete
-和弦；不主張 Delete 經 `evtest` 擷取、實體按鍵或即時
-daemon 驗證。
+Delete 另外經靜態測試）與 keyd `test-io` 行為測試 fixture 涵蓋。
+在預設設定下，`tests/keyd/` 套件於 keyd v2.6.0 通過 20 項
+（CI／本機），包括 `search-backspace-delete`、
+`search-backspace-delete-fast`、
+`search-backspace-delete-search-released-first`、
+`search-backspace-delete-no-stuck-modifier`、`backspace-alone`
+與 `alt-backspace-passthrough`。最後一項只證明預設未啟用：
+在預設設定下，左側 Alt+Backspace 直接穿透、沒有 `Delete`。
+啟用後的左側 Alt 區塊在暫時取消註解的設定上另行測試，由
+`tests/keyd-alt-enabled/` 的 5 項 suite 涵蓋
+（`alt-backspace-delete`、`alt-shortcut-passthrough`、
+`alt-backspace-delete-no-stuck`、
+`alt-backspace-delete-alt-released-first`、
+`rightalt-backspace-passthrough`）— 單獨報告，絕不併入預設的
+20 項 — 並加上在該啟用設定上重跑的 2 項共存測試
+（`search-backspace-delete`、`backspace-alone`）。同一套擴充
+矩陣亦已於 2026-12-09 在本機以 keyd v2.5.0 harness 驗證
+（兩套 suite 皆然）；CI 僅執行 v2.6.0。test-io 依上述方式，
+涵蓋 F1-F10 層與 Delete 和弦；不主張 Delete 經 `evtest`
+擷取、實體按鍵或即時 daemon 驗證。
 
 **1. 預設 `hwdb` 頂排 keycode** — 停止 `keyd`，再對
 實體鍵盤使用 `evtest`：
@@ -542,9 +585,11 @@ sudo evtest
 
 **2. 選用的 `keyd` F1-F10/Delete** — 啟動 `keyd` 並在按住
 Search/Meta 時觀察其虛擬鍵盤（下方的 `evtest` 程序是觀察
-F1-F10 頂排層；依上述說明，test-io 涵蓋 F1-F10 層與 Delete
-和弦，Delete 另外經靜態測試 — 不主張 Delete 經 `evtest`
-擷取、實體按鍵或即時 daemon 驗證）：
+F1-F10 頂排層；依上述說明，test-io 涵蓋預設設定的 F1-F10 層
+與 Delete 和弦（20 項），並在暫時取消註解的設定上另行涵蓋已
+啟用的左側 Alt 區塊（5 項 suite，另加 2 項共存重跑），Delete
+另外經靜態測試 — 不主張 Delete 經 `evtest` 擷取、實體按鍵或
+即時 daemon 驗證）：
 
 ```bash
 sudo systemctl start keyd
