@@ -71,6 +71,14 @@ EOF
 cat > "$STUB_DIR/journalctl" << 'EOF'
 #!/usr/bin/env bash
 printf 'called\n' >> "${MOCK_CALL_LOG:?MOCK_CALL_LOG not set}"
+case "$*" in
+    "-b _SYSTEMD_INVOCATION_ID=${MOCK_INV:-}")
+        ;;
+    *)
+        echo "stub journalctl: unexpected args: $*" >&2
+        exit 99
+        ;;
+esac
 if [ "${MOCK_JOURNAL_RC:-0}" -ne 0 ]; then
     exit "${MOCK_JOURNAL_RC}"
 fi

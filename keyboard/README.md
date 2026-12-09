@@ -580,8 +580,11 @@ loops for an update (both loops also promote a stale
 * **Include rule.** For every `include` line printed above, STOP
   for this subsection (use the step 5b migration / deliberate
   handling instead) if any included file supplies an `[ids]`
-  section or a section to be edited (`[main]`, `[meta:M]`, or any
-  `[alt...]` layer), or if an include is unresolved. An unrelated
+  section or a section to be edited (`[main]`, any
+  meta-equivalent layer — bare `[meta]` or any suffixed
+  `[meta...]` header — or any alt-equivalent layer — bare
+  `[alt]` or any suffixed `[alt...]` header), or if an include
+  is unresolved. An unrelated
   resolvable include may stay: for example, an included file that
   supplies only `[global]` and that you do not edit — staging in
   the same directory preserves its resolution, and, on the >= 2.6
@@ -733,14 +736,26 @@ loops for an update (both loops also promote a stale
   grep lists the relevant section headers and every `backspace =`
   line; the awk attributes each such line to the most recent header
   above it — including a commented `# [alt:A]`, so a commented pair
-  is not misread as part of `[meta:M]`; the last grep lists active
+  is not misread as part of `[meta:M]`; the `[alt` grep lists active
   `[alt...` headers (a `[altgr:...]` line there is AltGr, not an
-  `[alt:...]` section).
+  `[alt:...]` section). Count active headers by their exact name
+  before any `:` (`alt`, `meta` and `altgr` separately): a bare
+  `[alt]`, `[meta]` or `[altgr]` is the same layer as its suffixed
+  forms, because keyd identifies a layer by the name before the
+  `:` — so a later `backspace =` line for that layer silently
+  overrides an earlier one. The `[alt` grep also catches `altgr`
+  and any custom `alt*` names, so eyeball the full header text
+  rather than trusting that prefix; likewise judge the
+  `[meta`/`[altgr` grep by the full header. Commented headers are
+  inert and never count as an existing layer; the awk attribution
+  above is authoritative for which section a `backspace` line
+  belongs to.
 
   ```bash
   sudo grep -nE '^[[:space:]]*#?[[:space:]]*\[(alt[^]]*|meta[^]]*|global)\]|^[[:space:]]*#?[[:space:]]*backspace[[:space:]]*=' "$candidate" || true
   sudo awk '/^[[:space:]]*#?[[:space:]]*\[/ {sec=$0} /backspace[[:space:]]*=/ {print FNR ": " sec " => " $0}' "$candidate" || true
   sudo grep -nE '^[[:space:]]*\[alt' "$candidate" || true
+  sudo grep -nE '^[[:space:]]*\[(meta|altgr)' "$candidate" || true
   ```
 
 * **Edit the staged copy only, by branch:** run
@@ -755,54 +770,95 @@ loops for an update (both loops also promote a stale
   do). If you are reverting Left Alt instead of enabling it, do
   not use the forward branches — use the opt-in revert branches
   below (revert bullet). Do not copy the repo `cros.conf` over
-  the staged file.
+  the staged file. In what follows, an **alt-equivalent** header
+  is an active (uncommented) header whose name before any `:`
+  is exactly `alt` — bare or with any suffix; likewise
+  **meta-equivalent** and **altgr-equivalent** for `meta` /
+  `altgr`. An **exact-form** header is the whole header `[alt]`
+  or `[alt:A]` (resp. `[meta]` or `[meta:M]`; `[altgr]` or
+  `[altgr:G]` for AltGr), with whitespace allowed only around
+  it. Commented headers never count as an existing layer.
+  Apply the Left Alt sub-branches in order; the first match
+  wins.
 
-  * **Search Delete:** if `[meta:M]` has no `backspace` binding,
-    add exactly `backspace = delete` inside `[meta:M]` after its
-    last binding. If `[meta:M]` already binds `backspace` to
+  * **Search Delete (meta-equivalent):** if there are at least
+    two active meta-equivalent headers, or a single active
+    meta-equivalent header that is not exact-form, STOP for a
+    deliberate merge. If there is exactly one meta-equivalent
+    header and it is exact-form (`[meta]` or `[meta:M]`): if it
+    has no `backspace` binding (awk attribution above), add
+    exactly `backspace = delete` inside that section, after its
+    last binding — a bare `[meta]` stays bare, with no new
+    header. If it already binds `backspace = delete`, do
+    nothing for Search Delete. If it binds `backspace` to
     another value, STOP for a deliberate merge — do not silently
-    overwrite it. If it already binds `backspace = delete`, do
-    nothing for Search Delete.
-  * **Pair present:** a consecutive commented `# [alt:A]` immediately
-    followed by `# backspace = delete`, with no active `[alt:...]`
-    section (a lone `[altgr:G]` does not block this branch):
-    uncomment exactly those two lines. Right Alt/AltGr stays
-    unchanged.
-  * **Pair absent, no `[alt:...]` section at all (pre-PR):** no
-    commented pair and no `[alt:...]` section (a `[altgr:G]`
-    section alone is not an `[alt:...]` section — see the
-    only-AltGr bullet below): insert exactly `[alt:A]` then
-    `backspace = delete` as a new section immediately after the
-    `[meta:M]` bindings and before `[global]` (mirror the shipped
-    layout; if there is no `[global]`, after the last `[meta:M]`
-    binding). Never add a bare `backspace = delete` inside
-    `[meta:M]` for Left Alt — that would become a second Search
-    chord.
-  * **Existing active `[alt:A]`, no `backspace` inside:** add only
-    `backspace = delete` inside that section, at the end of the
-    section, with no second header, preserving all other bindings.
-    If it already has `backspace = delete`, do nothing. If it has
-    `backspace = <other>`, STOP for a deliberate merge — do not
-    overwrite that binding in this update.
-  * **Only `[altgr:G]` exists:** do not add or repurpose a binding
-    inside `[altgr:G]`; add a separate `[alt:A]` block by the
-    pair-absent bullet above instead, and preserve `[altgr:G]`
-    verbatim.
-  * **Ambiguous Alt header:** an `[alt:...]` header that is not
-    exactly `[alt:A]`, or multiple active `[alt:A]` headers: STOP
-    for a deliberate merge.
-  * **Partial/drifted pair:** only one of the pair is commented, or
-    the pair is non-adjacent or spacing-drifted (for example
-    `#backspace=delete`): normalize the staged copy to exactly
-    `[alt:A]` followed by `backspace = delete` — adjacent, single
-    spaces around `=`, in their own section after `[meta:M]` and
-    before `[global]` (if there is no `[global]`, immediately after
-    the last `[meta:M]` binding) — and remove any stranded
-    duplicate lines so exactly one pair remains.
+    overwrite it. If there is no active meta-equivalent section
+    at all, STOP for deliberate placement — do not create a
+    meta section in this branch.
   * **Alt binding in an included file:** if the owner includes
     another file and the Alt binding lives there, STOP for a
     deliberate merge — do not silently edit that second file under
     this owner-only branch (consistent with the include rule above).
+  * **STOP multiple/ambiguous Alt:** STOP for a deliberate merge
+    if there are at least two active alt-equivalent headers in
+    any form (a bare `[alt]` plus a suffixed one counts as
+    multiple), or a single active alt-equivalent header that is
+    not exact-form (for example `[alt:B]`, `[alt:AB]` or
+    `[alt:A-C]`), or an alt-looking case-variant header (for
+    example `[Alt]`) that carries a `backspace` binding. Keyd
+    merges repeated headings for the same layer and the later
+    `backspace` binding wins by position, so which section
+    would be effective is an operator decision: do not pick a
+    section, and do not add or uncomment another Alt section
+    to override an existing one.
+  * **Existing single Alt layer:** if there is exactly one
+    active alt-equivalent header and it is exact-form (`[alt]`
+    or `[alt:A]`), this branch wins over the pair branches
+    below even if a commented pair or fragment is also present
+    (leave any such commented lines untouched). If that section
+    has no active `backspace` binding (awk attribution above),
+    add only `backspace = delete` inside it, at the end of the
+    section, with no second header — a bare `[alt]` stays
+    bare — preserving all other bindings. If it already has
+    `backspace = delete`, do nothing. If it has
+    `backspace = <other>`, STOP for a deliberate merge — do not
+    overwrite that binding in this update.
+  * **Pair present:** alt-equivalent count is 0 and a consecutive
+    commented `# [alt:A]` is immediately followed by
+    `# backspace = delete`: uncomment exactly those two lines.
+    An altgr-equivalent section (`[altgr]` bare or `[altgr:G]`,
+    in any count) does not block this branch: preserve it
+    verbatim. Right Alt/AltGr stays unchanged.
+  * **Partial/drifted pair:** alt-equivalent count is 0 and
+    recognisable pair fragments are present (only the header or
+    only the binding is commented, or the pair is non-adjacent
+    or spacing-drifted, for example `#backspace=delete`):
+    normalize the staged copy to exactly `[alt:A]` followed by
+    `backspace = delete` — adjacent, single spaces around `=`,
+    in their own section after the meta-equivalent section and
+    before `[global]` (if there is no `[global]`, immediately
+    after the last meta-equivalent binding; if there is no
+    meta-equivalent section, immediately before `[global]`; if
+    neither anchor exists, STOP for deliberate placement) — and
+    remove any stranded duplicate lines so exactly one pair
+    remains. (If the alt-equivalent count is at least 1, the
+    existing-layer or STOP branches above have already decided
+    this shape.)
+  * **Pair absent (including only-AltGr):** alt-equivalent
+    count is 0 and no pair fragments are present (pre-PR
+    shape): insert exactly `[alt:A]` then
+    `backspace = delete` as a new section immediately after
+    the last meta-equivalent binding and before `[global]`
+    (mirror the shipped layout; if there is no `[global]`,
+    after that last meta-equivalent binding; if there is no
+    meta-equivalent section, immediately before `[global]`; if
+    neither anchor exists, STOP for deliberate placement). An
+    altgr-equivalent section alone (`[altgr]` bare or
+    `[altgr:G]`) is not an alt-equivalent section: preserve it
+    verbatim, and never add a Left Alt binding inside it.
+    Never add a bare `backspace = delete` inside a
+    meta-equivalent section for Left Alt — that would become a
+    second Search chord.
 * **keyd >= 2.6: validate only the candidate.** `keyd check` is
   syntax-only and cannot detect duplicate or equal-rank ids (step
   2), so the verify block below is still required. Every include
@@ -1041,17 +1097,38 @@ loops for an update (both loops also promote a stale
   does not apply). Revert only the specific mapping this update
   added or normalized, by branch:
 
+  * **Re-inspect first:** re-run the inspection greps/awk above
+    on the staged copy and count active alt-/meta-/
+    altgr-equivalent headers by exact name before `:`. Apply
+    exactly the one sub-branch below matching the shape this
+    update created. If the shape is multiple, ambiguous or
+    mixed — for example a bare `[alt]` section together with
+    an uncommented pair that the forward procedure would not
+    have produced — STOP for a deliberate merge and make no
+    revert edit here.
   * **Uncommented shipped pair:** re-comment exactly both lines
-    (`# [alt:A]` and `# backspace = delete`).
+    (`# [alt:A]` and `# backspace = delete`). This branch
+    applies only to the pair-present shape: no alt-equivalent
+    section pre-existed this update.
   * **Newly inserted `[alt:A]` section:** remove exactly the
-    inserted header and binding lines. (This also covers a section
-    inserted while only `[altgr:G]` pre-existed: preserve
-    `[altgr:G]` verbatim.)
-  * **Binding merged into a pre-existing active `[alt:A]`:** remove
-    only the added `backspace = delete` line; the header and all
-    pre-existing bindings stay.
+    inserted header and binding lines. (This also covers a
+    section inserted while only an altgr-equivalent section
+    pre-existed — `[altgr]` bare or `[altgr:G]`: preserve that
+    section verbatim.)
+  * **Binding merged into a pre-existing alt-equivalent
+    section:** remove only the added `backspace = delete` line
+    from the pre-existing alt-equivalent section (`[alt:A]` or
+    bare `[alt]`); the header and all pre-existing bindings
+    stay, and a bare `[alt]` header stays bare (never rename,
+    delete or re-comment it). Any commented pair or fragments
+    that the forward existing-layer branch left inert stay
+    untouched.
   * **Normalized partial/drifted pair:** revert only what this
-    update added or normalized, by its original shape:
+    update added or normalized, by its original shape. Forward
+    normalization ran only when the alt-equivalent count was 0;
+    if this revert inspection (against the snapshot) shows a
+    pre-existing active alt-equivalent header, STOP under the
+    re-inspect guard above instead:
     * drifted commented pair (both lines commented, spacing-drifted
       or non-adjacent): re-comment the normalized pair;
     * header-only commented (`# [alt:A]`, binding added by
@@ -1060,13 +1137,15 @@ loops for an update (both loops also promote a stale
     * binding-only commented (header inserted by normalize):
       remove the inserted header and binding lines — the original
       stranded commented binding is not restored byte-for-byte;
-    * active header (`[alt:A]` pre-existed active) with commented
-      binding: re-comment only the binding, never re-comment the
-      pre-existing active header (as in the merged-binding branch
-      above).
+    * active header (`[alt:A]` or `[alt]` pre-existed active)
+      with commented binding: re-comment only the binding,
+      never re-comment the pre-existing active header (as in
+      the merged-binding branch above).
   * **Inserted Search line:** if this update inserted
-    `backspace = delete` into `[meta:M]`, remove only that
-    `[meta:M]` line.
+    `backspace = delete` into a single exact-form
+    meta-equivalent section (`[meta:M]` or bare `[meta]`),
+    remove only that line; the header is unchanged (a bare
+    `[meta]` stays bare).
   * **Pre-existing binding that caused a STOP:** never delete it.
     (A STOP branch made no edit here; handle it as a deliberate
     merge outside this update.)
