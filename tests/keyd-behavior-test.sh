@@ -90,6 +90,8 @@ fi
 # shrink the suite. Keep this list in sync when adding a fixture.
 REQUIRED_FIXTURES=(
     all-fkeys.t
+    alt-backspace-passthrough.t
+    backspace-alone.t
     chord-search-released-first.t
     chord-toprow-released-first.t
     f11-alone.t
@@ -97,6 +99,7 @@ REQUIRED_FIXTURES=(
     hold-chord-search-released-first.t
     hold-meta.t
     no-stuck-modifier.t
+    search-backspace-delete.t
     super-shortcut.t
     tap-199ms.t
     tap-200ms.t
