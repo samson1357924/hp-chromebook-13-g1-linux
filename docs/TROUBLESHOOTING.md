@@ -95,23 +95,51 @@
   Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it does **not**
   emit F1-F10 by itself.
 
-### 6.1 Need F1-F10 from the top row?
+### 6.1 Need F1-F10 from the top row, or Delete from Search+Backspace?
 
 * **Solution**: The default `hwdb` mapping (item 6) is a prerequisite: install it
   first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
   names. Then follow the canonical `keyd` procedure in
   [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
-  read-only inspection, decision gate (an existing `chell.conf` means STOP; a
-  wildcard-only `default.conf` does not conflict), unique snapshot, validation
+  read-only inspection, decision gate (for a new install, an existing
+  `chell.conf` means STOP — do not overwrite it; an existing sole-owner
+  config is instead updated only via the "Updating an existing
+  installation" subsection; a wildcard-only `default.conf` does not
+  conflict), unique snapshot, validation
   before activation, current-invocation verification and full rollback. It
   installs the optional config as `/etc/keyd/chell.conf` and never replaces
   `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id
   line.
-* **Behavior**: Search is Meta/Super immediately while held; a tap shorter than
+* **Behavior**: Search is Meta/Super immediately while held
+  (`overload(meta, capslock)` + `[global] overload_tap_timeout=200`: tap →
+  CapsLock, hold → Meta layer); a tap shorter than
   200 ms with no other key pressed while Search is down also emits CapsLock (at
   >=200 ms, or after another key press, it does not). Search+top-row emits
   F1-F10 in either release order; a top-row key pressed alone keeps its
-  media/action key.
+  media/action key. In the same `[meta:M]` layer, hold Search/Meta + Backspace
+  → `Delete` (this is active by default in `cros.conf`); plain Backspace alone
+  stays Backspace.
+* **Optional Left Alt+Backspace → `Delete` (inactive by default)**: never
+  edit a live file under `/etc/keyd/` directly, and never copy the repo
+  `cros.conf` over an existing or customized config. Follow only the
+  self-contained "Updating an existing installation" subsection in
+  [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
+  it stages and validates only the single owning config and activates only
+  that file; if the commented pair is present, uncomment both lines, and
+  if the pair is absent, add or merge the `[alt:A]` block as described
+  there (STOP on a conflicting local `backspace` binding); it preserves
+  the recorded service state (a stopped or disabled service is not enabled
+  or started for a mere update, and live verification is deferred until
+  it is next started — the verify block then judges the state at that
+  time: active verifies, still inactive defers, failed/unknown or
+  unexpectedly stopped fails and rolls back), verifies that the new
+  current invocation still matches the same owner, and rolls back only
+  that owner on error. Do not substitute
+  the install or migration activation/rollback steps for it; revert via
+  the same subsection. It can coexist with the Search binding, and Right
+  Alt/AltGr (`rightalt`/`altgr`) is unchanged. Trade-off: Left
+  Alt+Backspace normally deletes the previous word in terminals, so
+  enabling it overrides that system-wide on the internal keyboard.
 * `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the
   internal keyboard on Chell) — not a Chell DMI identity. USB/Bluetooth
   external keyboards have different ids and keep their own config; any other
