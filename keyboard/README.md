@@ -786,6 +786,9 @@ loops for an update (both loops also promote a stale
     meta-equivalent header that is not exact-form, STOP for a
     deliberate merge. If there is exactly one meta-equivalent
     header and it is exact-form (`[meta]` or `[meta:M]`): if it
+    has more than one active `backspace` binding, STOP for a
+    deliberate merge — keyd takes the last binding, so neither
+    doing nothing nor adding one is intent-safe. If it
     has no `backspace` binding (awk attribution above), add
     exactly `backspace = delete` inside that section, after its
     last binding — a bare `[meta]` stays bare, with no new
@@ -816,6 +819,9 @@ loops for an update (both loops also promote a stale
     or `[alt:A]`), this branch wins over the pair branches
     below even if a commented pair or fragment is also present
     (leave any such commented lines untouched). If that section
+    has more than one active `backspace` binding, STOP for a
+    deliberate merge — keyd takes the last binding, so neither
+    doing nothing nor adding one is intent-safe. If that section
     has no active `backspace` binding (awk attribution above),
     add only `backspace = delete` inside it, at the end of the
     section, with no second header — a bare `[alt]` stays
@@ -1101,11 +1107,14 @@ loops for an update (both loops also promote a stale
     on the staged copy and count active alt-/meta-/
     altgr-equivalent headers by exact name before `:`. Apply
     exactly the one sub-branch below matching the shape this
-    update created. If the shape is multiple, ambiguous or
-    mixed — for example a bare `[alt]` section together with
-    an uncommented pair that the forward procedure would not
-    have produced — STOP for a deliberate merge and make no
-    revert edit here.
+    update created. If you are reverting Alt and the Alt shape
+    is multiple, ambiguous or mixed — for example a bare
+    `[alt]` section together with an uncommented pair that the
+    forward procedure would not have produced — STOP for a
+    deliberate merge and make no Alt revert edit here; this
+    Alt-shape STOP applies when reverting Alt, while a
+    Search-only revert is governed by the Search/meta shape
+    only.
   * **Uncommented shipped pair:** re-comment exactly both lines
     (`# [alt:A]` and `# backspace = delete`). This branch
     applies only to the pair-present shape: no alt-equivalent
@@ -1137,10 +1146,9 @@ loops for an update (both loops also promote a stale
     * binding-only commented (header inserted by normalize):
       remove the inserted header and binding lines — the original
       stranded commented binding is not restored byte-for-byte;
-    * active header (`[alt:A]` or `[alt]` pre-existed active)
-      with commented binding: re-comment only the binding,
-      never re-comment the pre-existing active header (as in
-      the merged-binding branch above).
+    * active header with commented binding: not a normalize
+      shape (forward normalization ran only at alt-equivalent
+      count 0) — see the merged-binding branch above instead.
   * **Inserted Search line:** if this update inserted
     `backspace = delete` into a single exact-form
     meta-equivalent section (`[meta:M]` or bare `[meta]`),

@@ -129,9 +129,12 @@
   if the pair is absent, add or merge the `[alt:A]` block as described
   there (STOP on a conflicting local `backspace` binding); it preserves
   the recorded service state (a stopped or disabled service is not enabled
-  or started for a mere update, and live verification is deferred to the
-  next start), verifies that the new current invocation still matches the
-  same owner, and rolls back only that owner on error. Do not substitute
+  or started for a mere update, and live verification is deferred until
+  it is next started — the verify block then judges the state at that
+  time: active verifies, still inactive defers, failed/unknown or
+  unexpectedly stopped fails and rolls back), verifies that the new
+  current invocation still matches the same owner, and rolls back only
+  that owner on error. Do not substitute
   the install or migration activation/rollback steps for it; revert via
   the same subsection. It can coexist with the Search binding, and Right
   Alt/AltGr (`rightalt`/`altgr`) is unchanged. Trade-off: Left
