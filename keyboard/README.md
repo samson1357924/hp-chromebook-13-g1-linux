@@ -584,8 +584,10 @@ loops for an update (both loops also promote a stale
   `[alt...]` layer), or if an include is unresolved. An unrelated
   resolvable include may stay: for example, an included file that
   supplies only `[global]` and that you do not edit — staging in
-  the same directory preserves its resolution, and the validation
-  block below checks that each target exists. An owner outside
+  the same directory preserves its resolution, and, on the >= 2.6
+  path, the validation block below checks that each target exists
+  (the < 2.6 path is prose-inspection-gated above, plus the
+  post-activation journal check and rollback below). An owner outside
   `/etc/keyd/`, or an owner that is a symlink, is likewise a STOP
   for this subsection (the setup block below guards both):
   neither the snapshot nor the rollback here covers such a file.
@@ -699,13 +701,88 @@ loops for an update (both loops also promote a stale
   printf '%s\n' "${changed[@]}" | sudo tee "$snap/changed.list" >/dev/null \
     || { echo "could not persist $snap/changed.list; STOP" >&2; exit 1; }
   sudo cp -a "$owner" "$candidate" || { echo "staging $owner failed; nothing live changed" >&2; exit 1; }
-  sudoedit "$candidate"   # edit Search Delete / Left Alt in the staged copy ONLY
+  # Stage only: do not edit yet. Inspect "$candidate" with the next
+  # block first, then edit the staged copy by the branch it shows.
   ```
 
-* In the staged copy only: add `backspace = delete` to `[meta:M]` if the
-  Search chord is missing, and/or uncomment exactly the two lines
-  `# [alt:A]` and `# backspace = delete` for the Left Alt opt-in (Right
-  Alt/AltGr stays unchanged).
+* **Inspect the staged copy before editing it.** Run the next block
+  on `$candidate` only (the staged copy above, never the live
+  `$owner`). The `|| true` suffixes are deliberate: a grep with no
+  match is positive evidence for the absent-pair branch, and it
+  must not abort a root shell. Read the outputs together: the first
+  grep lists the relevant section headers and every `backspace =`
+  line; the awk attributes each such line to the most recent header
+  above it — including a commented `# [alt:A]`, so a commented pair
+  is not misread as part of `[meta:M]`; the last grep lists active
+  `[alt...` headers (a `[altgr:...]` line there is AltGr, not an
+  `[alt:...]` section).
+
+  ```bash
+  sudo grep -nE '^[[:space:]]*#?[[:space:]]*\[(alt[^]]*|meta[^]]*|global)\]|^[[:space:]]*#?[[:space:]]*backspace[[:space:]]*=' "$candidate" || true
+  sudo awk '/^[[:space:]]*#?[[:space:]]*\[/ {sec=$0} /backspace[[:space:]]*=/ {print FNR ": " sec " => " $0}' "$candidate" || true
+  sudo grep -nE '^[[:space:]]*\[alt' "$candidate" || true
+  ```
+
+* **Edit the staged copy only, by branch:** run
+  `sudoedit "$candidate"`. Apply the Search Delete bullet below
+  only if you are adding Search+Backspace in this update (and
+  follow its shape/STOP cases); apply exactly one Left Alt branch
+  below only if you are enabling Left Alt in this update — the one
+  matching the staged shape (if it matches more than one, follow
+  the STOP/cross-reference in those bullets). If you are not
+  enabling Left Alt, make no Alt edit (the Alt STOP branches do
+  not apply, but the Search/meta and scope/include gates still
+  do). If you are reverting Left Alt instead of enabling it, do
+  not use the forward branches — use the opt-in revert branches
+  below (revert bullet). Do not copy the repo `cros.conf` over
+  the staged file.
+
+  * **Search Delete:** if `[meta:M]` has no `backspace` binding,
+    add exactly `backspace = delete` inside `[meta:M]` after its
+    last binding. If `[meta:M]` already binds `backspace` to
+    another value, STOP for a deliberate merge — do not silently
+    overwrite it. If it already binds `backspace = delete`, do
+    nothing for Search Delete.
+  * **Pair present:** a consecutive commented `# [alt:A]` immediately
+    followed by `# backspace = delete`, with no active `[alt:...]`
+    section (a lone `[altgr:G]` does not block this branch):
+    uncomment exactly those two lines. Right Alt/AltGr stays
+    unchanged.
+  * **Pair absent, no `[alt:...]` section at all (pre-PR):** no
+    commented pair and no `[alt:...]` section (a `[altgr:G]`
+    section alone is not an `[alt:...]` section — see the
+    only-AltGr bullet below): insert exactly `[alt:A]` then
+    `backspace = delete` as a new section immediately after the
+    `[meta:M]` bindings and before `[global]` (mirror the shipped
+    layout; if there is no `[global]`, after the last `[meta:M]`
+    binding). Never add a bare `backspace = delete` inside
+    `[meta:M]` for Left Alt — that would become a second Search
+    chord.
+  * **Existing active `[alt:A]`, no `backspace` inside:** add only
+    `backspace = delete` inside that section, at the end of the
+    section, with no second header, preserving all other bindings.
+    If it already has `backspace = delete`, do nothing. If it has
+    `backspace = <other>`, STOP for a deliberate merge — do not
+    overwrite that binding in this update.
+  * **Only `[altgr:G]` exists:** do not add or repurpose a binding
+    inside `[altgr:G]`; add a separate `[alt:A]` block by the
+    pair-absent bullet above instead, and preserve `[altgr:G]`
+    verbatim.
+  * **Ambiguous Alt header:** an `[alt:...]` header that is not
+    exactly `[alt:A]`, or multiple active `[alt:A]` headers: STOP
+    for a deliberate merge.
+  * **Partial/drifted pair:** only one of the pair is commented, or
+    the pair is non-adjacent or spacing-drifted (for example
+    `#backspace=delete`): normalize the staged copy to exactly
+    `[alt:A]` followed by `backspace = delete` — adjacent, single
+    spaces around `=`, in their own section after `[meta:M]` and
+    before `[global]` (if there is no `[global]`, immediately after
+    the last `[meta:M]` binding) — and remove any stranded
+    duplicate lines so exactly one pair remains.
+  * **Alt binding in an included file:** if the owner includes
+    another file and the Alt binding lives there, STOP for a
+    deliberate merge — do not silently edit that second file under
+    this owner-only branch (consistent with the include rule above).
 * **keyd >= 2.6: validate only the candidate.** `keyd check` is
   syntax-only and cannot detect duplicate or equal-rank ids (step
   2), so the verify block below is still required. Every include
@@ -717,7 +794,8 @@ loops for an update (both loops also promote a stale
 
   ```bash
   # keyd >= 2.6 only. Fresh shell: run the recovery block first.
-  : "${candidate:?set candidate in setup (candidate=\$owner.staged)}"
+  : "${owner:?set owner in setup}"
+  candidate="$owner.staged"
   [ -e "$candidate" ] || { echo "candidate missing: $candidate; STOP" >&2; exit 1; }
   dir=$(dirname "$candidate")
   while read -r inc; do
@@ -893,13 +971,48 @@ loops for an update (both loops also promote a stale
   fi
   ```
 
-* To revert, use the same workflow on a staged copy with the two Left Alt
-  lines re-commented and/or the `[meta:M]` `backspace = delete` line
-  removed to disable Search Delete: validate, activate, re-verify, and
-  roll back (owner-only rollback below) on any error. This deliberate,
-  re-validated revert (the same workflow with the edit reversed) is
-  different from the error rollback below, which restores the snapshot
-  on any error.
+* **To revert (opt-in revert, not error rollback):** use the same
+  workflow on a staged copy — stage only the owner, edit the staged
+  copy by the branch below, then validate, activate and re-verify
+  per the blocks above, rolling back (owner-only rollback below) on
+  any error. This deliberate, re-validated revert is different from
+  the error rollback below, which restores the snapshot's exact
+  bytes on any error. Apply only the revert sub-branch for what
+  you are reverting in this update: a Search-only revert makes no
+  Alt edit (the Alt revert branches do not apply), and an Alt-only
+  revert makes no `[meta:M]` edit (the Inserted Search line branch
+  does not apply). Revert only the specific mapping this update
+  added or normalized, by branch:
+
+  * **Uncommented shipped pair:** re-comment exactly both lines
+    (`# [alt:A]` and `# backspace = delete`).
+  * **Newly inserted `[alt:A]` section:** remove exactly the
+    inserted header and binding lines. (This also covers a section
+    inserted while only `[altgr:G]` pre-existed: preserve
+    `[altgr:G]` verbatim.)
+  * **Binding merged into a pre-existing active `[alt:A]`:** remove
+    only the added `backspace = delete` line; the header and all
+    pre-existing bindings stay.
+  * **Normalized partial/drifted pair:** revert only what this
+    update added or normalized, by its original shape:
+    * drifted commented pair (both lines commented, spacing-drifted
+      or non-adjacent): re-comment the normalized pair;
+    * header-only commented (`# [alt:A]`, binding added by
+      normalize): remove the added binding line and re-comment
+      the header only (back to the original);
+    * binding-only commented (header inserted by normalize):
+      remove the inserted header and binding lines — the original
+      stranded commented binding is not restored byte-for-byte;
+    * active header (`[alt:A]` pre-existed active) with commented
+      binding: re-comment only the binding, never re-comment the
+      pre-existing active header (as in the merged-binding branch
+      above).
+  * **Inserted Search line:** if this update inserted
+    `backspace = delete` into `[meta:M]`, remove only that
+    `[meta:M]` line.
+  * **Pre-existing binding that caused a STOP:** never delete it.
+    (A STOP branch made no edit here; handle it as a deliberate
+    merge outside this update.)
 * **On any error: roll back only the owner.** Run this promptly on
   any activation, restart, parse or verify failure: it restores
   only `$owner` from the new snapshot, removes only
