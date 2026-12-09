@@ -6,7 +6,8 @@ ChromeOS 裝置以專用頂排動作鍵取代傳統
 F1-F12 鍵。在標準 Linux 下，這些鍵可在
 kernel/硬體層以 `systemd-hwdb` 映射，或在輸入守護程式層以
 `keyd` 映射。預設 `systemd-hwdb` 映射只送出 ChromeOS/多媒體動作 —
-本身不送出 F1-F10；那些來自選用的 `keyd` 設定。
+本身不送出 F1-F10；那些（以及 Search+Backspace → `Delete`）來自選用的
+`keyd` 設定。
 
 ---
 
@@ -25,8 +26,14 @@ kernel/硬體層以 `systemd-hwdb` 映射，或在輸入守護程式層以
 | **頂排 9** | 🔉（音量降低） | `KEYBOARD_KEY_ae` | `KEY_VOLUMEDOWN` | 音量降低 | `F9` |
 | **頂排 10** | 🔊（音量提高） | `KEYBOARD_KEY_b0` | `KEY_VOLUMEUP` | 音量提高 | `F10` |
 | **Search／啟動器** | 🔍（Search） | `KEYBOARD_KEY_db`¹ | `KEY_LEFTMETA`¹ | Super/Meta | —（修飾鍵本身） |
+| **Backspace** | ⌫（Backspace） | —² | —²（未重新映射） | Backspace | `Delete` |
 
 ¹ Kernel `atkbd` 預設（`db` → `KEY_LEFTMETA`）；本 repo 的 hwdb 沒有 `db` 項目。
+² Backspace 不是頂排 `hwdb` 鍵（repo 的 hwdb 沒有 Backspace 項目，
+沿用 kernel 預設，且 keyd `[main]` 也沒有 Backspace 綁定）：單按
+Backspace 仍為 Backspace；只有 `keyd` 的 `[meta:M]` 層在按住
+Search/Meta 時將它映射為 `Delete`（見下方選項 2 的「以 Backspace
+產生 Delete（向前刪除）」）。
 
 「單按（預設）」欄是沒有 `keyd` 時的 `hwdb` 動作：
 頂排鍵維持 ChromeOS/多媒體動作，Search 則是單純的 Super/Meta。
@@ -39,7 +46,9 @@ kernel/硬體層以 `systemd-hwdb` 映射，或在輸入守護程式層以
 Meta 放開包在 Ctrl 按下/放開中（修飾鍵防護：Ctrl down → Meta up →
 Ctrl up），降低桌面環境把它視為單純 Super 輕觸的機會；若 Ctrl 已
 按住，防護無法套用，但輕觸仍會送出 CapsLock。
-單按頂排鍵則保留其多媒體/動作鍵。
+單按頂排鍵則保留其多媒體/動作鍵。在同一個 Meta 層中，按住
+Search/Meta 並按下 Backspace 會送出 `Delete`（向前刪除）；單按
+Backspace 仍為 Backspace。
 
 ---
 
@@ -65,11 +74,15 @@ chmod +x keyboard/install-keyboard.sh
 
 ---
 
-### 選項 2：`keyd` 守護程式（選用 — 按住 Search/Meta 取得 F1-F10）
+### 選項 2：`keyd` 守護程式（選用 — 按住 Search/Meta 取得 F1-F10 與 Delete）
 
 `keyboard/keyd/cros.conf` 讓 **Search 鍵**在**輕觸時為 CapsLock**、
-**按住時為 Super/Meta**。Search 在按下瞬間即為 Meta/Super，
-按住期間皆然；Search+頂排會產生上表所列的 `F1-F10`，
+**按住時為 Super/Meta**：它是 `[main]` 中的
+`overload(meta, capslock)`，搭配 `[global] overload_tap_timeout = 200`，
+因此輕觸會送出 CapsLock，按住 Search 則進入同時承載下方 F1-F10
+頂排映射與 Search+Backspace → `Delete` 的 Meta 層。Search
+在按下瞬間即為 Meta/Super，按住期間皆然；Search+頂排會產生
+上表所列的 `F1-F10`，
 無論放開順序（含快速和弦），不送 CapsLock 也不送多媒體
 鍵。短於 200 ms 且按住 Search 期間未按其他鍵的輕觸
 也會送出 CapsLock；達 200 ms 或期間按過其他鍵則
@@ -86,6 +99,25 @@ chmod +x keyboard/install-keyboard.sh
 `0001:0001` 的 AT 鍵盤（PS/2、uinput 等）也會符合。由於 hwdb 將
 scancode `0x91` 映射為 `KEY_F11`，keyd 看到的全螢幕鍵是 `f11` — 因此
 `[meta:M]` 段使用 `f11 = f4`，而不是 `fullscreen` 這類名稱。
+
+#### 以 Backspace 產生 Delete（向前刪除）
+
+| 和弦 | 結果 | 在 `keyboard/keyd/cros.conf` 中的狀態 |
+| :--- | :--- | :--- |
+| 按住 Search/Meta + Backspace | `Delete`（向前刪除） | 選用 `keyd` 設定中**預設啟用**：`[meta:M]` 中的 `backspace = delete`，與 Search+頂排 → F1-F10 並列。單按 Backspace 仍為 Backspace（`[main]` 沒有 Backspace 綁定）。 |
+| Alt + Backspace | `Delete`（ChromeOS 風格的向前刪除） | **選用，預設未啟用**：取消註解 `# [alt:A]`／`# backspace = delete` 區塊的兩行。它可與上方的 Search 綁定共存。 |
+
+Search 和弦之所以有效：Search 是 `overload(meta, capslock)`，搭配
+`[global] overload_tap_timeout = 200` — 輕觸 Search 取得 CapsLock，
+按住則進入 Meta 層（`[meta:M]`），F1-F10 映射與
+`backspace = delete` 都在該層。
+
+選用 Alt 區塊的取捨：在終端機中，Alt+Backspace 通常是刪除前一個字；
+啟用它會在內建鍵盤上全系統取代該行為（設定範圍限定為
+`k:0001:0001`）。若要啟用，請編輯已安裝的設定
+（`/etc/keyd/chell.conf`），取消註解上述兩行，以 `keyd check` 驗證
+（適用時需 keyd >= 2.6；舊版 keyd 的備援見步驟 8），然後重新啟動
+`keyd`（`sudo systemctl restart keyd`），再使用新的和弦。
 
 0. 前置條件：安裝 `keyd`，先套用 hwdb 頂排映射（
    keyd 設定綁定 hwdb 鍵名），並在 repo 根目錄執行所有指令：
@@ -484,8 +516,10 @@ busctl --user call org.gnome.SettingsDaemon.Power /org/gnome/SettingsDaemon/Powe
 
 ## 🧪 驗證與測試
 
-預設 `hwdb` 映射與選用的 `keyd` F1-F10 層出現在
-不同的輸入裝置上，請分別驗證。
+預設 `hwdb` 映射與選用的 `keyd` F1-F10/Delete 層出現在
+不同的輸入裝置上，請分別驗證。Search+Backspace → `Delete`
+綁定僅經靜態測試涵蓋（`bash tests/keyboard-keyd-test.sh`，
+226 項檢查）；不主張 Delete 經 `evtest` 擷取或實體按鍵驗證。
 
 **1. 預設 `hwdb` 頂排 keycode** — 停止 `keyd`，再對
 實體鍵盤使用 `evtest`：
@@ -502,7 +536,8 @@ sudo evtest
 的停止指令也無害。
 
 **2. 選用的 `keyd` F1-F10** — 啟動 `keyd` 並在按住
-Search/Meta 時觀察其虛擬鍵盤：
+Search/Meta 時觀察其虛擬鍵盤（下方的 `evtest` 程序是觀察
+F1-F10 頂排層；依上述說明，Delete 僅經靜態測試）：
 
 ```bash
 sudo systemctl start keyd

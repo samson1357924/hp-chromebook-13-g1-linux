@@ -95,7 +95,7 @@
   Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it does **not**
   emit F1-F10 by itself.
 
-### 6.1 Need F1-F10 from the top row?
+### 6.1 Need F1-F10 from the top row, or Delete from Search+Backspace?
 
 * **Solution**: The default `hwdb` mapping (item 6) is a prerequisite: install it
   first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
@@ -107,11 +107,22 @@
   installs the optional config as `/etc/keyd/chell.conf` and never replaces
   `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id
   line.
-* **Behavior**: Search is Meta/Super immediately while held; a tap shorter than
+* **Behavior**: Search is Meta/Super immediately while held
+  (`overload(meta, capslock)` + `[global] overload_tap_timeout=200`: tap →
+  CapsLock, hold → Meta layer); a tap shorter than
   200 ms with no other key pressed while Search is down also emits CapsLock (at
   >=200 ms, or after another key press, it does not). Search+top-row emits
   F1-F10 in either release order; a top-row key pressed alone keeps its
-  media/action key.
+  media/action key. In the same `[meta:M]` layer, hold Search/Meta + Backspace
+  → `Delete` (this is active by default in `cros.conf`); plain Backspace alone
+  stays Backspace.
+* **Optional Alt+Backspace → `Delete` (inactive by default)**: uncomment the
+  `[alt:A]` block in the installed `cros.conf` (`/etc/keyd/chell.conf`) to also
+  get ChromeOS-style Alt+Backspace → `Delete`; it can coexist with the Search
+  binding. Trade-off: Alt+Backspace normally deletes the previous word in
+  terminals, so enabling it overrides that system-wide on the internal
+  keyboard. After editing, validate with `keyd check` (requires keyd >= 2.6
+  where available) and restart `keyd` (`sudo systemctl restart keyd`).
 * `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the
   internal keyboard on Chell) — not a Chell DMI identity. USB/Bluetooth
   external keyboards have different ids and keep their own config; any other

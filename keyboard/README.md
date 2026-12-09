@@ -6,7 +6,8 @@ ChromeOS devices feature dedicated top-row action keys instead of traditional
 F1-F12 keys. Under standard Linux, these keys can be mapped either at the
 kernel/hardware level using `systemd-hwdb` or at the input daemon level using
 `keyd`. The default `systemd-hwdb` mapping emits ChromeOS/media actions only —
-it does not emit F1-F10 by itself; those come from the optional `keyd` config.
+it does not emit F1-F10 by itself; those (and Search+Backspace → `Delete`) come
+from the optional `keyd` config.
 
 ---
 
@@ -25,8 +26,12 @@ it does not emit F1-F10 by itself; those come from the optional `keyd` config.
 | **Top 9** | 🔉 (Volume Down) | `KEYBOARD_KEY_ae` | `KEY_VOLUMEDOWN` | Volume Down | `F9` |
 | **Top 10** | 🔊 (Volume Up) | `KEYBOARD_KEY_b0` | `KEY_VOLUMEUP` | Volume Up | `F10` |
 | **Search / Launcher** | 🔍 (Search) | `KEYBOARD_KEY_db`¹ | `KEY_LEFTMETA`¹ | Super/Meta | — (the modifier itself) |
+| **Backspace** | ⌫ (Backspace) | —² | —² (not remapped) | Backspace | `Delete` |
 
 ¹ Kernel `atkbd` default (`db` → `KEY_LEFTMETA`); the repo hwdb has no `db` entry.
+² Backspace is not a top-row `hwdb` key: plain Backspace stays Backspace; only the
+`keyd` `[meta:M]` layer maps it to `Delete` while Search/Meta is held (see
+"Delete (forward delete) from Backspace" under Option 2 below).
 
 The "Single press (default)" column is the `hwdb` action without `keyd`:
 top-row keys stay ChromeOS/media actions and Search is plain Super/Meta.
@@ -39,7 +44,9 @@ emits a transient Super/Meta press+release before CapsLock, so keyd wraps the
 Meta release in a Ctrl press/release (modifier guard: Ctrl down → Meta up →
 Ctrl up) which reduces the chance a desktop treats it as a bare Super tap; the guard cannot apply
 if Ctrl is already held, but the tap still emits CapsLock.
-A top-row key pressed alone keeps its media/action key.
+A top-row key pressed alone keeps its media/action key. In the same Meta layer,
+holding Search/Meta and pressing Backspace emits `Delete` (forward delete);
+plain Backspace alone stays Backspace.
 
 ---
 
@@ -65,10 +72,13 @@ chmod +x keyboard/install-keyboard.sh
 
 ---
 
-### Option 2: `keyd` Daemon (optional — F1-F10 via Search/Meta hold)
+### Option 2: `keyd` Daemon (optional — F1-F10 and Delete via Search/Meta hold)
 
 `keyboard/keyd/cros.conf` makes the **Search key** act as **CapsLock on tap**
-and **Super/Meta on hold**. Search is Meta/Super immediately from key-down
+and **Super/Meta on hold**: it is `overload(meta, capslock)` in `[main]` with
+`[global] overload_tap_timeout = 200`, so a tap emits CapsLock and holding
+Search enters the Meta layer that carries both the F1-F10 top-row mappings
+below and Search+Backspace → `Delete`. Search is Meta/Super immediately from key-down
 while held, and Search+top-row produces `F1-F10` as listed in the table above
 in either release order (fast chords included), with no CapsLock and no media
 key. A tap shorter than 200 ms with no other key pressed while Search is down
@@ -86,6 +96,26 @@ external keyboards have different ids and keep their own config. Any other AT
 keyboard advertising `0001:0001` (PS/2, uinput, ...) would also match. Because the hwdb maps
 scancode `0x91` to `KEY_F11`, keyd sees the Fullscreen key as `f11` — hence
 `f11 = f4` in the `[meta:M]` section instead of a name like `fullscreen`.
+
+#### Delete (forward delete) from Backspace
+
+| Chord | Result | Status in `keyboard/keyd/cros.conf` |
+| :--- | :--- | :--- |
+| Hold Search/Meta + Backspace | `Delete` (forward delete) | **Active by default** in the optional `keyd` config: `backspace = delete` in `[meta:M]`, alongside Search+top-row → F1-F10. Plain Backspace alone stays Backspace (`[main]` has no Backspace binding). |
+| Alt + Backspace | `Delete` (ChromeOS-style forward delete) | **Optional, inactive by default**: uncomment the `# [alt:A]` / `# backspace = delete` block. It can coexist with the Search binding above. |
+
+Why the Search chord works: Search is `overload(meta, capslock)` with
+`[global] overload_tap_timeout = 200` — tap Search for CapsLock, hold it to
+enter the Meta layer (`[meta:M]`) where both the F1-F10 mappings and
+`backspace = delete` live.
+
+Trade-off of the optional Alt block: in terminals Alt+Backspace normally
+deletes the previous word; enabling it overrides that system-wide on the
+internal keyboard (the config is scoped to `k:0001:0001`). To enable it, edit
+the installed config (`/etc/keyd/chell.conf`), validate it with `keyd check`
+(requires keyd >= 2.6 where available; see step 8 for the older-keyd
+fallback), then restart `keyd` (`sudo systemctl restart keyd`)
+before relying on the new chord.
 
 0. Prerequisites: install `keyd`, apply the hwdb top-row mapping first (the
    keyd config binds hwdb key names), and run every command from the repo root:
@@ -493,8 +523,11 @@ busctl --user call org.gnome.SettingsDaemon.Power /org/gnome/SettingsDaemon/Powe
 
 ## 🧪 Verification & Testing
 
-The default `hwdb` mapping and the optional `keyd` F1-F10 layer appear on
-different input devices, so verify them separately.
+The default `hwdb` mapping and the optional `keyd` F1-F10/Delete layer appear on
+different input devices, so verify them separately. The Search+Backspace →
+`Delete` binding is covered by the static config test only
+(`bash tests/keyboard-keyd-test.sh`, 226 checks); no `evtest` capture or
+physical-keypress verification is claimed for Delete.
 
 **1. Default `hwdb` top-row keycodes** — stop `keyd`, then use `evtest` on the
 physical keyboard:
@@ -511,7 +544,8 @@ emit F1-F10. The `2>/dev/null || true` suffix makes the stop harmless when
 `keyd` was never installed.
 
 **2. Optional `keyd` F1-F10** — start `keyd` and observe its virtual keyboard
-while Search/Meta is held:
+while Search/Meta is held (the `evtest` procedure below is for observing the
+F1-F10 top-row layer; Delete is static-tested only, per the note above):
 
 ```bash
 sudo systemctl start keyd

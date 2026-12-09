@@ -188,10 +188,11 @@
   ./setup.sh --keyboard
   ```
 
-### 10. 想要 F1-F10，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
+### 10. 想要 F1-F10、用 Search+Backspace 產生 Delete，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
 * **解決方法**：先安裝並套用 hwdb 頂排映射（`./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（`chell.conf` 已存在時停止；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只移除 Chell 的 id 行。
-* **行為**：按住 Search 時會立即作為 Meta/Super；短於 200 ms 且按住 Search 期間未按其他鍵的輕觸才送出 CapsLock（≥200 ms 或期間按過其他鍵則不會）。Search+頂排無論放開順序都會產生 F1-F10；單按頂排鍵則保留其多媒體/動作鍵。
+* **行為**：按住 Search 時會立即作為 Meta/Super（`overload(meta, capslock)` + `[global] overload_tap_timeout=200`：輕觸 → CapsLock、按住 → Meta 層）；短於 200 ms 且按住 Search 期間未按其他鍵的輕觸才送出 CapsLock（≥200 ms 或期間按過其他鍵則不會）。Search+頂排無論放開順序都會產生 F1-F10；單按頂排鍵則保留其多媒體/動作鍵。在同一 `[meta:M]` 層中，按住 Search/Meta + Backspace → `Delete`（此綁定在 `cros.conf` 中預設啟用）；單按 Backspace 仍為 Backspace。
+* **選用的 Alt+Backspace → `Delete`（預設未啟用）**：取消已安裝 `cros.conf`（`/etc/keyd/chell.conf`）中 `[alt:A]` 區塊的註解，即可同時取得 ChromeOS 風格的 Alt+Backspace → `Delete`；它可與 Search 綁定共存。取捨：Alt+Backspace 在終端機中通常是刪除前一個字，因此啟用後會在內建鍵盤上全系統取代該行為。編輯後，請以 `keyd check` 驗證（需要時適用 keyd >= 2.6），並重新啟動 `keyd`（`sudo systemctl restart keyd`）。
 * `k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分。USB/藍牙外接鍵盤有不同 id，會保有自己的設定；任何宣稱 `0001:0001` 的其他 AT 鍵盤（例如 PS/2、uinput）也會符合。
 * **裝置探索／日誌證據**：若不清楚內建鍵盤的 device id，先停止 `keyd`（`sudo systemctl stop keyd`），執行 `sudo keyd.rvaiya monitor`（Debian/Ubuntu 套件）或 `sudo keyd monitor`（原始碼編譯），按下 Search 與任一頂排鍵，記下**完整**的 device id，再執行 `sudo systemctl start keyd`。若要查看目前服務 invocation 的日誌，請使用 `journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"`。
 * `keyd check` 需 keyd >= 2.6。`keyd.rvaiya` 是 Debian/Ubuntu 的**套件**執行檔（服務仍名為 `keyd`）；原始碼編譯會安裝 `keyd` 於 `/usr/local/bin/keyd`，因此該處適用 `keyd check ...`。Ubuntu 26.04 內建 2.5.0，指令會印出用法並以 0 結束，但**不會驗證任何內容** — 正式流程的備援步驟已涵蓋此情況。
