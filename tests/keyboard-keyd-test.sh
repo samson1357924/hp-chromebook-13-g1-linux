@@ -159,17 +159,17 @@ assert_eq "0" "$(grep -cE '^[[:space:]]*\[alt[^]]*\][[:space:]]*$' "$CONFIG" || 
 assert_eq "0" "$(grep -cE '^[[:space:]]*\[alt' "$CONFIG" || true)" "config must not contain a non-comment line starting with '[alt' (optional Alt+Backspace must stay inactive by default)"
 alt_header_line="$(grep -nE '^[[:space:]]*#[[:space:]]*\[alt:A\][[:space:]]*$' "$CONFIG" | head -n 1 | cut -d: -f1 || true)"
 alt_binding_line="$(grep -nE '^[[:space:]]*#[[:space:]]*backspace[[:space:]]*=[[:space:]]*delete[[:space:]]*$' "$CONFIG" | head -n 1 | cut -d: -f1 || true)"
-meta_volumeup_line="$(grep -nFx -- 'volumeup = f10' "$CONFIG" | head -n 1 | cut -d: -f1 || true)"
+meta_backspace_line="$(grep -nFx -- 'backspace = delete' "$CONFIG" | head -n 1 | cut -d: -f1 || true)"
 global_line="$(grep -nE '^[[:space:]]*\[global\][[:space:]]*$' "$CONFIG" | head -n 1 | cut -d: -f1 || true)"
 if [ -n "$alt_header_line" ] && [ -n "$alt_binding_line" ] && [ "$alt_binding_line" -eq $((alt_header_line + 1)) ]; then
     ok
 else
     fail "commented optional '# backspace = delete' must immediately follow the commented '# [alt:A]' header"
 fi
-if [ -n "$meta_volumeup_line" ] && [ -n "$alt_header_line" ] && [ "$meta_volumeup_line" -lt "$alt_header_line" ]; then
+if [ -n "$meta_backspace_line" ] && [ -n "$alt_header_line" ] && [ "$meta_backspace_line" -lt "$alt_header_line" ]; then
     ok
 else
-    fail "commented optional Alt block must be located after 'volumeup = f10' in [meta:M]"
+    fail "commented optional Alt block must be located after 'backspace = delete' in [meta:M]"
 fi
 if [ -n "$alt_header_line" ] && [ -n "$alt_binding_line" ] && [ -n "$global_line" ] && [ "$alt_header_line" -lt "$global_line" ] && [ "$alt_binding_line" -lt "$global_line" ]; then
     ok
@@ -188,7 +188,7 @@ assert_eq "overload_tap_timeout = 200" "$(cat "$SANDBOX/global.conf")" "[global]
 # 6. Exactly the expected sections: a mapping moved into an unread section
 #    (or a duplicated section) must not pass unnoticed.
 # ---------------------------------------------------------------------------
-sections="$(grep -E '^[[:space:]]*\[.*\][[:space:]]*$' "$CONFIG" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '\n' ' ' || true)"
+sections="$(grep -E '^[[:space:]]*\[[^]]+\][[:space:]]*$' "$CONFIG" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' | tr '\n' ' ' || true)"
 sections="${sections% }"
 assert_eq "[ids] [main] [meta:M] [global]" "$sections" "config must contain exactly the sections [ids] [main] [meta:M] [global]"
 
