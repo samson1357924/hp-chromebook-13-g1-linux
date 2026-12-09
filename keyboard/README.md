@@ -198,6 +198,9 @@ the new subsection below, after step 9 — never edit a live file under
 
      No output means it is already installed; any output means it is
      customized: keep the customization and merge deliberately (step 5b).
+     (The sole exception is the Updating subsection below, and only when
+     `chell.conf` is the identified sole owner and the update is made in
+     a staged copy.)
    * No other file explicitly matches the internal keyboard (no `0001`
      prefix entry and no include that supplies one) -> simple install
      (step 5a).
@@ -405,6 +408,8 @@ the new subsection below, after step 9 — never edit a live file under
    ```
 
    Expect `match 0001:0001:... /etc/keyd/chell.conf (AT Translated Set 2 keyboard)`.
+   The Updating subsection below parameterizes this expected match file
+   by `$owner`; the example above is the `chell.conf`-owner case.
    If another file matched, inspect it and remove only the conflicting match
    (the same migration approach as step 5b); do not move whole files blindly.
 
@@ -505,33 +510,446 @@ optional Left Alt block, or both. Existing installs do **not** get new
 bindings automatically. Do not edit any live file under `/etc/keyd/`
 directly, and do not copy the repo `cros.conf` over an existing or
 customized config: preserve the local bindings in the owning file.
+This subsection is self-contained and owner-only: it stages, validates,
+activates, verifies and (on error) rolls back **only** the one owning
+file. It never creates a second `chell.conf`, never adds an exclusion
+for a simple update, and never runs the step 5b(5) or step 8 activation
+loops for an update (both loops also promote a stale
+`chell.conf.staged`).
 
-* Follow steps 0–4 first: record the prior service state (step 1),
-  inspect ownership, includes and the sole-owner question (step 2), and
-  take a **new** unique snapshot (step 3; an install-time snapshot does
-  not cover today's file).
-* Identify the one owning config the current invocation matches for
-  `0001:0001` (the method in step 6); stage only that owning file as
-  `<file>.staged` (step 5b(3)). Never create a second explicit device
-  match or a second file claiming the same device.
+* **Exception to the step 4 gate, and steps 0-3 first.** Follow steps
+  0-3 first (NOT "0-4"): record the prior service state (step 1),
+  inspect ownership, includes and the sole-owner question (step 2),
+  and take a **new** unique snapshot (step 3; an install-time snapshot
+  does not cover today's file). The step 4 gate still applies to
+  installing, overwriting or creating `chell.conf`. The sole
+  exception is this subsection, and only as a staged in-place update
+  of the identified sole owner below: never run a step 5a install
+  block to update, and never create `chell.conf` or add an exclusion
+  line for a simple update.
+* **Sole owner.** Identify the one file that owns the internal
+  keyboard for `0001:0001`. If `was_active` is `active`, use live
+  evidence (the method in step 6): exactly one current-invocation
+  `match` line for the internal keyboard must name `$owner`. Zero or
+  multiple such lines, or a match line naming a file outside
+  `/etc/keyd/`, means there is no sole owner here. If `was_active`
+  is `inactive`, use static evidence (step 2): exactly one file in
+  `/etc/keyd/` positively and explicitly claims the internal keyboard
+  (a `0001:0001`, `k:0001:0001` or full-id entry, or an `include`
+  that supplies one — but see the include rule below); call it the
+  "static owner, live result unverified". No other file may be an
+  equal-rank competitor: another file with a positive explicit entry
+  for the same device is a competitor, so STOP for this subsection
+  and use the step 5b migration instead. A wildcard-only other file
+  and exclusion-only lines are **not** competitors: inspect them,
+  leave them in place, and delete neither.
+* **`chell.conf` cases.** If `chell.conf` is `$owner`, proceed with
+  this subsection (staged copy only). If `chell.conf` exists but is
+  not `$owner`, STOP: use the deliberate device-scope migration
+  (step 5b(1)-(2), then the rest of step 5b). If `chell.conf` is
+  absent and another file is `$owner`, proceed only if the scope
+  check below passes; do not create `chell.conf` (or an exclusion)
+  for this update. If there is no owner at all, this subsection does
+  not apply: return to step 4 (fresh install in step 5a, or the
+  migration in step 5b).
+* **Scope prerequisite (owner-only check).** Set `owner` to the
+  tentative sole owner, then print its `[ids]` section and its
+  `include` lines:
+
+  ```bash
+  owner=/etc/keyd/default.conf   # EDIT: tentative owner; quote if spaces
+  sudo awk '/^[[:space:]]*\[ids\][[:space:]]*$/{n=1; print; next} /^[[:space:]]*\[/{n=0} n' "$owner"
+  sudo grep -n '^[[:space:]]*include[[:space:]]' "$owner" || true
+  ```
+
+  Judge the printed `[ids]` section with the include rule below
+  (comment and blank lines are not entries). **PASS** only if there
+  is at least one positive entry and **every** positive entry is
+  exactly `0001:0001`, `k:0001:0001`, or the full internal id
+  `0001:0001:<uid>` (`<vendor>:<product>:<uid>` form, likewise
+  `k:`-prefixed). Exclusion lines (`-<id>`) may exist: inspect them,
+  do not delete them; they are neither positive entries nor
+  competitors. **STOP** for this subsection and use the step 5b
+  scope migration instead on: a `*` entry, a vendor-only entry such
+  as `0001` or `k:0001`, any other vendor:product or full id, any
+  unrecognized positive entry, no `[ids]` section, or no positive
+  entry. The repo form `k:0001:0001` is scoped enough to PASS here:
+  it can still match any other AT keyboard advertising `0001:0001`
+  (PS/2, uinput, ...) — that residual caveat is restated under
+  Option 2 above and is **not** a STOP for an in-place update.
+* **Include rule.** For every `include` line printed above, STOP
+  for this subsection (use the step 5b migration / deliberate
+  handling instead) if any included file supplies an `[ids]`
+  section or a section to be edited (`[main]`, `[meta:M]`, or any
+  `[alt...]` layer), or if an include is unresolved. An unrelated
+  resolvable include may stay: for example, an included file that
+  supplies only `[global]` and that you do not edit — staging in
+  the same directory preserves its resolution, and the validation
+  block below checks that each target exists. An owner outside
+  `/etc/keyd/`, or an owner that is a symlink, is likewise a STOP
+  for this subsection (the setup block below guards both):
+  neither the snapshot nor the rollback here covers such a file.
+* **Service preservation — never enable here.** This update never
+  runs `systemctl enable`. Restart only if `was_active` is
+  `active`. The four recorded cases are:
+
+  * `enabled` + `active`: restart in the activation block; ends
+    `enabled` + `active`; verify now (verify block below).
+  * `enabled` + `inactive`: checked move only, do not start; ends
+    `enabled` + `inactive`; verification deferred (NOT verified)
+    until the next start.
+  * `disabled` + `active`: restart only, never enable; ends
+    `disabled` + `active`; verify now (verify block below).
+  * `disabled` + `inactive`: checked move only, do not start or
+    enable; ends `disabled` + `inactive`; verification deferred
+    (NOT verified) until the next start.
+
+  Any other `was_enabled`/`was_active` value (`masked`, `static`,
+  `failed`, empty, ...) is unexpected: STOP before staging or
+  activating and re-record the state (step 1) first. Deferred-case
+  honesty: when the service was inactive, the file is applied but
+  **NOT verified** in any current invocation — do not test chords
+  yet; the first checks at the next start are the verify block
+  below, then the chords. On keyd < 2.6 an inactive service also
+  cannot be post-activation-tested without starting it, so the
+  fallback block below STOPs before the move in that case: validate
+  the candidate with a >= 2.6 binary and use the >= 2.6 path, or
+  make a separate deliberate temporary-start decision by hand;
+  never leave an unvalidated config to load at the next start/boot.
+* **Fresh shell: run the recovery block first.** In the same shell
+  that took the snapshot and ran the setup block below, skip this
+  block. In a new shell, run this block first and re-enter the
+  EDIT values (the snapshot path printed in step 3, and the
+  `was_enabled`/`was_active` values recorded in step 1). Quote an
+  assignment if its path contains spaces.
+
+  ```bash
+  snap=/etc/keyd.bak.XXXXXXXX   # EDIT: the new snapshot path printed in step 3
+  if ! [ -d "$snap" ] || ! sudo test -e "$snap/changed.list"; then
+    echo "changed.list missing in $snap; STOP" >&2; exit 1
+  fi
+  mapfile -t changed < <(sudo cat "$snap/changed.list")
+  [ "${#changed[@]}" -eq 1 ] \
+    || { echo "changed.list must contain exactly one line (the owner); STOP" >&2; exit 1; }
+  owner="${changed[0]}"
+  candidate="$owner.staged"
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner from changed.list is outside /etc/keyd; STOP" >&2; exit 1 ;;
+  esac
+  # was_enabled/was_active are not persisted: re-enter the step 1 values, e.g.
+  # was_enabled=enabled; was_active=active   (EDIT to the recorded values)
+  : "${was_enabled:?re-enter was_enabled from step 1}"
+  : "${was_active:?re-enter was_active from step 1}"
+  ```
+
+* **Stage only the owner.** Set `owner` to the sole owner identified
+  above (the same value as in the scope check; quote the assignment
+  if the path contains spaces), reuse `snap` from step 3 and the
+  `was_enabled`/`was_active` recorded in step 1 (do NOT re-record
+  them now). Any pre-existing `*.staged` file — including a stale
+  `chell.conf.staged` — STOPs this block before anything is staged;
+  inspect it and move it away yourself (nothing here deletes or
+  promotes it). The exact target list is persisted as the sole line
+  of `changed.list` in the new snapshot, so a fresh shell can
+  recover it with the recovery block above.
+
+  ```bash
+  owner=/etc/keyd/default.conf   # EDIT: the one file the current invocation matched for 0001:0001 (step 6)
+  candidate="$owner.staged"
+  changed=( "$owner" )
+  snap=/etc/keyd.bak.XXXXXXXX   # EDIT: reuse the new snapshot path from step 3 (same shell)
+  # Reuse was_enabled/was_active recorded in step 1; do NOT re-record them now.
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd: the snapshot and rollback below do not cover it; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP: the snapshot and rollback do not cover its target" >&2; exit 1; }
+  if ! [ -d "$snap" ] || ! sudo test -e "$snap/.complete"; then
+    echo "new snapshot missing or incomplete: $snap; STOP (step 3)" >&2; exit 1
+  fi
+  # Reject every pre-existing staged file BEFORE creating ours: any *.staged
+  # file present now is stale or another attempt (incl. chell.conf.staged).
+  # Inspect it and move it away yourself; nothing here deletes or promotes it.
+  for s in /etc/keyd/*.staged; do
+    [ -e "$s" ] || continue
+    echo "stale staged file present: $s; inspect/move it away first; STOP" >&2; exit 1
+  done
+  for s in "$(dirname "$candidate")"/*.staged; do
+    [ -e "$s" ] || continue
+    echo "stale staged file present: $s; inspect/move it away first; STOP" >&2; exit 1
+  done
+  [ -e "$owner" ] || { echo "owner missing: $owner; STOP" >&2; exit 1; }
+  [ ! -e "$candidate" ] || { echo "$candidate exists; move it away first; STOP" >&2; exit 1; }
+  # Persist the exact target list: one element, one line, so a fresh shell
+  # can recover it via the recovery block above (changed.list: sole line).
+  printf '%s\n' "${changed[@]}" | sudo tee "$snap/changed.list" >/dev/null \
+    || { echo "could not persist $snap/changed.list; STOP" >&2; exit 1; }
+  sudo cp -a "$owner" "$candidate" || { echo "staging $owner failed; nothing live changed" >&2; exit 1; }
+  sudoedit "$candidate"   # edit Search Delete / Left Alt in the staged copy ONLY
+  ```
+
 * In the staged copy only: add `backspace = delete` to `[meta:M]` if the
   Search chord is missing, and/or uncomment exactly the two lines
   `# [alt:A]` and `# backspace = delete` for the Left Alt opt-in (Right
   Alt/AltGr stays unchanged).
-* Validate the staged candidate with the version-appropriate binary:
-  `keyd.rvaiya check` on Debian/Ubuntu, `keyd check` for source builds,
-  keyd >= 2.6 only. On keyd < 2.6 (for example Ubuntu 26.04 / 2.5.0,
-  where `check` exits 0 without validating anything) use the step 8
-  post-activation fallback instead, with the new snapshot in hand and a
-  second TTY/root shell open.
-* Activate the staged file (step 5b(5) / step 8), verify the **current**
-  invocation still matches the same owning file (step 6), and test
-  Search+Backspace, Left Alt+Backspace (if enabled) and plain Backspace.
-  Roll back (step 7) on any error.
+* **keyd >= 2.6: validate only the candidate.** `keyd check` is
+  syntax-only and cannot detect duplicate or equal-rank ids (step
+  2), so the verify block below is still required. Every include
+  target in the candidate is checked for existence first (relative
+  to the candidate's directory, or the share dirs); the
+  include-content gate above still applies. Activate only after
+  this block passes. In a fresh shell, run the recovery block
+  first.
+
+  ```bash
+  # keyd >= 2.6 only. Fresh shell: run the recovery block first.
+  : "${candidate:?set candidate in setup (candidate=\$owner.staged)}"
+  [ -e "$candidate" ] || { echo "candidate missing: $candidate; STOP" >&2; exit 1; }
+  dir=$(dirname "$candidate")
+  while read -r inc; do
+    [ -n "$inc" ] || continue
+    case "$inc" in
+      /*) sudo test -e "$inc" || { echo "unresolved include '$inc' in $candidate; STOP" >&2; exit 1; } ;;
+      *) if ! sudo test -e "$dir/$inc" \
+          && ! sudo test -e "/usr/share/keyd/$inc" \
+          && ! sudo test -e "/usr/local/share/keyd/$inc"; then
+           echo "unresolved include '$inc' in $candidate; STOP" >&2; exit 1
+         fi ;;
+    esac
+  done < <(sudo awk '$1 == "include" { print $2 }' "$candidate")
+  check_keyd() {
+    if command -v keyd.rvaiya >/dev/null; then keyd.rvaiya check "$1"
+    elif command -v keyd >/dev/null; then keyd check "$1"
+    else echo "keyd not found" >&2; return 1
+    fi
+  }
+  check_keyd "$candidate" || { echo "check failed for $candidate; nothing live changed" >&2; exit 1; }
+  ```
+
+* **keyd >= 2.6: activate only the candidate.** One checked move
+  of `$candidate` onto `$owner`, and a restart only if
+  `was_active` is `active` (never an enable). If any other
+  `*.staged` file has appeared since setup, this block STOPs
+  before the move. On any failure, roll back with the owner-only
+  rollback below. In a fresh shell, run the recovery block first.
+
+  ```bash
+  # keyd >= 2.6 only, after the validate block. Fresh shell: recovery first.
+  : "${owner:?set owner in setup}"
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP" >&2; exit 1; }
+  now_active=$(systemctl is-active keyd 2>/dev/null || true)
+  [ "$now_active" = "$was_active" ] || { echo "was_active is stale (now: $now_active); STOP, re-record step 1 before activating" >&2; exit 1; }
+  candidate="$owner.staged"
+  [ -e "$candidate" ] || { echo "candidate missing: $candidate; STOP" >&2; exit 1; }
+  found=()
+  for d in /etc/keyd "$(dirname "$candidate")"; do
+    for s in "$d"/*.staged; do
+      [ -e "$s" ] || continue
+      dup=
+      for f in ${found[@]+"${found[@]}"}; do
+        [ "$f" = "$s" ] && dup=1
+      done
+      [ -n "$dup" ] || found+=( "$s" )
+    done
+  done
+  if [ "${#found[@]}" -ne 1 ] || [ "${found[0]}" != "$candidate" ]; then
+    echo "staged files are not exactly $candidate; inspect every *.staged file; STOP" >&2; exit 1
+  fi
+  sudo mv "$candidate" "$owner" || { echo "activation move failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  if [ "$was_active" = active ]; then
+    sudo systemctl restart keyd || { echo "restart failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  else
+    echo "was_active is inactive: keyd not started or enabled here; file applied but NOT verified (see verify block)"
+  fi
+  ```
+
+* **keyd < 2.6: fallback (no pre-activation check).** On keyd < 2.6
+  (for example Ubuntu 26.04 / 2.5.0, where `check` prints usage
+  and exits 0 without validating anything) the config is live
+  before you can find out whether it parses: this is an
+  UNAVOIDABLE post-activation fallback, unlike keyd >= 2.6. Keep
+  a second TTY/root shell open and the new snapshot in hand. If
+  `was_active` is not `active`, the block below STOPs before the
+  move (see the service-preservation bullet above). For the
+  active case there is one checked move, a restart, and a dump of
+  the current invocation: inspect that dump, and on any error STOP
+  and roll back immediately with the owner-only rollback below;
+  if it is clean, run the verify block next. In a fresh shell,
+  run the recovery block first.
+
+  ```bash
+  # keyd < 2.6 fallback only. Fresh shell: recovery first. Keep a second TTY open.
+  : "${owner:?set owner in setup}"
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  if [ "$was_active" != active ]; then
+    echo "keyd < 2.6 with was_active=$was_active: STOP before moving $owner.staged; an inactive service cannot be post-activation-tested without starting it. Validate the candidate with a >= 2.6 binary and use the >= 2.6 path, or make a separate deliberate temporary-start decision; do not leave an unvalidated config to load at the next start or boot" >&2; exit 1
+  fi
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd; STOP" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP" >&2; exit 1; }
+  now_active=$(systemctl is-active keyd 2>/dev/null || true)
+  [ "$now_active" = "$was_active" ] || { echo "was_active is stale (now: $now_active); STOP, re-record step 1 before activating" >&2; exit 1; }
+  candidate="$owner.staged"
+  [ -e "$candidate" ] || { echo "candidate missing: $candidate; STOP" >&2; exit 1; }
+  found=()
+  for d in /etc/keyd "$(dirname "$candidate")"; do
+    for s in "$d"/*.staged; do
+      [ -e "$s" ] || continue
+      dup=
+      for f in ${found[@]+"${found[@]}"}; do
+        [ "$f" = "$s" ] && dup=1
+      done
+      [ -n "$dup" ] || found+=( "$s" )
+    done
+  done
+  if [ "${#found[@]}" -ne 1 ] || [ "${found[0]}" != "$candidate" ]; then
+    echo "staged files are not exactly $candidate; inspect every *.staged file; STOP" >&2; exit 1
+  fi
+  sudo mv "$candidate" "$owner" || { echo "activation move failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  sudo systemctl restart keyd || { echo "restart failed; roll back (owner-only rollback below)" >&2; exit 1; }
+  journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"
+  ```
+
+* **Verify the same owner in the current invocation.** Run this
+  after a >= 2.6 activation, after a clean < 2.6 fallback dump,
+  or at the next start in the deferred (inactive) case. Eyeball
+  the `DEVICE` lines in the printed output: the match must be for
+  the internal AT keyboard (`0001:0001`, AT Translated Set 2
+  keyboard) and must name `$owner` — the bounded grep below is
+  necessary, not sufficient. If `was_active` is inactive, the
+  block prints NOT verified and exits 0: that is **not** a pass —
+  do not test chords yet; re-run this block after the next start,
+  then test Search+Backspace, Left Alt+Backspace (if enabled) and
+  plain Backspace. On any mismatch or error, roll back with the
+  owner-only rollback below. In a fresh shell, run the recovery
+  block first (and re-enter `was_active` as recorded in step 1).
+
+  ```bash
+  # Fresh shell: run the recovery block first (it sets owner). Re-enter was_active.
+  : "${owner:?set owner in setup or the recovery block}"
+  : "${was_active:?record it in step 1}"
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP" >&2; exit 1 ;;
+  esac
+  if [ "$was_active" != active ]; then
+    echo "NOT verified: was_active is inactive, so this file is applied but has no current invocation to check; do not test chords yet"
+  else
+    inv=$(systemctl show -p InvocationID --value keyd 2>/dev/null || true)
+    if [ -z "$inv" ] || [ "$inv" = "(null)" ]; then
+      echo "no current invocation id for keyd; STOP, roll back (owner-only rollback below)" >&2; exit 1
+    fi
+    journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -E 'DEVICE: (match|ignoring)|[Ee]rror|failed'
+    match_line=$(journalctl -b _SYSTEMD_INVOCATION_ID="$inv" | grep -F "match" | grep -F "$owner" | grep -F " $owner " || true)
+    if [ -z "$match_line" ]; then
+      echo "no current-invocation match line naming $owner; STOP, roll back (owner-only rollback below)" >&2; exit 1
+    fi
+    printf '%s\n' "$match_line"
+  fi
+  ```
+
 * To revert, use the same workflow on a staged copy with the two Left Alt
   lines re-commented and/or the `[meta:M]` `backspace = delete` line
   removed to disable Search Delete: validate, activate, re-verify, and
-  roll back (step 7) on any error.
+  roll back (owner-only rollback below) on any error. This deliberate,
+  re-validated revert (the same workflow with the edit reversed) is
+  different from the error rollback below, which restores the snapshot
+  on any error.
+* **On any error: roll back only the owner.** Run this promptly on
+  any activation, restart, parse or verify failure: it restores
+  only `$owner` from the new snapshot, removes only
+  `$owner.staged`, and restores the service state recorded in
+  step 1 (an `enable` here only restores a previously enabled
+  service; until the restart inside the service case, the old
+  in-memory config is still running if `was_active` was `active`).
+  In a fresh shell, run the recovery block first.
+
+  ```bash
+  # Fresh shell: run the recovery block first (it sets owner and snap).
+  : "${snap:?set snap from step 3}"
+  : "${owner:?set owner in setup or the recovery block}"
+  : "${was_enabled:?record it in step 1}"
+  : "${was_active:?record it in step 1}"
+  case "$was_enabled" in
+    enabled|disabled) ;;
+    *) echo "unexpected was_enabled '$was_enabled'; STOP, restore nothing here" >&2; exit 1 ;;
+  esac
+  case "$was_active" in
+    active|inactive) ;;
+    *) echo "unexpected was_active '$was_active'; STOP, restore nothing here" >&2; exit 1 ;;
+  esac
+  if ! [ -d "$snap" ] || ! sudo test -e "$snap/.complete"; then
+    echo "snapshot missing or incomplete: $snap; STOP, restore/delete nothing" >&2; exit 1
+  fi
+  case "$owner" in
+    /etc/keyd/*) ;;
+    *) echo "owner $owner is outside /etc/keyd; STOP, restore nothing" >&2; exit 1 ;;
+  esac
+  case "$owner" in
+    */../*|*/..|*.staged) echo "owner $owner is not a plain live config path; STOP, restore nothing" >&2; exit 1 ;;
+  esac
+  [ ! -L "$owner" ] || { echo "owner $owner is a symlink; STOP, restore nothing" >&2; exit 1; }
+  rel=${owner#/etc/keyd/}
+  sudo test -e "$snap/$rel" || { echo "snapshot does not contain $rel ($snap/$rel); STOP, restore/delete nothing" >&2; exit 1; }
+  candidate="$owner.staged"
+  sudo cp -a "$snap/$rel" "$owner" || { echo "restore of $owner failed; STOP" >&2; exit 1; }
+  sudo rm -f "$candidate" || { echo "removing $candidate failed; STOP" >&2; exit 1; }
+  case "${was_enabled}-${was_active}" in
+    enabled-active) sudo systemctl enable keyd || exit 1; sudo systemctl restart keyd || exit 1 ;;
+    enabled-inactive) sudo systemctl enable keyd || exit 1; sudo systemctl stop keyd || exit 1 ;;
+    disabled-active) sudo systemctl disable keyd || exit 1; sudo systemctl restart keyd || exit 1 ;;
+    disabled-inactive) sudo systemctl stop keyd || exit 1; sudo systemctl disable keyd || exit 1 ;;
+    *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2; exit 1 ;;
+  esac
+  ```
+
+  After a rollback that restarted `keyd`, re-run the verify block
+  above to confirm the restored owner is the current match.
 
 ---
 
