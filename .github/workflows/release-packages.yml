@@ -65,42 +65,84 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Create source tarball
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to create the source tarball" >&2; exit 1; }
 
           # Version for the tarball name and its top-level prefix:
-          # tag ref wins, then an explicit workflow_dispatch tag input,
-          # otherwise the short commit SHA.
+          # tag ref wins; otherwise an explicit workflow_dispatch tag
+          # input is used only when publish=true; otherwise the short
+          # commit SHA (a build-only artifact named after the commit).
           if [ "${REF_TYPE:-}" = "tag" ]; then
+            if [ -n "${INPUT_TAG:-}" ] && [ "${INPUT_TAG}" != "${REF_NAME:-}" ]; then
+              echo "::error::conflicting tag input: the 'tag' input $(printf '%q' "${INPUT_TAG}") does not match the tag ref $(printf '%q' "${REF_NAME:-}"); refusing to build from a conflicting tag input." >&2
+              exit 1
+            fi
             version="${REF_NAME:-}"
-          elif [ -n "${INPUT_TAG:-}" ]; then
+          elif [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${INPUT_PUBLISH:-}" = "true" ]; then
+            if [ -z "${INPUT_TAG:-}" ]; then
+              echo "::error::No release tag supplied. On workflow_dispatch with publish=true, set the 'tag' input (e.g. v1.94.10); on a tag push the tag is taken from the ref." >&2
+              exit 1
+            fi
             version="${INPUT_TAG}"
-          elif [ -n "${COMMIT_SHA:-}" ]; then
-            version="$(printf '%.7s' "${COMMIT_SHA}")"
           else
-            version="$(git rev-parse --short=7 HEAD)"
+            if [ -n "${INPUT_TAG:-}" ]; then
+              echo "::warning::Ignoring the 'tag' input $(printf '%q' "${INPUT_TAG}"): the tag input is ignored because publish is not true (publish=true on workflow_dispatch is required to name the tarball from the tag input); naming the tarball from the short commit SHA instead." >&2
+            fi
+            if [ -n "${COMMIT_SHA:-}" ]; then
+              version="$(printf '%.7s' "${COMMIT_SHA}")"
+            else
+              version="$(git rev-parse --short=7 HEAD)"
+            fi
           fi
 
           # Same validation rule as the Determine Release Tag step in
-          # publish-release: ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..'.
+          # publish-release: ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..',
+          # followed by `git check-ref-format refs/tags/<version>`.
           # This rejects empty versions, a leading '.' or '-' (e.g.
           # '-rf'), any '..', and characters outside the set (including
-          # newline, which would otherwise corrupt downstream output).
+          # newline, which would otherwise corrupt downstream output);
+          # check-ref-format additionally rejects names that pass the
+          # allowlist but are invalid git refs (e.g. 'v1.2.3.lock',
+          # 'v1.2.3.').
           if ! [[ "${version}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${version}" == *".."* ]]; then
             echo "::error::Invalid release version $(printf '%q' "${version}"): expected a tag like v1.2.3 or a short commit SHA (must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..')." >&2
+            exit 1
+          fi
+
+          if ! git check-ref-format "refs/tags/${version}"; then
+            echo "::error::Invalid release version $(printf '%q' "${version}"): invalid release version, failed 'git check-ref-format refs/tags/<version>' (not a valid git ref)." >&2
             exit 1
           fi
 
           prefix="hp-chromebook-13-g1-linux-${version}"
           tarball="${prefix}.tar.gz"
           mkdir -p dist
+
+          # Archive integrity: when COMMIT_SHA is set, the checked-out
+          # HEAD must match it exactly, and the archive target is that
+          # explicit commit (never an implicit HEAD that could differ).
+          resolved_head="$(git rev-parse HEAD)"
+          if [ -n "${COMMIT_SHA:-}" ] && [ "${COMMIT_SHA}" != "${resolved_head}" ]; then
+            echo "::error::Checked-out HEAD $(printf '%q' "${resolved_head}") does not match expected commit $(printf '%q' "${COMMIT_SHA}"); refusing to archive a different commit than $(printf '%q' "${COMMIT_SHA}")." >&2
+            exit 1
+          fi
+          if [ -n "${COMMIT_SHA:-}" ]; then
+            archive_target="${COMMIT_SHA}"
+          else
+            archive_target="${resolved_head}"
+          fi
 
           # git archive ships only the committed (tracked) tree, so .git/,
           # site/, dist/, .env secrets and other local junk can never leak
@@ -110,8 +152,7 @@ jobs:
           # export-ignore in this repository, so all tracked files ship.
           # Fail closed: no plain-tar fallback. A working-tree tarball
           # could ship local junk, so git archive is the only path.
-          command -v git >/dev/null 2>&1 || { echo "::error::git is required to create the source tarball" >&2; exit 1; }
-          git archive --format=tar.gz --prefix="${prefix}/" --output="dist/${tarball}" HEAD
+          git archive --format=tar.gz --prefix="${prefix}/" --output="dist/${tarball}" "${archive_target}"
 
           ls -l "dist/${tarball}"
 
@@ -128,7 +169,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -154,18 +195,33 @@ jobs:
             tag="${INPUT_TAG:-}"
           fi
 
+          if [ "${REF_TYPE:-}" = "tag" ] && [ -n "${INPUT_TAG:-}" ] && [ "${INPUT_TAG}" != "${REF_NAME:-}" ]; then
+            echo "::error::conflicting tag input: the 'tag' input $(printf '%q' "${INPUT_TAG}") does not match the tag ref $(printf '%q' "${REF_NAME:-}"); refusing to publish from a conflicting tag input." >&2
+            exit 1
+          fi
+
           if [ -z "${tag}" ]; then
             echo "::error::No release tag supplied. On workflow_dispatch with publish=true, set the 'tag' input (e.g. v1.94.10); on a tag push the tag is taken from the ref." >&2
             exit 1
           fi
 
           # Same validation rule as the build-source version guard:
-          # ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..'. Validating before
+          # ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..', followed by
+          # `git check-ref-format refs/tags/<tag>`. Validating before
           # writing GITHUB_OUTPUT also blocks duplicate-key injection:
           # a newline (or any other out-of-charset character) in the
-          # tag can never reach the output file.
+          # tag can never reach the output file; check-ref-format
+          # additionally rejects names that pass the allowlist but are
+          # invalid git refs (e.g. 'v1.2.3.lock', 'v1.2.3.').
           if ! [[ "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${tag}" == *".."* ]]; then
             echo "::error::Invalid release tag $(printf '%q' "${tag}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'." >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${tag}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${tag}"): invalid release tag, failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref)." >&2
             exit 1
           fi
 
