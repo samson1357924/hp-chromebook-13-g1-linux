@@ -142,3 +142,17 @@ Note: `speaker-test -D hw:SSM4567,0` needs `-c2`; mono WAV via `hw` fails, use `
 cat /tmp/audio-report.txt   # attach to issue
 ./scripts/sysreport.sh      # full bundle
 ```
+
+Review any report or bundle for personal data before sharing it: redaction
+reduces common identifiers but is not a guarantee of anonymity.
+Bundle contents have changed accordingly: `audio/pw-dump.txt` now holds
+line-delimited `node.name` fragments (not JSON; use a live `pw-dump` for
+device profiles/`EnumProfile`), and `audio/wpctl.txt` is minimized to
+Sinks/Sources: descriptions matching known Chell/system device tokens
+(`SSM4567`, `DMIC`, `NAU8825`, `HDMI`, `Dummy Output`, …) are kept, all
+other device names are shown as `<DEVICE>` (a renamed personal device
+containing such a token may still appear — review before sharing). If the bundle was
+run with `sudo`, it is root-owned with mode `0600` — prefer running without
+`sudo`, or run `sudo chown "${USER:-$(id -un)}" chell-diagnostic-*.tar.gz` /
+copy it via `sudo install -m 0644 chell-diagnostic-*.tar.gz ~/Downloads/`
+before attaching it from a non-root browser.
