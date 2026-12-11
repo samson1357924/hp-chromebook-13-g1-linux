@@ -57,6 +57,81 @@ run_sandboxed() {
         bash -c "$1" _ "$REPO_ROOT" "$sandbox" "${@:2}"
 }
 
+# Sandbox helper: run scripts/backup-restore.sh --list against a sandbox
+# ($1=sandbox, $2=optional python binary exposed as python3 via a PATH
+# shim); stdout/stderr land in $sandbox/list.out / list.err and the exit
+# status is the return value (callers capture it with || rc=$?).
+run_list() {
+    local sandbox="$1" pybin="${2:-}" rc=0 list_path="$PATH"
+    if [ -n "$pybin" ]; then
+        mkdir -p "$sandbox/pybin"
+        ln -sf "$pybin" "$sandbox/pybin/python3"
+        list_path="$sandbox/pybin:$PATH"
+    fi
+    PATH="$list_path" \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        LOG_FILE="$sandbox/log.txt" \
+        bash "$REPO_ROOT/scripts/backup-restore.sh" --list \
+        > "$sandbox/list.out" 2> "$sandbox/list.err" || rc=$?
+    return "$rc"
+}
+
+# Negative-match assert over output files: $1=ERE pattern, $2=failure
+# label, $3...=files to search. Every file's existence is asserted
+# before grep runs, and a grep error (rc>=2, e.g. a missing file) is a
+# failure rather than a pass: match (rc=0) fails, no match (rc=1) passes.
+assert_no_match_in_files() {
+    local pattern="$1" label="$2"
+    shift 2
+    local f grep_rc=0
+    for f in "$@"; do
+        if [ ! -f "$f" ]; then
+            fail "$label (missing output file: '$f')"
+            return 0
+        fi
+    done
+    grep -qE -- "$pattern" "$@" || grep_rc=$?
+    if [ "$grep_rc" -eq 0 ]; then
+        fail "$label (unexpected match: '$pattern')"
+    elif [ "$grep_rc" -eq 1 ]; then
+        ok
+    else
+        fail "$label (grep failed with rc=$grep_rc)"
+    fi
+    return 0
+}
+
+# Post-run asserts for a corrupt-manifest --list run: $1=sandbox,
+# $2=exit status captured from run_list, $3=manifest content before
+# the run, $4=branch-specific stderr substring expected.
+assert_corrupt_list_result() {
+    local sandbox="$1" rc="$2" before="$3" needle="$4"
+    assert_eq "1" "$rc" "--list fails on a corrupt manifest"
+
+    local err=""
+    if [ -f "$sandbox/list.err" ]; then
+        ok
+        err="$(cat "$sandbox/list.err")"
+    else
+        fail "--list must produce stderr output for a corrupt manifest (missing: '$sandbox/list.err')"
+    fi
+    assert_contains "$needle" "$err" "--list prints the expected corrupt-manifest error"
+    assert_contains "may be corrupt" "$err" "--list reports the corrupt manifest on stderr"
+    assert_no_match_in_files 'Traceback|SyntaxError' "--list must not print a Python traceback for a corrupt manifest" "$sandbox/list.out" "$sandbox/list.err"
+
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        assert_eq "$before" "$(cat "$sandbox/manifest/install-manifest.json")" "--list leaves a corrupt manifest untouched"
+    else
+        fail "--list must not delete a corrupt manifest"
+    fi
+    if [ ! -e "$sandbox/manifest/install-manifest.json.tmp" ]; then
+        ok
+    else
+        fail "--list must not create a temporary manifest file"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # 1. install -> uninstall of a pre-existing file restores the original bytes
 # ---------------------------------------------------------------------------
@@ -390,6 +465,157 @@ test_group_remove_keeps_record_on_failure() {
 }
 
 # ---------------------------------------------------------------------------
+# 13. backup-restore.sh --list shows every record of a populated manifest
+# ---------------------------------------------------------------------------
+test_list_populated() {
+    local sandbox="/tmp/rollback-test-list-populated"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+
+    cat > "$sandbox/manifest/install-manifest.json" << 'EOF'
+{"version":"2.0","records":[{"target":"/etc/demo.conf","component":"audio","was_existing":true,"installed_at":"2026-01-01 00:00:00","backup_path":"/var/backups/demo.conf"},{"target":"/etc/other.conf","component":"keyboard","was_existing":false,"installed_at":"2026-01-02 11:11:11","backup_path":""}],"services":[],"groups":[]}
+EOF
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_eq "0" "$rc" "--list succeeds with a populated manifest"
+
+    local out
+    out="$(cat "$sandbox/list.out")"
+    assert_contains "Total installed entries: 2" "$out" "--list shows the record count"
+    assert_contains "[1] Component: audio | Target: /etc/demo.conf | Installed: 2026-01-01 00:00:00" "$out" "--list shows the first record fields"
+    assert_contains "[2] Component: keyboard | Target: /etc/other.conf | Installed: 2026-01-02 11:11:11" "$out" "--list shows the second record fields"
+    assert_no_match_in_files 'Traceback|SyntaxError' "--list must not raise a Python traceback on a populated manifest" "$sandbox/list.out" "$sandbox/list.err"
+
+    # The embedded Python must also run under older supported interpreters
+    # (no backslash-escaped quotes inside f-string expressions).
+    local pyver pybin
+    for pyver in python3.11 python3.12; do
+        pybin="$(command -v "$pyver" || true)"
+        [ -n "$pybin" ] || continue
+        rc=0
+        run_list "$sandbox" "$pybin" || rc=$?
+        assert_eq "0" "$rc" "--list succeeds under $pyver"
+        assert_contains "Total installed entries: 2" "$(cat "$sandbox/list.out")" "--list under $pyver shows the record count"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 14. backup-restore.sh --list with an empty manifest reports zero entries
+# ---------------------------------------------------------------------------
+test_list_empty() {
+    local sandbox="/tmp/rollback-test-list-empty"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    echo '{"version":"2.0","records":[],"services":[],"groups":[]}' \
+        > "$sandbox/manifest/install-manifest.json"
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_eq "0" "$rc" "--list succeeds with an empty manifest"
+    assert_contains "Total installed entries: 0" "$(cat "$sandbox/list.out")" "--list reports zero entries for an empty manifest"
+    assert_no_match_in_files 'Component:' "--list must not show records for an empty manifest" "$sandbox/list.out"
+    assert_no_match_in_files 'Traceback|SyntaxError' "--list must not raise a Python traceback on an empty manifest" "$sandbox/list.out" "$sandbox/list.err"
+}
+
+# ---------------------------------------------------------------------------
+# 15. backup-restore.sh --list with no manifest keeps its current behavior:
+#     informational message, success exit, and nothing is created
+# ---------------------------------------------------------------------------
+test_list_no_manifest() {
+    local sandbox="/tmp/rollback-test-list-none"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_eq "0" "$rc" "--list succeeds when no manifest exists"
+    assert_contains "No install manifest found" "$(cat "$sandbox/list.err")" "--list reports the missing manifest"
+    if [ ! -e "$sandbox/manifest/install-manifest.json" ]; then
+        ok
+    else
+        fail "--list must not create a manifest when none exists"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 16. backup-restore.sh --list with a corrupt manifest fails cleanly:
+#     nonzero exit, clear error on stderr, no traceback, manifest untouched
+# ---------------------------------------------------------------------------
+test_list_corrupt_manifest() {
+    local sandbox="/tmp/rollback-test-list-corrupt"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    printf '{ not json\n' > "$sandbox/manifest/install-manifest.json"
+
+    local before
+    before="$(cat "$sandbox/manifest/install-manifest.json")"
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_corrupt_list_result "$sandbox" "$rc" "$before" "could not read manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 17. backup-restore.sh --list with a 0-byte manifest: invalid JSON, so it
+#     fails cleanly like any other corrupt manifest and stays untouched
+# ---------------------------------------------------------------------------
+test_list_zero_byte_manifest() {
+    local sandbox="/tmp/rollback-test-list-zero-byte"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    printf '' > "$sandbox/manifest/install-manifest.json"
+
+    local before
+    before="$(cat "$sandbox/manifest/install-manifest.json")"
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_corrupt_list_result "$sandbox" "$rc" "$before" "could not read manifest"
+    if [ ! -s "$sandbox/manifest/install-manifest.json" ]; then
+        ok
+    else
+        fail "--list must leave a 0-byte manifest empty"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 18. backup-restore.sh --list with a valid-JSON but wrong-shape manifest
+#     (records is an object, not a list) fails cleanly as corrupt
+# ---------------------------------------------------------------------------
+test_list_records_not_list() {
+    local sandbox="/tmp/rollback-test-list-records-not-list"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    printf '{"records":{}}\n' > "$sandbox/manifest/install-manifest.json"
+
+    local before
+    before="$(cat "$sandbox/manifest/install-manifest.json")"
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_corrupt_list_result "$sandbox" "$rc" "$before" "records is not a list"
+}
+
+# ---------------------------------------------------------------------------
+# 19. backup-restore.sh --list with a top-level JSON array (not an object)
+#     fails cleanly as corrupt
+# ---------------------------------------------------------------------------
+test_list_top_level_array() {
+    local sandbox="/tmp/rollback-test-list-top-level-array"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    printf '[]\n' > "$sandbox/manifest/install-manifest.json"
+
+    local before
+    before="$(cat "$sandbox/manifest/install-manifest.json")"
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_corrupt_list_result "$sandbox" "$rc" "$before" "expected a JSON object"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -404,6 +630,13 @@ test_legacy_manifest
 test_group_reinstall_first_wins
 test_service_reinstall_first_wins
 test_group_remove_keeps_record_on_failure
+test_list_populated
+test_list_empty
+test_list_no_manifest
+test_list_corrupt_manifest
+test_list_zero_byte_manifest
+test_list_records_not_list
+test_list_top_level_array
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
