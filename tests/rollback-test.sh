@@ -6,6 +6,10 @@
 # restoration). Run as root or with passwordless sudo:
 #
 #   sudo bash tests/rollback-test.sh
+#
+# Note: user-local python3.11/3.12 (e.g. under ~/.local/bin) are hidden by
+# sudo's secure_path, which trips the old-interpreter exercised guard; in
+# that case run `sudo env PATH="$PATH" bash tests/rollback-test.sh`.
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -866,8 +870,8 @@ test_list_invalid_utf8_manifest() {
 
 # ---------------------------------------------------------------------------
 # 27. backup-restore.sh --list with a non-regular manifest path (a
-#     directory, then a dangling symlink) fails without claiming the
-#     manifest may be corrupt
+#     directory, a dangling symlink, then a FIFO) fails without
+#     claiming the manifest may be corrupt
 # ---------------------------------------------------------------------------
 test_list_nonregular_manifest() {
     local sandbox
@@ -902,6 +906,26 @@ test_list_nonregular_manifest() {
     assert_no_match_in_files 'No install manifest' "--list must not claim a dangling-symlink manifest is missing" "$sandbox/list.err"
     assert_no_match_in_files 'may be corrupt' "--list must not call a dangling-symlink manifest corrupt" "$sandbox/list.err"
     assert_no_match_in_files 'Traceback|SyntaxError' "--list must not print a Python traceback for a dangling-symlink manifest" "$sandbox/list.out" "$sandbox/list.err"
+
+    rm -f "$sandbox/manifest/install-manifest.json"
+    mkfifo "$sandbox/manifest/install-manifest.json"
+
+    rc=0
+    timeout 5 env \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        LOG_FILE="$sandbox/log.txt" \
+        bash "$REPO_ROOT/scripts/backup-restore.sh" --list \
+        > "$sandbox/list.out" 2> "$sandbox/list.err" || rc=$?
+    assert_eq "1" "$rc" "--list fails when the manifest path is a FIFO"
+    if [ -f "$sandbox/list.out" ] && [ ! -s "$sandbox/list.out" ]; then
+        ok
+    else
+        fail "--list must not print a listing to stdout when the manifest is a FIFO"
+    fi
+    assert_contains "not a regular file" "$(cat "$sandbox/list.err")" "--list reports a FIFO manifest is not a regular file"
+    assert_no_match_in_files 'No install manifest' "--list must not claim a FIFO manifest is missing" "$sandbox/list.err"
+    assert_no_match_in_files 'Traceback|SyntaxError' "--list must not print a Python traceback for a FIFO manifest" "$sandbox/list.out" "$sandbox/list.err"
 }
 
 # ---------------------------------------------------------------------------
@@ -1023,7 +1047,7 @@ test_list_write_failures() {
     rc=${PIPESTATUS[0]}
     assert_eq "1" "$rc" "--list fails when stdout is a broken pipe"
     assert_contains "Total installed entries: 2000" "$(cat "$sandbox/list.out")" "--list shows the first line before the broken pipe"
-    assert_no_match_in_files 'Traceback|Exception ignored|may be corrupt' "--list must fail silently on a broken pipe" "$sandbox/list.err"
+    assert_no_match_in_files 'Traceback|Exception ignored|may be corrupt|Failed to write manifest listing' "--list must fail silently on a broken pipe" "$sandbox/list.err"
 }
 
 # ---------------------------------------------------------------------------
