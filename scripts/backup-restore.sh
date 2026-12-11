@@ -29,12 +29,13 @@ list_backups() {
         if command -v python3 > /dev/null 2>&1; then
             local py_rc=0
             python3 -c '
-import json, os, sys
+import json, os, sys, unicodedata
 manifest_path = sys.argv[1]
 try:
-    # Deterministic UTF-8 decoding, independent of locale; utf-8-sig also
-    # tolerates a BOM. The installer writes the ASCII JSON subset.
-    with open(manifest_path, "r", encoding="utf-8-sig") as f:
+    # Deterministic UTF-8 decoding, independent of locale. Plain utf-8
+    # (not utf-8-sig) rejects a BOM, matching the locale-default open()
+    # readers in lib/backup.sh; the installer writes ASCII JSON, no BOM.
+    with open(manifest_path, "r", encoding="utf-8") as f:
         data = json.load(f)
 except Exception as e:
     print(f"Error: could not read manifest {manifest_path}: {e}", file=sys.stderr)
@@ -66,21 +67,30 @@ for rec in records:
     if not isinstance(rec.get("component"), str) or not isinstance(rec.get("target"), str) or ("installed_at" in rec and not isinstance(rec.get("installed_at"), str)):
         print(f"Error: manifest {manifest_path} is corrupt: a record is corrupt: component/target/installed_at must be strings", file=sys.stderr)
         sys.exit(1)
+# Escape backslash first so literal "\n" text is distinguishable from an
+# actual newline. Beyond C0/DEL above, o>=128 categories: Cc=C1 controls,
+# Cf=format/bidi controls, Zl/Zp=line/paragraph separators, Cs=surrogates.
 def field(value):
     if value is None:
         return "-"
     escaped = []
     for ch in value:
-        if ch == "\n":
+        o = ord(ch)
+        if ch == "\\":
+            escaped.append("\\\\")
+        elif ch == "\n":
             escaped.append("\\n")
         elif ch == "\r":
             escaped.append("\\r")
         elif ch == "\t":
             escaped.append("\\t")
-        elif ord(ch) < 32 or ord(ch) == 127:
-            escaped.append("\\x%02x" % ord(ch))
-        elif 0xD800 <= ord(ch) <= 0xDFFF:
-            escaped.append("\\u%04x" % ord(ch))
+        elif o < 32 or o == 127:
+            escaped.append("\\x%02x" % o)
+        elif o >= 128 and unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
+            if o <= 0xFFFF:
+                escaped.append("\\u%04x" % o)
+            else:
+                escaped.append("\\U%08x" % o)
         else:
             escaped.append(ch)
     return "".join(escaped)
