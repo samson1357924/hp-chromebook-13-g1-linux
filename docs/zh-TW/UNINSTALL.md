@@ -22,16 +22,14 @@
 
 1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink）。
 2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` 並重整硬體資料庫。
-3. 移除 `/etc/udev/rules.d/60-cros-fp.rules`。
-4. 移除電源管理調校（logind 設定與休眠輔助）。
-5. 移除 EC 工具、電池保護服務（本機 85%，預設 90%）與休眠喚醒鉤子。
+3. 移除電源管理調校（logind 設定與休眠輔助）。
+4. 移除 EC 工具、電池保護服務（預設 90%，可傳入 85 等 20–95 值）與休眠喚醒鉤子。
+5. 移除圖形修正（nomodeset 移除）。
 6. 從**本專案首次安裝前的最早備份**還原每個檔案（重裝會保留第一次備份，
    因此 rollback 永遠還原到專案介入前的狀態）。
 7. 還原安裝器曾修改的 systemd 服務啟用/運作狀態（`thermald`、`tlp`、
    `c640-battery-limit.service` 等），並移除**安裝器新增的 plugdev 群組成員**
-   （安裝前已存在、或仍被其他 udev 規則引用的成員資格會被保留）。
-8. 移除指紋加密種子 `/var/lib/fprint/crfpmoc.key`，並提示發行版重裝原生
-   `libfprint` 套件的指令。
+   （安裝前已存在的成員資格會被保留）。
 
 ---
 
@@ -42,18 +40,6 @@
   ```bash
   ./audio/install-audio.sh --uninstall
   ```
-
-* **僅移除指紋 udev 規則、PAM 設定與 system-sleep hook**：
-
-  ```bash
-  ./fingerprint/install-fingerprint.sh --uninstall
-  ```
-
-  *（會還原備份的 `libfprint` 函式庫與 `60-cros-fp.rules`、將
-  `pam_fprintd` 的 PAM 變更還原（`/etc/pam.d/sudo` 回到 stock、fprintd
-  移出 `common-auth`）、移除 `fprintd-sleep.sh` system-sleep hook、移除
-  `/var/lib/fprint/crfpmoc.key` 與安裝器新增的 plugdev 成員資格，並還原
-  服務狀態。）*
 
 * **僅移除鍵盤頂排映射**：
 
@@ -73,10 +59,17 @@
   > `systemd-logind` 會登出所有人（session leader 在 deserialization 時遺失），
   > 外觀上與系統當機完全相同（HP Chromebook 13 G1 實測，2026-08-18）。
 
-* **僅移除 EC 工具與服務**（含電池保護 `c640-battery-limit.service`（本機 85%，預設 90%）與 `c640-ec-sleep.sh`）：
+* **僅移除 EC 工具與服務**（含電池保護 `c640-battery-limit.service`
+  （預設 90%，可傳入 85 等 20–95 值）與 `c640-ec-sleep.sh`）：
 
   ```bash
   ./ec/install-ec.sh --uninstall
+  ```
+
+* **僅移除圖形修正**：
+
+  ```bash
+  ./scripts/fix-graphics.sh --uninstall
   ```
 
 ---
@@ -135,10 +128,10 @@ esac
 
 ---
 
-## 🔋 附註：電池保護服務（本機 85%，預設 90%）
+## 🔋 附註：電池保護服務（預設 90%，可傳入 85 等值）
 
 `./ec/install-ec.sh --enable-battery-limit` 會安裝並啟動 `c640-battery-limit.service`，
-將電池充電上限維持在 85%（預設 90%）以延長壽命。執行 `./ec/install-ec.sh --uninstall` 或
+將電池充電上限維持在設定值（預設 90%，傳入 `85` 則為 85%）以延長壽命。執行 `./ec/install-ec.sh --uninstall` 或
 `./setup.sh --uninstall` 時會一併移除。
 
 > [!NOTE]
@@ -146,32 +139,3 @@ esac
 > （`battery-full`）並還原自動風扇溫控（`fan-auto`）。`plugdev`
 > 群組本身不會被移除（其他元件或系統套件可能仍依賴它），只會移除安裝器
 > 新增的成員資格。`/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重開機。
-
-## 📦 發行版原生套件還原
-
-若您曾編譯並安裝過 `crfpmoc` 的 `libfprint`，可透過系統套件管理員重新安裝發行版
-原生版本：
-
-* **Ubuntu / Debian**:
-
-  ```bash
-  sudo apt install --reinstall -y libfprint-2-2
-  ```
-
-* **Fedora**:
-
-  ```bash
-  sudo dnf reinstall -y libfprint
-  ```
-
-* **Arch Linux**:
-
-  ```bash
-  sudo pacman -S --overwrite='*' libfprint
-  ```
-
-* **openSUSE**:
-
-  ```bash
-  sudo zypper install --force libfprint-2-2
-  ```

@@ -4,25 +4,28 @@
 
 # 🛠️ 疑難排解與避坑 FAQ (Troubleshooting & Pitfall Guide)
 
-> [!CAUTION]
-> **指紋章節適用性**：§5–§8、§13 為 HP Pro c640 (Dratini) 歷史殘留，**HP Chromebook 13 G1 (Chell) 無指紋硬體**（見 [COMPATIBILITY.md](COMPATIBILITY.md)），請忽略；僅作 c640 交叉參考。Chell 相關章節為 §1–§4、§9–15。
+> **首次安裝**：若 USB 安裝程式顯示黑畫面，請見 [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)
+> ——必須選擇 **Ubuntu (safe graphics)**，或透過 GRUB `e` 加入 `nomodeset`。
 
 本文整理了在 **HP Chromebook 13 G1 (Google `chell`)** 安裝與使用 Linux 時
-最常遇到的十五大問題與根本解決之道。
+最常遇到的問題與根本解決之道。
 
 ---
 
 ## 🖥️ 顯示與螢幕問題 (Graphics & Display)
 
-### 0. 安裝時選「Try or Install Ubuntu」黑畫面卡在 logo
+### 1. 安裝時選「Try or Install Ubuntu」黑畫面卡在 logo
 * **根本原因**：`i915` KMS 驅動與 chell 韌體 GOP/VBT 時序相衝。
 * **解決方法**：GRUB 選單選擇 **`Ubuntu (safe graphics)`** 或在開機參數手動加入 `nomodeset`。詳見 [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)。
 
-### 0.1 安裝後仍使用 simpledrm，無 i915 硬體加速 (`lsmod` 無 i915)
+### 2. 安裝後仍使用 simpledrm，無 i915 硬體加速 (`lsmod` 無 i915)
 * **根本原因**：安裝程式將 `nomodeset` 殘留在 `/etc/default/grub`。
 * **解決方法**：執行 `./scripts/fix-graphics.sh` 或手動移除 `nomodeset` 後更新 GRUB 並重開機。
 
-### 0.2 開機時 i915 驅動已載入，但面板全黑屏（CDCLK 337.5MHz FIFO Underrun 陷阱）
+### 3. `xrandr` 只顯示 `None-1`／`simpledrm`／無背光
+* **解決方法**：與第 2 節相同——啟用 `i915` 後，`ls /sys/class/backlight/` 應出現背光裝置。
+
+### 3.1 開機時 i915 驅動已載入，但面板全黑屏（CDCLK 337.5MHz FIFO Underrun 陷阱）
 * **症狀**：螢幕背光已亮，`lsmod | grep i915` 正常，SSH、GDM3 登入器與 GNOME Wayland 背景皆正常，但實體面板全黑無畫面。核心日誌出現 `[drm] *ERROR* CPU pipe A FIFO underrun`。
 * **根本原因**：MrChromebox UEFI GOP 韌體開機時將 CDCLK 設定於 337.5 MHz。Linux `i915` 驅動開機時採用 fastboot 無縫接管，未在初始階段觸發完整 Modeset 重算時鐘。由於 3200x1800@60Hz 螢幕像素時鐘需 361.31 MHz（> 337.5 MHz），導致開機瞬間顯示管線 FIFO 欠載當鎖。
 * **解決方法**：
@@ -39,7 +42,7 @@
 
 ## 🔊 音效問題 (Audio)
 
-### 1. 系統音效無聲 — 只剩 `Dummy Output`（kernel >= 6.16 的 UCM PCM 索引錯配）
+### 4. 系統音效無聲 — 只剩 `Dummy Output`（kernel >= 6.16 的 UCM PCM 索引錯配）
 
 * **檢查**：`wpctl status` 的 Sinks 只剩 `Dummy Output`（沒有 `* Built-in Speakers (SSM4567)`）；`pw-dump` 顯示每張 AVS 卡只有 `{off, pro-audio}`、作用中 profile 為 `off`；`aplay -D hw:SSM4567,1 ...` 以 ENOENT 失敗（此 ENOENT 在修復前後都會出現，因為 kernel >= 6.16 只暴露 device `0`，所以不能作為判別；請改看 `wpctl status` 與 UCM 的 `grep hw:\\${CardId},`）。kernel >= 6.16 起 SSM4567/NAU8825/DMIC 只暴露 PCM device `0`；HDMI 卡（`avs_hdaudio`）仍保有 device `0`-`2`（HDMI1-HDMI3）。
 * **根本原因**：kernel >= 6.16 重新命名 AVS 卡（`AVS I2S SSM4567`、`AVS I2S NAU8825`、`AVS DMIC`、`AVS HDMI`）並重編 FE PCM 編號；發行版 UCM 仍引用 `hw:${CardId},1`（SSM4567/NAU8825）與 `,2`（DMIC），PipeWire 的 ACP 後端開不了 PCM、建不出 HiFi profile，所有卡停留在 profile `off`，沒有硬體 sink，PipeWire 只能退回靜音的 `Dummy Output`——應用程式「播放成功」卻無聲（exit 0）。完整鏈路見 [audio/docs/root-cause.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/root-cause.md)。
@@ -57,7 +60,13 @@
   > **`alsa-ucm-conf` 套件更新後請重跑安裝器**：更新會覆寫已修補的 UCM HiFi 檔，`,1`／`,2` 舊索引會回來。
   Chell 使用 Intel AVS（`snd_soc_avs`），不需要 SOF UCM（與 c640 的 `sof-rt5682` 不同）。
 
-### 1.1 內建麥克風 (DMIC) 無聲或裝置消失
+### 4.1 登入後喇叭音量極低或無聲
+
+* **根本原因**：登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定；重裝/重啟後 `Left/Right Master` 也會重置到 `15/255 (-65dB)`、`DSP Volume` 回到 `0`，等效靜音但開關顯示 `[on]`。
+* **檢查**：`wpctl get-volume @DEFAULT_AUDIO_SINK@`（diagnose 腳本在低於 `0.2` 時警告）。
+* **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，再重跑 `sudo ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）。
+
+### 4.2 內建麥克風 (DMIC) 無聲或裝置消失
 
 * **根本原因**：與上方相同的 UCM PCM 索引問題——DMIC 擷取引用 `hw:${CardId},2`，但 kernel >= 6.16 只暴露 device `0`；安裝器也會把 `,2` 改寫為 `,0`。
 * **檢查／解決方法**：
@@ -71,13 +80,11 @@
 
   `dmesg` 的 DMIC NHLT 警告 `Endpoint format configuration not found` 無害。
 
-### 2. 登入後喇叭音量極低或無聲
+### 5. 耳機麥克風無聲
 
-* **根本原因**：登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定；重裝/重啟後 `Left/Right Master` 也會重置到 `15/255 (-65dB)`、`DSP Volume` 回到 `0`，等效靜音但開關顯示 `[on]`。
-* **檢查**：`wpctl get-volume @DEFAULT_AUDIO_SINK@`（diagnose 腳本在低於 `0.2` 時警告）。
-* **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，再重跑 `sudo ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）。
+* **解決方法**：`arecord -l` 檢查 `NAU8825` 擷取裝置；用 `wpctl status` 查看 Sources。
 
-### 3. 耳機插入後喇叭仍出聲，或無法自動切換
+### 5.1 耳機插入後喇叭仍出聲，或無法自動切換
 
 * **解決方法**：重新啟動當前使用者的 WirePlumber 服務：
 
@@ -85,7 +92,7 @@
   systemctl --user restart wireplumber
   ```
 
-### 4. 從休眠 (Sleep/Resume) 喚醒後音效啞音
+### 5.2 從休眠 (Sleep/Resume) 喚醒後音效啞音
 
 * **解決方法**：
 
@@ -95,90 +102,9 @@
 
 ---
 
-## 🖐️ 指紋辨識問題 (Fingerprint) — c640 專屬，Chell 不適用
-
-### 5. 執行 `fprintd-enroll` 提示 `/dev/cros_fp: Permission denied`
-
-* **根本原因**：當前使用者尚未加入 `plugdev` 群組，或 udev 權限規則未重新載入。
-* **解決方法**：
-
-  ```bash
-  sudo usermod -aG plugdev "$USER"
-  sudo cp fingerprint/60-cros-fp.rules /etc/udev/rules.d/
-  sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=misc
-  ```
-
-  *(完成後請登出並重新登入)*
-
-### 6. 開機登入時指紋無效，但鎖定螢幕與 `sudo` 可以用指紋解鎖
-
-* **根本原因**：這是 Linux 桌面（如 GNOME / GDM）的安全性架構設計。**GNOME
-  Keyring (儲存 Wi-Fi 密碼、瀏覽器密碼之鑰匙圈) 需要使用者的明文密碼進行解密**。
-* **解決方法**：冷開機首次登入需輸入一次密碼以解鎖 Keyring，之後的所有鎖定螢幕
-  (`Super + L`)、休眠喚醒、PAM 授權與 `sudo` 均可直接秒按指紋。
-
-### 7. 重開機後指紋完全失效（`command failed: UNAVAILABLE` / `INVALID_PARAM`）
-
-* **症狀**：重開機之後，GDM 登入、鎖定螢幕 (`Super + L`)、`sudo` 或任何
-  `fprintd-verify` 都不再辨識指紋；`journalctl -u fprintd` 顯示
-  `Device reported an error during verify: command failed: UNAVAILABLE`
-  （首次嘗試有時會是 `INVALID_PARAM`）。
-* **根本原因（分兩層）**：
-  1. **協定層** —— FPC1025 Match-on-Chip 感應器由 ChromeOS FPMCU 驅動。FPMCU 上有兩個東西：
-     **seed 與 user context (`user_id`)**，兩者都在 FPMCU 的 **RAM（不是 flash）** 裡：seed（與
-     `SEED_SET` 旗標）只在*暖*重開機（FPMCU 持續供電）時保留，*冷*重開機會遺失、由主機從
-     `/var/lib/fprint/crfpmoc.key` 重新送 `FP_SEED`。crfpmoc driver 的 keys 交握包含一個
-     `FP_CONTEXT` 步驟，它會 (1) 重新建立加解密 context，並 (2) 觸發 FPMCU 感應器的
-     reset/open（`fp_sensor_open`，約 175 ms）把感應器重新初始化。若該步驟在「seed 已設」時被跳過，
-      重開機後感應器就停在未初始化狀態，所有模板操作都會回傳 `EC_RES_UNAVAILABLE`。此問題由某個舊版
-      driver（「seed 已設時直接跳到 KEYS_DONE」的那一版）引入。另一個潛在 bug 是 `RESET_SENSOR` 與
-     `FP_MODE_FINGER_UP` 的模式衝突（會噴 `INVALID_PARAM`），已在下 `FP_CONTEXT_ASYNC` 前先發
-     `FP_MODE=0` 清除模式來修掉。兩者都已在目前的 driver 修好（`crfpmoc_keys_enc_status_cb` 現在
-     跳到 `KEYS_CLEAR_MODE`，這是 `KEYS` 子狀態機新增的一步）。
-  2. **資料層（為什麼必須重新註冊）** —— 每個模板的解密金鑰是由 seed + 每模板 salt 推導出來的，
-     對應 Chromium 自己的設計：`HW_Key = HKDF(SBP_Src_Key, TPM_Seed, User_Salt, User_ID)`
-     （<https://chromium.googlesource.com/chromiumos/platform/ec/+/HEAD/docs/fingerprint/fingerprint-authentication-design-doc.md>）。
-     在**壞掉**的那版 driver 下註冊的模板，一旦感應器/context 的帶起流程——或
-     `/var/lib/fprint/crfpmoc.key` 裡的 seed——改變，就可能無法解密。`user_id` **並不存在模板裡**，
-     所以那些模板無論怎麼改 driver 都永遠無法復原。每次 open 都重新建立 context 是*正確*的修法
-     （呼應 Chromium 的 `biod` 在每次上傳前都會 `SetContext`），但它意味著壞版 driver 的舊模板必須
-     重新註冊。（註：目前的 crfpmoc driver 送的是 zero context，所以實際綁定只是 seed + 每模板 salt。）
-* **解決方法**：
-  1. 確認已安裝含兩項修復的 crfpmoc（driver 時間晚於 2026-08-15）；必要時重跑
-     `fingerprint/install-fingerprint.sh`，再 `sudo systemctl restart fprintd`。
-  2. **必須重新註冊指紋 —— 舊模板永久無法解密**：
-
-     ```bash
-     fprintd-delete "$USER"
-     fprintd-enroll "$USER"
-     ```
-
-     （依提示重複按壓同一根手指；像之前一樣把兩隻拇指 / 食指都註冊起來。）
-  3. 重新註冊後，跨重開機都能正常驗證，因為新模板是用目前穩定的 seed 檔加密的。
-     **絕對不要刪除或重新產生 `/var/lib/fprint/crfpmoc.key`**（必須保持 `root:root`、`0600`）
-     ——一旦遺失或權限錯誤，就得冷重開機或重新註冊才能恢復。
-
-### 8. 兩套指紋程式搶佔 `/dev/cros_fp`
-
-* **根本原因**：同一時間只應由一個程式驅動 FPMCU。本專案使用 crfpmoc libfprint driver
-  （由 `fprintd` 使用）。另一套專案 **ChocolateLoverRaj/rust-fp**
-  （`/usr/local/bin/rust-fp-dbus-interface` 及其 `rust-fp-dbus-interface.service`）
-  也會開啟 `/dev/cros_fp`。由於 seed/context/模板是 FPMCU 上的單一全域狀態，兩個程式同時下達
-  `EC_CMD_FP_SEED` / `EC_CMD_FP_CONTEXT` / enroll / verify 會互相汙染對方的加解密 context 與解鎖狀態。
-* **解決方法**：只保留一套。若已安裝 rust-fp，停用它並改用 crfpmoc：
-
-   ```bash
-   sudo systemctl disable --now rust-fp-dbus-interface.service
-   sudo systemctl restart fprintd
-   ```
-
-   （或移除 rust-fp 的 binary 與 service 後重開機。）
-
----
-
 ## ⌨️ 鍵盤與輸入問題 (Keyboard)
 
-### 9. 頂排功能鍵（上一頁/重新整理/亮度/音量）按了無反應
+### 6. 頂排功能鍵（上一頁/重新整理/亮度/音量）按了無反應
 
 * **根本原因**：系統缺少 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` 掃描碼映射。
   預設映射提供 Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量鍵，本身不產生 F1-F10。
@@ -188,7 +114,7 @@
   ./setup.sh --keyboard
   ```
 
-### 10. 想要 F1-F10、用 Search+Backspace 產生 Delete，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
+### 6.1 想要 F1-F10、用 Search+Backspace 產生 Delete，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
 * **解決方法**：先安裝並套用 hwdb 頂排映射（`./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只移除 Chell 的 id 行。
 * **行為**：按住 Search 時會立即作為 Meta/Super（`overload(meta, capslock)` + `[global] overload_tap_timeout=200`：輕觸 → CapsLock、按住 → Meta 層）；短於 200 ms 且按住 Search 期間未按其他鍵的輕觸才送出 CapsLock（≥200 ms 或期間按過其他鍵則不會）。Search+頂排無論放開順序都會產生 F1-F10；單按頂排鍵則保留其多媒體/動作鍵。在同一 `[meta:M]` 層中，按住 Search/Meta + Backspace → `Delete`（此綁定在 `cros.conf` 中預設啟用）；單按 Backspace 仍為 Backspace。
@@ -200,9 +126,35 @@
 
 ---
 
-## 🔋 電源管理與待機問題 (Power & Suspend)
+## 🔋 EC／電源
 
-### 11. 蓋螢幕休眠一整夜耗電過多 (超過 5~8%)
+### 7. `/dev/cros_ec` 缺失
+
+* **檢查**：`ls -l /dev/cros_ec` 應為 `crw-------`（MrChromebox 2606.1 正常）。
+* **解決方法**：確認使用 MrChromebox UEFI，而非原廠 ChromeOS 韌體。
+
+### 8. 電池充過上限（本機 85%，預設 90%），或出現 `ERROR: Old EC doesn't support sustainer`
+
+* **症狀**：下達 `ectool chargecontrol normal 80 90` 出現 `ERROR: Old EC doesn't support sustainer`，
+  或是系統在重開機、休眠喚醒後充超過上限（本機 85%、預設 90%）。
+* **根本原因**：
+  1. HP Chromebook 13 G1 (Chell) 搭載 ChromeOS EC v1 韌體 (`chell_v1.9.425`)。EC v1 僅支援硬體狀態切換
+     (`normal`, `idle`, `discharge`)，韌體內部不支援自動維持百分比區間的 Sustainer 演算法。
+  2. 在休眠期間或剛開機時，缺乏喚醒鉤子與開機提早啟動會留下暫態空窗，導致短暫以預設 normal 模式充電。
+* **解決方案**：
+  1. 使用專案強化後的 `c640-battery-limit.service` 與 `c640-ec-sleep.sh`：
+
+     ```bash
+     ./ec/install-ec.sh --enable-battery-limit   # 預設 90%；想要 85% 請改為 --enable-battery-limit 85
+     ```
+
+  2. 該服務隨開機啟用（`multi-user.target`），以守護程式 (`battery-daemon`，
+     上限讀自 `/etc/default/c640-battery-limit`) 運作，並由 `systemd-sleep`
+     喚醒鉤子在喚醒時重新套用，主動下達 0 mA AC 旁路
+     (`idle` / `inhibit-charge`)，無需依賴 EC Sustainer 即可精準控電。
+  3. 執行 `c640-ec-control status` 或 `ectool battery` 驗證（到達上限時目前充電電流應為 `0 mA`）。
+
+### 9. 蓋螢幕休眠一整夜耗電過多 (超過 5~8%)
 
 * **根本原因**：Intel 7265 Wi-Fi 背景喚醒 (WoWLAN) 或 PCIe ASPM 節能未完全
   啟用，導致 SoC 無法進入低功耗 Package C10 (SLP_S0#) 狀態。
@@ -214,9 +166,11 @@
      ```
 
   2. 在 `/etc/default/grub` 中的 `GRUB_CMDLINE_LINUX_DEFAULT` 加上 `pcie_aspm=force`，並執行 `sudo update-grub`。
-  3. 安裝 `tlp` 或 `power-profiles-daemon` 管理省電狀態。
+  3. 確認省電守護程式已啟用：`./setup.sh --power` 已安裝並啟用 `tlp` 與
+     `thermald`（可用 `./power/install-power.sh --check` 查看狀態）；或自行安裝
+     `tlp` 或 `power-profiles-daemon` 管理省電狀態。
 
-### 12. 蓋上螢幕筆電不會休眠
+### 10. 蓋上螢幕筆電不會休眠
 
 * **解決方法**：確認 `/etc/systemd/logind.conf.d/99-hp-chell-lid.conf`
   （由 `./power/install-power.sh` 安裝）或 `/etc/systemd/logind.conf` 中設定：
@@ -246,70 +200,9 @@
   *（2026-08-18 實測：重啟 systemd-logind 在 HP Chromebook 13 G1 上引發完整登出風暴，
   外觀上如同系統當機。）*
 
-### 13. 休眠喚醒後（或鎖定後立刻）鎖定畫面沒有指紋提示
+### 11. 開蓋喚醒後螢幕全黑（需按鍵/點擊才亮）
 
-* **症狀**：盒蓋休眠後打開（或鎖定後馬上操作），解鎖畫面**沒有指紋提示、
-  碰觸感應器無效**。按 `Esc` 重新進入登入畫面後指紋恢復正常。
-* **根因**：兩個 PAM worker 的裝置 Claim 競賽。解鎖時 GDM **同時** fork
-  `gdm-password` worker 與 `gdm-fingerprint` worker，兩者的 PAM stack 原本都
-  含 `pam_fprintd`：`gdm-password` 從 `common-auth` 引入（fprintd profile 經
-  `pam-auth-update` 啟用時），`gdm-fingerprint` 則有
-  `auth required pam_fprintd.so`。fprintd 一個裝置只允許**一個 Claim**；
-  password worker 先 fork、先搶到，fingerprint worker 收到
-  `Authorization denied ... Device was already claimed`，整個 fingerprint
-  服務失敗，GNOME Shell 便隱藏指紋提示。休眠後重認證在喚醒後 ~400ms 就開始，
-  使競賽結果變成必然。
-* **證據**：
-
-  ```text
-  fprintd: Authorization denied to :1.142 to call method 'Claim' for device
-  'ChromeOS Fingerprint Match-on-Chip': Device was already claimed
-  ```
-
-  上游追蹤：GNOME/gdm#1071、libfprint/fprintd#214、
-  GNOME/gnome-shell#7791（至 2026-08 皆未修復）。
-* **解決方法（2026-08-18 起本專案安裝器已內建）**：讓 `pam_fprintd` **不要
-  出現在 `common-auth`**，指紋只在 sudo 啟用（`/etc/pam.d/sudo` 加入
-  `auth sufficient pam_fprintd.so`）。GDM 登入畫面與鎖定畫面仍透過專屬的
-  `gdm-fingerprint` PAM 服務運作，從此必定搶到 Claim。
-
-  ```bash
-  # 安裝器實際執行的動作：
-  sudo pam-auth-update --remove fprintd
-  sudo sed -i '/^@include common-auth$/i auth sufficient pam_fprintd.so max-tries=1 timeout=10' /etc/pam.d/sudo
-  ```
-
-  *（這也消除了 sudo 的競賽窗口——見第 8 節「單一 stack」原則。）*
-* **手動復原（舊安裝適用）**：按 `Esc` 取消失敗的解鎖回合再重新解鎖——
-  新 worker 會乾淨地重新 Claim。或先執行 `sudo systemctl restart fprintd`
-  再解鎖。
-* **PAM 修復後的殘留問題（喚醒後 FPMCU open 立即失敗）**：即使競賽已消除，
-  喚醒後的**第一次**解鎖仍可能失敗：claim 成功但 crfpmoc 的**裝置 open 瞬間
-  失敗**（S3 喚醒後頭 ~2 秒 EC/FPMCU 通道尚未就緒），`pam_fprintd` 回傳錯誤、
-  Shell 不顯示指紋提示（此情況沒有 `already claimed` 日誌——2026-08-19 以
-  `G_MESSAGES_DEBUG=fprintd` 證實：只有 `claiming the device: 0`、沒有
-  `claimed device 0`）。本專案提供兩道互補的修復：
-  1. **驅動層 open 重試（真正的修復，2026-08-19 起）**：audited `crfpmoc`
-     驅動在喚醒後 EC 通道回報 I/O 或 EC 錯誤時，以有限預算
-     （`CRFPMOC_OPEN_MAX_RETRIES` × 500ms）重試 open SSM。正常 open 第一次
-     即成功、**零額外延遲**；只有失敗的 open 才會等待。
-  2. **system-sleep hook 衛生機制**：`fingerprint/systemd/fprintd-sleep.sh`
-     在睡前停止 fprintd，確保喚醒後一定是全新 daemon。
-
-  盒蓋測試後驗證：
-
-  ```bash
-  journalctl -b -e -u fprintd | grep -E "claim|open|retry"
-  # 預期：喚醒後第一次 claim 就出現 "claimed device 0"
-  #       （若 EC 通道需要時間，才會看到 "retrying" 行）
-  ```
-
-  *（若仍失敗：在 fprintd.service drop-in 暫時加
-  `Environment=G_MESSAGES_DEBUG=fprintd`，再重複盒蓋測試以捕捉驅動錯誤。）*
-
-### 14. 開蓋喚醒後螢幕全黑（需按鍵/點擊才亮）
-
-* **症狀**：盒蓋休眠（`[s2idle] deep`，s2idle 預設）後打開，系統已喚醒（`PM: suspend exit`）
+* **症狀**：盒蓋休眠（睡眠模式 `[s2idle] deep`；s2idle 為預設、deep 可用）後打開，系統已喚醒（`PM: suspend exit`）
   但面板**全黑**，直到按鍵或點擊才亮。不是當機——輸入一到鎖定畫面即正常。
 * **根因（2026-08-18 兩個候選機制）**：
   1. **GNOME 使用者層再次黑屏**（最可能，符合「按鍵即恢復」特徵）：
@@ -342,21 +235,12 @@
   `org.gnome.SettingsDaemon.Power` 是否有 resume 後再度關閉螢幕的事件
   （可證實使用者層再黑屏假說）。回報至 GNOME/mutter#4111。
 
-### 15. 電池充過 85%（預設 90%）或出現 `ERROR: Old EC doesn't support sustainer`
+---
 
-* **症狀**：下達 `ectool chargecontrol normal 80 90` 出現 `ERROR: Old EC doesn't support sustainer`，
-  或是系統在重開機、休眠喚醒後充超過 85%（預設 90%）。
-* **根本原因**：
-  1. HP Chromebook 13 G1 (Chell) 搭載 ChromeOS EC v1 韌體 (`chell_v1.9.425`)。EC v1 僅支援硬體狀態切換
-     (`normal`, `idle`, `discharge`)，韌體內部不支援自動維持百分比區間的 Sustainer 演算法。
-  2. 在 休眠期間或剛開機時，缺乏喚醒鉤子與開機提早啟動會留下暫態空窗，導致短暫以預設 normal 模式充電。
-* **解決方案**：
-  1. 使用專案強化後的 `c640-battery-limit.service` 與 `c640-ec-sleep.sh`：
+## 📌 其他
 
-     ```bash
-     ./ec/install-ec.sh --enable-battery-limit
-     ```
-
-  2. 該服務採用守護程式 (`battery-daemon 90`) 搭配 `sysinit.target` 開機提早啟動與 `systemd-sleep` 喚醒鉤子，
-     主動下達 0 mA AC 旁路 (`idle` / `inhibit-charge`)，無需依賴 EC Sustainer 即可精準控電。
-  3. 執行 `c640-ec-control status` 或 `ectool battery` 驗證（目前充電電流應為 `0 mA`）。
+* **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`，可重載 `sudo modprobe iwlwifi`。
+* **指紋辨識**：HP Chromebook 13 G1 無指紋感測器（見
+  [COMPATIBILITY.md](COMPATIBILITY.md)）；本 repo 未提供指紋安裝器，c640 專屬的
+  指紋文件與程式碼不適用於 Chell。
+* **更多**：見 `docs/pitfalls/01-safe-graphics-nomodeset.md`。

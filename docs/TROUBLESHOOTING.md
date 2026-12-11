@@ -83,6 +83,22 @@
 
 * **Solution**: `arecord -l` check `NAU8825` capture; `wpctl status` sources
 
+### 5.1 Headset plugged in but speakers keep playing (no auto-switch)
+
+* **Solution**: Restart the current user's WirePlumber service:
+
+  ```bash
+  systemctl --user restart wireplumber
+  ```
+
+### 5.2 Audio muted after suspend/resume
+
+* **Solution**:
+
+  ```bash
+  systemctl --user restart wireplumber pipewire
+  ```
+
 ---
 
 ## ⌨️ Keyboard
@@ -171,9 +187,126 @@
 * **Check**: `ls -l /dev/cros_ec` should be `crw-------` (MrChromebox 2606.1 OK)
 * **Solution**: Ensure MrChromebox UEFI, not stock ChromeOS firmware
 
+### 8. Battery charges past the limit (85% local / 90% default) or `ERROR: Old EC doesn't support sustainer`
+
+* **Symptom**: `ectool chargecontrol normal 80 90` prints
+  `ERROR: Old EC doesn't support sustainer`, or the battery charges past the
+  limit (85% local, 90% default) after a reboot or suspend/resume.
+* **Root cause**: Chell EC v1 firmware only supports the basic charge states
+  (`normal`, `idle`, `discharge`) — there is no sustainer algorithm that holds
+  a charge percentage range in firmware. Without an early-boot daemon and a
+  resume hook there is a transient window at boot/resume where the default
+  `normal` charging applies.
+* **Solution**: Enable the project's battery-limit service and sleep hook:
+
+  ```bash
+  ./ec/install-ec.sh --enable-battery-limit   # default 90%; pass e.g. 85 for 85%
+  ```
+
+  The service runs `c640-ec-control battery-daemon` (limit from
+  `/etc/default/c640-battery-limit`), is enabled at boot, and
+  `c640-ec-sleep.sh` reapplies it on resume via the system-sleep hook. It
+  drives the 0 mA AC bypass (`idle` / `inhibit-charge`) without relying on EC
+  sustainer. Verify with `c640-ec-control status` or `ectool battery` —
+  charging current should be `0 mA` at or above the limit.
+
+### 9. Lid closed overnight drains more than 5–8% in sleep
+
+* **Root cause**: Intel 7265 Wi-Fi wake-on-wireless-LAN (WoWLAN) or PCIe ASPM
+  power saving not fully enabled, so the SoC cannot reach the low-power
+  Package C10 (SLP_S0#) state.
+* **Solution**:
+
+  1. Disable Wi-Fi wake:
+
+     ```bash
+     sudo iw phy phy0 wowlan disable
+     ```
+
+  2. Add `pcie_aspm=force` to `GRUB_CMDLINE_LINUX_DEFAULT` in
+     `/etc/default/grub`, then run `sudo update-grub`.
+  3. Ensure a power daemon is active: `./setup.sh --power` already installs
+     and enables `tlp` and `thermald` (`./power/install-power.sh --check`
+     reports status); otherwise install `tlp` or `power-profiles-daemon`.
+
+### 10. Closing the lid does not suspend
+
+* **Solution**: Confirm `/etc/systemd/logind.conf.d/99-hp-chell-lid.conf`
+  (installed by `./power/install-power.sh`), or `/etc/systemd/logind.conf`,
+  sets:
+
+  ```ini
+  [Login]
+  HandleLidSwitch=suspend
+  HandleLidSwitchExternalPower=suspend
+  ```
+
+  > **After changing logind settings, reboot — do not run
+  > `systemctl restart systemd-logind`**: restarting `systemd-logind` during
+  > an active desktop session logs out every logged-in user (the session
+  > leader is lost during deserialization, the GNOME session collapses and it
+  > looks like a system crash). The new setting only takes effect at the next
+  > boot/login anyway, so rebooting (or logging out and back in) is the safe
+  > way to apply it.
+
+  ```bash
+  # Do not do this:
+  sudo systemctl restart systemd-logind
+
+  # Do this instead — the lid rule takes effect after reboot:
+  sudo systemctl reboot
+  ```
+
+  *(Observed 2026-08-18 on HP Chromebook 13 G1: restarting systemd-logind
+  triggered a full logout storm that looked like a system crash.)*
+
+### 11. Black screen after opening the lid (needs a keypress/tap to light up)
+
+* **Symptom**: After lid suspend (sleep mode `[s2idle] deep` — s2idle is
+  the default, deep is available; system has resumed, `PM: suspend exit`)
+  the panel stays **black** until a
+  keypress or tap. Input reaches the lock screen normally — not a crash.
+* **Root cause candidates (2026-08-18)**:
+  1. **GNOME user layer re-blackens the screen** (most likely, matches the
+     "keypress recovers it" symptom): `gsd-power` turns the panel off during
+     suspend; the screen-shield lock animation stalls while the display is
+     off and, on resume, completes and the power plugin turns the screen
+     **off again** (GNOME/mutter#4111, candidate fix gnome-shell!3742 — not
+     yet merged).
+  2. **Skylake i915 PSR resume bug** (drm/i915) or a kernel 7.0 eDP backlight
+     regression (drm/i915/kernel#16791, #16825) — less likely, as those would
+     not recover on keypress.
+* **Project mitigation**: `power/install-power.sh` deploys the modprobe
+  tuning `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` as a candidate
+  fix for suspend/resume black screens. Installed and rebooted on this unit
+  2026-08-19, it did **not** resolve the local lid-open black screen (a
+  keypress is still needed — accepted behaviour; see
+  [verification.md](verification.md)). To try it manually:
+
+  ```bash
+  ./power/install-power.sh   # or manually:
+   sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf \
+      /etc/modprobe.d/99-hp-chell-power.conf
+  sudo update-initramfs -u
+  sudo systemctl reboot
+  ```
+
+  > [!NOTE]
+  > On kernel ≥ 7.0 the installer automatically removes the upstream-removed
+  > `iwlwifi d0i3_disable` parameter (see the header comment in that file).
+* **If the panel is still black with `enable_psr=0`**: try
+  `MUTTER_DEBUG_FORCE_KMS_MODE=simple` in `/etc/environment` (isolates the
+  atomic-KMS resume path, see drm/i915/kernel#16825), or watch for a
+  post-resume screen-off event with
+  `busctl monitor org.gnome.SettingsDaemon.Power` (would confirm the
+  user-layer re-blackening hypothesis). Report to GNOME/mutter#4111.
+
 ---
 
 ## 📌 Other
 
 * **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind, reload `sudo modprobe iwlwifi`
+* **Fingerprint**: HP Chromebook 13 G1 has no fingerprint sensor (see
+  [COMPATIBILITY.md](COMPATIBILITY.md)); this repo ships no fingerprint
+  installer, and c640-only fingerprint docs/code do not apply to chell.
 * **More**: See `docs/pitfalls/01-safe-graphics-nomodeset.md`
