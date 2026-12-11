@@ -4,9 +4,21 @@
 
 # 🔄 系統復原與解除安裝指南 (Uninstallation & Rollback)
 
-本專案具備完整的**無損撤銷（Idempotent & Reversible）**機制。所有透過
-`setup.sh` 或各子模組安裝的檔案均受到 `/var/lib/cros-enablement/install-manifest.json`
-與 `/var/backups/cros-enablement/` 的保護。
+執行 `./setup.sh --uninstall` 會移除本專案安裝的元件。所有透過
+`setup.sh` 或各子模組安裝的檔案均備份至 `/var/backups/cros-enablement/`，
+並以 `/var/lib/cros-enablement/install-manifest.json` 清單記錄。還原僅涵蓋
+清單中已記錄的檔案備份與 systemd 服務狀態，且以還原成功為限（詳見下方
+資格說明）；並非整機快照。
+
+解除安裝前，請先檢查已記錄的內容：
+
+```bash
+./scripts/backup-restore.sh --list
+```
+
+請以一般使用者執行解除安裝（腳本內部會使用 `sudo`），或從與安裝時相同
+的帳號執行 `sudo ./setup.sh --uninstall`。純 root shell 可略過呼叫者
+的 `plugdev` 成員新增/移除，並略過使用者 session 清理。
 
 ---
 
@@ -21,19 +33,46 @@
 該指令會全自動執行：
 
 1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink）。
-2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` 並重整硬體資料庫。
+2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`，並在 rollback 後以
+   `systemd-hwdb update` 與 udev trigger 重生 hwdb 資料庫。
 3. 移除電源管理調校（logind 設定與休眠輔助）。
 4. 移除 EC 工具、電池保護服務（預設 90%，可傳入 85 等 20–95 值）與休眠喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
-6. 從**本專案首次安裝前的最早備份**還原每個檔案（重裝會保留第一次備份，
-   因此 rollback 永遠還原到專案介入前的狀態）。
+   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的
+   `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；它不會重新產生
+   bootloader 設定或 initramfs。之後請依發行版重新產生（Debian/Ubuntu：
+   `sudo update-grub && sudo update-initramfs -u`；Fedora/openSUSE：
+   `sudo grub2-mkconfig -o /boot/grub2/grub.cfg`；Arch：
+   `sudo grub-mkconfig -o /boot/grub/grub.cfg`；NixOS/systemd-boot/其他
+   載入器：其對應指令）並重新開機——在此之前，還原後的 `nomodeset` 在
+   GRUB 上可能不在實際啟動的項目中。**
+   之後的後備清理還會無條件移除 `/usr/local/bin/chell-cdclk-fix.sh` 與
+   `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
+   剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
+   `./setup.sh --uninstall` 不會因圖形步驟失敗而失敗或回報錯誤。
+6. 從清單記錄的檔案備份還原；通常重裝會保留最早記錄的備份，因此 rollback
+   還原專案介入前的版本。**例外：**在重新修補已變更的檔案前（例如
+   `alsa-ucm-conf` 或其他套件升級後、或套件/使用者已取代檔案的 audio
+   UCM/PCM 檔案），安裝器會刷新該備份，rollback 改為還原刷新後較新的套件
+   版本。Rollback 僅涵蓋還原成功時的已記錄目標與已記錄服務狀態，並非
+   無條件的整機快照，未追蹤的副作用不在涵蓋範圍。
 7. 還原安裝器曾修改的 systemd 服務啟用/運作狀態（`thermald`、`tlp`、
-   `c640-battery-limit.service` 等），並移除**安裝器新增的 plugdev 群組成員**
-   （安裝前已存在的成員資格會被保留）。
+   `c640-battery-limit.service` 等）。關於 `plugdev`：僅移除安裝器為呼叫/
+   已記錄使用者（`SUDO_USER`/`get_real_user`）新增的成員資格；安裝前已存在
+   的成員資格會被保留；若 `/etc/udev/rules.d/` 仍有其他規則引用
+   `GROUP="plugdev"`，也會保留。
+
+完整解除安裝也會移除 logind drop-in，因此預期先前的 lid policy 恢復前，
+請重新開機。
 
 ---
 
 ## 🛠️ 單一模組獨立解除安裝
+
+部分檔案在元件間共用（power/graphics 共用的 modprobe conf，以及
+audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元件之下
+（由最先記錄該檔案的安裝器持有記錄（後續非 force 重裝會保留原記錄與備份）），因此單獨解除另一元件時，共用檔案可能
+保留，完整解除安裝的順序會處理這些檔案。
 
 * **僅移除音訊 UCM 配置**：
 
@@ -54,7 +93,7 @@
   ```
 
   > [!WARNING]
-  > 移除電源模組後請**重新開機**（或登出再登入）——**不要**執行
+  > 移除電源模組後請**重新開機**，再預期 lid policy 變更生效——**不要**執行
   > `systemctl restart systemd-logind`。在有登入 session 的桌面環境中重啟
   > `systemd-logind` 會登出所有人（session leader 在 deserialization 時遺失），
   > 外觀上與系統當機完全相同（HP Chromebook 13 G1 實測，2026-08-18）。
@@ -66,7 +105,9 @@
   ./ec/install-ec.sh --uninstall
   ```
 
-* **僅移除圖形修正**：
+* **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；之後仍需重新
+  產生 bootloader/initramfs；共用 modprobe conf 若記錄於 power 之下，可能
+  保留）：
 
   ```bash
   ./scripts/fix-graphics.sh --uninstall
@@ -135,7 +176,11 @@ esac
 `./setup.sh --uninstall` 時會一併移除。
 
 > [!NOTE]
-> **解除安裝後之狀態還原**：解除安裝時會全自動將充電模式恢復為標準 100% 完整充電
-> （`battery-full`）並還原自動風扇溫控（`fan-auto`）。`plugdev`
-> 群組本身不會被移除（其他元件或系統套件可能仍依賴它），只會移除安裝器
-> 新增的成員資格。`/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重開機。
+> **解除安裝後之狀態還原**：`/usr/local/bin/c640-ec-control` 仍存在時，
+> 解除安裝會以盡力方式執行 `battery-full`（標準 100% 完整充電）與
+> `fan-auto`（自動風扇溫控）；`fan-auto` 另需 `ectool`。之後請以
+> `./scripts/c640-ec-control.sh status` 確認（已安裝的副本可能已遭移除）。`plugdev` 群組本身不會被移除（其他元件或
+> 系統套件可能仍依賴它），僅移除呼叫/已記錄使用者的成員資格，且僅限
+> 安裝器新增者（安裝前已存在的會保留），並且
+> `/etc/udev/rules.d/` 沒有其他規則仍引用 `GROUP="plugdev"` 時才移除。
+> `/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重開機。
