@@ -483,12 +483,88 @@ rollback_component() {
     return "$rollback_rc"
 }
 backup_file_manifest_aware() {
+    # Model the real lib: record the target via manifest_add_entry
+    # (was_existing from a host -e probe; /usr/local|/etc targets are
+    # absent on the test host -> false) and propagate its failure, so
+    # ADD_ENTRY_RC=1 aborts at the backup step exactly as in real lib.
+    if [ "${BACKUP_RC:-0}" -ne 0 ]; then
+        return "${BACKUP_RC:-0}"
+    fi
+    local existed=0
+    if [ -e "$1" ]; then
+        existed=1
+    fi
+    manifest_add_entry "$1" "$2" "$existed" || return 1
     return 0
 }
 manifest_add_entry() {
+    if [ -n "${STUB_LOG:-}" ]; then
+        printf 'manifest_add_entry %s\n' "$1" >> "$STUB_LOG"
+    fi
+    if [ "${ADD_ENTRY_RC:-0}" -ne 0 ]; then
+        return "${ADD_ENTRY_RC:-0}"
+    fi
+    python3 - "$MANIFEST_FILE" "$1" "$2" "$3" << 'PYEOF'
+import json, os, sys
+mp, target, comp, existed = sys.argv[1:5]
+data = {"version": "2.0", "records": [], "services": [], "groups": []}
+if os.path.exists(mp):
+    try:
+        with open(mp) as f:
+            data = json.load(f)
+    except Exception:
+        data = {"version": "2.0", "records": [], "services": [], "groups": []}
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+if not any(r.get("target") == target for r in data["records"]):
+    data["records"].append({
+        "target": target, "component": comp,
+        "was_existing": existed == "1", "backup_path": ""
+    })
+os.makedirs(os.path.dirname(mp), exist_ok=True)
+tmp = mp + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+os.replace(tmp, mp)
+PYEOF
     return 0
 }
 manifest_add_service() {
+    if [ -n "${STUB_LOG:-}" ]; then
+        printf 'manifest_add_service %s\n' "$1" >> "$STUB_LOG"
+    fi
+    if [ "${ADD_SERVICE_RC:-0}" -ne 0 ]; then
+        return "${ADD_SERVICE_RC:-0}"
+    fi
+    # Bypass systemctl entirely (Stage 3 adds a systemctl stub):
+    # was_enabled/was_active come from STUB_WAS_ENABLED/STUB_WAS_ACTIVE.
+    python3 - "$MANIFEST_FILE" "$1" "$2" "${STUB_WAS_ENABLED:-0}" "${STUB_WAS_ACTIVE:-0}" << 'PYEOF'
+import json, os, sys
+mp, name, comp, enabled, active = sys.argv[1:6]
+data = {"version": "2.0", "records": [], "services": [], "groups": []}
+if os.path.exists(mp):
+    try:
+        with open(mp) as f:
+            data = json.load(f)
+    except Exception:
+        data = {"version": "2.0", "records": [], "services": [], "groups": []}
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+if not any(s.get("name") == name and s.get("component") == comp for s in data["services"]):
+    data["services"].append({
+        "name": name, "component": comp,
+        "was_enabled": enabled == "1", "was_active": active == "1"
+    })
+os.makedirs(os.path.dirname(mp), exist_ok=True)
+tmp = mp + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+os.replace(tmp, mp)
+PYEOF
     return 0
 }
 EOF
@@ -792,6 +868,162 @@ assert_rollback_called "7h mixed tracked/untracked --uninstall"
 assert_stub_not_contains "rm -f" "7h mixed tracked/untracked --uninstall must not rm files"
 assert_stub_contains "update-grub" "7h mixed tracked/untracked --uninstall regenerates GRUB (tracked)"
 assert_pending_marker_absent "7h mixed tracked/untracked --uninstall"
+
+# ---------------------------------------------------------------------------
+# 8. Install-path hardening (Stage 2): manifest_has_target rc capture
+#    on install (forward-compat #54 rc=2=corrupt), service-state
+#    snapshot BEFORE the unit overwrite, and failure propagation on
+#    worker install / daemon-reload / manifest add_entry. Runs the
+#    section-6 stub-lib copy with --install-service; sudo is the
+#    log-only stub (STUB_SUDO_FAIL_PATTERN injects failures) and the
+#    stub manifest writers append real records to the sandbox JSON.
+# ---------------------------------------------------------------------------
+
+MANIFEST_JSON_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
+
+reset_install_state() {
+    reset_rc2_state
+    rm -f "$MANIFEST_JSON_FILE"
+}
+
+# 8.1 rc=2 (corrupt) install: the preflight probe in
+#     install_autofix_service aborts before any backup/install
+#     mutation -- the stub log stays completely empty.
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "8.1 rc2 --install-service preflight abort"
+assert_run_contains "manifest corrupt/unreadable" "8.1 rc2 --install-service"
+assert_run_contains "aborting before install" "8.1 rc2 --install-service"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.1 rc2 --install-service must not claim success"
+assert_stub_absent "8.1 rc2 --install-service must abort in preflight before any sudo/manifest write"
+
+# 8.2 rc=1 (absent) install proceeds end to end: worker install,
+#     manifest records for worker+unit, service-state snapshot,
+#     daemon-reload and enable all logged; the sandbox manifest JSON
+#     ends with both file records and the service record defaulting
+#     to was_enabled=false/was_active=false (stub defaults).
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "8.2 rc1 --install-service proceeds"
+assert_run_contains "Enabled chell-cdclk-fix.service" "8.2 rc1 --install-service success"
+assert_stub_contains "install -Dm755" "8.2 worker install via sudo"
+assert_stub_contains "manifest_add_entry /usr/local/bin/chell-cdclk-fix.sh" "8.2 worker manifest record"
+assert_stub_contains "manifest_add_entry /etc/systemd/system/chell-cdclk-fix.service" "8.2 unit manifest record"
+assert_stub_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.2 unit write via sudo"
+assert_stub_contains "systemctl daemon-reload" "8.2 daemon-reload"
+assert_stub_contains "systemctl enable chell-cdclk-fix.service" "8.2 enable"
+python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'
+import json, sys
+data = json.load(open(sys.argv[1]))
+targets = {r.get("target") for r in data.get("records", [])}
+need = {"/usr/local/bin/chell-cdclk-fix.sh", "/etc/systemd/system/chell-cdclk-fix.service"}
+sys.exit(0 if need.issubset(targets) else 1)
+PYEOF
+if [ "$?" -eq 0 ]; then
+    ok
+else
+    fail "8.2 manifest JSON missing worker/unit records"
+fi
+python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'
+import json, sys
+data = json.load(open(sys.argv[1]))
+svcs = [s for s in data.get("services", []) if s.get("name") == "chell-cdclk-fix.service"]
+good = len(svcs) == 1 and svcs[0].get("was_enabled") is False and svcs[0].get("was_active") is False
+sys.exit(0 if good else 1)
+PYEOF
+if [ "$?" -eq 0 ]; then
+    ok
+else
+    fail "8.2 manifest JSON service record mismatch (want one chell-cdclk-fix.service, was_enabled=false, was_active=false)"
+fi
+
+# 8.3 Snapshot ordering: manifest_add_service (which cats the
+#     pre-existing unit in the real lib) must be logged BEFORE the
+#     unit-write sudo line, so state is captured pre-overwrite.
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "8.3 snapshot-ordering run"
+svc_line="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+unit_line="$(grep -n "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+if [ -n "$svc_line" ] && [ -n "$unit_line" ] && [ "$svc_line" -lt "$unit_line" ]; then
+    ok
+else
+    fail "8.3 service snapshot (line '$svc_line') must precede unit write (line '$unit_line')"
+fi
+
+# 8.4 Worker-install failure: aborts before the unit is written and
+#     before daemon-reload; no success claim.
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*install -Dm755*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "8.4 worker-install failure aborts"
+assert_run_contains "Failed to install /usr/local/bin/chell-cdclk-fix.sh" "8.4 worker-install failure"
+assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.4 no unit write after worker-install failure"
+assert_stub_not_contains "daemon-reload" "8.4 no daemon-reload after worker-install failure"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.4 no success after worker-install failure"
+
+# 8.5 Daemon-reload failure: unit write and service snapshot already
+#     happened, but enable must not run and no success is claimed.
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*daemon-reload*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "8.5 daemon-reload failure aborts"
+assert_run_contains "systemctl daemon-reload failed" "8.5 daemon-reload failure"
+assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "8.5 service snapshot recorded before daemon-reload"
+assert_stub_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.5 unit written before daemon-reload"
+assert_stub_contains "systemctl daemon-reload" "8.5 daemon-reload attempted"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.5 no enable after daemon-reload failure"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.5 no success after daemon-reload failure"
+
+# 8.6 add_entry failure (ADD_ENTRY_RC=1 with rc=1 has_target): the
+#     stub backup propagates its internal manifest_add_entry
+#     failure like the real lib, so the run aborts at the worker
+#     backup step -- before sudo install and daemon-reload.
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_ENTRY_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "8.6 add_entry failure aborts install"
+assert_run_contains "Failed to back up/record /usr/local/bin/chell-cdclk-fix.sh" "8.6 add_entry failure surfaces at backup step"
+assert_stub_not_contains "install -Dm755" "8.6 no worker install after manifest failure"
+assert_stub_not_contains "daemon-reload" "8.6 no daemon-reload after manifest failure"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.6 no success after manifest failure"
+
+# 8.7 Snapshot-guard failure (ADD_SERVICE_RC=1): the worker is
+#     already installed and manifest_add_service is attempted, but
+#     the failure aborts before the unit write, daemon-reload and
+#     enable -- no success wording is printed.
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_SERVICE_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "8.7 snapshot-guard failure aborts install"
+assert_run_contains "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing" "8.7 snapshot-guard failure abort message"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.7 no success after snapshot failure"
+assert_stub_contains "install -Dm755" "8.7 worker install logged before snapshot failure"
+assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "8.7 manifest_add_service attempted"
+assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.7 no unit write after snapshot failure"
+assert_stub_not_contains "daemon-reload" "8.7 no daemon-reload after snapshot failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.7 no enable after snapshot failure"
+
+# 8.8 Ensure-helper rc>1 branch, between-backup-and-ensure window:
+#     the per-path worker override returns rc=2 while the generic
+#     rc stays 1, so preflight (which probes the service_file/unit
+#     target, rc=1) passes and the worker backup+install happen
+#     before graphics_ensure_manifest_entry sees rc=2 for the
+#     worker and aborts honestly -- no unit write, daemon-reload,
+#     enable or success claim follows.
+reset_install_state
+RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 MANIFEST_HAS_TARGET_WORKER_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "8.8 ensure-helper rc>1 (worker) aborts install"
+assert_run_contains "manifest corrupt/unreadable (manifest_has_target rc=2 for /usr/local/bin/chell-cdclk-fix.sh); aborting." "8.8 ensure-helper corrupt abort for worker path"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.8 no success after ensure-helper abort"
+assert_stub_contains "install -Dm755" "8.8 worker install logged before ensure-helper abort"
+assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.8 no unit write after ensure-helper abort"
+assert_stub_not_contains "daemon-reload" "8.8 no daemon-reload after ensure-helper abort"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.8 no enable after ensure-helper abort"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

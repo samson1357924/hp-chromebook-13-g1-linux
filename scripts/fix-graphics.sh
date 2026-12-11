@@ -107,6 +107,40 @@ graphics_require_backup_libs() {
     return 0
 }
 
+# Ensure a manifest record exists for a target (#54 forward-compat):
+# capture manifest_has_target's rc instead of treating every nonzero
+# as "absent" -- rc 0 = tracked, rc 1 = absent, rc > 1 = corrupt/
+# unreadable manifest (ownership UNKNOWN), which must abort rather
+# than silently re-record. stderr is deliberately NOT redirected:
+# the lib's own corrupt-manifest diagnostic stays visible and this
+# helper adds its own contextual log_error. NOTE residual: under the
+# current lib/backup.sh a corrupt-JSON manifest folds to rc 1 (that
+# is the lib #40 domain); the rc > 1 handling here is forward
+# defence for the post-#40 rc=2 semantics, a no-behaviour-change
+# layer until then. Between-backup-and-ensure window: an rc > 1
+# (rc=2) arising after backup but before this ensure aborts after
+# that file's install/write already happened (honest abort rc 1,
+# no success claim); install preflight narrows the
+# starting-corrupt case. Callers run under `|| return 1` / `|| exit 1`
+# (errexit suppressed inside), so every failure is checked here.
+graphics_ensure_manifest_entry() {
+    local target="$1"
+    local existed="$2"
+    local rc=0
+    manifest_has_target "$target" || rc=$?
+    if [ "$rc" -gt 1 ]; then
+        log_error "manifest corrupt/unreadable (manifest_has_target rc=$rc for $target); aborting."
+        return 1
+    fi
+    if [ "$rc" -eq 1 ]; then
+        if ! manifest_add_entry "$target" "graphics" "$existed"; then
+            log_error "Failed to record $target in the manifest; aborting."
+            return 1
+        fi
+    fi
+    return 0
+}
+
 # Pending-regeneration marker (#60 P1): install/uninstall edit or
 # restore /etc/default/grub and then regenerate the boot configuration.
 # If regeneration fails, that failure must not be forgotten on the next
@@ -347,6 +381,7 @@ install_autofix_service() {
         log_dryrun "Would install portable copy $SCRIPT_DIR/fix-graphics.sh -> $installed_script"
         log_dryrun "Would backup file: $service_file (if exists)"
         log_dryrun "Would record in manifest: [graphics] $service_file"
+        log_dryrun "Would record chell-cdclk-fix.service state in the manifest before overwriting $service_file"
         log_dryrun "Would install $service_file and enable chell-cdclk-fix.service"
         return 0
     fi
@@ -355,6 +390,20 @@ install_autofix_service() {
     # the installed worker copy alone must fail closed before any copy,
     # unit write, or enable is attempted (#39).
     graphics_require_backup_libs "install the CDCLK auto-fix service" || return 1
+
+    # Preflight (#54 forward-compat): probe manifest readability
+    # BEFORE the first backup/install mutation. rc > 1 (corrupt/
+    # unreadable, ownership unknown) aborts here, before `sudo
+    # install` can install a worker the manifest can no longer
+    # describe. stderr deliberately NOT redirected (see
+    # graphics_ensure_manifest_entry). No-behaviour-change defence
+    # under the current lib (rc is only ever 0/1 there).
+    local probe_rc=0
+    manifest_has_target "$service_file" || probe_rc=$?
+    if [ "$probe_rc" -gt 1 ]; then
+        log_error "manifest corrupt/unreadable (manifest_has_target rc=$probe_rc for $service_file); aborting before install."
+        return 1
+    fi
 
     # Install a portable copy so the service does not depend on the git checkout path.
     # The copy is self-contained for its --cycle-dpms* runtime (fallback
@@ -372,12 +421,7 @@ install_autofix_service() {
         return 1
     fi
     # Ensure manifest records it (backup_file_manifest_aware may have already added, but ensure idempotent)
-    if ! manifest_has_target "$installed_script" 2> /dev/null; then
-        if ! manifest_add_entry "$installed_script" "graphics" "$existed_script"; then
-            log_error "Failed to record $installed_script in the manifest; aborting."
-            return 1
-        fi
-    fi
+    graphics_ensure_manifest_entry "$installed_script" "$existed_script" || return 1
 
     local existed_service=0
     if [ -e "$service_file" ]; then
@@ -385,6 +429,19 @@ install_autofix_service() {
     fi
     if ! backup_file_manifest_aware "$service_file" "graphics"; then
         log_error "Failed to back up/record $service_file in the manifest; aborting before writing the unit."
+        return 1
+    fi
+    # Record service state BEFORE overwriting the unit: the state
+    # must be captured from the pre-existing unit before we overwrite
+    # it, so rollback can restore the original enable/active state
+    # on uninstall. On a fresh install there is no pre-existing unit:
+    # manifest_add_service's `systemctl cat` gate records nothing,
+    # which is expected -- uninstall then treats the service as
+    # never-enabled (handled at uninstall via was_existing, Stage 3).
+    # Failures here propagate (#39 honesty): abort before writing or
+    # enabling the unit.
+    if ! manifest_add_service "chell-cdclk-fix.service" "graphics"; then
+        log_error "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing $service_file."
         return 1
     fi
     # NOTE (#51): do not order After=graphical.target -- this unit is
@@ -417,19 +474,10 @@ SERVICE_EOF
         log_error "Failed to chmod $service_file; aborting."
         return 1
     fi
-    if ! manifest_has_target "$service_file" 2> /dev/null; then
-        if ! manifest_add_entry "$service_file" "graphics" "$existed_service"; then
-            log_error "Failed to record $service_file in the manifest; aborting."
-            return 1
-        fi
-    fi
-    # Record service state before enabling. Failures here (and in
-    # daemon-reload/enable below) are propagated (#39 honesty): the
-    # success log is printed only after every step succeeded.
-    if ! manifest_add_service "chell-cdclk-fix.service" "graphics"; then
-        log_error "Failed to record chell-cdclk-fix.service state in the manifest; aborting before enable."
-        return 1
-    fi
+    graphics_ensure_manifest_entry "$service_file" "$existed_service" || return 1
+    # daemon-reload/enable failures below are propagated (#39
+    # honesty): the success log is printed only after every step
+    # (including the pre-write service-state snapshot above) succeeded.
     if ! sudo systemctl daemon-reload; then
         log_error "systemctl daemon-reload failed; chell-cdclk-fix.service was installed to $installed_script/$service_file but NOT enabled. Fix the error and re-run the installer."
         return 1
@@ -795,12 +843,18 @@ if [ "$needs_regen" = "1" ]; then
         fi
     else
         if [ -f "$GRUB_FILE" ]; then
-            backup_file_manifest_aware "$GRUB_FILE" "graphics"
+            if ! backup_file_manifest_aware "$GRUB_FILE" "graphics"; then
+                log_error "Failed to back up/record $GRUB_FILE in the manifest; aborting before editing the boot configuration."
+                exit 1
+            fi
             # Fail closed BEFORE sed: without a recorded pending
             # regeneration, a later regen failure could be forgotten
             # by a retry (nomodeset already sed'ed away above).
             graphics_pending_regen_write || exit 1
-            sudo sed -i 's/ *nomodeset//g' "$GRUB_FILE"
+            if ! sudo sed -i 's/ *nomodeset//g' "$GRUB_FILE"; then
+                log_error "Failed to remove nomodeset from $GRUB_FILE via sed; aborting. Pending regeneration is recorded and will be retried on the next graphics install/uninstall run."
+                exit 1
+            fi
             grep GRUB_CMDLINE_LINUX_DEFAULT "$GRUB_FILE" || true
             # Regen honesty (#41 review): a present-but-failing GRUB or
             # initramfs tool is an error and aborts nonzero here --
@@ -830,18 +884,35 @@ if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /de
         log_dryrun "Would record in manifest: [graphics] $MODPROBE_CONF"
         log_dryrun "Install -D -m 0644 $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf -> $MODPROBE_CONF (or embedded options)"
     else
-        backup_file_manifest_aware "$MODPROBE_CONF" "graphics"
-        sudo mkdir -p "$(dirname "$MODPROBE_CONF")"
+        if ! backup_file_manifest_aware "$MODPROBE_CONF" "graphics"; then
+            log_error "Failed to back up/record $MODPROBE_CONF in the manifest; aborting before installing the i915 tuning config."
+            exit 1
+        fi
+        if ! sudo mkdir -p "$(dirname "$MODPROBE_CONF")"; then
+            log_error "Failed to create $(dirname "$MODPROBE_CONF") for $MODPROBE_CONF; aborting."
+            exit 1
+        fi
         # Prefer source file if present, else embedded fallback
         if [ -f "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" ]; then
-            sudo install -D -m 0644 "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF"
+            if ! sudo install -D -m 0644 "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF"; then
+                log_error "Failed to install $MODPROBE_CONF from $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf; aborting."
+                exit 1
+            fi
         else
-            sudo bash -c "cat > '$MODPROBE_CONF'" << 'CONF_EOF'
+            modprobe_write_rc=0
+            sudo bash -c "cat > '$MODPROBE_CONF'" << 'CONF_EOF' || modprobe_write_rc=$?
 # HP Chromebook 13 G1 (Chell) Graphics & Wireless Tuning
 options i915 enable_psr=0 enable_fbc=0 enable_dc=0
 options iwlwifi power_save=1 uapsd_disable=0
 CONF_EOF
-            sudo chmod 644 "$MODPROBE_CONF"
+            if [ "$modprobe_write_rc" -ne 0 ]; then
+                log_error "Failed to write $MODPROBE_CONF; aborting."
+                exit 1
+            fi
+            if ! sudo chmod 644 "$MODPROBE_CONF"; then
+                log_error "Failed to chmod $MODPROBE_CONF; aborting."
+                exit 1
+            fi
         fi
         log_success "Installed $MODPROBE_CONF"
     fi
