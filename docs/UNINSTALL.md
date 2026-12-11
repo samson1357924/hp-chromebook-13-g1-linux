@@ -27,12 +27,15 @@ from. A pure root shell can skip adding/removing the invoking user from
 ```
 
 Removes:
-1. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
+
+1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest)
+2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
-2. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest)
-3. Power/EC tweaks, `c640-battery-limit`-style daemon
-4. Graphics fix (nomodeset removal).
+3. Power tuning (logind settings and the sleep helper)
+4. EC utilities, the battery-limit service (default 90%; pass e.g. `85`
+   for a 20–95 value) and the `c640-ec-sleep.sh` sleep/resume hook
+5. Graphics fix (nomodeset removal).
    **Limitation: graphics uninstall restores/removes only the
    manifest-recorded files (including a recorded `/etc/default/grub`) and
    disables `chell-cdclk-fix.service`; it does NOT regenerate the
@@ -49,20 +52,22 @@ Removes:
    rollback left intact because no backup was recorded. Check the command
    output: `./setup.sh --uninstall` does not fail or report an error if the
    graphics step fails.
-5. Restores the recorded backups and recorded systemd service states
+6. Restores the recorded backups and recorded systemd service states
    (`thermald`, `tlp`, `c640-battery-limit.service`, ...), and removes
    `plugdev` memberships the installer added (memberships that pre-existed
-   are kept). Rollback restores the manifest-recorded file backups;
-   normally a reinstall keeps the earliest recorded backup, so rollback
-   restores the pre-project version. **Exception:** before re-patching a
-   changed file (e.g. audio UCM/PCM files after an `alsa-ucm-conf` or other
-   package upgrade, or a package-/user-replaced file) the installer
-   refreshes that backup, so rollback then restores the refreshed, newer
-   package version. Rollback covers only the recorded targets and recorded
-   service states when restoration succeeds — it is not an unconditional
-   whole-system snapshot, and untracked side effects are not covered. For
-   `plugdev`, uninstall removes membership only for the invoking/recorded
-   user (`SUDO_USER`/`get_real_user`), only if the installer added it (a
+   are kept).
+
+   Rollback restores only the manifest-recorded file backups; normally a
+   reinstall keeps the earliest recorded backup, so rollback restores the
+   pre-project version. **Exception:** before re-patching a changed file
+   (e.g. audio UCM/PCM files after an `alsa-ucm-conf` or other package
+   upgrade, or a package-/user-replaced file) the installer refreshes that
+   backup, so rollback then restores the refreshed, newer package version.
+   Rollback covers only the recorded targets and recorded service states
+   when restoration succeeds — it is not an unconditional whole-system
+   snapshot, and untracked side effects are not covered. For `plugdev`,
+   uninstall removes membership only for the invoking/recorded user
+   (`SUDO_USER`/`get_real_user`), only if the installer added it (a
    pre-existing membership is kept), and only if no other rule in
    `/etc/udev/rules.d/` still references `GROUP="plugdev"`.
 
@@ -78,19 +83,47 @@ later non-force reinstall keeps the original record/backup) — so per-module
 uninstall of the other component may leave the shared file in place; the
 full-uninstall order handles them.
 
-* **Keyboard only**: `./keyboard/install-keyboard.sh --uninstall`
-* **Audio only**: `./audio/install-audio.sh --uninstall`
-* **Power/EC only**: `./power/install-power.sh --uninstall` / `./ec/install-ec.sh --uninstall`
-* **Graphics only**: `./scripts/fix-graphics.sh --uninstall` — **see the
-  graphics limitation in the one-click list above** (bootloader/initramfs
-  regeneration is still needed afterwards); the shared modprobe conf may
-  remain if it is recorded under power.
+* **Audio only**:
 
-> After removing the power module, reboot before expecting the lid policy
-> to change — do **not** run `systemctl restart systemd-logind`: with an
-> active desktop session that logs everyone out (the session leader is lost during
-> deserialization) and looks exactly like a system crash (observed on
-> HP Chromebook 13 G1, 2026-08-18).
+  ```bash
+  ./audio/install-audio.sh --uninstall
+  ```
+
+* **Keyboard only**:
+
+  ```bash
+  ./keyboard/install-keyboard.sh --uninstall
+  ```
+
+* **Power only** (logind settings, sleep helper, TLP settings, thermald
+  service enablement):
+
+    !!! warning
+        After removing the power module, reboot before expecting the lid
+        policy to change — do **not** run `systemctl restart systemd-logind`:
+        with an active desktop session that logs everyone out (the session
+        leader is lost during deserialization) and looks exactly like a
+        system crash (observed on HP Chromebook 13 G1, 2026-08-18).
+
+  ```bash
+  ./power/install-power.sh --uninstall
+  ```
+
+* **EC only** (including the battery-limit service
+  `c640-battery-limit.service` (default 90%; pass e.g. `85` for a 20–95
+  value) and `c640-ec-sleep.sh`):
+
+  ```bash
+  ./ec/install-ec.sh --uninstall
+  ```
+
+* **Graphics only** (**see the graphics limitation in the one-click list
+  above**; bootloader/initramfs regeneration is still needed afterwards;
+  the shared modprobe conf may remain if it is recorded under power):
+
+  ```bash
+  ./scripts/fix-graphics.sh --uninstall
+  ```
 
 ## keyd Rollback (optional F1-F10 layer)
 
@@ -168,15 +201,16 @@ need to reapply `setxkbmap` after restarting keyd.
 (default 90%; pass e.g. `85` for 85%) to extend battery life. It is removed
 by `./ec/install-ec.sh --uninstall` or `./setup.sh --uninstall`.
 
-> **State after uninstall**: when `/usr/local/bin/c640-ec-control` is still
-> present, uninstall runs `battery-full` (standard 100% full charging) and
-> `fan-auto` (automatic fan control) on a best-effort basis — `fan-auto`
-> additionally requires `ectool`. Verify afterwards with
-> `./scripts/c640-ec-control.sh status` (the installed copy may have been
-> removed). The `plugdev` group itself is not removed
-> (other components or distro packages may still need it) — only the
-> invoking/recorded user's membership is removed, and only if the installer
-> added it (a pre-existing membership is kept) and no other rule in
-> `/etc/udev/rules.d/` still references `GROUP="plugdev"`. `/dev/cros_ec`
-> keeps its `0660` permissions until the device is replugged or the system
-> reboots.
+!!! note
+    **State after uninstall**: when `/usr/local/bin/c640-ec-control` is still
+    present, uninstall runs `battery-full` (standard 100% full charging) and
+    `fan-auto` (automatic fan control) on a best-effort basis — `fan-auto`
+    additionally requires `ectool`. Verify afterwards with
+    `./scripts/c640-ec-control.sh status` (the installed copy may have been
+    removed). The `plugdev` group itself is not removed
+    (other components or distro packages may still need it) — only the
+    invoking/recorded user's membership is removed, and only if the installer
+    added it (a pre-existing membership is kept) and no other rule in
+    `/etc/udev/rules.d/` still references `GROUP="plugdev"`. `/dev/cros_ec`
+    keeps its `0660` permissions until the device is replugged or the system
+    reboots.

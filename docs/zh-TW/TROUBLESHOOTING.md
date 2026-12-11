@@ -15,12 +15,20 @@
 ## 🖥️ 顯示與螢幕問題 (Graphics & Display)
 
 ### 1. 安裝時選「Try or Install Ubuntu」黑畫面卡在 logo
-* **根本原因**：`i915` KMS 驅動與 chell 韌體 GOP/VBT 時序相衝。
-* **解決方法**：GRUB 選單選擇 **`Ubuntu (safe graphics)`** 或在開機參數手動加入 `nomodeset`。詳見 [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)。
+* **根本原因**：`i915` KMS 與 chell 的 GOP/VBT 在 kernel 7.0 上不相容。
+* **解決方法**：使用 **`Ubuntu (safe graphics)`**，或編輯 GRUB `linux` 行加入 `nomodeset`，再按 `Ctrl+x` 開機。詳見 [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)。
 
 ### 2. 安裝後仍使用 simpledrm，無 i915 硬體加速 (`lsmod` 無 i915)
-* **根本原因**：安裝程式將 `nomodeset` 殘留在 `/etc/default/grub`。
-* **解決方法**：執行 `./scripts/fix-graphics.sh` 或手動移除 `nomodeset` 後更新 GRUB 並重開機。上列 `update-grub` 僅為 Debian/Ubuntu 範例——請見第 9 節的發行版開機設定說明，依發行版重新產生設定後再重開機。
+* **根本原因**：安裝程式將 `nomodeset` 殘留在 `/etc/default/grub`（`quiet splash nomodeset`）。
+* **解決方法**：
+
+  ```bash
+  ./scripts/fix-graphics.sh
+  # or
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo reboot
+  ```
+
+  上方的 `update-grub` 僅為 Debian/Ubuntu 範例——請見第 9 節的發行版開機設定說明，依發行版重新產生設定後再重新開機。
 
 ### 3. `xrandr` 只顯示 `None-1`／`simpledrm`／無背光
 * **先檢查**：確認主要驅動確為 `i915` 且背光裝置存在：`lsmod | grep i915`、`readlink /sys/class/drm/card*/device/driver`、`ls /sys/class/backlight/`。
@@ -29,7 +37,7 @@
 
 ### 3.1 開機時 i915 驅動已載入，但面板全黑屏（CDCLK 337.5MHz FIFO Underrun 陷阱）
 * **症狀**：螢幕背光已亮，`lsmod | grep i915` 正常，SSH、GDM3 登入器與 GNOME Wayland 背景皆正常，但實體面板全黑無畫面。核心日誌出現 `[drm] *ERROR* CPU pipe A FIFO underrun`。
-* **根本原因**：MrChromebox UEFI GOP 韌體開機時將 CDCLK 設定於 337.5 MHz。Linux `i915` 驅動開機時採用 fastboot 無縫接管，未在初始階段觸發完整 Modeset 重算時鐘。由於 3200x1800@60Hz 螢幕像素時鐘需 361.31 MHz（> 337.5 MHz），導致開機瞬間顯示管線 FIFO 欠載當鎖。
+* **根本原因**：MrChromebox UEFI GOP 韌體開機時將 CDCLK 設定於 337.5 MHz。Linux `i915` 驅動開機時採用 fastboot 無縫接管，未在初始階段觸發完整 Modeset 重算時鐘。由於 3200x1800@60Hz 螢幕像素時鐘需 361.31 MHz（> 337.5 MHz），導致開機瞬間顯示管線 FIFO 欠載（underrun）而無法輸出畫面。
 * **解決方法**：
   ```bash
   # 線上即時復原（發送 DPMS 訊號觸發 Modeset 重算時鐘至 450 MHz）
@@ -103,7 +111,7 @@
 
 * **驗證**：`wpctl status` 應顯示 Headphones 為預設 sink；並檢查插孔偵測（`amixer -c NAU8825`，看 Jack／Headphone 開關）。此硬體的自動切換**尚未完全驗證**，可能需要手動執行 `wpctl set-default <Headphones-id>`。
 
-### 5.2 從休眠 (Sleep/Resume) 喚醒後音效啞音
+### 5.2 睡眠喚醒後音效靜音
 
 * **解決方法**：
 
@@ -150,11 +158,11 @@
 ### 8. 電池充過所選上限（預設 90%），或出現 `ERROR: Old EC doesn't support sustainer`
 
 * **症狀**：下達 `ectool chargecontrol normal 80 90` 出現 `ERROR: Old EC doesn't support sustainer`，
-  或是系統在重開機、休眠喚醒後充超過你所選的上限（預設 90%；想要 85% 請傳入 `85`）。
+  或是系統在重新開機、睡眠喚醒後充超過你所選的上限（預設 90%；想要 85% 請傳入 `85`）。
 * **根本原因**：
   1. HP Chromebook 13 G1 (Chell) 搭載 ChromeOS EC v1 韌體 (`chell_v1.9.425`)。EC v1 僅支援硬體狀態切換
      (`normal`, `idle`, `discharge`)，韌體內部不支援自動維持百分比區間的 Sustainer 演算法。
-  2. 暫態空窗發生在開機時（守護程式啟動前短暫空窗）與喚醒時（resume hook 重新套用前），**不是休眠期間本身**；缺乏喚醒鉤子與提早啟動的守護程式，會在這兩個時刻短暫以預設 normal 模式充電。
+  2. 暫態空窗發生在開機時（守護程式啟動前短暫空窗）與喚醒時（resume hook 重新套用前），**不是睡眠期間本身**；缺乏喚醒鉤子與提早啟動的守護程式，會在這兩個時刻短暫以預設 normal 模式充電。
 * **解決方案**（有效範圍 20–95，預設 90）：
   1. 使用專案強化後的 `c640-battery-limit.service` 與 `c640-ec-sleep.sh`：
 
@@ -175,11 +183,11 @@
 
      `c640-ec-control status` 不會印出充電電流，不要在那裡找。接上 AC 且電量達上限時，`charge_behaviour` 應顯示 `[inhibit-charge]`（使用電池時它會重置為 `auto`／`normal`）。另注意 `battery-limit`／`battery-eval` 只是一次性評估目前的 AC／電量狀態，不會持續監控，且執行中的守護程式會在下一輪覆寫其結果。
 
-### 9. 蓋螢幕休眠一整夜耗電過多 (超過 5~8%)
+### 9. 蓋上盒蓋睡眠一整夜耗電過多 (超過 5~8%)
 
 * **背景**：Chell 暴露 `[s2idle] deep`（s2idle 為預設、deep 可用），但**沒有硬體 S0ix** Modern Standby——詳見 [power-and-suspend.md](deep-dive/power-and-suspend.md)。不要假設根因保證是 Package C10 (SLP_S0#)，也不要假設 ASPM 就是故障：先量測，再逐項更改。
 
-  1. **先診斷**——記錄基線耗電（以相當時長的蓋螢幕期間前後的電池 % 為準），再檢查：
+  1. **先診斷**——記錄基線耗電（以相當時長的蓋上盒蓋期間前後的電池 % 為準），再檢查：
 
      ```bash
      ./scripts/check-s0ix.sh
@@ -198,15 +206,15 @@
      sudo iw phy phy0 wowlan disable
      ```
 
-     此為**僅執行期間有效**：重開機與介面重置後會恢復，請在重開機後重新套用，或透過網路管理程式持久設定。此項單獨變更後請重新量測耗電。
+     此為**僅執行期間有效**：重新開機與介面重置後會恢復，請在重新開機後重新套用，或透過網路管理程式持久設定。此項單獨變更後請重新量測耗電。
 
   3. **確認省電守護程式已啟用**：`./setup.sh --power` 在 Debian/Fedora/Arch/openSUSE 家族會嘗試安裝 `thermald`＋`tlp` 並以 `--now` 啟用（啟用失敗會被忽略）；在 NixOS／不支援的發行版上不會安裝套件（請以宣告式或手動方式安裝），但設定檔仍會部署。請以 `systemctl is-active thermald tlp` 驗證——`./power/install-power.sh --check` 只會警告 `thermald` 未啟動，不會回報 `tlp` 或 `power-profiles-daemon` 未啟動。請使用 `power-profiles-daemon` **或** TLP，不要同時使用兩者。
 
-  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅以暫時性的 GRUB `e` 選單編輯測試**一個開機**（在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才以下方說明依發行版開機設定程序持久寫入，再重開機。移除：從同一位置刪除該參數、重新產生設定、再重開機。每種情況都請量測變更前後差異。
+  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才以下方說明依發行版開機設定程序持久寫入，再重新開機。移除：從同一位置刪除該參數、重新產生設定、再重新開機。每種情況都請量測變更前後差異。
 
-*發行版開機設定說明：Debian/Ubuntu 範例 `sudo update-grub`／`sudo update-initramfs -u`；Fedora/openSUSE `grub2-mkconfig -o /boot/grub2/grub.cfg`（需要時另加 `dracut --regenerate-all --force`）；Arch `grub-mkconfig -o /boot/grub/grub.cfg`（另加 `mkinitcpio -P`）；NixOS 在 `configuration.nix` 設定 `boot.kernelParams`／`boot.extraModprobeConfig` 並執行 `sudo nixos-rebuild switch`；systemd-boot／其他：更新 loader 條目。依你的發行版重新產生設定後再重開機。*
+*發行版開機設定說明：Debian/Ubuntu 範例 `sudo update-grub`／`sudo update-initramfs -u`；Fedora/openSUSE `grub2-mkconfig -o /boot/grub2/grub.cfg`（需要時另加 `dracut --regenerate-all --force`）；Arch `grub-mkconfig -o /boot/grub/grub.cfg`（另加 `mkinitcpio -P`）；NixOS 在 `configuration.nix` 設定 `boot.kernelParams`（核心參數，例如 `pcie_aspm=force`）／`boot.extraModprobeConfig`（modprobe 選項，例如第 11 節的 `i915` 選項）並執行 `sudo nixos-rebuild switch`；systemd-boot／其他：更新 loader 條目。依你的發行版重新產生設定後再重新開機。*
 
-### 10. 蓋上螢幕筆電不會休眠
+### 10. 蓋上盒蓋時筆電不會進入睡眠
 
 * **解決方法**：確認 `/etc/systemd/logind.conf.d/99-hp-chell-lid.conf`
   （由 `./power/install-power.sh` 安裝）或 `/etc/systemd/logind.conf` 中設定：
@@ -219,7 +227,7 @@
   LidSwitchIgnoreInhibited=yes
   ```
 
-  隨附的 drop-in 也另外設定了 `HandleLidSwitchDocked=ignore` 與 `LidSwitchIgnoreInhibited=yes`（即上方最後兩行）。在 NixOS 上，請在 `configuration.nix` 設定 `services.logind` 的 `lidSwitch` 並 rebuild／重開機，不要編輯產生的 `/etc` 檔案。
+  隨附的 drop-in 也另外設定了 `HandleLidSwitchDocked=ignore` 與 `LidSwitchIgnoreInhibited=yes`（即上方最後兩行）。在 NixOS 上，請在 `configuration.nix` 設定 `services.logind` 的 `lidSwitch` 並 rebuild／重新開機，不要編輯產生的 `/etc` 檔案。
 
 * **⚠️ 修改 logind 設定後請「重新開機」，不要執行 `systemctl restart
   systemd-logind`**：
@@ -231,20 +239,20 @@
   # 不要這樣做：
   sudo systemctl restart systemd-logind
 
-  # 請這樣做——重新開機後蓋螢幕規則即生效：
+  # 請這樣做——重新開機後蓋上盒蓋規則即生效：
   sudo systemctl reboot
   ```
 
   *（2026-08-18 實測：重啟 systemd-logind 在 HP Chromebook 13 G1 上引發完整登出風暴，
   外觀上如同系統當機。）*
 
-### 11. 開蓋喚醒後螢幕全黑（需按鍵/點擊才亮）
+### 11. 打開盒蓋喚醒後螢幕全黑（需按鍵/點擊才亮）
 
-* **症狀**：盒蓋休眠（睡眠模式 `[s2idle] deep`；s2idle 為預設、deep 可用）後打開，系統已喚醒（`PM: suspend exit`）
-  但面板**全黑**，直到按鍵或點擊才亮。不是當機——輸入一到鎖定畫面即正常。
+* **症狀**：蓋上盒蓋進入睡眠（睡眠模式 `[s2idle] deep`；s2idle 為預設、deep 可用）後打開盒蓋，系統已喚醒（`PM: suspend exit`）
+  但面板**全黑**，直到按鍵或點擊才亮。不是當機——輸入可正常抵達鎖定畫面。
 * **根因（2026-08-18 兩個候選機制）**：
   1. **GNOME 使用者層再次黑屏**（最可能，符合「按鍵即恢復」特徵）：
-     `gsd-power` 在休眠時關閉面板；螢幕護盾的鎖定動畫在顯示器關閉期間停滯，
+     `gsd-power` 在睡眠時關閉面板；螢幕護盾的鎖定動畫在顯示器關閉期間停滯，
      resume 後動畫完成、電源外掛又把螢幕**關回去**（GNOME/mutter#4111，
      修補候選 gnome-shell!3742——尚未合併）。
   2. **Skylake 的 i915 PSR resume bug**（gitlab.freedesktop.org/drm/i915），
@@ -252,7 +260,7 @@
      可能性較低——那些 bug 不會因按鍵而恢復。
 * **解決方法（本專案）**：`power/install-power.sh` 的 modprobe 調校
     `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 是 repo 針對
-    休眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重開機，但**未解決本機的
+    睡眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重新開機，但**未解決本機的
     黑屏問題**（仍須按鍵才亮——使用者已接受此行為；見
     [VERIFICATION.md](verification.md)）。如想以隔離的 PSR 試驗方式試用，請手動安裝 modprobe 檔案：
 
@@ -263,7 +271,7 @@
     sudo systemctl reboot
     ```
 
-    請注意 `./power/install-power.sh` 還會另外安裝／啟用 `tlp`＋`thermald`、部署 TLP 設定、蓋螢幕 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。
+    請注意 `./power/install-power.sh` 還會另外安裝／啟用 `tlp`＋`thermald`、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。
 
     !!! note
         隨附的 `99-hp-chell-power.conf` 只是省略了上游已移除（>= 7.0）的
@@ -278,7 +286,7 @@
 
 ## 📌 其他
 
-* **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`；斷線後以 `sudo modprobe -r iwlwifi && sudo modprobe iwlwifi` 重載，或直接重開機。
+* **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`；斷線後以 `sudo modprobe -r iwlwifi && sudo modprobe iwlwifi` 重載，或直接重新開機。
 * **指紋辨識**：HP Chromebook 13 G1 無指紋感測器（見
   [COMPATIBILITY.md](COMPATIBILITY.md)）；本 repo 未提供指紋安裝器，c640 專屬的
   指紋文件與程式碼不適用於 Chell。

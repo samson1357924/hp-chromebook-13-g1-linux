@@ -8,6 +8,8 @@ This guide walks you through enabling Linux on **HP Chromebook 13 G1 (Google `ch
 
 ## ⚡ One-Liner Setup
 
+Copy and run the commands below to automatically install the keyboard top-row mapping, the ALSA UCM2 audio configuration (AVS), power and EC tuning, and the graphics fix:
+
 ```bash
 git clone https://github.com/samson1357924/hp-chromebook-13-g1-linux.git ~/projects/hp-chromebook-13-g1-linux
 cd ~/projects/hp-chromebook-13-g1-linux

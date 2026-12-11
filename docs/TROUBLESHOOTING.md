@@ -4,12 +4,16 @@
 
 > **First install**: If the USB installer shows black screen, see [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md) - you must select **Ubuntu (safe graphics)** or add `nomodeset` via GRUB `e`.
 
+This guide collects the most common problems encountered when installing and using Linux on the **HP Chromebook 13 G1 (Google `chell`)**, and how to resolve them at the root cause.
+
+---
+
 ## 🖥️ Graphics & Display
 
 ### 1. Black screen when selecting "Try or Install Ubuntu" from USB
 
 * **Root cause**: `i915` KMS incompatible with chell's GOP/VBT on kernel 7.0
-* **Solution**: Use **Ubuntu (safe graphics)** or edit GRUB `linux` line to append `nomodeset`, then `Ctrl+x` boot. See `docs/pitfalls/01-safe-graphics-nomodeset.md`
+* **Solution**: Use **Ubuntu (safe graphics)** or edit GRUB `linux` line to append `nomodeset`, then `Ctrl+x` boot. See [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md).
 
 ### 2. After install still using simpledrm, no i915 (`lsmod | grep i915` empty)
 
@@ -40,7 +44,7 @@
 
 ### 3.1 Black screen on boot with i915 loaded (CDCLK 337.5 MHz FIFO Underrun Trap)
 
-* **Symptom**: `i915` is loaded, display backlight is ON, SSH / GDM3 is fully running, but screen outputs no image (black). `dmesg` reports `[drm] *ERROR* CPU pipe A FIFO underrun`.
+* **Symptom**: `lsmod | grep i915` is normal (`i915` is loaded), display backlight is ON, and SSH / GDM3 and the GNOME Wayland session/background are running normally, but the physical panel (3200x1800@60Hz) outputs no image (black). `dmesg` reports `[drm] *ERROR* CPU pipe A FIFO underrun`.
 * **Root cause**: MrChromebox UEFI GOP starts the display at CDCLK = 337.5 MHz. Linux `i915` fastboot handover inherits the framebuffer without a modeset. Because 3200x1800 requires Pixel Clock 361.31 MHz ($> 337.5\text{ MHz}$), the pipe underruns on cold boot.
 * **Solution**:
   ```bash
@@ -51,6 +55,8 @@
   sudo ./scripts/fix-graphics.sh
   ```
 * **Deep-Dive**: See [docs/deep-dive/i915-graphics-cdclk.md](deep-dive/i915-graphics-cdclk.md) for full hardware analysis.
+
+---
 
 ## 🔊 Audio (AVS SSM4567 / NAU8825 / DMIC)
 
@@ -78,7 +84,7 @@
 * **Check**: `wpctl get-volume @DEFAULT_AUDIO_SINK@` (the diagnose script warns below `0.2`).
 * **Solution**: `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` is the persistent knob; re-run `sudo ./audio/install-audio.sh --install` if the mixer itself was reset (sets `Left/Right Master 191`, `DSP 1500000000`, `alsactl store`).
 
-### 4.2 Internal microphone not working (DMIC)
+### 4.2 Internal microphone not working (DMIC) or device disappears
 
 * **Root cause**: same UCM PCM index mismatch — DMIC capture references `hw:${CardId},2` while kernel >= 6.16 exposes device `0`; the installer rewrites `,2` -> `,0` as well.
 * **Check / solution**:
@@ -135,15 +141,20 @@
 
 ## ⌨️ Keyboard
 
-### 6. Top-row ChromeOS keys not mapped
+### 6. Top-row ChromeOS keys (Back / Refresh / Brightness / Volume) not mapped
 
-* **Solution**: `./setup.sh --keyboard` installs
-  `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`. The default `systemd-hwdb`
-  mapping provides ChromeOS/media actions (Back, Forward, Refresh,
-  Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it does **not**
-  emit F1-F10 by itself.
+* **Root cause**: The system is missing the
+  `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` scancode mapping. The default
+  `systemd-hwdb` mapping provides ChromeOS/media actions (Back, Forward,
+  Refresh, Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it
+  does **not** emit F1-F10 by itself.
+* **Solution**:
 
-### 6.1 Need F1-F10 from the top row, or Delete from Search+Backspace?
+  ```bash
+  ./setup.sh --keyboard
+  ```
+
+### 6.1 Need F1-F10 from the top row, or Delete from Search+Backspace, or set Search to tap CapsLock / hold Super/Meta?
 
 * **Solution**: The default `hwdb` mapping (item 6) is a prerequisite: install it
   first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
@@ -323,9 +334,9 @@
   4. **Last-resort experiment only — `pcie_aspm=force`**: forcing ASPM
      may cause system lockups (kernel documentation), so do not persist
      it unconditionally and do not assume it will fix the drain or
-     reach C10. Test it for **one boot** with a temporary GRUB `e` menu
-     edit (append `pcie_aspm=force` to the `linux` line for that boot
-     only); if it hangs, remove it there and boot normally. Only if a
+     reach C10. Test it with a **temporary one-boot edit (GRUB `e` menu on
+     GRUB systems)** (append `pcie_aspm=force` to the `linux` line for
+     that boot only); if it hangs, remove it there and boot normally. Only if a
      one-boot / one-sleep-cycle test actually helps, persist it via the
      distro boot-config procedure in the note below, then reboot.
      Removal: delete the parameter from the same place, regenerate,
@@ -336,7 +347,8 @@
 `grub2-mkconfig -o /boot/grub2/grub.cfg` (plus
 `dracut --regenerate-all --force` if a rebuild is needed); Arch
 `grub-mkconfig -o /boot/grub/grub.cfg` (plus `mkinitcpio -P`); NixOS
-`boot.kernelParams` / `boot.extraModprobeConfig` in
+`boot.kernelParams` (kernel parameters, e.g. `pcie_aspm=force`) /
+`boot.extraModprobeConfig` (modprobe options, e.g. the §11 `i915` options) in
 `configuration.nix` plus `sudo nixos-rebuild switch`; systemd-boot /
 other: update the loader entry. Regenerate per your distro, then
 reboot.*

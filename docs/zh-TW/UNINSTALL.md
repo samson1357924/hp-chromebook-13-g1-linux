@@ -30,13 +30,14 @@
 ./setup.sh --uninstall
 ```
 
-該指令會全自動執行：
+移除項目：
 
-1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink）。
+1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink；PCM 索引修補會經由清單 rollback）。
 2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`，並在 rollback 後以
-   `systemd-hwdb update` 與 udev trigger 重生 hwdb 資料庫。
-3. 移除電源管理調校（logind 設定與休眠輔助）。
-4. 移除 EC 工具、電池保護服務（預設 90%，可傳入 85 等 20–95 值）與休眠喚醒鉤子。
+   `systemd-hwdb update` 與 udev trigger 重新產生 hwdb 資料庫。
+3. 移除電源管理調校（logind 設定與睡眠輔助）。
+4. 移除 EC 工具、電池保護服務（預設 90%；可傳入 `85` 等 20–95 值）與
+   `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
    **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的
    `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；它不會重新產生
@@ -50,16 +51,18 @@
    `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
    剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
    `./setup.sh --uninstall` 不會因圖形步驟失敗而失敗或回報錯誤。
-6. 從清單記錄的檔案備份還原；通常重裝會保留最早記錄的備份，因此 rollback
-   還原專案介入前的版本。**例外：**在重新修補已變更的檔案前（例如
-   `alsa-ucm-conf` 或其他套件升級後、或套件/使用者已取代檔案的 audio
+6. 從清單記錄的檔案備份還原，並還原安裝器曾修改的 systemd 服務啟用/運作
+   狀態（`thermald`、`tlp`、`c640-battery-limit.service` 等），同時移除安裝器
+   新增的 `plugdev` 成員資格（安裝前已存在的成員資格會被保留）。
+
+   Rollback 僅還原清單中已記錄的檔案備份；通常重裝會保留最早記錄的備份，
+   因此 rollback 還原專案介入前的版本。**例外：**在重新修補已變更的檔案前
+   （例如 `alsa-ucm-conf` 或其他套件升級後、或套件/使用者已取代檔案的 audio
    UCM/PCM 檔案），安裝器會刷新該備份，rollback 改為還原刷新後較新的套件
    版本。Rollback 僅涵蓋還原成功時的已記錄目標與已記錄服務狀態，並非
-   無條件的整機快照，未追蹤的副作用不在涵蓋範圍。
-7. 還原安裝器曾修改的 systemd 服務啟用/運作狀態（`thermald`、`tlp`、
-   `c640-battery-limit.service` 等）。關於 `plugdev`：僅移除安裝器為呼叫/
-   已記錄使用者（`SUDO_USER`/`get_real_user`）新增的成員資格；安裝前已存在
-   的成員資格會被保留；若 `/etc/udev/rules.d/` 仍有其他規則引用
+   無條件的整機快照，未追蹤的副作用不在涵蓋範圍。關於 `plugdev`：僅移除
+   安裝器為呼叫/已記錄使用者（`SUDO_USER`/`get_real_user`）新增的成員資格；
+   安裝前已存在的成員資格會被保留；若 `/etc/udev/rules.d/` 仍有其他規則引用
    `GROUP="plugdev"`，也會保留。
 
 完整解除安裝也會移除 logind drop-in，因此預期先前的 lid policy 恢復前，
@@ -86,17 +89,17 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
   ./keyboard/install-keyboard.sh --uninstall
   ```
 
-* **僅移除電源管理調校**（logind 設定、休眠輔助、TLP 設定、thermald 服務啟用）：
+* **僅移除電源管理調校**（logind 設定、睡眠輔助、TLP 設定、thermald 服務啟用）：
+
+    !!! warning
+        移除電源模組後請**重新開機**，再預期 lid policy 變更生效——**不要**執行
+        `systemctl restart systemd-logind`。在有登入 session 的桌面環境中重啟
+        `systemd-logind` 會登出所有人（session leader 在 deserialization 時遺失），
+        外觀上與系統當機完全相同（HP Chromebook 13 G1 實測，2026-08-18）。
 
   ```bash
   ./power/install-power.sh --uninstall
   ```
-
-  > [!WARNING]
-  > 移除電源模組後請**重新開機**，再預期 lid policy 變更生效——**不要**執行
-  > `systemctl restart systemd-logind`。在有登入 session 的桌面環境中重啟
-  > `systemd-logind` 會登出所有人（session leader 在 deserialization 時遺失），
-  > 外觀上與系統當機完全相同（HP Chromebook 13 G1 實測，2026-08-18）。
 
 * **僅移除 EC 工具與服務**（含電池保護 `c640-battery-limit.service`
   （預設 90%，可傳入 85 等 20–95 值）與 `c640-ec-sleep.sh`）：
@@ -123,7 +126,7 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
 snap=/etc/keyd.bak.XXXXXXXX   # 安裝時印出的快照
 [ -d "$snap" ] && sudo test -e "$snap/.complete" || { echo "snapshot missing or incomplete: $snap" >&2; exit 1; }
 
-# 還原暫存時持久化的變更清單：陣列本身不會在全新 shell 或重開機後保留。
+# 還原暫存時持久化的變更清單：陣列本身不會在全新 shell 或重新開機後保留。
 if sudo test -e "$snap/changed.list"; then
   mapfile -t changed < <(sudo cat "$snap/changed.list")
 else
@@ -175,12 +178,12 @@ esac
 將電池充電上限維持在設定值（預設 90%，傳入 `85` 則為 85%）以延長壽命。執行 `./ec/install-ec.sh --uninstall` 或
 `./setup.sh --uninstall` 時會一併移除。
 
-> [!NOTE]
-> **解除安裝後之狀態還原**：`/usr/local/bin/c640-ec-control` 仍存在時，
-> 解除安裝會以盡力方式執行 `battery-full`（標準 100% 完整充電）與
-> `fan-auto`（自動風扇溫控）；`fan-auto` 另需 `ectool`。之後請以
-> `./scripts/c640-ec-control.sh status` 確認（已安裝的副本可能已遭移除）。`plugdev` 群組本身不會被移除（其他元件或
-> 系統套件可能仍依賴它），僅移除呼叫/已記錄使用者的成員資格，且僅限
-> 安裝器新增者（安裝前已存在的會保留），並且
-> `/etc/udev/rules.d/` 沒有其他規則仍引用 `GROUP="plugdev"` 時才移除。
-> `/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重開機。
+!!! note
+    **解除安裝後之狀態還原**：`/usr/local/bin/c640-ec-control` 仍存在時，
+    解除安裝會以盡力方式執行 `battery-full`（標準 100% 完整充電）與
+    `fan-auto`（自動風扇溫控）；`fan-auto` 另需 `ectool`。之後請以
+    `./scripts/c640-ec-control.sh status` 確認（已安裝的副本可能已遭移除）。`plugdev` 群組本身不會被移除（其他元件或
+    系統套件可能仍依賴它），僅移除呼叫/已記錄使用者的成員資格，且僅限
+    安裝器新增者（安裝前已存在的會保留），並且
+    `/etc/udev/rules.d/` 沒有其他規則仍引用 `GROUP="plugdev"` 時才移除。
+    `/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重新開機。
