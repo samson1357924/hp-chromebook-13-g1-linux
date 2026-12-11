@@ -63,6 +63,16 @@ mkdir -p "$SANDBOX/stubbin"
 cat > "$SANDBOX/stubbin/sudo" << 'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "${STUB_LOG:?STUB_LOG unset}"
+# Optional failure injection (section 7): when STUB_SUDO_FAIL_PATTERN
+# is set, a sudo line matching it (shell glob, pattern supplied
+# unquoted in the case intentionally) exits 1 after logging.
+if [ -n "${STUB_SUDO_FAIL_PATTERN:-}" ]; then
+    case "$*" in
+        $STUB_SUDO_FAIL_PATTERN)
+            exit 1
+            ;;
+    esac
+fi
 case "$*" in
     *chvt*)
         # Simulate the VT toggle raising CDCLK so cycle_dpms reaches
@@ -72,6 +82,21 @@ case "$*" in
         fi
         ;;
 esac
+exit 0
+EOF
+cat > "$SANDBOX/stubbin/update-grub" << 'EOF'
+#!/bin/sh
+printf '%s\n' "update-grub $*" >> "${STUB_LOG:?STUB_LOG unset}"
+exit 0
+EOF
+cat > "$SANDBOX/stubbin/grub-mkconfig" << 'EOF'
+#!/bin/sh
+printf '%s\n' "grub-mkconfig $*" >> "${STUB_LOG:?STUB_LOG unset}"
+exit 0
+EOF
+cat > "$SANDBOX/stubbin/update-initramfs" << 'EOF'
+#!/bin/sh
+printf '%s\n' "update-initramfs $*" >> "${STUB_LOG:?STUB_LOG unset}"
 exit 0
 EOF
 cat > "$SANDBOX/stubbin/gdbus" << 'EOF'
@@ -93,8 +118,8 @@ cat > "$SANDBOX/stubbin/sleep" << 'EOF'
 #!/bin/sh
 exit 0
 EOF
-chmod +x "$SANDBOX/stubbin/sudo" "$SANDBOX/stubbin/gdbus" "$SANDBOX/stubbin/chvt" "$SANDBOX/stubbin/fgconsole" "$SANDBOX/stubbin/sleep"
-for tool in sudo gdbus chvt fgconsole sleep; do
+chmod +x "$SANDBOX/stubbin/sudo" "$SANDBOX/stubbin/gdbus" "$SANDBOX/stubbin/chvt" "$SANDBOX/stubbin/fgconsole" "$SANDBOX/stubbin/sleep" "$SANDBOX/stubbin/update-grub" "$SANDBOX/stubbin/grub-mkconfig" "$SANDBOX/stubbin/update-initramfs"
+for tool in sudo gdbus chvt fgconsole sleep update-grub grub-mkconfig update-initramfs; do
     if [ ! -x "$SANDBOX/stubbin/$tool" ]; then
         echo "FAIL: stub missing or not executable: $SANDBOX/stubbin/$tool" >&2
         exit 1
@@ -382,7 +407,8 @@ RUN_OUT="$(PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$GRAPHI
 RUN_RC=$?
 assert_run_rc 0 "checkout --uninstall --dry-run"
 assert_run_contains "Would regenerate GRUB/boot configuration" "checkout --uninstall --dry-run would-regen report"
-assert_run_contains "only if NOT manifest-tracked" "checkout --uninstall --dry-run untracked-only removal report"
+assert_run_contains "Would preserve untracked" "checkout --uninstall --dry-run untracked preservation report"
+assert_run_contains "remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1" "checkout --uninstall --dry-run untracked opt-in report"
 assert_stub_absent "checkout --uninstall --dry-run invoked stubbed sudo"
 
 reset_stub_log
@@ -418,12 +444,43 @@ mkdir -p "$RC2_ROOT/scripts" "$RC2_ROOT/lib"
 cp "$GRAPHICS_SCRIPT" "$RC2_BIN"
 cp "$REPO_ROOT/lib/logger.sh" "$REPO_ROOT/lib/syscheck.sh" "$RC2_ROOT/lib/"
 cat > "$RC2_ROOT/lib/backup.sh" << 'EOF'
+MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
+MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 manifest_has_target() {
-    return "${MANIFEST_HAS_TARGET_RC:-1}"
+    if [ -n "${STUB_STATE_DIR:-}" ] && [ -e "$STUB_STATE_DIR/consumed" ]; then
+        return "${CONSUMED_RC:-1}"
+    fi
+    # Optional per-path overrides (mixed tracked/untracked cases);
+    # unset by default, so generic MANIFEST_HAS_TARGET_RC still applies.
+    case "$1" in
+        *chell-cdclk-fix.sh)
+            if [ -n "${MANIFEST_HAS_TARGET_WORKER_RC:-}" ]; then
+                return "$MANIFEST_HAS_TARGET_WORKER_RC"
+            fi
+            ;;
+        *chell-cdclk-fix.service)
+            if [ -n "${MANIFEST_HAS_TARGET_UNIT_RC:-}" ]; then
+                return "$MANIFEST_HAS_TARGET_UNIT_RC"
+            fi
+            ;;
+        */default/grub)
+            if [ -n "${MANIFEST_HAS_TARGET_GRUB_RC:-}" ]; then
+                return "$MANIFEST_HAS_TARGET_GRUB_RC"
+            fi
+            ;;
+    esac
+    if [ -n "${MANIFEST_HAS_TARGET_RC:-}" ]; then
+        return "$MANIFEST_HAS_TARGET_RC"
+    fi
+    return 1
 }
 rollback_component() {
     printf 'rollback_component %s\n' "$*" >> "${ROLLBACK_STUB_LOG:?ROLLBACK_STUB_LOG unset}"
-    return 0
+    local rollback_rc="${ROLLBACK_RC:-0}"
+    if [ "$rollback_rc" -eq 0 ] && [ -n "${STUB_STATE_DIR:-}" ]; then
+        touch "$STUB_STATE_DIR/consumed"
+    fi
+    return "$rollback_rc"
 }
 backup_file_manifest_aware() {
     return 0
@@ -438,6 +495,51 @@ EOF
 
 reset_rollback_log() {
     rm -f "$ROLLBACK_STUB_LOG_FILE"
+}
+
+# Section 6/7 state: consumed simulation (a successful stubbed
+# rollback touches $RC2_STATE_DIR/consumed, after which
+# manifest_has_target reports untracked, mirroring real rollback
+# consuming the manifest records) plus the pending-regeneration
+# marker under the sandbox manifest dir. Every section 6/7 run
+# exports STUB_STATE_DIR="$RC2_STATE_DIR" and every case starts from
+# reset_rc2_state (logs truncated initially via the helpers above).
+RC2_STATE_DIR="$SANDBOX/rc2-state"
+PENDING_REGEN_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/graphics-regen.pending"
+mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
+
+reset_rc2_state() {
+    mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
+    rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE"
+    reset_stub_log
+    reset_rollback_log
+}
+
+assert_pending_marker_exists() {
+    # $1=label
+    if [ -e "$PENDING_REGEN_FILE" ]; then
+        ok
+    else
+        fail "$1: pending regeneration marker missing at $PENDING_REGEN_FILE"
+    fi
+}
+
+assert_pending_marker_absent() {
+    # $1=label
+    if [ -e "$PENDING_REGEN_FILE" ]; then
+        fail "$1: pending regeneration marker unexpectedly present at $PENDING_REGEN_FILE"
+    else
+        ok
+    fi
+}
+
+assert_pending_marker_content() {
+    # $1=expected content (sans trailing newline) $2=label
+    if [ -f "$PENDING_REGEN_FILE" ] && [ "$(cat "$PENDING_REGEN_FILE")" = "$1" ]; then
+        ok
+    else
+        fail "$2: pending regeneration marker content mismatch at $PENDING_REGEN_FILE"
+    fi
 }
 
 assert_rollback_absent() {
@@ -469,9 +571,8 @@ assert_stub_not_contains() {
 
 # rc=2 real uninstall: abort before rollback/rm/regen despite the
 # stubbed rollback_component being willing to succeed.
-reset_stub_log
-reset_rollback_log
-RUN_OUT="$(MANIFEST_HAS_TARGET_RC=2 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "rc2 simulated --uninstall"
 assert_run_contains "manifest corrupt/unreadable" "rc2 simulated --uninstall"
@@ -480,38 +581,43 @@ assert_run_not_contains "command not found" "rc2 simulated --uninstall"
 assert_run_not_contains "Graphics fix uninstalled" "rc2 simulated --uninstall"
 assert_stub_absent "rc2 simulated --uninstall invoked stubbed sudo (rm/regen/daemon-reload must not run)"
 assert_rollback_absent "rc2 simulated --uninstall invoked stubbed rollback_component"
+assert_pending_marker_absent "rc2 simulated --uninstall must abort before writing the pending marker"
 
 # rc=2 dry-run preview: warn tracked-status-unknown, make no
 # untracked-removal claim, preview rc stays 0, nothing is invoked.
-reset_stub_log
-reset_rollback_log
-RUN_OUT="$(MANIFEST_HAS_TARGET_RC=2 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "rc2 simulated --uninstall --dry-run"
 assert_run_contains "tracked status unknown" "rc2 simulated --uninstall --dry-run"
 assert_run_contains "manifest corrupt/unreadable" "rc2 simulated --uninstall --dry-run"
+assert_run_contains "Would preserve untracked" "rc2 simulated --uninstall --dry-run preservation wording"
 assert_run_not_contains "only if NOT manifest-tracked" "rc2 simulated --uninstall --dry-run must not claim untracked removal"
 assert_stub_absent "rc2 simulated --uninstall --dry-run invoked stubbed sudo"
 assert_rollback_absent "rc2 simulated --uninstall --dry-run invoked stubbed rollback_component"
 
-# rc=1 untracked (ba4d059 semantics): rollback runs, the untracked
-# rm fallback fires through stubbed sudo, success is reported.
-reset_stub_log
-reset_rollback_log
-RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+# rc=1 untracked (ba4d059 semantics): rollback runs, untracked
+# worker/unit files are PRESERVED by default (never-rm-on-miss,
+# #60 P1 -- they may be originals rollback just restored), the
+# opt-in/manual-removal warning is printed, daemon-reload still
+# runs and success (rc 0) is reported.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "rc1 untracked simulated --uninstall"
 assert_run_not_contains "manifest corrupt/unreadable" "rc1 untracked simulated --uninstall"
 assert_run_contains "Graphics fix uninstalled" "rc1 untracked simulated --uninstall"
+assert_run_contains "CROS_GRAPHICS_REMOVE_UNTRACKED" "rc1 untracked simulated --uninstall opt-in warning"
+assert_run_contains "sudo rm -f /usr/local/bin/chell-cdclk-fix.sh /etc/systemd/system/chell-cdclk-fix.service" "rc1 untracked simulated --uninstall manual removal command"
 assert_rollback_called "rc1 untracked simulated --uninstall"
-assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "rc1 untracked simulated --uninstall rm fallback"
-assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "rc1 untracked simulated --uninstall rm fallback"
+assert_stub_not_contains "rm -f" "rc1 untracked simulated --uninstall must preserve untracked files by default"
+assert_stub_contains "daemon-reload" "rc1 untracked simulated --uninstall"
 
 # rc=0 tracked: rollback runs, NO rm fallback (restored originals
-# are preserved), daemon-reload runs, success is reported.
-reset_stub_log
-reset_rollback_log
-RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+# are preserved), daemon-reload and GRUB regeneration run, the
+# pending marker is cleared, success is reported.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "rc0 tracked simulated --uninstall"
 assert_run_not_contains "manifest corrupt/unreadable" "rc0 tracked simulated --uninstall"
@@ -519,6 +625,173 @@ assert_run_contains "Graphics fix uninstalled" "rc0 tracked simulated --uninstal
 assert_rollback_called "rc0 tracked simulated --uninstall"
 assert_stub_not_contains "rm -f" "rc0 tracked simulated --uninstall must not rm restored originals"
 assert_stub_contains "daemon-reload" "rc0 tracked simulated --uninstall"
+assert_stub_contains "update-grub" "rc0 tracked simulated --uninstall regenerates GRUB"
+assert_pending_marker_absent "rc0 tracked simulated --uninstall"
+
+# ---------------------------------------------------------------------------
+# 7. Pending-regeneration marker + never-rm-on-miss (#60 P1): a
+#    failed GRUB regeneration on uninstall must survive rollback
+#    consuming the manifest records so a retry/second uninstall
+#    regenerates instead of rm-ing restored originals as untracked
+#    legacy files or skipping regeneration. The stubbed rollback
+#    touches $RC2_STATE_DIR/consumed on success, after which
+#    manifest_has_target reports untracked (CONSUMED_RC default 1)
+#    regardless of MANIFEST_HAS_TARGET_RC. GRUB-tool failure is
+#    injected via STUB_SUDO_FAIL_PATTERN='*grub*', which fails both
+#    sudo update-grub and sudo grub-mkconfig (graphics_regenerate_grub
+#    tries both); update-initramfs still succeeds, so the wrapper rc
+#    comes from the GRUB part.
+# ---------------------------------------------------------------------------
+
+# (a) Regen-fail uninstall, then retry: run 1 (tracked) fails rc 1
+#     with the marker recorded, run 2 (records consumed -> untracked,
+#     marker still present) regenerates, preserves the files and
+#     clears the marker.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 STUB_SUDO_FAIL_PATTERN='*grub*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "7a regen-fail uninstall run 1"
+assert_run_contains "NOT regenerated" "7a regen-fail uninstall run 1 recovery wording"
+assert_run_contains "pending regeneration is recorded" "7a regen-fail uninstall run 1 pending wording"
+assert_rollback_called "7a regen-fail uninstall run 1"
+assert_stub_not_contains "rm -f" "7a regen-fail uninstall run 1 must not rm tracked files"
+assert_pending_marker_exists "7a regen-fail uninstall run 1"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "7a retry uninstall run 2 (consumed records, marker present)"
+assert_run_contains "Graphics fix uninstalled" "7a retry uninstall run 2"
+assert_run_contains "CROS_GRAPHICS_REMOVE_UNTRACKED" "7a retry uninstall run 2 preserves consumed/original files"
+assert_rollback_called "7a retry uninstall run 2"
+assert_stub_contains "update-grub" "7a retry uninstall run 2 regenerates GRUB from pending marker"
+assert_stub_not_contains "rm -f" "7a retry uninstall run 2 must not rm restored originals"
+assert_pending_marker_absent "7a retry uninstall run 2 clears marker on regen success"
+
+# (b) Double successful uninstall: run 2 (records consumed ->
+#     untracked, no marker) neither removes the restored files nor
+#     regenerates GRUB.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "7b double uninstall run 1"
+assert_stub_contains "update-grub" "7b double uninstall run 1 regenerates GRUB"
+assert_pending_marker_absent "7b double uninstall run 1"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "7b double uninstall run 2 (consumed records)"
+assert_run_contains "Graphics fix uninstalled" "7b double uninstall run 2"
+assert_stub_not_contains "rm -f" "7b double uninstall run 2 must not rm restored originals"
+assert_stub_not_contains "update-grub" "7b double uninstall run 2 must not regenerate GRUB"
+assert_stub_not_contains "grub-mkconfig" "7b double uninstall run 2 must not regenerate GRUB"
+assert_pending_marker_absent "7b double uninstall run 2"
+
+# (c) Untracked opt-in: preserved without CROS_GRAPHICS_REMOVE_UNTRACKED=1,
+#     removed (logged) only with it.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "7c untracked uninstall without opt-in"
+assert_run_contains "CROS_GRAPHICS_REMOVE_UNTRACKED" "7c untracked uninstall without opt-in"
+assert_stub_not_contains "rm -f" "7c untracked uninstall without opt-in must preserve files"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "7c untracked uninstall with opt-in"
+assert_run_contains "Graphics fix uninstalled" "7c untracked uninstall with opt-in"
+assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "7c untracked uninstall with opt-in removes worker"
+assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "7c untracked uninstall with opt-in removes unit"
+
+# (d) Marker dry-run: a pre-existing marker alone (untracked GRUB)
+#     previews regeneration without writing/clearing anything. The
+#     needle is unique to the uninstall dry-run pending branch (the
+#     else branch says "only if ... is manifest-tracked"; the install
+#     dry-run pending line lacks the leading "for"), and the marker
+#     is seeded with sentinel content that only a never-write dry-run
+#     leaves intact (a rewrite would replace it with "pending").
+reset_rc2_state
+mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR"
+printf 'keep-me\n' > "$PENDING_REGEN_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "7d marker --uninstall --dry-run"
+assert_run_contains "for pending regeneration from an earlier failed run" "7d marker --uninstall --dry-run pending-branch report"
+assert_run_not_contains "Would regenerate GRUB/boot configuration only if" "7d marker --uninstall --dry-run must not take the else branch"
+assert_run_contains "Would preserve untracked" "7d marker --uninstall --dry-run preservation report"
+assert_stub_absent "7d marker --uninstall --dry-run invoked stubbed sudo"
+assert_rollback_absent "7d marker --uninstall --dry-run invoked stubbed rollback_component"
+assert_pending_marker_exists "7d marker --uninstall --dry-run must not clear marker"
+assert_pending_marker_content "keep-me" "7d marker --uninstall --dry-run must not rewrite marker"
+
+# (e) Rollback-failure marker survival: tracked GRUB, stubbed
+#     rollback_component fails (ROLLBACK_RC=1 passthrough). The
+#     uninstall rc propagates the failure, the marker written before
+#     rollback survives, and nothing is rm-ed or regenerated.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 ROLLBACK_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "7e rollback-fail uninstall propagates rc"
+assert_run_contains "Rollback of the graphics component failed" "7e rollback-fail uninstall"
+assert_run_not_contains "Graphics fix uninstalled" "7e rollback-fail uninstall"
+assert_rollback_called "7e rollback-fail uninstall"
+assert_stub_not_contains "rm -f" "7e rollback-fail uninstall must not rm tracked files"
+assert_stub_not_contains "update-grub" "7e rollback-fail uninstall must not regenerate GRUB"
+assert_stub_not_contains "daemon-reload" "7e rollback-fail uninstall must not daemon-reload"
+assert_pending_marker_exists "7e rollback-fail uninstall marker survives rollback failure"
+
+# (f) Opt-in rm-failure continuation: untracked files with
+#     CROS_GRAPHICS_REMOVE_UNTRACKED=1, sudo rm -f injected to fail.
+#     The run reports rc 1 but still reaches daemon-reload; no GRUB
+#     regeneration (GRUB untracked and no pending marker).
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_SUDO_FAIL_PATTERN='*rm -f*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "7f opt-in rm-fail uninstall"
+assert_run_contains "Failed to remove untracked" "7f opt-in rm-fail uninstall"
+assert_run_not_contains "Graphics fix uninstalled" "7f opt-in rm-fail uninstall"
+assert_rollback_called "7f opt-in rm-fail uninstall"
+assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "7f opt-in rm-fail uninstall attempts worker removal"
+assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "7f opt-in rm-fail uninstall attempts unit removal"
+assert_stub_contains "daemon-reload" "7f opt-in rm-fail uninstall still daemon-reloads after rm failure"
+assert_stub_not_contains "update-grub" "7f opt-in rm-fail uninstall must not regenerate GRUB (untracked, no marker)"
+assert_pending_marker_absent "7f opt-in rm-fail uninstall"
+
+# (g) Daemon-reload failure continuation: tracked files, sudo
+#     daemon-reload injected to fail. The run reports rc 1 but GRUB
+#     regeneration is still attempted and, succeeding, clears the
+#     marker independent of the daemon-reload outcome.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 STUB_SUDO_FAIL_PATTERN='*daemon-reload*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "7g daemon-reload-fail uninstall"
+assert_run_contains "systemctl daemon-reload failed after graphics rollback" "7g daemon-reload-fail uninstall"
+assert_run_not_contains "Graphics fix uninstalled" "7g daemon-reload-fail uninstall"
+assert_rollback_called "7g daemon-reload-fail uninstall"
+assert_stub_contains "daemon-reload" "7g daemon-reload-fail uninstall attempts daemon-reload"
+assert_stub_contains "update-grub" "7g daemon-reload-fail uninstall still regenerates GRUB"
+assert_pending_marker_absent "7g daemon-reload-fail uninstall clears marker on regen success"
+
+# (h) Mixed tracked/untracked summary: worker tracked (possibly
+#     just-restored by rollback), unit untracked-preserved. The
+#     manual-removal summary must name only the actually-preserved
+#     unit path, never the tracked worker.
+reset_rc2_state
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=1 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "7h mixed tracked/untracked --uninstall"
+assert_run_contains "Graphics fix uninstalled" "7h mixed tracked/untracked --uninstall"
+assert_run_contains "sudo rm -f /etc/systemd/system/chell-cdclk-fix.service" "7h mixed summary names preserved unit"
+assert_run_not_contains "sudo rm -f /usr/local/bin/chell-cdclk-fix.sh" "7h mixed summary must not name tracked worker"
+assert_rollback_called "7h mixed tracked/untracked --uninstall"
+assert_stub_not_contains "rm -f" "7h mixed tracked/untracked --uninstall must not rm files"
+assert_stub_contains "update-grub" "7h mixed tracked/untracked --uninstall regenerates GRUB (tracked)"
+assert_pending_marker_absent "7h mixed tracked/untracked --uninstall"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

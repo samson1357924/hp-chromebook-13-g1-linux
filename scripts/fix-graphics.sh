@@ -107,6 +107,97 @@ graphics_require_backup_libs() {
     return 0
 }
 
+# Pending-regeneration marker (#60 P1): install/uninstall edit or
+# restore /etc/default/grub and then regenerate the boot configuration.
+# If regeneration fails, that failure must not be forgotten on the next
+# run just because rollback consumed the manifest records (uninstall)
+# or nomodeset is no longer present in /proc/cmdline|grub (install).
+# Record the pending regeneration in a marker file BEFORE editing the
+# GRUB file (install) / before rollback (uninstall), and clear it only
+# after a successful regeneration. All helpers are errexit-safe: they
+# are called from functions whose callers dispatch with `|| exit 1` /
+# `|| return 1`, which suppresses set -e inside the callee, so every
+# failing command is checked explicitly and every path returns an
+# explicit status.
+graphics_pending_regen_file() {
+    printf '%s\n' "${MANIFEST_DIR:-${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}}/graphics-regen.pending"
+}
+
+graphics_pending_regen_exists() {
+    local pending_file
+    pending_file="$(graphics_pending_regen_file)"
+    if [ -e "$pending_file" ]; then
+        return 0
+    fi
+    return 1
+}
+
+graphics_pending_regen_write() {
+    local pending_file
+    local pending_dir
+    local pending_tmp
+    pending_file="$(graphics_pending_regen_file)"
+    pending_dir="$(dirname "$pending_file")"
+    pending_tmp="${pending_file}.tmp.$$"
+    if ! mkdir -p "$pending_dir" 2> /dev/null; then
+        if ! sudo mkdir -p "$pending_dir"; then
+            log_error "Failed to create pending-regeneration directory $pending_dir; aborting before editing the boot configuration."
+            return 1
+        fi
+    fi
+    if [ -w "$pending_dir" ]; then
+        if ! printf '%s\n' "pending" > "$pending_tmp" 2> /dev/null; then
+            rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+            return 1
+        fi
+        if ! mv "$pending_tmp" "$pending_file" 2> /dev/null; then
+            rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+            return 1
+        fi
+    else
+        if ! printf '%s\n' "pending" | sudo tee "$pending_tmp" > /dev/null; then
+            sudo rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+            return 1
+        fi
+        if ! sudo mv "$pending_tmp" "$pending_file"; then
+            sudo rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+            return 1
+        fi
+    fi
+    if [ -e "$pending_file" ]; then
+        return 0
+    fi
+    log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+    return 1
+}
+
+graphics_pending_regen_clear() {
+    local pending_file
+    pending_file="$(graphics_pending_regen_file)"
+    if [ ! -e "$pending_file" ]; then
+        return 0
+    fi
+    if rm -f "$pending_file" 2> /dev/null; then
+        if [ ! -e "$pending_file" ]; then
+            return 0
+        fi
+    fi
+    if sudo rm -f "$pending_file"; then
+        if [ ! -e "$pending_file" ]; then
+            return 0
+        fi
+    fi
+    # Clear failure is a warning only, never fatal: the marker stays in
+    # place, the caller still reports success, and a later run simply
+    # re-runs regeneration idempotently before clearing again.
+    log_warn "Failed to clear pending GRUB/boot regeneration marker $pending_file; it will be retried (idempotent regeneration) on the next graphics install/uninstall run."
+    return 0
+}
+
 # GRUB/boot regeneration shared by the install and uninstall paths (#41).
 # Policy: a regeneration tool that exists but fails is an ERROR (rc 1) --
 # the config file was already edited/restored, so claiming success would
@@ -131,7 +222,7 @@ graphics_regenerate_grub() {
         log_error "GRUB regeneration failed: 'grub-mkconfig -o /boot/grub/grub.cfg' exited nonzero."
     fi
     if [ "$attempted" = "1" ]; then
-        log_error "Bootloader configuration was edited/restored but NOT regenerated. Fix the GRUB error and regenerate manually (e.g. 'sudo update-grub'), or re-run the graphics installer once fixed."
+        log_error "Bootloader configuration was edited/restored but NOT regenerated. Fix the GRUB error and regenerate manually (e.g. 'sudo update-grub'); pending regeneration is recorded and will be retried on the next graphics install/uninstall run."
         return 1
     fi
     log_warn "GRUB regeneration unsupported: neither update-grub nor grub-mkconfig found; regenerate the bootloader configuration manually if this system uses GRUB."
@@ -143,7 +234,7 @@ graphics_regenerate_initramfs() {
         if sudo update-initramfs -u; then
             return 0
         fi
-        log_error "Initramfs regeneration failed: 'update-initramfs -u' exited nonzero. The edited/restored configuration was NOT baked into the initramfs; fix the error and re-run 'sudo update-initramfs -u' (or re-run the graphics installer once fixed)."
+        log_error "Initramfs regeneration failed: 'update-initramfs -u' exited nonzero. The edited/restored configuration was NOT baked into the initramfs; fix the error and re-run 'sudo update-initramfs -u'; pending regeneration is recorded and will be retried on the next graphics install/uninstall run."
         return 1
     fi
     log_warn "Initramfs regeneration unsupported: update-initramfs not found; regenerate the initramfs manually if this system uses one."
@@ -362,10 +453,17 @@ uninstall_graphics() {
         # Preview-only rc semantics (see the ownership pre-checks in the
         # real path below): rc 0 = tracked, 1 = untracked, > 1 =
         # manifest corrupt/unreadable so tracked status is UNKNOWN.
-        # A dry run mutates nothing, so rc > 1 warns and the preview
+        # A dry run mutates nothing (never writes or clears the pending
+        # regeneration marker), so rc > 1 warns and the preview
         # continues at rc 0, but it must NOT claim untracked-removal
         # or regeneration for paths whose ownership is unknown. The
-        # real uninstall path aborts on rc > 1 instead.
+        # real uninstall path aborts on rc > 1 instead. Untracked
+        # worker/unit files are preserved by default in every preview
+        # branch (never-rm-on-miss, #60 P1).
+        local pending_regen=0
+        if graphics_pending_regen_exists; then
+            pending_regen=1
+        fi
         if [ "$(type -t manifest_has_target 2> /dev/null)" = "function" ]; then
             local worker_rc=0
             local unit_rc=0
@@ -375,18 +473,21 @@ uninstall_graphics() {
             manifest_has_target "$grub_file" || grub_rc=$?
             if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ]; then
                 log_warn "manifest tracked status unknown (manifest corrupt/unreadable; manifest_has_target rc worker=$worker_rc unit=$unit_rc grub=$grub_rc); a real uninstall would abort before rollback/removal/regeneration"
-                log_dryrun "Would remove $installed_script and $service_file only for paths proven untracked -- ownership unknown here, so no removal is claimed in this preview"
+                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1) -- ownership unknown here, so no removal is claimed in this preview"
                 log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is proven tracked -- ownership unknown here, so no regeneration is claimed in this preview"
             elif [ "$grub_rc" -eq 0 ]; then
                 log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) after restoring $grub_file"
-                log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
+                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
+            elif [ "$pending_regen" = "1" ]; then
+                log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) for pending regeneration from an earlier failed run"
+                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
             else
-                log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics (not tracked)"
-                log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
+                log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics or pending regeneration is recorded (not tracked and no pending regeneration)"
+                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
             fi
         else
-            log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics (not tracked, or manifest helpers unavailable in this copy)"
-            log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
+            log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics or pending regeneration is recorded (manifest helpers unavailable in this copy)"
+            log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
         fi
         return 0
     fi
@@ -433,6 +534,17 @@ uninstall_graphics() {
         grub_tracked=1
     fi
 
+    # Record pending regeneration BEFORE rollback consumes the manifest
+    # records (#60 P1): if the GRUB file is tracked, rollback will
+    # restore it and regeneration must still run afterwards; if a
+    # marker already exists from an earlier failed run, re-writing it
+    # (never downgrading/removing it here) keeps the pending regen
+    # alive across this run's rollback consuming the records. Fail
+    # closed before disable/rollback if the marker cannot be recorded.
+    if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
+        graphics_pending_regen_write || return 1
+    fi
+
     # Disable service before rollback so manifest service state can be restored
     if systemctl is-enabled chell-cdclk-fix.service 2> /dev/null; then
         sudo systemctl disable --now chell-cdclk-fix.service 2> /dev/null || true
@@ -453,39 +565,69 @@ uninstall_graphics() {
     fi
 
     # Rollback already removed tracked files that did not exist before
-    # install and restored tracked files that did. Only remove paths
-    # that are NOT manifest-tracked (legacy installs predating the
-    # manifest), and never rm a path rollback may have just restored.
-    if [ "$worker_tracked" != "1" ]; then
+    # install and restored tracked files that did. NEVER-RM-ON-MISS
+    # (#60 P1): an untracked worker/unit here may be a just-restored
+    # was_existing original whose manifest record rollback just
+    # consumed, so preserved-by-default is the only safe fallback --
+    # a second uninstall (or a retry after a regen failure) must never
+    # sudo rm restored originals merely because they now look
+    # untracked. Removal of untracked files (legacy installs predating
+    # the manifest) requires the explicit CROS_GRAPHICS_REMOVE_UNTRACKED=1
+    # opt-in; an rm failure then accumulates into rc and the run still
+    # continues to daemon-reload/regeneration instead of aborting early.
+    local rc=0
+    local preserved_untracked_paths=""
+    if [ "$worker_tracked" = "1" ]; then
+        log_info "Preserving $installed_script as restored/removed by manifest rollback (tracked for [graphics])."
+    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ]; then
         if ! sudo rm -f "$installed_script"; then
             log_error "Failed to remove untracked $installed_script after successful rollback."
-            return 1
+            rc=1
         fi
     else
-        log_info "Preserving $installed_script as restored/removed by manifest rollback (tracked for [graphics])."
+        preserved_untracked_paths="$preserved_untracked_paths $installed_script"
+        log_warn "Preserving untracked $installed_script (not manifest-tracked; rollback may have restored an original that now looks untracked)."
     fi
-    if [ "$unit_tracked" != "1" ]; then
+    if [ "$unit_tracked" = "1" ]; then
+        log_info "Preserving $service_file as restored/removed by manifest rollback (tracked for [graphics])."
+    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ]; then
         if ! sudo rm -f "$service_file"; then
             log_error "Failed to remove untracked $service_file after successful rollback."
-            return 1
+            rc=1
         fi
     else
-        log_info "Preserving $service_file as restored/removed by manifest rollback (tracked for [graphics])."
+        preserved_untracked_paths="$preserved_untracked_paths $service_file"
+        log_warn "Preserving untracked $service_file (not manifest-tracked; rollback may have restored an original that now looks untracked)."
+    fi
+    if [ -n "$preserved_untracked_paths" ]; then
+        log_warn "Untracked graphics files were preserved; remove them manually with 'sudo rm -f$preserved_untracked_paths' or re-run uninstall with CROS_GRAPHICS_REMOVE_UNTRACKED=1 to remove untracked files."
     fi
 
     # Reload units (restored/removed unit files, restored enablement),
     # then regenerate the boot configuration if rollback restored the
-    # tracked GRUB file -- the same regen sequence the install path
-    # runs. Unsupported (no GRUB tool) warns with rc 0; a tool that
-    # exists but fails is an error (see graphics_regenerate_grub).
-    # Attempt both steps even if the first fails, then report honestly.
-    local rc=0
+    # tracked GRUB file or a pending regeneration was recorded --
+    # the same regen sequence the install path runs. Unsupported (no
+    # GRUB tool) warns with rc 0; a tool that exists but fails is an
+    # error (see graphics_regenerate_grub). Attempt both steps even
+    # if the first fails, then report honestly.
     if ! sudo systemctl daemon-reload; then
         log_error "systemctl daemon-reload failed after graphics rollback; run 'sudo systemctl daemon-reload' manually."
         rc=1
     fi
-    if [ "$grub_tracked" = "1" ]; then
-        graphics_regenerate_boot_config || rc=1
+    if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
+        local regen_rc=0
+        graphics_regenerate_boot_config || regen_rc=$?
+        # Clear the marker only on wrapper rc 0, independent of the
+        # daemon-reload outcome above. Note the wrapper rc conflates
+        # "regenerated" with "no regeneration tool found (warned,
+        # unsupported)": clearing on rc 0 in the warned case is
+        # acceptable because there is nothing runnable to retry, and
+        # the warning already told the user to regenerate manually.
+        if [ "$regen_rc" -eq 0 ]; then
+            graphics_pending_regen_clear
+        else
+            rc=1
+        fi
     fi
     if [ "$rc" -ne 0 ]; then
         return 1
@@ -502,6 +644,7 @@ show_help() {
     echo "  --cycle-dpms-if-needed     Trigger DPMS cycle only if CDCLK < 400 MHz"
     echo "  --install-service          Install persistent CDCLK auto-fix service"
     echo "  --uninstall, -u            Uninstall graphics fix and rollback configs"
+    echo "                             Untracked worker/unit files are preserved unless CROS_GRAPHICS_REMOVE_UNTRACKED=1"
     echo "  --dry-run, -n              Preview without modifying system"
     echo "  --allow-unverified         Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1; install paths only)"
     echo "                             Note: if lib/syscheck.sh is missing, install paths fail closed even with --dry-run"
@@ -623,23 +766,55 @@ if grep -q "nomodeset" /proc/cmdline 2> /dev/null; then
 elif [ -f "$GRUB_FILE" ] && grep -q "nomodeset" "$GRUB_FILE" 2> /dev/null; then
     has_nomodeset=1
 fi
-if [ "$has_nomodeset" = "1" ]; then
-    log_info "nomodeset detected - removing from $GRUB_FILE"
+# Pending regeneration (#60 P1): branch on has_nomodeset OR a recorded
+# pending regeneration. A retry after a regen failure whose nomodeset
+# was file-only would otherwise see has_nomodeset=0 (the first run's
+# sed already removed it from the GRUB file and /proc/cmdline never
+# had it), skip regeneration entirely and still exit 0. The marker is
+# written before the sed below and cleared only after a successful
+# regeneration, so the retry regenerates here; dry-runs never write
+# or clear the marker.
+pending_regen=0
+needs_regen=0
+if graphics_pending_regen_exists; then
+    pending_regen=1
+fi
+if [ "$has_nomodeset" = "1" ] || [ "$pending_regen" = "1" ]; then
+    needs_regen=1
+fi
+if [ "$needs_regen" = "1" ]; then
+    if [ "$has_nomodeset" = "1" ]; then
+        log_info "nomodeset detected - removing from $GRUB_FILE"
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would backup file: $GRUB_FILE"
-        log_dryrun "Would sed -i 's/ *nomodeset//g' $GRUB_FILE && regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u if present)"
+        if [ "$has_nomodeset" = "1" ]; then
+            log_dryrun "Would backup file: $GRUB_FILE"
+            log_dryrun "Would sed -i 's/ *nomodeset//g' $GRUB_FILE && regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u if present)"
+        else
+            log_dryrun "Would regenerate GRUB/boot configuration (pending regeneration from an earlier failed run)"
+        fi
     else
         if [ -f "$GRUB_FILE" ]; then
             backup_file_manifest_aware "$GRUB_FILE" "graphics"
+            # Fail closed BEFORE sed: without a recorded pending
+            # regeneration, a later regen failure could be forgotten
+            # by a retry (nomodeset already sed'ed away above).
+            graphics_pending_regen_write || exit 1
             sudo sed -i 's/ *nomodeset//g' "$GRUB_FILE"
             grep GRUB_CMDLINE_LINUX_DEFAULT "$GRUB_FILE" || true
             # Regen honesty (#41 review): a present-but-failing GRUB or
             # initramfs tool is an error and aborts nonzero here --
             # the config file is already edited, so the message in
             # graphics_regenerate_* says it was NOT regenerated and
-            # how to recover. No tool at all warns (unsupported, rc 0).
+            # how to recover. The marker persists on failure. No tool
+            # at all warns (unsupported, rc 0).
             graphics_regenerate_boot_config || exit 1
-            log_success "Removed nomodeset from GRUB."
+            graphics_pending_regen_clear
+            if [ "$has_nomodeset" = "1" ]; then
+                log_success "Removed nomodeset from GRUB."
+            else
+                log_success "GRUB/boot configuration regenerated (pending regeneration completed)."
+            fi
         else
             log_warn "GRUB file not found; cannot remove nomodeset from $GRUB_FILE"
         fi
