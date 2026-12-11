@@ -134,7 +134,13 @@ mkdir -p "$SANDBOX/bin" "$SANDBOX/failbin" "$SANDBOX/failallbin" "$SANDBOX/dmi" 
     "$SANDBOX/hostfb1bin" "$SANDBOX/hostabortbin" "$SANDBOX/findfailbin" \
     "$SANDBOX/findpartialbin" "$SANDBOX/nofindbin" "$SANDBOX/findemptybin" \
     "$SANDBOX/findnlbin" "$SANDBOX/findonebin" "$SANDBOX/findnonulbin" \
-    "$SANDBOX/findoutsidebin" "$SANDBOX/plainwpctlbin"
+    "$SANDBOX/findoutsidebin" "$SANDBOX/plainwpctlbin" \
+    "$SANDBOX/plantbin" "$SANDBOX/findomithiddenbin" \
+    "$SANDBOX/findancestorbin" "$SANDBOX/findreplacealiasbin" \
+    "$SANDBOX/finddupextrabin" "$SANDBOX/finddupreplacebin" \
+    "$SANDBOX/finddotaliasbin" "$SANDBOX/findtraversalbin" \
+    "$SANDBOX/mvredactfailbin" "$SANDBOX/mvpublishfailbin" \
+    "$SANDBOX/tarfailbin" "$SANDBOX/tarplantbin" "$SANDBOX/tarverifyfailbin"
 
 # --- Fixtures ----------------------------------------------------------------
 for f in board_name product_name product_family sys_vendor board_vendor \
@@ -278,6 +284,9 @@ chmod +x "$SANDBOX/bin"/*
 # Failing-sed stub: fail only redaction invocations (sed -E ...), delegate
 # everything else (e.g. hostname escaping) to the real sed.
 REAL_SED="$(command -v sed)"
+REAL_MV="$(command -v mv)"
+REAL_TAR="$(command -v tar)"
+REAL_FIND="$(command -v find)"
 cat > "$SANDBOX/failbin/sed" << 'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-E" ]; then
@@ -354,6 +363,189 @@ chmod +x "$SANDBOX/findfailbin/find" "$SANDBOX/findpartialbin/find" \
     "$SANDBOX/findonebin/find" "$SANDBOX/findnonulbin/find" \
     "$SANDBOX/findoutsidebin/find"
 
+# Planting lspci stub: its stdout is redirected to the staging lspci.txt,
+# so fd 9 (a dup of stdout taken before any other redirection) names that
+# file and lets the stub plant entries inside the staging tree. The plant
+# is selected by $PLANT_MODE/$PLANT_VICTIM, passed through run_sysreport.
+cat > "$SANDBOX/plantbin/lspci" << 'EOF'
+#!/bin/sh
+exec 9>&1
+plant_target="$(readlink /proc/self/fd/9)"
+plant_dir="$(dirname -- "$plant_target")"
+plant_stage="$(dirname -- "$plant_dir")"
+case "${PLANT_MODE:-}" in
+    symlink-leaf)
+        ln -s "${PLANT_VICTIM:-}" "$plant_stage/hardware/evil-link"
+        ;;
+    fifo)
+        mkfifo "$plant_stage/hardware/evil-fifo"
+        ;;
+    hidden)
+        printf '%s\n' "SENTINELHIDDENPLANTSECRET" > "$plant_stage/hardware/.hidden-plant"
+        ;;
+    ancestor)
+        ln -s "${PLANT_VICTIM:-}" "$plant_stage/hardware/linkdir"
+        ;;
+    hardlink)
+        ln -- "${PLANT_VICTIM:-}" "$plant_stage/hardware/hl.txt"
+        ;;
+    newline-hidden)
+        # Directory name contains a literal newline (quoted string below
+        # spans two lines); the dotfile inside it must still be rejected.
+        nl_dir="$plant_stage/hardware/ok
+dir"
+        mkdir -p "$nl_dir"
+        printf '%s\n' "SENTINELNEWLINESHIDDEN" > "$nl_dir/.hidden-plant-nl"
+        ;;
+    newline-file)
+        # Regular file whose basename contains a literal newline.
+        printf '%s\n' "benign newline file content" > "$plant_stage/hardware/a
+b.txt"
+        ;;
+esac
+printf '%s\n' "00:02.0 VGA compatible controller: Intel Corporation"
+EOF
+chmod +x "$SANDBOX/plantbin/lspci"
+
+# find stubs wrapping the real find: omit dot-paths, append or substitute
+# symlink-ancestor/duplicate/./-alias/traversal records.
+cat > "$SANDBOX/findomithiddenbin/find" << 'EOF'
+#!/usr/bin/env bash
+set -o pipefail
+"${REAL_FIND:-/usr/bin/find}" "$@" | while IFS= read -r -d '' rec; do
+    rel="${rec#"$1"/}"
+    case "$rel" in
+        .* | */.*) ;;
+        *) printf '%s\0' "$rec" ;;
+    esac
+done
+EOF
+cat > "$SANDBOX/findancestorbin/find" << 'EOF'
+#!/bin/sh
+"${REAL_FIND:-/usr/bin/find}" "$@"
+printf '%s\0' "$1/hardware/linkdir/secret.txt"
+EOF
+cat > "$SANDBOX/findreplacealiasbin/find" << 'EOF'
+#!/usr/bin/env bash
+set -o pipefail
+"${REAL_FIND:-/usr/bin/find}" "$@" | while IFS= read -r -d '' rec; do
+    case "$rec" in
+        */hardware/lspci.txt)
+            printf '%s\0' "$1/hardware/linkdir/secret.txt"
+            ;;
+        *)
+            printf '%s\0' "$rec"
+            ;;
+    esac
+done
+EOF
+cat > "$SANDBOX/finddupextrabin/find" << 'EOF'
+#!/bin/sh
+"${REAL_FIND:-/usr/bin/find}" "$@"
+printf '%s\0' "$1/hardware/lspci.txt"
+EOF
+cat > "$SANDBOX/finddupreplacebin/find" << 'EOF'
+#!/usr/bin/env bash
+set -o pipefail
+"${REAL_FIND:-/usr/bin/find}" "$@" | while IFS= read -r -d '' rec; do
+    case "$rec" in
+        */hardware/lsusb.txt)
+            printf '%s\0' "$1/hardware/lspci.txt"
+            ;;
+        *)
+            printf '%s\0' "$rec"
+            ;;
+    esac
+done
+EOF
+cat > "$SANDBOX/finddotaliasbin/find" << 'EOF'
+#!/bin/sh
+"${REAL_FIND:-/usr/bin/find}" "$@"
+printf '%s\0' "$1/hardware/./lspci.txt"
+EOF
+cat > "$SANDBOX/findtraversalbin/find" << 'EOF'
+#!/bin/sh
+"${REAL_FIND:-/usr/bin/find}" "$@"
+printf '%s\0' "$1/../secret.txt"
+EOF
+chmod +x "$SANDBOX/findomithiddenbin/find" "$SANDBOX/findancestorbin/find" \
+    "$SANDBOX/findreplacealiasbin/find" "$SANDBOX/finddupextrabin/find" \
+    "$SANDBOX/finddupreplacebin/find" "$SANDBOX/finddotaliasbin/find" \
+    "$SANDBOX/findtraversalbin/find"
+
+# mv stubs: fail only redaction renames (src containing .redact.) or only
+# the publish rename (src being the .chell-diagnostic. temp), else delegate
+# to the real mv.
+cat > "$SANDBOX/mvredactfailbin/mv" << 'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        *.redact.*)
+            echo "stub mv: forced redaction rename failure" >&2
+            exit 1
+            ;;
+    esac
+done
+exec "${REAL_MV:-/usr/bin/mv}" "$@"
+EOF
+cat > "$SANDBOX/mvpublishfailbin/mv" << 'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        *".chell-diagnostic."*)
+            echo "stub mv: forced publish rename failure" >&2
+            exit 1
+            ;;
+    esac
+done
+exec "${REAL_MV:-/usr/bin/mv}" "$@"
+EOF
+chmod +x "$SANDBOX/mvredactfailbin/mv" "$SANDBOX/mvpublishfailbin/mv"
+
+# tar stubs: one writes a partial file to the -czf target then fails; one
+# plants a file into the -C dir (after validation) then delegates; one
+# delegates creation but fails the -tzf verification listing.
+cat > "$SANDBOX/tarfailbin/tar" << 'EOF'
+#!/usr/bin/env bash
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-czf" ]; then
+        printf 'partial archive from failed tar\n' > "$arg"
+        echo "stub tar: forced failure" >&2
+        exit 1
+    fi
+    prev="$arg"
+done
+exec "${REAL_TAR:-/usr/bin/tar}" "$@"
+EOF
+cat > "$SANDBOX/tarplantbin/tar" << 'EOF'
+#!/usr/bin/env bash
+prev=""
+for arg in "$@"; do
+    if [ "$prev" = "-C" ]; then
+        printf '%s\n' "SENTINELPLANTEDAFTERVALIDATION" > "$arg/planted-after-validation.txt"
+        break
+    fi
+    prev="$arg"
+done
+exec "${REAL_TAR:-/usr/bin/tar}" "$@"
+EOF
+# tar stub whose verification listing (-tzf) fails, to exercise the
+# post-publish verification cleanup; creation (-czf) delegates normally.
+cat > "$SANDBOX/tarverifyfailbin/tar" << 'EOF'
+#!/usr/bin/env bash
+for arg in "$@"; do
+    case "$arg" in
+        -tzf)
+            echo "stub tar: forced verification listing failure" >&2
+            exit 1
+            ;;
+    esac
+done
+exec "${REAL_TAR:-/usr/bin/tar}" "$@"
+EOF
+chmod +x "$SANDBOX/tarfailbin/tar" "$SANDBOX/tarplantbin/tar" "$SANDBOX/tarverifyfailbin/tar"
+
 # PATH with every real tool sysreport needs except find itself.
 for c in cat grep sed sort mktemp date tar mv rm mkdir ls dirname tail od tr; do
     for base in /usr/bin /bin; do
@@ -377,6 +569,19 @@ FINDONE_PATH="$SANDBOX/findonebin:$SANDBOX/bin:$PATH"
 FINDNONUL_PATH="$SANDBOX/findnonulbin:$SANDBOX/bin:$PATH"
 FINDOUTSIDE_PATH="$SANDBOX/findoutsidebin:$SANDBOX/bin:$PATH"
 NOFIND_PATH="$SANDBOX/bin:$SANDBOX/nofindbin"
+PLANT_PATH="$SANDBOX/plantbin:$SANDBOX/bin:$PATH"
+PLANT_OMITHIDDEN_PATH="$SANDBOX/findomithiddenbin:$SANDBOX/plantbin:$SANDBOX/bin:$PATH"
+ANCESTOR_EXTRA_PATH="$SANDBOX/findancestorbin:$SANDBOX/plantbin:$SANDBOX/bin:$PATH"
+ANCESTOR_REPLACE_PATH="$SANDBOX/findreplacealiasbin:$SANDBOX/plantbin:$SANDBOX/bin:$PATH"
+FIND_DUPEXTRA_PATH="$SANDBOX/finddupextrabin:$SANDBOX/bin:$PATH"
+FIND_DUPREPLACE_PATH="$SANDBOX/finddupreplacebin:$SANDBOX/bin:$PATH"
+FIND_DOTALIAS_PATH="$SANDBOX/finddotaliasbin:$SANDBOX/bin:$PATH"
+FIND_TRAVERSAL_PATH="$SANDBOX/findtraversalbin:$SANDBOX/bin:$PATH"
+MV_REDACTFAIL_PATH="$SANDBOX/mvredactfailbin:$SANDBOX/bin:$PATH"
+MV_PUBLISHFAIL_PATH="$SANDBOX/mvpublishfailbin:$SANDBOX/bin:$PATH"
+TAR_FAIL_PATH="$SANDBOX/tarfailbin:$SANDBOX/bin:$PATH"
+TAR_PLANT_PATH="$SANDBOX/tarplantbin:$SANDBOX/bin:$PATH"
+TAR_VERIFYFAIL_PATH="$SANDBOX/tarverifyfailbin:$SANDBOX/bin:$PATH"
 
 run_sysreport() {
     local out_dir="$1"
@@ -388,6 +593,11 @@ run_sysreport() {
         TMPDIR="$SANDBOX/tmpdir" \
         LOG_FILE="$SANDBOX/sysreport.log" \
         REAL_SED="$REAL_SED" \
+        REAL_MV="$REAL_MV" \
+        REAL_TAR="$REAL_TAR" \
+        REAL_FIND="$REAL_FIND" \
+        PLANT_MODE="${PLANT_MODE:-}" \
+        PLANT_VICTIM="${PLANT_VICTIM:-}" \
         PW_DUMP_FILE="$SANDBOX/pw-dump-input" \
         SYSREPORT_DMI_DIR="$SANDBOX/dmi" \
         SYSREPORT_PROC_CMDLINE="$SANDBOX/cmdline" \
@@ -566,6 +776,11 @@ if [ -f "$ARCHIVE" ]; then
     else
         ok
     fi
+    if [ "$(stat -c '%a' "$ARCHIVE")" = "600" ]; then
+        ok
+    else
+        fail "normal run archive mode should be 600 (got $(stat -c '%a' "$ARCHIVE"))"
+    fi
 
     # Generic redaction markers in uname output.
     assert_file_contains "$SANDBOX/extract/system/uname.txt" "<MAC>" "MAC should be redacted"
@@ -687,8 +902,9 @@ check_failed_run "bad-archive-name run" "$SANDBOX/badname.log" "$SANDBOX/out-bad
 
 # ---------------------------------------------------------------------------
 # 8. find exiting 0 with malformed output must still fail closed:
-#    empty list, newline-separated names, a single valid record (count
-#    cross-check), and a final record missing its NUL terminator
+#    empty list, newline-separated names, a single valid record (set
+#    cross-check against the full-tree scan), and a final record missing
+#    its NUL terminator
 # ---------------------------------------------------------------------------
 mkdir -p "$SANDBOX/out-findempty"
 set +e
@@ -709,7 +925,7 @@ set +e
 run_sysreport "$SANDBOX/out-findone" "$FINDONE_PATH" > "$SANDBOX/findone.log" 2>&1
 rc=$?
 set -e
-check_failed_run "find-single-record run" "$SANDBOX/findone.log" "$SANDBOX/out-findone" "count mismatch"
+check_failed_run "find-single-record run" "$SANDBOX/findone.log" "$SANDBOX/out-findone" "Staging contents do not match the validated file list"
 
 mkdir -p "$SANDBOX/out-findnonul"
 set +e
@@ -772,6 +988,363 @@ else
     fail "plain-wpctl run should create the tarball"
 fi
 assert_no_staging_left "plain-wpctl run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 10. Archive destination handling: a directory (or symlink to one) is
+#     rejected before any temp file is made; any other pre-existing dest
+#     (regular file, symlink-to-file, dangling symlink, fifo) is replaced
+#     itself (mv -T) by a regular mode-0600 archive.
+# ---------------------------------------------------------------------------
+assert_archive_regular_600() {
+    local label="$1"
+    local dest="$2"
+    if [ -f "$dest" ] && [ ! -L "$dest" ]; then ok; else fail "$label dest should be a regular file"; fi
+    if [ -f "$dest" ] && [ "$(stat -c '%a' "$dest")" = "600" ]; then ok; else fail "$label dest mode should be 600"; fi
+    if [ -f "$dest" ] && tar -tzf "$dest" > /dev/null 2>&1; then ok; else fail "$label dest should be a valid tarball"; fi
+}
+
+mkdir -p "$SANDBOX/out-destdir/chell-diagnostic-test.tar.gz"
+set +e
+run_sysreport "$SANDBOX/out-destdir" "$NORMAL_PATH" > "$SANDBOX/destdir.log" 2>&1
+rc=$?
+set -e
+check_failed_run "dest-is-directory run" "$SANDBOX/destdir.log" "$SANDBOX/out-destdir" "is a directory"
+assert_file_not_contains "$SANDBOX/destdir.log" "generated successfully" "dest-is-directory run must not claim success"
+if [ -d "$SANDBOX/out-destdir/chell-diagnostic-test.tar.gz" ] && [ -z "$(find "$SANDBOX/out-destdir/chell-diagnostic-test.tar.gz" -mindepth 1 -print)" ]; then
+    ok
+else
+    fail "dest-is-directory victim dir should remain an empty dir"
+fi
+if [ -z "$(find "$SANDBOX/out-destdir" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "dest-is-directory run left archive temp files"; fi
+
+mkdir -p "$SANDBOX/out-destlinkdir" "$SANDBOX/destlinkdir-victim"
+ln -s "$SANDBOX/destlinkdir-victim" "$SANDBOX/out-destlinkdir/chell-diagnostic-test.tar.gz"
+set +e
+run_sysreport "$SANDBOX/out-destlinkdir" "$NORMAL_PATH" > "$SANDBOX/destlinkdir.log" 2>&1
+rc=$?
+set -e
+check_failed_run "dest-is-symlink-to-dir run" "$SANDBOX/destlinkdir.log" "$SANDBOX/out-destlinkdir" "is a directory"
+assert_file_not_contains "$SANDBOX/destlinkdir.log" "generated successfully" "dest-symlink-to-dir run must not claim success"
+if [ -L "$SANDBOX/out-destlinkdir/chell-diagnostic-test.tar.gz" ] && [ -d "$SANDBOX/out-destlinkdir/chell-diagnostic-test.tar.gz" ]; then
+    ok
+else
+    fail "dest-symlink-to-dir dest should remain a symlink to the dir"
+fi
+if [ -z "$(find "$SANDBOX/destlinkdir-victim" -mindepth 1 -print)" ]; then ok; else fail "dest-symlink-to-dir victim dir should stay empty (no buried archive)"; fi
+if [ -z "$(find "$SANDBOX/out-destlinkdir" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "dest-symlink-to-dir run left archive temp files"; fi
+
+mkdir -p "$SANDBOX/out-destlinkfile"
+printf 'link target must stay byte-identical\n' > "$SANDBOX/dest-link-target.txt"
+cp "$SANDBOX/dest-link-target.txt" "$SANDBOX/dest-link-target.orig"
+ln -s "$SANDBOX/dest-link-target.txt" "$SANDBOX/out-destlinkfile/chell-diagnostic-test.tar.gz"
+set +e
+run_sysreport "$SANDBOX/out-destlinkfile" "$NORMAL_PATH" > "$SANDBOX/destlinkfile.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "dest-symlink-to-file run should exit 0 (got $rc)"; fi
+assert_archive_regular_600 "dest-symlink-to-file" "$SANDBOX/out-destlinkfile/chell-diagnostic-test.tar.gz"
+if cmp -s "$SANDBOX/dest-link-target.txt" "$SANDBOX/dest-link-target.orig"; then ok; else fail "dest-symlink-to-file target must stay byte-identical"; fi
+assert_no_staging_left "dest-symlink-to-file run should remove its staging dir"
+
+mkdir -p "$SANDBOX/out-destdangling"
+ln -s "$SANDBOX/no-such-dest-target" "$SANDBOX/out-destdangling/chell-diagnostic-test.tar.gz"
+set +e
+run_sysreport "$SANDBOX/out-destdangling" "$NORMAL_PATH" > "$SANDBOX/destdangling.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "dest-dangling-symlink run should exit 0 (got $rc)"; fi
+assert_archive_regular_600 "dest-dangling-symlink" "$SANDBOX/out-destdangling/chell-diagnostic-test.tar.gz"
+assert_no_staging_left "dest-dangling-symlink run should remove its staging dir"
+
+mkdir -p "$SANDBOX/out-destfifo"
+mkfifo "$SANDBOX/out-destfifo/chell-diagnostic-test.tar.gz"
+set +e
+run_sysreport "$SANDBOX/out-destfifo" "$NORMAL_PATH" > "$SANDBOX/destfifo.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "dest-fifo run should exit 0 (got $rc)"; fi
+assert_archive_regular_600 "dest-fifo" "$SANDBOX/out-destfifo/chell-diagnostic-test.tar.gz"
+assert_no_staging_left "dest-fifo run should remove its staging dir"
+
+mkdir -p "$SANDBOX/out-destfile0644"
+printf 'old archive content\n' > "$SANDBOX/out-destfile0644/chell-diagnostic-test.tar.gz"
+chmod 644 "$SANDBOX/out-destfile0644/chell-diagnostic-test.tar.gz"
+set +e
+run_sysreport "$SANDBOX/out-destfile0644" "$NORMAL_PATH" > "$SANDBOX/destfile0644.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "dest-preexisting-0644 run should exit 0 (got $rc)"; fi
+assert_archive_regular_600 "dest-preexisting-0644" "$SANDBOX/out-destfile0644/chell-diagnostic-test.tar.gz"
+assert_no_staging_left "dest-preexisting-0644 run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 11. Planted staging entries with the real find (collector stub plants via
+#     its redirected stdout fd): symlink leaf, fifo, hidden file, and a
+#     hidden file a find stub omits must all fail closed with no archive.
+# ---------------------------------------------------------------------------
+printf 'leaf target secret 198.51.100.77\n' > "$SANDBOX/leaf-target.txt"
+cp "$SANDBOX/leaf-target.txt" "$SANDBOX/leaf-target.orig"
+mkdir -p "$SANDBOX/out-plantsymlink"
+PLANT_MODE="symlink-leaf"
+PLANT_VICTIM="$SANDBOX/leaf-target.txt"
+set +e
+run_sysreport "$SANDBOX/out-plantsymlink" "$PLANT_PATH" > "$SANDBOX/plantsymlink.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+PLANT_VICTIM=""
+check_failed_run "symlink-leaf plant run" "$SANDBOX/plantsymlink.log" "$SANDBOX/out-plantsymlink" "Staging contents do not match the validated file list"
+assert_file_not_contains "$SANDBOX/plantsymlink.log" "generated successfully" "symlink-leaf plant run must not claim success"
+if cmp -s "$SANDBOX/leaf-target.txt" "$SANDBOX/leaf-target.orig"; then ok; else fail "symlink-leaf target must stay byte-identical"; fi
+
+mkdir -p "$SANDBOX/out-plantfifo"
+PLANT_MODE="fifo"
+set +e
+run_sysreport "$SANDBOX/out-plantfifo" "$PLANT_PATH" > "$SANDBOX/plantfifo.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+check_failed_run "fifo plant run" "$SANDBOX/plantfifo.log" "$SANDBOX/out-plantfifo" "Staging contents do not match the validated file list"
+assert_file_not_contains "$SANDBOX/plantfifo.log" "generated successfully" "fifo plant run must not claim success"
+
+mkdir -p "$SANDBOX/out-planthidden"
+PLANT_MODE="hidden"
+set +e
+run_sysreport "$SANDBOX/out-planthidden" "$PLANT_PATH" > "$SANDBOX/planthidden.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+check_failed_run "hidden plant run (real find)" "$SANDBOX/planthidden.log" "$SANDBOX/out-planthidden" "Staging contents do not match the validated file list"
+assert_file_not_contains "$SANDBOX/planthidden.log" "generated successfully" "hidden plant run must not claim success"
+
+mkdir -p "$SANDBOX/out-planthiddenomit"
+PLANT_MODE="hidden"
+set +e
+run_sysreport "$SANDBOX/out-planthiddenomit" "$PLANT_OMITHIDDEN_PATH" > "$SANDBOX/planthiddenomit.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+check_failed_run "hidden plant run (find omits dot-paths)" "$SANDBOX/planthiddenomit.log" "$SANDBOX/out-planthiddenomit" "Staging contents do not match the validated file list"
+assert_file_not_contains "$SANDBOX/planthiddenomit.log" "generated successfully" "hidden-omit plant run must not claim success"
+if [ ! -e "$SANDBOX/out-planthiddenomit/chell-diagnostic-test.tar.gz" ]; then ok; else fail "hidden-omit plant must not ship any archive (sentinel must never ship)"; fi
+
+# ---------------------------------------------------------------------------
+# 12. Symlinked ancestor inside staging: a find record through the link
+#     must abort before ANY mutation - the outside victim stays
+#     byte-identical with no .redact leftovers. Both an extra-record and a
+#     replace-lspci-record find stub are exercised.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/outside-victim-dir" "$SANDBOX/out-ancestorextra"
+printf 'ancestor victim secret 198.51.100.77\n' > "$SANDBOX/outside-victim-dir/secret.txt"
+cp "$SANDBOX/outside-victim-dir/secret.txt" "$SANDBOX/ancestor-victim.orig"
+PLANT_MODE="ancestor"
+PLANT_VICTIM="$SANDBOX/outside-victim-dir"
+set +e
+run_sysreport "$SANDBOX/out-ancestorextra" "$ANCESTOR_EXTRA_PATH" > "$SANDBOX/ancestorextra.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+PLANT_VICTIM=""
+check_failed_run "symlink-ancestor extra-record run" "$SANDBOX/ancestorextra.log" "$SANDBOX/out-ancestorextra" "invalid path"
+assert_file_not_contains "$SANDBOX/ancestorextra.log" "generated successfully" "ancestor-extra run must not claim success"
+if cmp -s "$SANDBOX/outside-victim-dir/secret.txt" "$SANDBOX/ancestor-victim.orig"; then ok; else fail "ancestor-extra victim must stay byte-identical"; fi
+if [ -z "$(find "$SANDBOX/outside-victim-dir" -name '.redact.*' -print)" ]; then ok; else fail "ancestor-extra victim dir has .redact leftovers"; fi
+
+mkdir -p "$SANDBOX/out-ancestreplace"
+printf 'ancestor victim secret 198.51.100.77\n' > "$SANDBOX/outside-victim-dir/secret.txt"
+cp "$SANDBOX/outside-victim-dir/secret.txt" "$SANDBOX/ancestor-victim.orig"
+PLANT_MODE="ancestor"
+PLANT_VICTIM="$SANDBOX/outside-victim-dir"
+set +e
+run_sysreport "$SANDBOX/out-ancestreplace" "$ANCESTOR_REPLACE_PATH" > "$SANDBOX/ancestreplace.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+PLANT_VICTIM=""
+check_failed_run "symlink-ancestor replace-record run" "$SANDBOX/ancestreplace.log" "$SANDBOX/out-ancestreplace" "invalid path"
+assert_file_not_contains "$SANDBOX/ancestreplace.log" "generated successfully" "ancestor-replace run must not claim success"
+if cmp -s "$SANDBOX/outside-victim-dir/secret.txt" "$SANDBOX/ancestor-victim.orig"; then ok; else fail "ancestor-replace victim must stay byte-identical"; fi
+if [ -z "$(find "$SANDBOX/outside-victim-dir" -name '.redact.*' -print)" ]; then ok; else fail "ancestor-replace victim dir has .redact leftovers"; fi
+
+# ---------------------------------------------------------------------------
+# 13. Malformed find records: duplicate (extra and replace variants),
+#     ./ alias, and ../ traversal must all fail closed before mutation.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-finddupextra"
+set +e
+run_sysreport "$SANDBOX/out-finddupextra" "$FIND_DUPEXTRA_PATH" > "$SANDBOX/finddupextra.log" 2>&1
+rc=$?
+set -e
+check_failed_run "find-duplicate-extra run" "$SANDBOX/finddupextra.log" "$SANDBOX/out-finddupextra" "duplicate entry"
+
+mkdir -p "$SANDBOX/out-finddupreplace"
+set +e
+run_sysreport "$SANDBOX/out-finddupreplace" "$FIND_DUPREPLACE_PATH" > "$SANDBOX/finddupreplace.log" 2>&1
+rc=$?
+set -e
+check_failed_run "find-duplicate-replace run" "$SANDBOX/finddupreplace.log" "$SANDBOX/out-finddupreplace" "duplicate entry"
+
+mkdir -p "$SANDBOX/out-finddotalias"
+set +e
+run_sysreport "$SANDBOX/out-finddotalias" "$FIND_DOTALIAS_PATH" > "$SANDBOX/finddotalias.log" 2>&1
+rc=$?
+set -e
+check_failed_run "find-dot-alias run" "$SANDBOX/finddotalias.log" "$SANDBOX/out-finddotalias" "invalid path"
+
+mkdir -p "$SANDBOX/out-findtraversal"
+set +e
+run_sysreport "$SANDBOX/out-findtraversal" "$FIND_TRAVERSAL_PATH" > "$SANDBOX/findtraversal.log" 2>&1
+rc=$?
+set -e
+check_failed_run "find-traversal run" "$SANDBOX/findtraversal.log" "$SANDBOX/out-findtraversal" "invalid path"
+
+# ---------------------------------------------------------------------------
+# 14. Hardlinked staging file (link count > 1 to an outside victim) must
+#     fail closed; the victim stays untouched.
+# ---------------------------------------------------------------------------
+printf 'hardlink victim secret 198.51.100.77\n' > "$SANDBOX/hardlink-victim.txt"
+cp "$SANDBOX/hardlink-victim.txt" "$SANDBOX/hardlink-victim.orig"
+mkdir -p "$SANDBOX/out-planthardlink"
+PLANT_MODE="hardlink"
+PLANT_VICTIM="$SANDBOX/hardlink-victim.txt"
+set +e
+run_sysreport "$SANDBOX/out-planthardlink" "$PLANT_PATH" > "$SANDBOX/planthardlink.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+PLANT_VICTIM=""
+check_failed_run "hardlink plant run" "$SANDBOX/planthardlink.log" "$SANDBOX/out-planthardlink" "has hard links"
+assert_file_not_contains "$SANDBOX/planthardlink.log" "generated successfully" "hardlink plant run must not claim success"
+if cmp -s "$SANDBOX/hardlink-victim.txt" "$SANDBOX/hardlink-victim.orig"; then ok; else fail "hardlink victim must stay byte-identical"; fi
+
+# ---------------------------------------------------------------------------
+# 15. tar failure (stub writes a partial file to the -czf target, then
+#     exits 1): no publish, pre-existing dest preserved byte-identical,
+#     temps cleaned. (Custom asserts: check_failed_run would reject the
+#     legitimately preserved pre-existing dest file.)
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-tarfail"
+printf 'known previous archive content\n' > "$SANDBOX/out-tarfail/chell-diagnostic-test.tar.gz"
+cp "$SANDBOX/out-tarfail/chell-diagnostic-test.tar.gz" "$SANDBOX/tarfail-dest.orig"
+set +e
+run_sysreport "$SANDBOX/out-tarfail" "$TAR_FAIL_PATH" > "$SANDBOX/tarfail.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then ok; else fail "tar-failure run should exit nonzero"; fi
+assert_file_contains "$SANDBOX/tarfail.log" "Failed to create archive" "tar-failure run should report failure"
+assert_file_not_contains "$SANDBOX/tarfail.log" "generated successfully" "tar-failure run must not claim success"
+if cmp -s "$SANDBOX/out-tarfail/chell-diagnostic-test.tar.gz" "$SANDBOX/tarfail-dest.orig"; then ok; else fail "tar-failure pre-existing dest must be preserved byte-identical"; fi
+if [ -z "$(find "$SANDBOX/out-tarfail" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "tar-failure run left archive temp files"; fi
+assert_no_staging_left "tar-failure run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 16. mv failures: redaction rename fails -> "Redaction failed"; publish
+#     rename fails -> pre-existing dest preserved, temps cleaned.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-mvredactfail"
+set +e
+run_sysreport "$SANDBOX/out-mvredactfail" "$MV_REDACTFAIL_PATH" > "$SANDBOX/mvredactfail.log" 2>&1
+rc=$?
+set -e
+check_failed_run "mv-redact-failure run" "$SANDBOX/mvredactfail.log" "$SANDBOX/out-mvredactfail" "Redaction failed"
+if [ -z "$(find "$SANDBOX/tmpdir" -name '.redact.*' -print)" ]; then ok; else fail "mv-redact-failure run left .redact temp files"; fi
+
+mkdir -p "$SANDBOX/out-mvpublishfail"
+printf 'known previous archive content\n' > "$SANDBOX/out-mvpublishfail/chell-diagnostic-test.tar.gz"
+cp "$SANDBOX/out-mvpublishfail/chell-diagnostic-test.tar.gz" "$SANDBOX/mvpublish-dest.orig"
+set +e
+run_sysreport "$SANDBOX/out-mvpublishfail" "$MV_PUBLISHFAIL_PATH" > "$SANDBOX/mvpublishfail.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then ok; else fail "mv-publish-failure run should exit nonzero"; fi
+assert_file_contains "$SANDBOX/mvpublishfail.log" "Failed to publish archive" "mv-publish-failure run should report failure"
+assert_file_not_contains "$SANDBOX/mvpublishfail.log" "generated successfully" "mv-publish-failure run must not claim success"
+if cmp -s "$SANDBOX/out-mvpublishfail/chell-diagnostic-test.tar.gz" "$SANDBOX/mvpublish-dest.orig"; then ok; else fail "mv-publish-failure pre-existing dest must be preserved byte-identical"; fi
+if [ -z "$(find "$SANDBOX/out-mvpublishfail" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "mv-publish-failure run left archive temp files"; fi
+assert_no_staging_left "mv-publish-failure run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 17. Manifest exclusion: a tar wrapper plants a file into the staging
+#     tree (-C dir) after validation, then delegates to the real tar. The
+#     archive is built from the validated manifest only, so the planted
+#     file must not ship.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-tarplant"
+set +e
+run_sysreport "$SANDBOX/out-tarplant" "$TAR_PLANT_PATH" > "$SANDBOX/tarplant.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "tar-plant manifest run should exit 0 (got $rc)"; fi
+if [ -f "$SANDBOX/out-tarplant/chell-diagnostic-test.tar.gz" ]; then
+    ok
+    tar -tzf "$SANDBOX/out-tarplant/chell-diagnostic-test.tar.gz" > "$SANDBOX/tarplant-listing.txt"
+    assert_file_contains "$SANDBOX/tarplant-listing.txt" "hardware/lspci.txt" "tar-plant manifest archive should contain validated files"
+    assert_file_not_contains "$SANDBOX/tarplant-listing.txt" "planted-after-validation.txt" "file planted after validation must not ship"
+else
+    fail "tar-plant manifest run should create the tarball"
+fi
+assert_no_staging_left "tar-plant manifest run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 18. Newline-bearing names: splits must not truncate at an embedded
+#     newline. (a) A dotfile inside a newline-named directory must still
+#     be rejected by the scan (regression: read -ra truncation shipped it
+#     unredacted). (b) A legitimate regular file with a newline in its
+#     basename round-trips into the archive.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-plantnlhidden"
+PLANT_MODE="newline-hidden"
+set +e
+run_sysreport "$SANDBOX/out-plantnlhidden" "$PLANT_PATH" > "$SANDBOX/plantnlhidden.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+check_failed_run "newline-dir hidden plant run" "$SANDBOX/plantnlhidden.log" "$SANDBOX/out-plantnlhidden" "Staging contents do not match the validated file list"
+assert_file_not_contains "$SANDBOX/plantnlhidden.log" "generated successfully" "newline-dir hidden plant run must not claim success"
+
+mkdir -p "$SANDBOX/out-plantnlfile" "$SANDBOX/extract-plantnlfile"
+PLANT_MODE="newline-file"
+set +e
+run_sysreport "$SANDBOX/out-plantnlfile" "$PLANT_PATH" > "$SANDBOX/plantnlfile.log" 2>&1
+rc=$?
+set -e
+PLANT_MODE=""
+if [ "$rc" -eq 0 ]; then ok; else fail "newline-basename file run should exit 0 (got $rc)"; fi
+if [ -f "$SANDBOX/out-plantnlfile/chell-diagnostic-test.tar.gz" ]; then
+    ok
+    tar -xzf "$SANDBOX/out-plantnlfile/chell-diagnostic-test.tar.gz" -C "$SANDBOX/extract-plantnlfile"
+    # Match the extracted file by name-prefix glob: a needle containing
+    # the literal newline is awkward to assert against tar listing text
+    # (the name itself splits listing lines), while the a* glob in the
+    # fresh extract dir matches only the planted file.
+    nl_files=("$SANDBOX/extract-plantnlfile/hardware/a"*)
+    if [ "${#nl_files[@]}" -eq 1 ] && [ -f "${nl_files[0]}" ]; then ok; else fail "newline-basename file should be extracted under hardware/"; fi
+    assert_file_contains "${nl_files[0]}" "benign newline file content" "newline-basename file content should round-trip"
+else
+    fail "newline-basename file run should create the tarball"
+fi
+assert_file_contains "$SANDBOX/plantnlfile.log" "generated successfully" "newline-basename file run should report success"
+assert_no_staging_left "newline-basename file run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 19. Post-publish verification failure: the tar stub delegates creation
+#     but fails the -tzf verification listing. The just-published archive
+#     (same inode) must be removed again: rc!=0, no success claim, and no
+#     archive left at the destination in a fresh output dir.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-tarverifyfail"
+set +e
+run_sysreport "$SANDBOX/out-tarverifyfail" "$TAR_VERIFYFAIL_PATH" > "$SANDBOX/tarverifyfail.log" 2>&1
+rc=$?
+set -e
+check_failed_run "tar-verify-listing-failure run" "$SANDBOX/tarverifyfail.log" "$SANDBOX/out-tarverifyfail" "Published archive verification failed"
+assert_file_not_contains "$SANDBOX/tarverifyfail.log" "generated successfully" "tar-verify-failure run must not claim success"
+if [ ! -e "$SANDBOX/out-tarverifyfail/chell-diagnostic-test.tar.gz" ] && [ ! -L "$SANDBOX/out-tarverifyfail/chell-diagnostic-test.tar.gz" ]; then
+    ok
+else
+    fail "tar-verify-failure published archive should be removed from the destination"
+fi
+if [ -z "$(find "$SANDBOX/out-tarverifyfail" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "tar-verify-failure run left archive temp files"; fi
 
 echo ""
 echo "sysreport tests: $PASS passed, $FAIL failed"
