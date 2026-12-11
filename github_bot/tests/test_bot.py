@@ -4,6 +4,8 @@
 
 import json
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -360,7 +362,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             if "--verify" in cmd:
                 return "d" * 40 + "\n"
             if "--name-only" in cmd:
-                return "fake.py\n"
+                return b"fake.py\x00"
             return "fake diff content"
 
         with mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
@@ -398,7 +400,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             if "--verify" in cmd:
                 return (base_sha if "review-base" in cmd[-1] else head_sha) + "\n"
             if "--name-only" in cmd:
-                return "a.py\nb.py\n"
+                return b"a.py\x00b.py\x00"
             return "diff --git a/a.py b/a.py\n+git diff content\n"
 
         return fake_check_output
@@ -434,10 +436,10 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(
             git_cmds,
             [
-                ["git", "rev-parse", "--verify", "refs/chell-bot/review-base"],
-                ["git", "rev-parse", "--verify", "refs/chell-bot/review-head"],
+                ["git", "rev-parse", "--verify", "--end-of-options", "refs/chell-bot/review-base^{commit}"],
+                ["git", "rev-parse", "--verify", "--end-of-options", "refs/chell-bot/review-head^{commit}"],
                 ["git", "diff", "e" * 40 + "..." + "f" * 40],
-                ["git", "diff", "--name-only", "e" * 40 + "..." + "f" * 40],
+                ["git", "diff", "--name-only", "-z", "e" * 40 + "..." + "f" * 40],
             ],
         )
         for call in mock_git.call_args_list:
@@ -600,8 +602,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(ctx.reviewed_head_sha, "f" * 40)
         git_cmds = [call.args[0] for call in mock_git.call_args_list]
         # The single set ref is honoured; the unset side defaults to origin/main.
-        self.assertEqual(git_cmds[0], ["git", "rev-parse", "--verify", "origin/main"])
-        self.assertEqual(git_cmds[1], ["git", "rev-parse", "--verify", "refs/chell-bot/review-head"])
+        self.assertEqual(git_cmds[0], ["git", "rev-parse", "--verify", "--end-of-options", "origin/main^{commit}"])
+        self.assertEqual(git_cmds[1], ["git", "rev-parse", "--verify", "--end-of-options", "refs/chell-bot/review-head^{commit}"])
 
     def test_review_local_fallback_ignores_event_sha_mismatch(self) -> None:
         import github_runner
@@ -1257,6 +1259,181 @@ class TestGithubRunnerFlows(unittest.TestCase):
         )
         findings = scanner.scan_diff_file("scripts/test.sh", patch)
         self.assertTrue(any(f.rule_id == "C640-SH-001" and f.line_number == 12 for f in findings))
+
+
+class TestGitRefPeelingAndNameOnly(unittest.TestCase):
+    """R53-05/R53-06: refs peel to commits; name-only uses -z bytes mode."""
+
+    def test_name_only_z_bytes_weird_filenames_preserved_not_split_or_quoted(self) -> None:
+        import github_runner
+
+        names = [
+            "café.py",
+            "tab\tname.py",
+            "new\nline.py",
+            "back\\slash.py",
+            "carriage\rreturn.py",
+            "vtab\vname.py",
+        ]
+        raw_names = ("\x00".join(names) + "\x00").encode("utf-8")
+        calls: list[list[str]] = []
+
+        def fake_check_output(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "--verify" in cmd:
+                return ("b" * 40 if "base" in cmd[-1] else "f" * 40) + "\n"
+            if "--name-only" in cmd:
+                return raw_names
+            return "diff text"
+
+        with mock.patch("github_runner.subprocess.check_output", side_effect=fake_check_output):
+            _diff_text, changed_files, head_sha = github_runner._git_diff_between_refs("base-ref", "head-ref")
+
+        self.assertEqual(head_sha, "f" * 40)
+        expected = [
+            "café.py",
+            "tab\tname.py",
+            "new\\nline.py",
+            "back\\slash.py",
+            "carriage\\rreturn.py",
+            "vtab\vname.py",
+        ]
+        self.assertEqual(changed_files, expected)
+        # No quoting / backslash-octal escaping from non -z git output, and
+        # the vertical-tab name stays a single entry (splitlines() would split it).
+        self.assertFalse(any(name.startswith('"') for name in changed_files))
+        self.assertNotIn('"café.py"', changed_files)
+        self.assertFalse(any("\\303" in name for name in changed_files))
+        self.assertIn("vtab\vname.py", changed_files)
+        self.assertIn(
+            ["git", "diff", "--name-only", "-z", "b" * 40 + "..." + "f" * 40],
+            calls,
+        )
+
+    def test_name_only_z_bytes_empty_diff_yields_no_changed_files(self) -> None:
+        import github_runner
+
+        def fake_check_output(cmd, **_kwargs):
+            if "--verify" in cmd:
+                return ("b" * 40 if "base" in cmd[-1] else "f" * 40) + "\n"
+            if "--name-only" in cmd:
+                return b""
+            return "diff text"
+
+        with mock.patch("github_runner.subprocess.check_output", side_effect=fake_check_output):
+            _diff_text, changed_files, head_sha = github_runner._git_diff_between_refs("base-ref", "head-ref")
+
+        self.assertEqual(changed_files, [])
+        self.assertEqual(head_sha, "f" * 40)
+
+    def test_resolve_ref_peels_annotated_tag_to_commit(self) -> None:
+        import github_runner
+
+        tag_object_sha = "1" * 40
+        commit_sha = "2" * 40
+        calls: list[list[str]] = []
+
+        def fake_check_output(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "^{commit}" in cmd[-1]:
+                return commit_sha + "\n"
+            return tag_object_sha + "\n"
+
+        with mock.patch("github_runner.subprocess.check_output", side_effect=fake_check_output):
+            resolved = github_runner._resolve_ref_to_sha("reviewed-tag")
+
+        self.assertEqual(resolved, commit_sha)
+        self.assertNotEqual(resolved, tag_object_sha)
+        self.assertEqual(
+            calls,
+            [["git", "rev-parse", "--verify", "--end-of-options", "reviewed-tag^{commit}"]],
+        )
+
+    def test_tree_ref_rejected_and_no_diff_after_failed_resolve(self) -> None:
+        import github_runner
+
+        def fake_check_output(cmd, **_kwargs):
+            calls.append(list(cmd))
+            if "^{commit}" in cmd[-1] and "tree-tag" in cmd[-1]:
+                raise subprocess.CalledProcessError(128, cmd)
+            if "--verify" in cmd:
+                return ("b" * 40 if "base" in cmd[-1] else "f" * 40) + "\n"
+            if "--name-only" in cmd:
+                return b"a.py\x00"
+            return "diff text"
+
+        calls = []
+        with mock.patch("github_runner.subprocess.check_output", side_effect=fake_check_output):
+            with self.assertRaises(subprocess.CalledProcessError):
+                github_runner._resolve_ref_to_sha("tree-tag")
+
+        calls = []
+        with mock.patch("github_runner.subprocess.check_output", side_effect=fake_check_output):
+            with self.assertRaises(subprocess.CalledProcessError):
+                github_runner._git_diff_between_refs("base-ref", "tree-tag")
+        self.assertIn(
+            ["git", "rev-parse", "--verify", "--end-of-options", "tree-tag^{commit}"],
+            calls,
+        )
+        self.assertFalse(any(cmd[1] == "diff" for cmd in calls))
+
+    @unittest.skipUnless(shutil.which("git"), "git not available")
+    def test_real_git_peels_annotated_tag_rejects_tree_and_preserves_weird_names(self) -> None:
+        import github_runner
+
+        original_cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as repo_dir:
+            repo = Path(repo_dir)
+
+            def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["git", *args], cwd=repo_dir, check=check, capture_output=True, text=True
+                )
+
+            init_result = _git("init", "-b", "main", check=False)
+            if init_result.returncode != 0:
+                _git("init")
+                _git("symbolic-ref", "HEAD", "refs/heads/main")
+            _git("config", "user.name", "Test User")
+            _git("config", "user.email", "test@example.com")
+            _git("config", "commit.gpgsign", "false")
+            _git("config", "tag.gpgsign", "false")
+
+            (repo / "base.py").write_text("base\n", encoding="utf-8")
+            _git("add", "--", "base.py")
+            _git("commit", "-m", "base")
+
+            weird_names = ["café.py", "tab\tname.py", "back\\slash.py", "new\nline.py"]
+            for name in weird_names:
+                (repo / name).write_text("x\n", encoding="utf-8")
+                _git("add", "--", name)
+            _git("commit", "-m", "second")
+
+            _git("tag", "-a", "reviewed-tag", "-m", "x")
+            _git("tag", "-a", "tree-tag", "-m", "x", "HEAD^{tree}")
+
+            head_commit = _git("rev-parse", "HEAD").stdout.strip()
+            tag_object = _git("rev-parse", "reviewed-tag").stdout.strip()
+
+            os.chdir(repo_dir)
+            try:
+                resolved = github_runner._resolve_ref_to_sha("reviewed-tag")
+                self.assertEqual(resolved, head_commit)
+                self.assertNotEqual(resolved, tag_object)
+
+                _diff_text, changed_files, head_sha = github_runner._git_diff_between_refs("HEAD~1", "reviewed-tag")
+                self.assertEqual(head_sha, head_commit)
+                expected = ["back\\slash.py", "café.py", "new\\nline.py", "tab\tname.py"]
+                self.assertEqual(changed_files, expected)
+                self.assertIn("café.py", changed_files)
+                self.assertFalse(any(name.startswith('"') for name in changed_files))
+
+                with self.assertRaises(Exception):
+                    github_runner._resolve_ref_to_sha("tree-tag")
+                with self.assertRaises(Exception):
+                    github_runner._resolve_ref_to_sha("HEAD^{tree}")
+            finally:
+                os.chdir(original_cwd)
 
 
 if __name__ == "__main__":

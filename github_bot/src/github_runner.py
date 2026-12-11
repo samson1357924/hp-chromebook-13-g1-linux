@@ -330,9 +330,16 @@ def _validate_git_ref(ref: str) -> None:
 
 
 def _resolve_ref_to_sha(ref: str) -> str:
+    """Resolve `ref` to the SHA of the commit it points to, peeling tags.
+
+    Uses `rev-parse --verify --end-of-options <ref>^{commit}` so annotated
+    tags resolve to the tagged commit; tree/blob refs cannot peel to a
+    commit and are rejected by git. `--end-of-options` ensures the peeled
+    ref is never parsed as an option.
+    """
     _validate_git_ref(ref)
     resolved = subprocess.check_output(
-        ["git", "rev-parse", "--verify", ref], text=True, errors="replace", timeout=_GIT_TIMEOUT_SECONDS
+        ["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], text=True, errors="replace", timeout=_GIT_TIMEOUT_SECONDS
     ).strip()
     if not _is_valid_sha(resolved):
         raise ValueError(f"Ref {ref!r} did not resolve to a valid SHA: {resolved!r}")
@@ -342,11 +349,15 @@ def _resolve_ref_to_sha(ref: str) -> str:
 def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str = "", expected_base_sha: str = "") -> tuple[str, list[str], str]:
     """Diff text, changed files, and head SHA for one immutable comparison.
 
-    Both refs are first resolved to SHAs (`rev-parse --verify`); the diff
-    and name-only calls then run between those SHAs, so a ref moving
-    between calls cannot change the compared commits. Any git failure
-    propagates so the caller can refuse to review rather than silently
-    fall back to a live snapshot that may be a different revision.
+    Both refs are first resolved to SHAs (`rev-parse --verify`), peeled to
+    commits (`<ref>^{commit}`: annotated tags resolve to the tagged commit;
+    tree/blob refs are rejected by git); the diff and name-only calls then
+    run between those SHAs, so a ref moving between calls cannot change
+    the compared commits. The name-only call uses `-z` bytes mode (no
+    quoting/splitting on unusual filename characters) and its entries are
+    flattened for single-line prompt safety. Any git failure propagates so
+    the caller can refuse to review rather than silently fall back to a
+    live snapshot that may be a different revision.
     """
     # Validate both refs before any git invocation.
     _validate_git_ref(base_ref)
@@ -359,9 +370,8 @@ def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str 
         raise ValueError(f"Resolved head SHA {head_sha} does not match expected head SHA {expected_head_sha}")
     range_spec = f"{base_sha}...{head_sha}"
     diff_text = subprocess.check_output(["git", "diff", range_spec], text=True, errors="replace", timeout=_GIT_TIMEOUT_SECONDS)
-    changed_files = _flatten_file_names(
-        subprocess.check_output(["git", "diff", "--name-only", range_spec], text=True, errors="replace", timeout=_GIT_TIMEOUT_SECONDS).splitlines()
-    )
+    raw_names = subprocess.check_output(["git", "diff", "--name-only", "-z", range_spec], timeout=_GIT_TIMEOUT_SECONDS)
+    changed_files = _flatten_file_names([n for n in raw_names.decode("utf-8", errors="replace").split("\x00") if n])
     return diff_text, changed_files, head_sha
 
 
