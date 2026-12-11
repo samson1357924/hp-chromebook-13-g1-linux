@@ -145,6 +145,125 @@ cat "$SYSREPORT_PROC_CMDLINE" > "$REPORT_DIR/system/cmdline.txt" 2> /dev/null ||
 cat "$SYSREPORT_OS_RELEASE" > "$REPORT_DIR/system/os-release.txt" 2> /dev/null || true
 cat "$SYSREPORT_MEM_SLEEP" > "$REPORT_DIR/system/mem_sleep.txt" 2> /dev/null || true
 
+# Minimize `wpctl status` at collection time: only Audio Sinks/Sources
+# survive, so free-text stream titles, client names, endpoint names and
+# Video device names never enter the bundle (generic redaction cannot
+# recognise them). Descriptions are kept only for known Chell/system
+# devices, matched case-insensitively on allowlist tokens harvested from
+# audio/wireplumber/50-avs-chell.conf, audio/docs/diagnostics.md,
+# audio/diagnose-audio.sh and tests/diagnose-audio-test.sh (tokens below:
+# ssm4567, built-in speakers, nau8825, dmic, internal mic, internal
+# digital mic, dummy output/auto_null, hdmi); anything else becomes
+# <DEVICE>. Bash builtins only (no awk), so this works under mawk-only
+# CI and restricted PATHs. Both plain and tree-glyph wpctl layouts are
+# handled by stripping any leading non-alphanumeric prefix; only lines
+# positively classified as Sinks/Sources headers or parsed sink/source
+# entries are emitted, everything else is dropped.
+filter_wpctl_status() {
+    local line trimmed audio_state section
+    local default_marker entry_id rest desc vol lower_desc safe_desc out_line
+    audio_state="unknown"
+    section=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        trimmed="$line"
+        while [ -n "$trimmed" ]; do
+            case "$trimmed" in
+                [A-Za-z0-9*]*) break ;;
+                *) trimmed="${trimmed:1}" ;;
+            esac
+        done
+        if [[ $trimmed =~ ^(.*[^[:space:]])[[:space:]]*$ ]]; then
+            trimmed="${BASH_REMATCH[1]}"
+        else
+            trimmed=""
+        fi
+        case "$trimmed" in
+            "Audio" | "Audio:")
+                audio_state="audio"
+                section=""
+                continue
+                ;;
+            "Video" | "Video:")
+                audio_state="video"
+                section=""
+                continue
+                ;;
+            "Sinks:")
+                if [ "$audio_state" = "video" ]; then
+                    section="other"
+                else
+                    section="sinks"
+                    printf '%s\n' "Sinks:"
+                fi
+                continue
+                ;;
+            "Sources:")
+                if [ "$audio_state" = "video" ]; then
+                    section="other"
+                else
+                    section="sources"
+                    printf '%s\n' "Sources:"
+                fi
+                continue
+                ;;
+            *":")
+                # Entry-shaped lines whose description ends in ':' (and
+                # carry no [vol:] suffix) are entries, not headers; only
+                # non-entry colon lines switch the section off.
+                if [[ $trimmed =~ ^(\*)?[[:space:]]*[0-9]+\. ]]; then
+                    :
+                else
+                    section="other"
+                    continue
+                fi
+                ;;
+        esac
+        if [ -z "$trimmed" ]; then
+            continue
+        fi
+        if [ "$section" != "sinks" ] && [ "$section" != "sources" ]; then
+            continue
+        fi
+        if [[ $trimmed =~ ^(\*)?[[:space:]]*([0-9]+)\.[[:space:]]+(.*)$ ]]; then
+            default_marker="${BASH_REMATCH[1]}"
+            entry_id="${BASH_REMATCH[2]}"
+            rest="${BASH_REMATCH[3]}"
+        else
+            continue
+        fi
+        desc="$rest"
+        vol=""
+        if [[ $rest =~ ^(.*[^[:space:]])[[:space:]]+(\[vol:[[:space:]]*[0-9]+\.?[0-9]*([[:space:]]+MUTED)?\])$ ]]; then
+            desc="${BASH_REMATCH[1]}"
+            vol="${BASH_REMATCH[2]}"
+        elif [[ $rest =~ ^(\[vol:[[:space:]]*[0-9]+\.?[0-9]*([[:space:]]+MUTED)?\])$ ]]; then
+            desc=""
+            vol="${BASH_REMATCH[1]}"
+        fi
+        lower_desc="${desc,,}"
+        case "$lower_desc" in
+            *ssm4567* | *built-in\ speakers* | *nau8825* | *dmic* | *internal\ mic* | *internal\ digital\ mic* | *dummy\ output* | *auto_null* | *hdmi*)
+                safe_desc="$desc"
+                ;;
+            *)
+                safe_desc="<DEVICE>"
+                ;;
+        esac
+        out_line="  "
+        if [ -n "$default_marker" ]; then
+            out_line+="* "
+        else
+            out_line+="  "
+        fi
+        out_line+="$entry_id. $safe_desc"
+        if [ -n "$vol" ]; then
+            out_line+=" $vol"
+        fi
+        printf '%s\n' "$out_line"
+    done
+    return 0
+}
+
 # 3. Audio & PipeWire (AVS)
 mkdir -p "$REPORT_DIR/audio"
 if command -v aplay > /dev/null 2>&1; then
@@ -156,14 +275,19 @@ for c in 0 2 3 4; do
     alsaucm -c "hw:$c" dump text > "$REPORT_DIR/audio/alsaucm-hw${c}.txt" 2> /dev/null || true
 done
 if command -v wpctl > /dev/null 2>&1; then
-    wpctl status > "$REPORT_DIR/audio/wpctl.txt" 2> /dev/null || true
+    LC_ALL=C wpctl status 2> /dev/null | (
+        export LC_ALL=C
+        filter_wpctl_status
+    ) > "$REPORT_DIR/audio/wpctl.txt" || true
 fi
 if command -v pw-dump > /dev/null 2>&1; then
     # Full pw-dump JSON carries device properties (serials/USB ids); keep
     # only ALSA node.name lines, as audio/diagnose-audio.sh does. The
-    # redaction rules additionally mask usb-… segments inside node names;
-    # other embedded device identifiers may remain (see claim above).
-    pw-dump 2> /dev/null | grep -oE '"node.name"[[:space:]]*:[[:space:]]*"alsa[^"]*"' | sort -u > "$REPORT_DIR/audio/pw-dump.json" 2> /dev/null || true
+    # output is line-delimited fragments (one node.name fragment per
+    # line), not valid JSON, hence pw-dump.txt. The redaction rules
+    # additionally mask usb-… segments inside node names; other embedded
+    # device identifiers may remain (see claim above).
+    pw-dump 2> /dev/null | grep -oE '"node.name"[[:space:]]*:[[:space:]]*"alsa[^"]*"' | sort -u > "$REPORT_DIR/audio/pw-dump.txt" 2> /dev/null || true
 fi
 cat "$SYSREPORT_ASOUND_CARDS" > "$REPORT_DIR/audio/cards.txt" 2> /dev/null || true
 

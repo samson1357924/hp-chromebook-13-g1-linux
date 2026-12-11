@@ -118,6 +118,14 @@ SENT_MAPPED_IP="203.0.113.99"
 SENT_HOME_PCT_HEAD="SENTINELHOMEHEAD999"
 SENT_HOME_PCT_TAIL="SENTINELHOMETAIL888"
 SENT_WLAN_MAC="a1b2c3d4e5f6"
+SENT_WPCTL_BT="Alice Personal Bluetooth Headphones"
+SENT_WPCTL_LIVING="Living Room Speakers"
+SENT_WPCTL_STREAM="SENTINELSTREAMTITLE"
+SENT_WPCTL_CLIENT="SENTINELCLIENT"
+SENT_WPCTL_ENDPOINT="SENTINELENDPOINT999"
+SENT_WPCTL_VIDEO="SENTINELVIDEOCAMERA999"
+SENT_WPCTL_COLON="SENTINELCOLON999"
+SENT_WPCTL_VOL="SENTINELVOL999"
 TEST_USER="$(id -un)"
 BASH_BIN="$(command -v bash)"
 
@@ -126,7 +134,7 @@ mkdir -p "$SANDBOX/bin" "$SANDBOX/failbin" "$SANDBOX/failallbin" "$SANDBOX/dmi" 
     "$SANDBOX/hostfb1bin" "$SANDBOX/hostabortbin" "$SANDBOX/findfailbin" \
     "$SANDBOX/findpartialbin" "$SANDBOX/nofindbin" "$SANDBOX/findemptybin" \
     "$SANDBOX/findnlbin" "$SANDBOX/findonebin" "$SANDBOX/findnonulbin" \
-    "$SANDBOX/findoutsidebin"
+    "$SANDBOX/findoutsidebin" "$SANDBOX/plainwpctlbin"
 
 # --- Fixtures ----------------------------------------------------------------
 for f in board_name product_name product_family sys_vendor board_vendor \
@@ -230,10 +238,21 @@ printf '%s\n' "/home/$SENT_HOME_PCT_HEAD%$SENT_HOME_PCT_TAIL"
 printf '%s\n' "wlan_mac=$SENT_WLAN_MAC"
 printf '%s\n' "organicdeadbeef0011 benign"
 EOF
+# wpctl stub: real tree-glyph layout. SENT_MAC is deliberately no longer
+# routed through a wpctl Streams line: Streams are now dropped at
+# collection instead of relying on generic MAC redaction, and MAC
+# coverage remains via the uname/dmesg fixtures above.
 cat > "$SANDBOX/bin/wpctl" << EOF
 #!/bin/sh
-printf '%s\n' "Audio" " Sinks:" "  * 64. Built-in Speakers (SSM4567) [vol: 0.50]" " Sources:" "  * 61. Internal Mic (DMIC) [vol: 0.55]" " Streams: $SENT_MAC"
+printf '%s\n' "Audio" " ├─ Sinks:" " │  *   64. Built-in Speakers (SSM4567) [vol: 0.50]" " │      71. $SENT_WPCTL_BT [vol: 0.80]" " │      68. $SENT_WPCTL_COLON:" " │      69. UnknownVolDev [vol: $SENT_WPCTL_VOL]" " │      42. Dummy Output [vol: 1.00]" " │      67. Headphones (NAU8825) [vol: 0.65]" " │      66. HDMI Audio Output [vol: 0.30]" " │      77. $SENT_WPCTL_LIVING [vol: 0.40]" " │  " " ├─ Sources:" " │  *   61. Internal Mic (DMIC) [vol: 0.55]" " ├─ Sink endpoints:" " │      65. $SENT_WPCTL_ENDPOINT" " ├─ Source endpoints:" " │      66. $SENT_WPCTL_ENDPOINT" " ├─ Streams:" " │   90. $SENT_WPCTL_STREAM — Firefox / $SENT_WPCTL_CLIENT" " └─ Clients:" " │   12. $SENT_WPCTL_CLIENT" "Video" " ├─ Sources:" " │      70. $SENT_WPCTL_VIDEO"
 EOF
+# Plain-format wpctl stub (no tree glyphs) in an overlay bin dir, used by
+# the section 9 mini-run so both wpctl layouts are exercised.
+cat > "$SANDBOX/plainwpctlbin/wpctl" << EOF
+#!/bin/sh
+printf '%s\n' "Audio" " Sinks:" "  * 64. Built-in Speakers (SSM4567) [vol: 0.50]" "  71. $SENT_WPCTL_BT [vol: 0.80]" "  42. Dummy Output [vol: 1.00]" " Sources:" "  * 61. Internal Digital Mic (DMIC) [vol: 0.55]" " Sink endpoints:" "  65. $SENT_WPCTL_ENDPOINT" " Streams:" "  90. $SENT_WPCTL_STREAM — Firefox / $SENT_WPCTL_CLIENT" "Video" " Sources:" "  70. $SENT_WPCTL_VIDEO"
+EOF
+chmod +x "$SANDBOX/plainwpctlbin/wpctl"
 cat > "$SANDBOX/bin/pw-dump" << 'EOF'
 #!/bin/sh
 cat "${PW_DUMP_FILE:-/dev/null}"
@@ -345,6 +364,7 @@ for c in cat grep sed sort mktemp date tar mv rm mkdir ls dirname tail od tr; do
 done
 
 NORMAL_PATH="$SANDBOX/bin:$PATH"
+PLAIN_PATH="$SANDBOX/plainwpctlbin:$SANDBOX/bin:$PATH"
 FAIL_PATH="$SANDBOX/failbin:$SANDBOX/bin:$PATH"
 FAILALL_PATH="$SANDBOX/failallbin:$SANDBOX/bin:$PATH"
 HOSTFB_PATH="$SANDBOX/hostfb1bin:$SANDBOX/bin:$PATH"
@@ -418,7 +438,7 @@ if [ -f "$ARCHIVE" ]; then
         system/cmdline.txt system/uname.txt system/os-release.txt \
         system/mem_sleep.txt system/dmesg_warnings.txt \
         audio/aplay.txt audio/arecord.txt audio/wpctl.txt \
-        audio/pw-dump.json audio/cards.txt ec/battery.txt; do
+        audio/pw-dump.txt audio/cards.txt ec/battery.txt; do
         assert_file_contains "$SANDBOX/listing.txt" "$expected" "tarball should contain $expected"
     done
     tar -xzf "$ARCHIVE" -C "$SANDBOX/extract"
@@ -445,7 +465,10 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_EUI64_HYPH_TAIL" "$SENT_RD_LUKS" "$SENT_RD_LVM" \
         "$SENT_RD_MD_HEAD" "$SENT_RD_MD_TAIL" "$SENT_ESC_ROOT_HEAD" \
         "$SENT_ESC_ROOT_TAIL" "$SENT_ALSA_COLON" "$SENT_MAPPED_IP" \
-        "$SENT_HOME_PCT_HEAD" "$SENT_HOME_PCT_TAIL" "$SENT_WLAN_MAC"; do
+        "$SENT_HOME_PCT_HEAD" "$SENT_HOME_PCT_TAIL" "$SENT_WLAN_MAC" \
+        "$SENT_WPCTL_BT" "$SENT_WPCTL_LIVING" "$SENT_WPCTL_STREAM" \
+        "$SENT_WPCTL_CLIENT" "$SENT_WPCTL_ENDPOINT" "$SENT_WPCTL_VIDEO" \
+        "$SENT_WPCTL_COLON" "$SENT_WPCTL_VOL"; do
         if grep -R -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null; then
             fail "sentinel secret leaked into tarball: $secret"
         else
@@ -502,10 +525,36 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "wlan_mac=<MAC>" "labelled wlan_mac MAC should be redacted"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "organicdeadbeef0011" "unlabelled hex-like suffix inside a word should be preserved"
 
-    # pw-dump: only ALSA node.name lines survive.
-    assert_file_contains "$SANDBOX/extract/audio/pw-dump.json" '"node.name": "alsa_output.platform-avs_ssm4567"' "pw-dump ALSA node.name should be kept"
-    assert_file_not_contains "$SANDBOX/extract/audio/pw-dump.json" "some_stream" "pw-dump non-ALSA nodes should be dropped"
-    assert_file_contains "$SANDBOX/extract/audio/pw-dump.json" "alsa_output.usb-<SERIAL>" "pw-dump usb- node.name segment should be masked"
+    # pw-dump: only ALSA node.name lines survive, in pw-dump.txt
+    # (line-delimited fragments, not JSON).
+    assert_file_contains "$SANDBOX/extract/audio/pw-dump.txt" '"node.name": "alsa_output.platform-avs_ssm4567"' "pw-dump ALSA node.name should be kept"
+    assert_file_not_contains "$SANDBOX/extract/audio/pw-dump.txt" "some_stream" "pw-dump non-ALSA nodes should be dropped"
+    assert_file_contains "$SANDBOX/extract/audio/pw-dump.txt" "alsa_output.usb-<SERIAL>" "pw-dump usb- node.name segment should be masked"
+
+    # wpctl: only Audio Sinks/Sources survive; unknown descriptions
+    # become <DEVICE>; stream/client/endpoint/video names never ship.
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "Sinks:" "wpctl Sinks header should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "Sources:" "wpctl Sources header should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "Built-in Speakers (SSM4567)" "wpctl allowlisted sink description should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "* 64." "wpctl default marker should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "[vol: 0.50]" "wpctl volume suffix should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "Internal Mic (DMIC)" "wpctl allowlisted source description should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "Dummy Output" "wpctl Dummy Output sink should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "Headphones (NAU8825)" "wpctl NAU8825 headphones sink should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "HDMI Audio Output" "wpctl HDMI sink should be kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "71. <DEVICE> [vol: 0.80]" "wpctl unknown Bluetooth sink should become <DEVICE> with vol kept"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "77. <DEVICE> [vol: 0.40]" "wpctl renamed living-room speakers should become <DEVICE>"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "68. <DEVICE>" "wpctl colon-ending entry should become <DEVICE> without switching section off"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "69. <DEVICE>" "wpctl non-numeric vol content should not pass through as vol"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_BT" "wpctl Bluetooth name should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_LIVING" "wpctl living-room speaker name should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_ENDPOINT" "wpctl endpoint name should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_STREAM" "wpctl stream title should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_CLIENT" "wpctl client name should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_VIDEO" "wpctl video device name should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "Streams:" "wpctl Streams section should be dropped"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "Sink endpoints:" "wpctl Sink endpoints section should be dropped"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "Video" "wpctl Video section should be dropped"
 
     # Tar metadata must not leak the collecting username (stored as 0/0),
     # and no mktemp archive temp file may be left behind.
@@ -691,6 +740,38 @@ else
 fi
 assert_file_contains "$SANDBOX/findoutside.log" "outside the staging dir" "outside record should be reported"
 assert_no_staging_left "find-outside-record run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 9. Plain-format wpctl (no tree glyphs): same minimization applies
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-plain" "$SANDBOX/extract-plain"
+set +e
+run_sysreport "$SANDBOX/out-plain" "$PLAIN_PATH" > "$SANDBOX/plain.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "plain-wpctl run should exit 0 (got $rc)"; fi
+if [ -f "$SANDBOX/out-plain/chell-diagnostic-test.tar.gz" ]; then
+    ok
+    tar -xzf "$SANDBOX/out-plain/chell-diagnostic-test.tar.gz" -C "$SANDBOX/extract-plain"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "Sinks:" "plain wpctl Sinks header should be kept"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "Sources:" "plain wpctl Sources header should be kept"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "Built-in Speakers (SSM4567)" "plain wpctl allowlisted sink should be kept"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "* 64." "plain wpctl default marker should be kept"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "[vol: 0.50]" "plain wpctl volume suffix should be kept"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "Internal Digital Mic (DMIC)" "plain wpctl allowlisted source should be kept"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "Dummy Output" "plain wpctl Dummy Output sink should be kept"
+    assert_file_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "71. <DEVICE> [vol: 0.80]" "plain wpctl unknown Bluetooth sink should become <DEVICE>"
+    assert_file_not_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "$SENT_WPCTL_BT" "plain wpctl Bluetooth name should not ship"
+    assert_file_not_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "$SENT_WPCTL_ENDPOINT" "plain wpctl endpoint name should not ship"
+    assert_file_not_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "$SENT_WPCTL_STREAM" "plain wpctl stream title should not ship"
+    assert_file_not_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "$SENT_WPCTL_CLIENT" "plain wpctl client name should not ship"
+    assert_file_not_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "$SENT_WPCTL_VIDEO" "plain wpctl video device name should not ship"
+    assert_file_not_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "Streams:" "plain wpctl Streams section should be dropped"
+    assert_file_not_contains "$SANDBOX/extract-plain/audio/wpctl.txt" "Video" "plain wpctl Video section should be dropped"
+else
+    fail "plain-wpctl run should create the tarball"
+fi
+assert_no_staging_left "plain-wpctl run should remove its staging dir"
 
 echo ""
 echo "sysreport tests: $PASS passed, $FAIL failed"
