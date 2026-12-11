@@ -363,6 +363,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 return "d" * 40 + "\n"
             if "--name-only" in cmd:
                 return b"fake.py\x00"
+            if "merge-base" in cmd:
+                return "d" * 40 + "\n"
             return "fake diff content"
 
         with mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
@@ -401,6 +403,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 return (base_sha if "review-base" in cmd[-1] else head_sha) + "\n"
             if "--name-only" in cmd:
                 return b"a.py\x00b.py\x00"
+            if "merge-base" in cmd:
+                return base_sha + "\n"
             return "diff --git a/a.py b/a.py\n+git diff content\n"
 
         return fake_check_output
@@ -431,10 +435,14 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(ctx.diff_text, "diff --git a/a.py b/a.py\n+git diff content\n")
         self.assertEqual(ctx.changed_files, ["a.py", "b.py"])
         self.assertEqual(ctx.reviewed_head_sha, reviewed_sha)
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.merge_base_sha, "e" * 40)
+        self.assertEqual(ctx.snapshot_provenance, "anchored")
         # Pinned `git --name-only` listing is unbounded/complete, no expected count.
         self.assertTrue(ctx.changed_files_complete)
         self.assertIsNone(ctx.expected_changed_files)
-        # Both refs are resolved to SHAs first; diffs then run between SHAs.
+        # Both refs are resolved to SHAs first; diffs then run between SHAs,
+        # followed by the best-effort merge-base between the resolved SHAs.
         git_cmds = [call.args[0] for call in mock_git.call_args_list]
         self.assertEqual(
             git_cmds,
@@ -443,6 +451,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 ["git", "rev-parse", "--verify", "--end-of-options", "refs/chell-bot/review-head^{commit}"],
                 ["git", "diff", "e" * 40 + "..." + "f" * 40],
                 ["git", "diff", "--name-only", "-z", "e" * 40 + "..." + "f" * 40],
+                ["git", "merge-base", "e" * 40, "f" * 40],
             ],
         )
         for call in mock_git.call_args_list:
@@ -450,6 +459,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
         # Reviewed SHA is recorded in the published report, not only in ctx.
         published_body = api_instance.publish_sticky_comment.call_args.args[1]
         self.assertIn(reviewed_sha, published_body)
+        self.assertIn(f"**Reviewed Base SHA**: `{'e' * 40}`", published_body)
+        self.assertIn(f"**Merge Base SHA**: `{'e' * 40}`", published_body)
 
     def test_review_api_fallback_when_pinned_refs_absent(self) -> None:
         import github_runner
@@ -921,6 +932,10 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(ctx.changed_files, ["x.py", "y.py"])
         self.assertTrue(ctx.changed_files_complete)
         self.assertEqual(ctx.expected_changed_files, 2)
+        # Files came from the mutable pulls fallback, so provenance is unverified.
+        self.assertEqual(ctx.snapshot_provenance, "unverified")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
 
     def test_review_api_fallback_pulls_files_count_mismatch_publishes_incomplete(self) -> None:
         import contextlib
@@ -954,6 +969,146 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(ctx.changed_files, ["only.py"])
         self.assertFalse(ctx.changed_files_complete)
         self.assertEqual(ctx.expected_changed_files, 2)
+        # Pulls-files fallback was used, so provenance is unverified; the
+        # real orchestrator caps this at UNVERIFIED (see orchestrator test
+        # for unverified+incomplete), even though the mocked report here
+        # is just "REPORT".
+        self.assertEqual(ctx.snapshot_provenance, "unverified")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+
+    def test_review_api_fallback_mixed_diff_live_unverified_provenance(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
+            api_instance.get_compare_diff.side_effect = RuntimeError("compare diff unavailable")
+            api_instance.get_pr_diff.return_value = "diff-B"
+            api_instance.get_compare_files.return_value = ["a.py"]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        # Mixed immutable/live snapshot: diff from pulls (live), files from
+        # compare. Provenance must be unverified so the orchestrator withholds APPROVED.
+        self.assertEqual(ctx.snapshot_provenance, "unverified")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
+        self.assertEqual(ctx.diff_text, "diff-B")
+        self.assertEqual(ctx.changed_files, ["a.py"])
+        api_instance.get_pr_diff.assert_called_once_with(42)
+        api_instance.get_pr_files.assert_not_called()
+        published_body = api_instance.publish_sticky_comment.call_args.args[1]
+        self.assertIn(f"**Reviewed Base SHA**: `{'e' * 40}`", published_body)
+        self.assertIn(f"**Reviewed Head SHA**: `{'a' * 40}`", published_body)
+
+    def test_review_api_fallback_mixed_files_live_unverified_provenance(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
+            api_instance.get_compare_diff.return_value = "diff-A"
+            api_instance.get_compare_files.side_effect = RuntimeError("compare files unavailable")
+            api_instance.get_pr_files.return_value = (["b.py"], True)
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.snapshot_provenance, "unverified")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
+        self.assertEqual(ctx.diff_text, "diff-A")
+        self.assertEqual(ctx.changed_files, ["b.py"])
+        api_instance.get_pr_files.assert_called_once_with(42)
+        api_instance.get_pr_diff.assert_not_called()
+
+    def test_review_api_fallback_both_live_unverified_provenance(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
+            api_instance.get_compare_diff.side_effect = RuntimeError("compare diff unavailable")
+            api_instance.get_pr_diff.return_value = "diff-B"
+            api_instance.get_compare_files.side_effect = RuntimeError("compare files unavailable")
+            api_instance.get_pr_files.return_value = (["b.py"], True)
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.snapshot_provenance, "unverified")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
+        self.assertEqual(ctx.diff_text, "diff-B")
+        self.assertEqual(ctx.changed_files, ["b.py"])
+
+    def test_review_api_fallback_both_compare_anchored_provenance(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
+            api_instance.get_compare_diff.return_value = "diff-A"
+            api_instance.get_compare_files.return_value = ["a.py"]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_diff.assert_not_called()
+        api_instance.get_pr_files.assert_not_called()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.snapshot_provenance, "anchored")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
+        # Default MagicMock merge-base return is not a valid SHA, so it is dropped.
+        self.assertEqual(ctx.merge_base_sha, "")
+
+    def test_review_api_fallback_compare_merge_base_recorded(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
+            api_instance.get_compare_diff.return_value = "diff-A"
+            api_instance.get_compare_files.return_value = ["a.py"]
+            api_instance.get_compare_merge_base.return_value = "c" * 40
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        api_instance.get_compare_merge_base.assert_called_once_with("e" * 40, "a" * 40)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.snapshot_provenance, "anchored")
+        self.assertEqual(ctx.merge_base_sha, "c" * 40)
+        published_body = api_instance.publish_sticky_comment.call_args.args[1]
+        self.assertIn(f"**Merge Base SHA**: `{'c' * 40}`", published_body)
+
+    def test_review_api_fallback_compare_merge_base_empty_when_unavailable(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
+            api_instance.get_compare_diff.return_value = "diff-A"
+            api_instance.get_compare_files.return_value = ["a.py"]
+            api_instance.get_compare_merge_base.return_value = ""
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.snapshot_provenance, "anchored")
+        self.assertEqual(ctx.merge_base_sha, "")
 
     def test_review_api_fallback_retry_resets_changed_files_completeness(self) -> None:
         import contextlib
@@ -1180,6 +1335,44 @@ class TestGithubRunnerFlows(unittest.TestCase):
             with mock.patch.object(client, "_request") as mock_request:
                 with self.assertRaises(ValueError, msg=f"{bad_base!r}...{bad_head!r}"):
                     client.get_compare_files(bad_base, bad_head)
+                mock_request.assert_not_called()
+
+    def test_get_compare_merge_base_extracts_sha_and_validates_args(self) -> None:
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+        base_sha = "b" * 40
+        head_sha = "a" * 40
+        payload = {"merge_base_commit": {"sha": "c" * 40}}
+        with mock.patch.object(client, "_request", return_value=payload) as mock_request:
+            self.assertEqual(client.get_compare_merge_base(base_sha, head_sha), "c" * 40)
+        mock_request.assert_called_once_with(f"compare/{base_sha}...{head_sha}")
+
+        # Non-dict top-level response -> "" (best-effort display only).
+        for bad_payload in [["unexpected"], "unexpected", None, 123]:
+            with mock.patch.object(client, "_request", return_value=bad_payload):
+                self.assertEqual(client.get_compare_merge_base(base_sha, head_sha), "", msg=repr(bad_payload))
+
+        # Missing / malformed merge_base_commit -> "".
+        for bad_payload in [
+            {},
+            {"merge_base_commit": None},
+            {"merge_base_commit": "not-a-dict"},
+            {"merge_base_commit": {}},
+            {"merge_base_commit": {"sha": None}},
+            {"merge_base_commit": {"sha": 123}},
+        ]:
+            with mock.patch.object(client, "_request", return_value=bad_payload):
+                self.assertEqual(client.get_compare_merge_base(base_sha, head_sha), "", msg=repr(bad_payload))
+
+        # Invalid SHA in payload -> "".
+        for bad_sha in ["not-a-sha", "C" * 40, "c" * 39, "c" * 41, ""]:
+            with mock.patch.object(client, "_request", return_value={"merge_base_commit": {"sha": bad_sha}}):
+                self.assertEqual(client.get_compare_merge_base(base_sha, head_sha), "", msg=repr(bad_sha))
+
+        for bad_base, bad_head in [("not-a-sha", head_sha), (base_sha, ""), ("", ""), (base_sha, "a" * 39), ("A" * 40, head_sha)]:
+            with mock.patch.object(client, "_request") as mock_request:
+                with self.assertRaises(ValueError, msg=f"{bad_base!r}...{bad_head!r}"):
+                    client.get_compare_merge_base(bad_base, bad_head)
                 mock_request.assert_not_called()
 
     def test_get_pr_files_paginates(self) -> None:
@@ -1422,11 +1615,17 @@ class TestGithubRunnerFlows(unittest.TestCase):
             title="t",
             body="b",
             reviewed_head_sha="f" * 40,
+            reviewed_base_sha="e" * 40,
+            merge_base_sha="c" * 40,
+            snapshot_provenance="anchored",
         )
         report = orchestrator.run_pr_review(ctx)
         self.assertIn("Reviewed Head SHA", report)
         self.assertIn("f" * 40, report)
         self.assertEqual(report.count("**Reviewed Head SHA**"), 1)
+        self.assertIn(f"**Reviewed Base SHA**: `{'e' * 40}`", report)
+        self.assertIn(f"**Merge Base SHA**: `{'c' * 40}`", report)
+        self.assertIn("**Snapshot Provenance**: `anchored`", report)
 
     @staticmethod
     def _make_review_orchestrator(llm_return: str = "APPROVE"):
@@ -1452,6 +1651,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             reviewed_head_sha="f" * 40,
             changed_files_complete=False,
             expected_changed_files=2,
+            snapshot_provenance="anchored",
         )
         report = orchestrator.run_pr_review(ctx)
         self.assertIn("INCOMPLETE", report)
@@ -1485,6 +1685,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             reviewed_head_sha="f" * 40,
             changed_files_complete=False,
             expected_changed_files=2,
+            snapshot_provenance="anchored",
         )
         report = orchestrator.run_pr_review(ctx)
         # Scanner BLOCKER dominates the incomplete-listing downgrade.
@@ -1510,6 +1711,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             reviewed_head_sha="f" * 40,
             changed_files_complete=False,
             expected_changed_files=None,
+            snapshot_provenance="anchored",
         )
         report = orchestrator.run_pr_review(ctx)
         self.assertIn("⚠️ **INCOMPLETE**", report)
@@ -1533,13 +1735,138 @@ class TestGithubRunnerFlows(unittest.TestCase):
             reviewed_head_sha="f" * 40,
             changed_files_complete=True,
             expected_changed_files=1,
+            snapshot_provenance="anchored",
         )
         report = orchestrator.run_pr_review(ctx)
         self.assertIn("✅ **APPROVED**", report)
         self.assertNotIn("Changed Files Listing Incomplete", report)
         self.assertNotIn("⚠️ **INCOMPLETE**", report)
+        self.assertNotIn("UNVERIFIED", report)
         payload = llm.call_model.call_args.args[1][1]["content"]
         self.assertNotIn("listing incomplete", payload)
+
+    def test_review_report_unverified_clean_complete_withholds_approve(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            reviewed_base_sha="e" * 40,
+            merge_base_sha="c" * 40,
+            snapshot_provenance="unverified",
+            changed_files_complete=True,
+            expected_changed_files=1,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        self.assertIn("⚠️ **UNVERIFIED SNAPSHOT**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("⚠️ **Snapshot Provenance**: `UNVERIFIED`", report)
+        self.assertIn("APPROVED withheld", report)
+        self.assertIn(f"**Reviewed Head SHA**: `{'f' * 40}`", report)
+        self.assertIn(f"**Reviewed Base SHA**: `{'e' * 40}`", report)
+        self.assertIn(f"**Merge Base SHA**: `{'c' * 40}`", report)
+        payload = llm.call_model.call_args.args[1][1]["content"]
+        self.assertIn("- **Snapshot Provenance**: unverified (live-endpoint fallback; cannot be proven to match reviewed pair)", payload)
+        self.assertIn(f"- **Reviewed Base SHA**: {'e' * 40}", payload)
+        self.assertIn(f"- **Merge Base SHA**: {'c' * 40}", payload)
+        self.assertIn(f"- **Reviewed Head SHA**: {'f' * 40}", payload)
+
+    def test_review_report_unverified_blocker_still_needs_changes(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        hwdb_path = "keyboard/90-chromebook-keyboard.hwdb"
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text=(
+                f"diff --git a/{hwdb_path} b/{hwdb_path}\n"
+                f"--- a/{hwdb_path}\n"
+                f"+++ b/{hwdb_path}\n"
+                "@@ -1 +1 @@\n"
+                "+KEYBOARD_KEY_ea=back\n"
+            ),
+            changed_files=[hwdb_path],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            reviewed_base_sha="e" * 40,
+            snapshot_provenance="unverified",
+            changed_files_complete=True,
+            expected_changed_files=1,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        # Scanner BLOCKER dominates UNVERIFIED, but provenance header still renders.
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("⚠️ **UNVERIFIED SNAPSHOT**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("⚠️ **Snapshot Provenance**: `UNVERIFIED`", report)
+
+    def test_review_report_unverified_incomplete_shows_both(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            snapshot_provenance="unverified",
+            changed_files_complete=False,
+            expected_changed_files=2,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        # UNVERIFIED badge takes precedence over INCOMPLETE, and the
+        # independent incomplete-listing header still renders.
+        self.assertIn("⚠️ **UNVERIFIED SNAPSHOT**", report)
+        self.assertNotIn("⚠️ **INCOMPLETE**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("Changed Files Listing Incomplete", report)
+        self.assertIn("showing 1 of 2 files", report)
+        self.assertIn("⚠️ **Snapshot Provenance**: `UNVERIFIED`", report)
+
+    def test_review_report_anchored_complete_with_base_and_merge_base_approves(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            reviewed_base_sha="e" * 40,
+            merge_base_sha="c" * 40,
+            snapshot_provenance="anchored",
+            changed_files_complete=True,
+            expected_changed_files=1,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        self.assertIn("✅ **APPROVED**", report)
+        self.assertNotIn("UNVERIFIED", report)
+        self.assertIn("**Snapshot Provenance**: `anchored`", report)
+        self.assertIn(f"**Reviewed Head SHA**: `{'f' * 40}`", report)
+        self.assertIn(f"**Reviewed Base SHA**: `{'e' * 40}`", report)
+        self.assertIn(f"**Merge Base SHA**: `{'c' * 40}`", report)
+        payload = llm.call_model.call_args.args[1][1]["content"]
+        self.assertIn("- **Snapshot Provenance**: anchored", payload)
+        self.assertIn(f"- **Reviewed Base SHA**: {'e' * 40}", payload)
+        self.assertIn(f"- **Merge Base SHA**: {'c' * 40}", payload)
 
     def test_deterministic_scanner_reports_real_line_numbers(self) -> None:
         scanner = DeterministicScanner()
@@ -1578,12 +1905,17 @@ class TestGitRefPeelingAndNameOnly(unittest.TestCase):
                 return ("b" * 40 if "base" in cmd[-1] else "f" * 40) + "\n"
             if "--name-only" in cmd:
                 return raw_names
+            if "merge-base" in cmd:
+                return "b" * 40 + "\n"
             return "diff text"
 
         with mock.patch("github_runner.subprocess.check_output", side_effect=fake_check_output):
-            _diff_text, changed_files, head_sha = github_runner._git_diff_between_refs("base-ref", "head-ref")
+            _diff_text, changed_files, head_sha, base_sha, merge_base_sha = github_runner._git_diff_between_refs("base-ref", "head-ref")
 
         self.assertEqual(head_sha, "f" * 40)
+        self.assertEqual(base_sha, "b" * 40)
+        self.assertEqual(merge_base_sha, "b" * 40)
+        self.assertIn(["git", "merge-base", "b" * 40, "f" * 40], calls)
         expected = [
             "café.py",
             "tab\tname.py",
@@ -1612,13 +1944,17 @@ class TestGitRefPeelingAndNameOnly(unittest.TestCase):
                 return ("b" * 40 if "base" in cmd[-1] else "f" * 40) + "\n"
             if "--name-only" in cmd:
                 return b""
+            if "merge-base" in cmd:
+                return "b" * 40 + "\n"
             return "diff text"
 
         with mock.patch("github_runner.subprocess.check_output", side_effect=fake_check_output):
-            _diff_text, changed_files, head_sha = github_runner._git_diff_between_refs("base-ref", "head-ref")
+            _diff_text, changed_files, head_sha, base_sha, merge_base_sha = github_runner._git_diff_between_refs("base-ref", "head-ref")
 
         self.assertEqual(changed_files, [])
         self.assertEqual(head_sha, "f" * 40)
+        self.assertEqual(base_sha, "b" * 40)
+        self.assertEqual(merge_base_sha, "b" * 40)
 
     def test_resolve_ref_peels_annotated_tag_to_commit(self) -> None:
         import github_runner
@@ -1708,6 +2044,7 @@ class TestGitRefPeelingAndNameOnly(unittest.TestCase):
             _git("tag", "-a", "tree-tag", "-m", "x", "HEAD^{tree}")
 
             head_commit = _git("rev-parse", "HEAD").stdout.strip()
+            base_commit = _git("rev-parse", "HEAD~1").stdout.strip()
             tag_object = _git("rev-parse", "reviewed-tag").stdout.strip()
 
             os.chdir(repo_dir)
@@ -1716,8 +2053,10 @@ class TestGitRefPeelingAndNameOnly(unittest.TestCase):
                 self.assertEqual(resolved, head_commit)
                 self.assertNotEqual(resolved, tag_object)
 
-                _diff_text, changed_files, head_sha = github_runner._git_diff_between_refs("HEAD~1", "reviewed-tag")
+                _diff_text, changed_files, head_sha, base_sha, merge_base_sha = github_runner._git_diff_between_refs("HEAD~1", "reviewed-tag")
                 self.assertEqual(head_sha, head_commit)
+                self.assertEqual(base_sha, base_commit)
+                self.assertEqual(merge_base_sha, base_commit)
                 expected = ["back\\slash.py", "café.py", "new\\nline.py", "tab\tname.py"]
                 self.assertEqual(changed_files, expected)
                 self.assertIn("café.py", changed_files)

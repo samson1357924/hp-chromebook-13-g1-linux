@@ -170,6 +170,16 @@ class GitHubAPIClient:
             raise RuntimeError(f"Malformed compare response for {base_sha}...{head_sha}: files is not a list")
         return [f["filename"] for f in raw_files if isinstance(f, dict) and isinstance(f.get("filename"), str) and f.get("filename")]
 
+    def get_compare_merge_base(self, base_sha: str, head_sha: str) -> str:
+        if not (_is_valid_sha(base_sha) and _is_valid_sha(head_sha)):
+            raise ValueError(f"Invalid SHA(s) for compare merge-base: base_sha={base_sha!r}, head_sha={head_sha!r}")
+        data = self._request(f"compare/{base_sha}...{head_sha}")
+        if not isinstance(data, dict):
+            return ""
+        mb = data.get("merge_base_commit")
+        sha = mb.get("sha") if isinstance(mb, dict) else None
+        return sha if _is_valid_sha(sha) else ""
+
     def get_issue_comments(self, issue_number: int) -> list[dict[str, Any]]:
         # Paginate to avoid missing marker beyond first 30 comments
         # Fallback to no-pagination if per_page query returns empty (API quirk)
@@ -334,6 +344,13 @@ class _PRSnapshot:
     changed_files: list[str] = field(default_factory=list)
     expected_changed_files: int | None = None
     changed_files_complete: bool = True
+    diff_provenance: str = "pulls"
+    files_provenance: str = "pulls"
+    merge_base_sha: str = ""
+
+    @property
+    def provenance(self) -> str:
+        return "anchored" if (self.diff_provenance == "compare" and self.files_provenance == "compare") else "unverified"
 
 
 def _pr_metadata(pr_data: Any) -> _PRSnapshot:
@@ -376,8 +393,8 @@ def _resolve_ref_to_sha(ref: str) -> str:
     return resolved
 
 
-def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str = "", expected_base_sha: str = "") -> tuple[str, list[str], str]:
-    """Diff text, changed files, and head SHA for one immutable comparison.
+def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str = "", expected_base_sha: str = "") -> tuple[str, list[str], str, str, str]:
+    """Diff text, changed files, head SHA, base SHA, and merge-base SHA for one immutable comparison.
 
     Both refs are first resolved to SHAs (`rev-parse --verify`), peeled to
     commits (`<ref>^{commit}`: annotated tags resolve to the tagged commit;
@@ -385,9 +402,10 @@ def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str 
     run between those SHAs, so a ref moving between calls cannot change
     the compared commits. The name-only call uses `-z` bytes mode (no
     quoting/splitting on unusual filename characters) and its entries are
-    flattened for single-line prompt safety. Any git failure propagates so
-    the caller can refuse to review rather than silently fall back to a
-    live snapshot that may be a different revision.
+    flattened for single-line prompt safety. A best-effort `merge-base`
+    between the resolved SHAs is also returned ('' if unavailable). Any
+    git failure propagates so the caller can refuse to review rather than
+    silently fall back to a live snapshot that may be a different revision.
     """
     # Validate both refs before any git invocation.
     _validate_git_ref(base_ref)
@@ -402,7 +420,12 @@ def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str 
     diff_text = subprocess.check_output(["git", "diff", range_spec], text=True, errors="replace", timeout=_GIT_TIMEOUT_SECONDS)
     raw_names = subprocess.check_output(["git", "diff", "--name-only", "-z", range_spec], timeout=_GIT_TIMEOUT_SECONDS)
     changed_files = _flatten_file_names([n for n in raw_names.decode("utf-8", errors="replace").split("\x00") if n])
-    return diff_text, changed_files, head_sha
+    try:
+        mb = subprocess.check_output(["git", "merge-base", base_sha, head_sha], text=True, errors="replace", timeout=_GIT_TIMEOUT_SECONDS).strip()
+        merge_base_sha = mb if _is_valid_sha(mb) else ""
+    except Exception:
+        merge_base_sha = ""
+    return diff_text, changed_files, head_sha, base_sha, merge_base_sha
 
 
 def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_head_sha: str = "") -> _PRSnapshot:
@@ -411,10 +434,14 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
     Diff and files are anchored by the pre-fetch SHA pair via the compare
     endpoint when available; the pulls-endpoint fallback (`get_pr_diff` /
     `get_pr_files`) is pair-checked best-effort only (the post-fetch
-    snapshot must still agree) and is not immutable provenance. On any
-    mismatch or failure the whole sequence is retried once; if no verified
-    snapshot can be obtained this fails closed with RuntimeError rather
-    than returning an unverified or empty-SHA snapshot.
+    snapshot must still agree) and is not immutable provenance. Provenance
+    is tracked per artifact (`diff_provenance` / `files_provenance`):
+    snapshots mixing immutable (compare) and live (pulls) artifacts are
+    `unverified`, and such snapshots publish an UNVERIFIED-capped verdict
+    (handled by the orchestrator) — not fail-closed solely for fallback.
+    On any mismatch or failure the whole sequence is retried once; if no
+    verified snapshot can be obtained this fails closed with RuntimeError
+    rather than returning an empty-SHA snapshot.
     """
     last_exc: Exception | None = None
     for attempt in (1, 2):
@@ -434,27 +461,33 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
             )
             last_exc = ValueError(f"PR #{pr_number} snapshot missing a valid base/head SHA (base_sha={meta.base_sha!r}, head_sha={meta.head_sha!r})")
             continue
+        diff_provenance = "pulls"
         try:
             diff_text = api_client.get_compare_diff(meta.base_sha, meta.head_sha)
+            diff_provenance = "compare"
         except Exception as exc:
             print(f"[GitHubAPI Warning] Compare diff unavailable for PR #{pr_number} (attempt {attempt}), falling back to pulls diff: {exc}", file=sys.stderr)
             try:
                 diff_text = api_client.get_pr_diff(pr_number)
+                diff_provenance = "pulls"
             except Exception as fallback_exc:
                 print(f"[GitHubAPI Warning] Pulls diff fallback failed for PR #{pr_number} (attempt {attempt}): {fallback_exc}", file=sys.stderr)
                 last_exc = fallback_exc
                 continue
         anchored_files: list[str] | None = None
+        files_provenance = "pulls"
         try:
             anchored_files = api_client.get_compare_files(meta.base_sha, meta.head_sha)
         except Exception as exc:
             print(f"[GitHubAPI Warning] Compare files unavailable for PR #{pr_number} (attempt {attempt}), falling back to pulls files: {exc}", file=sys.stderr)
         if anchored_files is not None and (meta.expected_changed_files is None or len(anchored_files) == meta.expected_changed_files):
             files: list[str] = anchored_files
+            files_provenance = "compare"
             # Anchored by the pre-fetch SHA pair and count-matched (or no
             # expected count known): complete by construction here.
             page_complete = True
         else:
+            files_provenance = "pulls"
             if anchored_files is not None:
                 print(
                     f"[GitHubAPI Warning] Compare files for PR #{pr_number} (attempt {attempt}) listed {len(anchored_files)} files, "
@@ -493,7 +526,14 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
                     f"!= verified API head {meta.head_sha}; the event snapshot is stale, reviewing the verified live snapshot.",
                     file=sys.stderr,
                 )
-            return replace(meta, diff_text=diff_text, changed_files=files, changed_files_complete=completeness)
+            merge_base_sha = ""
+            if diff_provenance == "compare":
+                try:
+                    mb = api_client.get_compare_merge_base(meta.base_sha, meta.head_sha)
+                    merge_base_sha = mb if _is_valid_sha(mb) else ""
+                except Exception:
+                    merge_base_sha = ""
+            return replace(meta, diff_text=diff_text, changed_files=files, changed_files_complete=completeness, diff_provenance=diff_provenance, files_provenance=files_provenance, merge_base_sha=merge_base_sha)
         print(
             f"[GitHubAPI Warning] PR #{pr_number} snapshot unverified on attempt {attempt}: "
             f"pre=(base_sha={meta.base_sha or 'unknown'}, head_sha={meta.head_sha or 'unknown'}, base_ref={meta.base_ref}) "
@@ -591,6 +631,9 @@ def main(argv: list[str] | None = None) -> int:
         changed_files_complete = True
         expected_changed_files: int | None = None
         reviewed_head_sha = ""
+        reviewed_base_sha = ""
+        merge_base_sha = ""
+        snapshot_provenance = "unverified"
         title = initial_meta.title
         body = initial_meta.body
         base_ref = initial_meta.base_ref
@@ -615,9 +658,10 @@ def main(argv: list[str] | None = None) -> int:
                 # warn-only: these refs were workflow-validated against the
                 # event SHAs, so any failure/mismatch means the validated
                 # snapshot is unavailable and reviewing would mislabel it.
-                diff_text, changed_files, reviewed_head_sha = _git_diff_between_refs(
+                diff_text, changed_files, reviewed_head_sha, reviewed_base_sha, merge_base_sha = _git_diff_between_refs(
                     review_base_ref, review_head_ref, expected_head_sha=expected_head_sha, expected_base_sha=expected_base_sha
                 )
+                snapshot_provenance = "anchored"
             except Exception as exc:
                 raise RuntimeError(
                     f"Unable to obtain the PR diff for review (base={review_base_ref}, head={review_head_ref}). "
@@ -633,6 +677,9 @@ def main(argv: list[str] | None = None) -> int:
             changed_files_complete = snapshot.changed_files_complete
             expected_changed_files = snapshot.expected_changed_files
             reviewed_head_sha = snapshot.head_sha
+            reviewed_base_sha = snapshot.base_sha
+            merge_base_sha = snapshot.merge_base_sha
+            snapshot_provenance = snapshot.provenance
             title = snapshot.title
             body = snapshot.body
             base_ref = snapshot.base_ref
@@ -646,9 +693,10 @@ def main(argv: list[str] | None = None) -> int:
             local_base_ref = review_base_ref or "origin/main"
             local_head_ref = review_head_ref or "HEAD"
             try:
-                diff_text, changed_files, reviewed_head_sha = _git_diff_between_refs(
+                diff_text, changed_files, reviewed_head_sha, reviewed_base_sha, merge_base_sha = _git_diff_between_refs(
                     local_base_ref, local_head_ref
                 )
+                snapshot_provenance = "anchored"
             except Exception as exc:
                 raise RuntimeError(
                     f"Unable to obtain the PR diff for review (base={local_base_ref}, head={local_head_ref}). "
@@ -670,6 +718,9 @@ def main(argv: list[str] | None = None) -> int:
             title=title,
             body=body,
             reviewed_head_sha=reviewed_head_sha,
+            reviewed_base_sha=reviewed_base_sha,
+            merge_base_sha=merge_base_sha,
+            snapshot_provenance=snapshot_provenance,
             changed_files_complete=changed_files_complete,
             expected_changed_files=expected_changed_files,
         )
@@ -678,6 +729,10 @@ def main(argv: list[str] | None = None) -> int:
         report = orchestrator.run_pr_review(ctx)
         if reviewed_head_sha and isinstance(report, str) and f"**Reviewed Head SHA**: `{reviewed_head_sha}`" not in report:
             report = report.rstrip() + f"\n\n**Reviewed Head SHA**: `{reviewed_head_sha}`\n"
+        if reviewed_base_sha and isinstance(report, str) and f"**Reviewed Base SHA**: `{reviewed_base_sha}`" not in report:
+            report = report.rstrip() + f"\n\n**Reviewed Base SHA**: `{reviewed_base_sha}`\n"
+        if merge_base_sha and isinstance(report, str) and f"**Merge Base SHA**: `{merge_base_sha}`" not in report:
+            report = report.rstrip() + f"\n\n**Merge Base SHA**: `{merge_base_sha}`\n"
 
         if args.dry_run or not api_client or not pr_number:
             print("\n=== DRY RUN / LOCAL OUTPUT ===\n")
@@ -749,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
             pinned_diff_used = False
             if explain_base_ref and explain_head_ref:
                 try:
-                    diff_or_context, _changed_files, _reviewed_sha = _git_diff_between_refs(
+                    diff_or_context, _changed_files, _reviewed_sha, _base_sha, _merge_base_sha = _git_diff_between_refs(
                         explain_base_ref, explain_head_ref, expected_head_sha=explain_head_sha, expected_base_sha=explain_base_sha
                     )
                     pinned_diff_used = True
