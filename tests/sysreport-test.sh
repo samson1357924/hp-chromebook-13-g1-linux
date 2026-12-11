@@ -165,6 +165,22 @@ SENT_WPCTL_ENDPOINT="SENTINELENDPOINT999"
 SENT_WPCTL_VIDEO="SENTINELVIDEOCAMERA999"
 SENT_WPCTL_COLON="SENTINELCOLON999"
 SENT_WPCTL_VOL="SENTINELVOL999"
+SENT_EMB_ROOT_HEAD="SENTINELEMBROOTHEAD111"
+SENT_EMB_ROOT_TAIL="SENTINELEMBROOTTAIL222"
+SENT_EMB_ROOTSQ_HEAD="SENTINELEMBROOTSQHEAD111"
+SENT_EMB_ROOTSQ_TAIL="SENTINELEMBROOTSQTAIL222"
+SENT_EMB_CRYPT_HEAD="SENTINELEMBCRYPHEAD111"
+SENT_EMB_CRYPT_TAIL="SENTINELEMBCRYPTAIL222"
+SENT_EMB_CRYPT_NAME="SENTINELEMBCRYPNAME333"
+SENT_EMB_HOST_HEAD="SENTINELEMBHOSTHEAD111"
+SENT_EMB_HOST_TAIL="SENTINELEMBHOSTTAIL222"
+SENT_EMB_SER_HEAD="SENTINELEMSERHEAD111"
+SENT_EMB_SER_TAIL="SENTINELEMSERTAIL222"
+SENT_EMB_SERSQ_HEAD="SENTINELEMSERSQHEAD111"
+SENT_EMB_SERSQ_TAIL="SENTINELEMSERSQTAIL222"
+SENT_ARR_JSON_HEAD="SENTINELARRJSONHEAD111"
+SENT_ARR_JSON_TAIL="SENTINELARRJSONTAIL222"
+SENT_ARR_JSON_SECOND="SENTINELARRJSONSEC333"
 TEST_USER="$(id -un)"
 BASH_BIN="$(command -v bash)"
 
@@ -187,11 +203,14 @@ for f in board_name product_name product_family sys_vendor board_vendor \
     bios_version bios_vendor bios_date modalias uevent; do
     printf 'fixture-%s\n' "$f" > "$SANDBOX/dmi/$f"
 done
-printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cryptdevice=UUID=%s:%s hostname=%s ro /dev/disk/by-label/%s UUID=%s %s hwaddr=%s %s console=tty0 serial console quiet rd.luks.name=%s rd.lvm.lv=%s rd.md.uuid=%s:%s root=LABEL=%s\\ %s serial port ttyS0\n' \
+printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cryptdevice=UUID=%s:%s hostname=%s ro /dev/disk/by-label/%s UUID=%s %s hwaddr=%s %s console=tty0 serial console quiet rd.luks.name=%s rd.lvm.lv=%s rd.md.uuid=%s:%s root=LABEL=%s\\ %s root=PARTLABEL="%s %s" cryptdevice=PARTLABEL="%s %s":%s hostname=prefix"%s %s" serial port ttyS0\n' \
     "$SENT_CMD_BYID" "$SENT_HEX32" "$SENT_UUID" "$SENT_CMD_LUKS" "$SENT_CMD_HOST" \
     "$SENT_CMD_LABEL" "$SENT_VFAT_UUID" "$SENT_HEX32_BARE" "$SENT_MAC12" "$SENT_BARE12" \
     "$SENT_RD_LUKS" "$SENT_RD_LVM" "$SENT_RD_MD_HEAD" "$SENT_RD_MD_TAIL" \
     "$SENT_ESC_ROOT_HEAD" "$SENT_ESC_ROOT_TAIL" \
+    "$SENT_EMB_ROOT_HEAD" "$SENT_EMB_ROOT_TAIL" \
+    "$SENT_EMB_CRYPT_HEAD" "$SENT_EMB_CRYPT_TAIL" "$SENT_EMB_CRYPT_NAME" \
+    "$SENT_EMB_HOST_HEAD" "$SENT_EMB_HOST_TAIL" \
     > "$SANDBOX/cmdline"
 printf '%s\n' "$SENT_HOST" > "$SANDBOX/kernel-hostname"
 printf 'NAME="FixtureOS"\nID=fixture\n' > "$SANDBOX/os-release"
@@ -273,6 +292,10 @@ printf '%s\n' "serial_number='$SENT_QSER_SQ_HEAD $SENT_QSER_SQ_TAIL' end"
 printf '%s\n' "\"serial\": \"$SENT_JSONSER_HEAD $SENT_JSONSER_TAIL\""
 printf '%s\n' "root=\"LABEL=$SENT_QROOT_HEAD $SENT_QROOT_TAIL\" ro"
 printf '%s\n' "hostname=\"$SENT_QHOST_HEAD $SENT_QHOST_TAIL\" ro"
+printf '%s\n' "serial_number=prefix\"$SENT_EMB_SER_HEAD $SENT_EMB_SER_TAIL\" end"
+printf '%s\n' "serial_number=prefix'$SENT_EMB_SERSQ_HEAD $SENT_EMB_SERSQ_TAIL' end"
+printf '%s\n' "\"serial\": [\"$SENT_ARR_JSON_HEAD $SENT_ARR_JSON_TAIL\", \"$SENT_ARR_JSON_SECOND\"]"
+printf '%s\n' "root='PARTLABEL=$SENT_EMB_ROOTSQ_HEAD $SENT_EMB_ROOTSQ_TAIL' ro"
 printf '%s\n' "$SENT_HOST,$SENT_HOST comma-pair"
 printf '%s\n' "$SENT_HOST;$SENT_HOST semicolon-pair"
 printf '%s\n' "/dev/mapper/$SENT_MAPPER"
@@ -751,7 +774,14 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_HOME_PCT_HEAD" "$SENT_HOME_PCT_TAIL" "$SENT_WLAN_MAC" \
         "$SENT_WPCTL_BT" "$SENT_WPCTL_LIVING" "$SENT_WPCTL_STREAM" \
         "$SENT_WPCTL_CLIENT" "$SENT_WPCTL_ENDPOINT" "$SENT_WPCTL_VIDEO" \
-        "$SENT_WPCTL_COLON" "$SENT_WPCTL_VOL"; do
+        "$SENT_WPCTL_COLON" "$SENT_WPCTL_VOL" \
+        "$SENT_EMB_ROOT_HEAD" "$SENT_EMB_ROOT_TAIL" \
+        "$SENT_EMB_ROOTSQ_HEAD" "$SENT_EMB_ROOTSQ_TAIL" \
+        "$SENT_EMB_CRYPT_HEAD" "$SENT_EMB_CRYPT_TAIL" "$SENT_EMB_CRYPT_NAME" \
+        "$SENT_EMB_HOST_HEAD" "$SENT_EMB_HOST_TAIL" \
+        "$SENT_EMB_SER_HEAD" "$SENT_EMB_SER_TAIL" \
+        "$SENT_EMB_SERSQ_HEAD" "$SENT_EMB_SERSQ_TAIL" \
+        "$SENT_ARR_JSON_HEAD" "$SENT_ARR_JSON_TAIL" "$SENT_ARR_JSON_SECOND"; do
         sentinel_grc=0
         grep -R -a -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null || sentinel_grc=$?
         if [ "$sentinel_grc" -eq 1 ]; then
@@ -794,6 +824,8 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_contains "$SANDBOX/extract/system/cmdline.txt" "rd.md.uuid=<DEVICE>" "cmdline rd.md.uuid= value should be redacted wholesale"
     assert_file_contains "$SANDBOX/extract/system/cmdline.txt" "serial port ttyS0" "benign 'serial port ttyS0' in cmdline should be preserved"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial port ttyS0" "benign 'serial port ttyS0' in dmesg should be preserved"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number=<SERIAL>" "embedded-quote serial value should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" '"serial": <SERIAL>' "JSON-array serial value should be redacted wholesale"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "Serial <SERIAL>" "bare serial value should be redacted"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "SeRiAl <SERIAL>" "mixed-case bare serial value should be redacted"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number=\"<SERIAL>\"" "double-quoted serial should be redacted wholesale"
