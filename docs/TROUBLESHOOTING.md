@@ -344,9 +344,9 @@ This guide collects the most common problems encountered when installing and usi
 
 *Distro boot-config note: Debian/Ubuntu example `sudo update-grub` /
 `sudo update-initramfs -u`; Fedora/openSUSE
-`grub2-mkconfig -o /boot/grub2/grub.cfg` (plus
-`dracut --regenerate-all --force` if a rebuild is needed); Arch
-`grub-mkconfig -o /boot/grub/grub.cfg` (plus `mkinitcpio -P`); NixOS
+`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` (plus
+`sudo dracut --regenerate-all --force` if a rebuild is needed); Arch
+`sudo grub-mkconfig -o /boot/grub/grub.cfg` (plus `sudo mkinitcpio -P`); NixOS
 `boot.kernelParams` (kernel parameters, e.g. `pcie_aspm=force`) /
 `boot.extraModprobeConfig` (modprobe options, e.g. the §11 `i915` options) in
 `configuration.nix` plus `sudo nixos-rebuild switch`; systemd-boot /
@@ -423,8 +423,9 @@ reboot.*
     sudo systemctl reboot
     ```
 
-    Note `./power/install-power.sh` additionally installs/enables
-    `tlp` + `thermald`, deploys the TLP profile, the lid drop-in, and the
+    Note `./power/install-power.sh` additionally tries to
+    install/enable `tlp` + `thermald` (supported families; see §9),
+    deploys the TLP profile, the lid drop-in, and the
     WirePlumber anti-pop rule — it changes many variables, so it is not an
     isolated PSR trial.
 

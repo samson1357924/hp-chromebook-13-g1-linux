@@ -72,7 +72,7 @@
 
 ### 4.1 登入後喇叭音量極低或無聲
 
-* **根本原因**：登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定；重裝/重啟後 `Left/Right Master` 也會重置到 `15/255 (-65dB)`、`DSP Volume` 回到 `0`，等效靜音但開關顯示 `[on]`。
+* **根本原因**：登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定；重裝/重新開機後 `Left/Right Master` 也會重置到 `15/255 (-65dB)`、`DSP Volume` 回到 `0`，等效靜音但開關顯示 `[on]`。
 * **檢查**：`wpctl get-volume @DEFAULT_AUDIO_SINK@`（diagnose 腳本在低於 `0.2` 時警告）。
 * **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，再重跑 `sudo ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）。
 
@@ -212,7 +212,7 @@
 
   4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才以下方說明依發行版開機設定程序持久寫入，再重新開機。移除：從同一位置刪除該參數、重新產生設定、再重新開機。每種情況都請量測變更前後差異。
 
-*發行版開機設定說明：Debian/Ubuntu 範例 `sudo update-grub`／`sudo update-initramfs -u`；Fedora/openSUSE `grub2-mkconfig -o /boot/grub2/grub.cfg`（需要時另加 `dracut --regenerate-all --force`）；Arch `grub-mkconfig -o /boot/grub/grub.cfg`（另加 `mkinitcpio -P`）；NixOS 在 `configuration.nix` 設定 `boot.kernelParams`（核心參數，例如 `pcie_aspm=force`）／`boot.extraModprobeConfig`（modprobe 選項，例如第 11 節的 `i915` 選項）並執行 `sudo nixos-rebuild switch`；systemd-boot／其他：更新 loader 條目。依你的發行版重新產生設定後再重新開機。*
+*發行版開機設定說明：Debian/Ubuntu 範例 `sudo update-grub`／`sudo update-initramfs -u`；Fedora/openSUSE `sudo grub2-mkconfig -o /boot/grub2/grub.cfg`（需要時另加 `sudo dracut --regenerate-all --force`）；Arch `sudo grub-mkconfig -o /boot/grub/grub.cfg`（另加 `sudo mkinitcpio -P`）；NixOS 在 `configuration.nix` 設定 `boot.kernelParams`（核心參數，例如 `pcie_aspm=force`）／`boot.extraModprobeConfig`（modprobe 選項，例如第 11 節的 `i915` 選項）並執行 `sudo nixos-rebuild switch`；systemd-boot／其他：更新 loader 條目。依你的發行版重新產生設定後再重新開機。*
 
 ### 10. 蓋上盒蓋時筆電不會進入睡眠
 
@@ -271,7 +271,7 @@
     sudo systemctl reboot
     ```
 
-    請注意 `./power/install-power.sh` 還會另外安裝／啟用 `tlp`＋`thermald`、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。
+    請注意 `./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。
 
     !!! note
         隨附的 `99-hp-chell-power.conf` 只是省略了上游已移除（>= 7.0）的

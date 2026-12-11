@@ -41,9 +41,11 @@ chmod +x setup.sh
    The script regenerates boot config only via Debian/Arch GRUB paths
    (`update-grub` / `grub-mkconfig -o /boot/grub/grub.cfg`, plus an initramfs
    update; failures are tolerated). On Fedora/openSUSE, regenerate with
-   `grub2-mkconfig` (plus `dracut` if an initramfs rebuild is needed); on NixOS,
-   set kernel params via `boot.kernelParams` in `configuration.nix` and run
-   `nixos-rebuild`; with systemd-boot, update the loader entry. Verify the
+   `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` (plus
+   `sudo dracut --regenerate-all --force` if an initramfs rebuild is needed);
+   on NixOS, set kernel params via `boot.kernelParams` in
+   `configuration.nix` and run `sudo nixos-rebuild switch`; with
+   systemd-boot, update the loader entry. Verify the
    generated config no longer has `nomodeset` (where applicable), then reboot.
 2. **Audio**: On kernel>=6.16 (new numbering), `aplay -l` should show
    `AVS I2S SSM4567` / `AVS I2S NAU8825` (PCM device `0` only) / `AVS HDMI`
@@ -67,7 +69,9 @@ chmod +x setup.sh
    valid 20-95). If the service is already running, the new value does not take
    effect until `sudo systemctl restart c640-battery-limit.service`; verify the
    new limit in `journalctl -u c640-battery-limit -n 20` and
-   `cat /sys/class/power_supply/BAT0/charge_behaviour`. Optional and temporary,
+   `cat /sys/class/power_supply/BAT0/charge_behaviour` (expect
+   `[inhibit-charge]` only on AC at/above the limit; otherwise auto/normal).
+   Optional and temporary,
    for light load only: `c640-ec-control fan-silent` sets fan duty to 0 via
    ectool (requires ectool); the script does no temperature monitoring or
    time-limit — restore with `c640-ec-control fan-auto` afterwards, or if

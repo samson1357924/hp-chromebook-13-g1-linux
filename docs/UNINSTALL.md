@@ -26,13 +26,13 @@ from. A pure root shell can skip adding/removing the invoking user from
 ./setup.sh --uninstall
 ```
 
-Removes:
+Removes: (list order is not execution order)
 
 1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest)
 2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
-3. Power tuning (logind settings and the sleep helper)
+3. Power tuning (logind settings)
 4. EC utilities, the battery-limit service (default 90%; pass e.g. `85`
    for a 20–95 value) and the `c640-ec-sleep.sh` sleep/resume hook
 5. Graphics fix (nomodeset removal).
@@ -95,7 +95,7 @@ full-uninstall order handles them.
   ./keyboard/install-keyboard.sh --uninstall
   ```
 
-* **Power only** (logind settings, sleep helper, TLP settings, thermald
+* **Power only** (logind settings, TLP settings, thermald
   service enablement):
 
     !!! warning

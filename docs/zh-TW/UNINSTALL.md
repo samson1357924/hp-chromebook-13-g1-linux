@@ -30,12 +30,12 @@
 ./setup.sh --uninstall
 ```
 
-移除項目：
+移除項目：（此順序非執行順序）
 
 1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink；PCM 索引修補會經由清單 rollback）。
 2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`，並在 rollback 後以
    `systemd-hwdb update` 與 udev trigger 重新產生 hwdb 資料庫。
-3. 移除電源管理調校（logind 設定與睡眠輔助）。
+3. 移除電源管理調校（logind 設定）。
 4. 移除 EC 工具、電池保護服務（預設 90%；可傳入 `85` 等 20–95 值）與
    `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
@@ -89,7 +89,7 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
   ./keyboard/install-keyboard.sh --uninstall
   ```
 
-* **僅移除電源管理調校**（logind 設定、睡眠輔助、TLP 設定、thermald 服務啟用）：
+* **僅移除電源管理調校**（logind 設定、TLP 設定、thermald 服務啟用）：
 
     !!! warning
         移除電源模組後請**重新開機**，再預期 lid policy 變更生效——**不要**執行

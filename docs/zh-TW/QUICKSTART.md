@@ -50,9 +50,9 @@ chmod +x setup.sh
    `sudo reboot`，以啟用 `i915` 加速（驗證：`lsmod | grep i915`）。此腳本只會透過
    Debian/Arch 的 GRUB 路徑重新產生開機設定（`update-grub`／
    `grub-mkconfig -o /boot/grub/grub.cfg`，並更新 initramfs；失敗會被容忍）。
-   Fedora/openSUSE 請以 `grub2-mkconfig` 重新產生（如需重建 initramfs，再執行
-   `dracut`）；NixOS 請在 `configuration.nix` 以 `boot.kernelParams` 設定核心參數
-   並執行 `nixos-rebuild`；systemd-boot 則請更新 loader entry。確認產生的設定中
+   Fedora/openSUSE 請以 `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` 重新產生（如需重建 initramfs，再執行
+   `sudo dracut --regenerate-all --force`）；NixOS 請在 `configuration.nix` 以 `boot.kernelParams` 設定核心參數
+   並執行 `sudo nixos-rebuild switch`；systemd-boot 則請更新 loader entry。確認產生的設定中
    不再有 `nomodeset`（適用時），再重新開機。
 2. **音效**：在 kernel>=6.16（新編號）下，`aplay -l` 應顯示 `AVS I2S SSM4567`／
    `AVS I2S NAU8825`（僅 PCM device `0`）／`AVS HDMI`（devices `0-2`），
@@ -74,7 +74,8 @@ chmod +x setup.sh
    20-95）。若服務已在執行，新值必須 restart 才會生效：
    `sudo systemctl restart c640-battery-limit.service`；請以
    `journalctl -u c640-battery-limit -n 20` 與
-   `cat /sys/class/power_supply/BAT0/charge_behaviour` 驗證新上限。選用且具暫時性，
+   `cat /sys/class/power_supply/BAT0/charge_behaviour`（達上限且接上 AC 時應為
+   `[inhibit-charge]`，否則為 auto/normal）驗證新上限。選用且具暫時性，
    僅限輕負載：`c640-ec-control fan-silent` 經由 ectool 將風扇 duty 設為 0
    （需要 ectool；腳本不會監控溫度，也沒有時間限制）；之後恢復，或若溫度上升，
    請使用 `c640-ec-control fan-auto`。
