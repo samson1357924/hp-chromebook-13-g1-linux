@@ -69,17 +69,26 @@ if ! REDACT_HOSTNAME="$(printf '%s' "$REDACT_HOSTNAME" | sed 's/[][\.|$(){}?+*^]
 fi
 REDACT_ARGS=(
     -E
-    -e 's/\b(hostname=)[^[:space:]]+/\1<HOSTNAME>/gI'
-    -e 's/\b((root|resume|cryptdevice)=)[^[:space:]]+/\1<DEVICE>/gI'
-    -e 's|/dev/disk/by-[A-Za-z]+/[^[:space:],;]+|<DEVICE>|g'
-    -e 's/(alsa[^"]*usb-)[A-Za-z0-9._-]+/\1<SERIAL>/gI'
+    -e 's/\b(hostname=")((\\.|[^"\\])*)(")/\1<HOSTNAME>\4/gI'
+    -e 's/\b(hostname='\'')((\\.|[^'\''\\])*)('\'')/\1<HOSTNAME>\4/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=")((\\.|[^"\\])*)(")/\1<DEVICE>\5/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)='\'')((\\.|[^'\''\\])*)('\'')/\1<DEVICE>\5/gI'
+    -e 's/\b(hostname=)((\\.|[^[:space:]])+)/\1<HOSTNAME>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^[:space:]])+)/\1<DEVICE>/gI'
+    -e 's#/dev/disk/by-[A-Za-z]+/((\\.|[^[:space:],;])+)#<DEVICE>#g'
+    -e 's#/dev/mapper/((\\.|[^[:space:],;"])+)#<DEVICE>#g'
+    -e 's#/dev/serial/by-id/((\\.|[^[:space:],;"])+)#<DEVICE>#g'
+    -e 's/(alsa[^"]*usb-)[A-Za-z0-9._:-]+/\1<SERIAL>/gI'
     -e 's/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}/<UUID>/g'
     -e 's/(UUID=)[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}\b/\1<UUID>/gI'
     -e 's/\b[0-9A-Fa-f]{32}\b/<UUID>/g'
-    -e 's/((mac|hwaddr|ether|ethernet|wlan|nic)[A-Za-z0-9_-]*[[:space:]_.:=-]*((address)[[:space:]_.:=-]*)?)([0-9A-Fa-f]{12,16})\b/\1<MAC>/gI'
+    -e 's/\b((mac|hwaddr|ether|ethernet|wlan|nic)[A-Za-z0-9_-]*[[:space:]_.:=-]*((address)[[:space:]_.:=-]*)?)([0-9A-Fa-f]{12,16})\b/\1<MAC>/gI'
+    -e 's/([0-9A-Fa-f]{2}:){7}[0-9A-Fa-f]{2}/<MAC>/g'
+    -e 's/([0-9A-Fa-f]{2}-){7}[0-9A-Fa-f]{2}/<MAC>/g'
     -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/<MAC>/g'
     -e 's/([0-9A-Fa-f]{2}-){5}[0-9A-Fa-f]{2}/<MAC>/g'
     -e 's/([0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}/<MAC>/g'
+    -e 's/::[Ff]{4}:([0-9]{1,3}\.){3}[0-9]{1,3}/<IP6>/g'
     -e 's/([0-9]{1,3}\.){3}[0-9]{1,3}/<IP>/g'
     -e 's/[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4})*::[0-9A-Fa-f]{0,4}(:[0-9A-Fa-f]{1,4})*/<IP6>/g'
     -e 's/::[0-9][0-9A-Fa-f]{0,3}(:[0-9A-Fa-f]{1,4})*/<IP6>/g'
@@ -88,10 +97,14 @@ REDACT_ARGS=(
     -e 's/[0-9A-Fa-f]{1,4}(:[0-9A-Fa-f]{1,4}){3,}/<IP6>/g'
     -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/<EMAIL>/g'
     -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9-]*/<EMAIL>/g'
-    -e 's|/home/[A-Za-z0-9._-]+|/home/<USER>|g'
+    -e 's|/home/[A-Za-z0-9._%+-]+|/home/<USER>|g'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]"'\'']*[:=][[:space:]]*")((\\.|[^"\\])*)(")/\1<SERIAL>\7/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*'\'')((\\.|[^'\''\\])*)('\'')/\1<SERIAL>\7/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*['\''"]?)([^[:space:],;\"'\'']+)/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*(number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?[[:space:]]+)([A-Za-z0-9][A-Za-z0-9_-]{2,})/\1<SERIAL>/gI'
     -e 's/(iSerial(number)?[[:space:]]+([0-9]+[[:space:]]+)?)[^[:space:]]+/\1<SERIAL>/gI'
+    -e 's/\b([A-Za-z]*[Ss][Ee][Rr][Ii][Aa][Ll])([[:space:]]+)([A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*)/\1\2<SERIAL>/gI'
+    -e 's/\b([A-Za-z]*[Ss][Ee][Rr][Ii][Aa][Ll])([[:space:]]+)([A-Za-z]{8,})/\1\2<SERIAL>/gI'
     -e 's/[Ss]erial[[:space:]]+[Nn]umber[[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][Nn][Uu][Mm][Bb][Ee][Rr][[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss]erial[[:space:]]+[Nn][Oo]\.?[[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
@@ -99,14 +112,9 @@ REDACT_ARGS=(
     -e 's/[Ss][Nn][[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][[:space:]]*[:=][[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
 )
-if [ -n "$REDACT_HOSTNAME" ]; then
-    REDACT_ARGS+=(
-        -e "s/([^A-Za-z0-9_])${REDACT_HOSTNAME}([^A-Za-z0-9_])/\\1<HOSTNAME>\\2/Ig"
-        -e "s/^${REDACT_HOSTNAME}([^A-Za-z0-9_])/<HOSTNAME>\\1/Ig"
-        -e "s/([^A-Za-z0-9_])${REDACT_HOSTNAME}\$/<HOSTNAME>\\1/Ig"
-        -e "s/^${REDACT_HOSTNAME}\$/<HOSTNAME>/Ig"
-    )
-fi
+REDACT_ARGS+=(
+    -e "s/(^|[^A-Za-z0-9_])${REDACT_HOSTNAME}/\1<HOSTNAME>/gI"
+)
 
 redact() {
     sed "${REDACT_ARGS[@]}"

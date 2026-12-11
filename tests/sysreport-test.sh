@@ -88,6 +88,36 @@ SENT_HEX32_BARE="0123456789abcdef0123456789abcdef"
 SENT_MAC12="02cafe99aabb"
 SENT_BARE12="deadbeefcafe"
 SENT_PW_NODE="SENTINELPWNODE999"
+SENT_BARE_SERIAL="SENTINELBARESERIAL999"
+SENT_BARE_MIXED="SENTINELBAREMIXED888"
+SENT_BARE_ALPHA="SENTINELBAREALPHAONLY"
+SENT_QSER_HEAD="SENTINELQSERHEAD111"
+SENT_QSER_TAIL="SENTINELQSERTAIL222"
+SENT_QSER_SQ_HEAD="SENTINELQSERSQHEAD333"
+SENT_QSER_SQ_TAIL="SENTINELQSERSQTAIL444"
+SENT_JSONSER_HEAD="SENTINELJSONHEAD555"
+SENT_JSONSER_TAIL="SENTINELJSONTAIL666"
+SENT_QROOT_HEAD="SENTINELQROOTHEAD777"
+SENT_QROOT_TAIL="SENTINELQROOTTAIL888"
+SENT_QHOST_HEAD="SENTINELQHOSTHEAD999"
+SENT_QHOST_TAIL="SENTINELQHOSTTAIL000"
+SENT_MAPPER="SENTINELMAPPER999"
+SENT_SERIAL_BYID="SENTINELSERIALBYID999"
+SENT_EUI64="02:ca:fe:ba:be:01:de:ad"
+SENT_EUI64_TAIL=":de:ad"
+SENT_EUI64_HYPH="02-ca-fe-ba-be-01-de-ad"
+SENT_EUI64_HYPH_TAIL="-de-ad"
+SENT_RD_LUKS="SENTINELRDLUKS999"
+SENT_RD_LVM="SENTINELRDLVM999"
+SENT_RD_MD_HEAD="SENTINELRDMDHEAD111"
+SENT_RD_MD_TAIL="SENTINELRDMDTAIL222"
+SENT_ESC_ROOT_HEAD="SENTINELSCROOTHEAD333"
+SENT_ESC_ROOT_TAIL="SENTINELSCROOTTAIL444"
+SENT_ALSA_COLON="SENTINELALSACOLON999"
+SENT_MAPPED_IP="203.0.113.99"
+SENT_HOME_PCT_HEAD="SENTINELHOMEHEAD999"
+SENT_HOME_PCT_TAIL="SENTINELHOMETAIL888"
+SENT_WLAN_MAC="a1b2c3d4e5f6"
 TEST_USER="$(id -un)"
 BASH_BIN="$(command -v bash)"
 
@@ -103,9 +133,11 @@ for f in board_name product_name product_family sys_vendor board_vendor \
     bios_version bios_vendor bios_date modalias uevent; do
     printf 'fixture-%s\n' "$f" > "$SANDBOX/dmi/$f"
 done
-printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cryptdevice=UUID=%s:%s hostname=%s ro /dev/disk/by-label/%s UUID=%s %s hwaddr=%s %s console=tty0 serial console quiet\n' \
+printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cryptdevice=UUID=%s:%s hostname=%s ro /dev/disk/by-label/%s UUID=%s %s hwaddr=%s %s console=tty0 serial console quiet rd.luks.name=%s rd.lvm.lv=%s rd.md.uuid=%s:%s root=LABEL=%s\\ %s serial port ttyS0\n' \
     "$SENT_CMD_BYID" "$SENT_HEX32" "$SENT_UUID" "$SENT_CMD_LUKS" "$SENT_CMD_HOST" \
     "$SENT_CMD_LABEL" "$SENT_VFAT_UUID" "$SENT_HEX32_BARE" "$SENT_MAC12" "$SENT_BARE12" \
+    "$SENT_RD_LUKS" "$SENT_RD_LVM" "$SENT_RD_MD_HEAD" "$SENT_RD_MD_TAIL" \
+    "$SENT_ESC_ROOT_HEAD" "$SENT_ESC_ROOT_TAIL" \
     > "$SANDBOX/cmdline"
 printf '%s\n' "$SENT_HOST" > "$SANDBOX/kernel-hostname"
 printf 'NAME="FixtureOS"\nID=fixture\n' > "$SANDBOX/os-release"
@@ -132,7 +164,8 @@ cat > "$SANDBOX/pw-dump-input" << EOF
   {"id": 40, "props": {"node.name": "alsa_output.platform-avs_ssm4567", "serial": "$SENT_PW_SERIAL"}},
   {"id": 41, "props": {"node.name": "alsa_card.platform-avs_ssm4567", "object.serial": "$SENT_PW_OBJECT"}},
   {"id": 42, "props": {"media.name": "$SENT_PW_MEDIA", "node.name": "some_stream"}},
-  {"id": 43, "props": {"node.name": "alsa_output.usb-VENDOR_$SENT_PW_NODE"}}
+  {"id": 43, "props": {"node.name": "alsa_output.usb-VENDOR_$SENT_PW_NODE"}},
+  {"id": 44, "props": {"node.name": "alsa_output.usb-VENDOR:$SENT_ALSA_COLON"}}
 ]
 EOF
 
@@ -146,7 +179,7 @@ cat > "$SANDBOX/bin/uname" << EOF
 if [ "\${1:-}" = "-n" ]; then
     printf '%s\n' "$SENT_HOST"
 else
-    printf '%s\n' "Linux $SENT_HOST 6.12.0-fixture x86_64 GNU/Linux $SENT_MAC $SENT_IP $SENT_EMAIL SerialNumber=$SENT_SERIAL_1 Serial Number: $SENT_SERIAL_2 serial_number=$SENT_SERIAL_3 POWER_SUPPLY_SERIAL_NUMBER=$SENT_SERIAL_4 SERIAL_NUMBER=$SENT_SERIAL_5 /home/$SENT_HOME_USER"
+    printf '%s\n' "Linux $SENT_HOST $SENT_HOST $SENT_HOST 6.12.0-fixture x86_64 GNU/Linux $SENT_MAC $SENT_IP $SENT_EMAIL SerialNumber=$SENT_SERIAL_1 Serial Number: $SENT_SERIAL_2 serial_number=$SENT_SERIAL_3 POWER_SUPPLY_SERIAL_NUMBER=$SENT_SERIAL_4 SERIAL_NUMBER=$SENT_SERIAL_5 /home/$SENT_HOME_USER"
 fi
 EOF
 cat > "$SANDBOX/bin/lspci" << 'EOF'
@@ -177,6 +210,25 @@ printf '%s\n' "iSerialNumber 1 $SENT_SER_ISN3"
 printf '%s\n' "iSerial $SENT_SER_ISERBARE"
 printf '%s\n' "mac-nosep=$SENT_MAC_NOSEP"
 printf '%s\n' "serial console enabled"
+printf '%s\n' "Serial $SENT_BARE_SERIAL end"
+printf '%s\n' "SeRiAl $SENT_BARE_MIXED end"
+printf '%s\n' "SERIAL $SENT_BARE_ALPHA end"
+printf '%s\n' "serial port ttyS0"
+printf '%s\n' "serial_number=\"$SENT_QSER_HEAD $SENT_QSER_TAIL\" end"
+printf '%s\n' "serial_number='$SENT_QSER_SQ_HEAD $SENT_QSER_SQ_TAIL' end"
+printf '%s\n' "\"serial\": \"$SENT_JSONSER_HEAD $SENT_JSONSER_TAIL\""
+printf '%s\n' "root=\"LABEL=$SENT_QROOT_HEAD $SENT_QROOT_TAIL\" ro"
+printf '%s\n' "hostname=\"$SENT_QHOST_HEAD $SENT_QHOST_TAIL\" ro"
+printf '%s\n' "$SENT_HOST,$SENT_HOST comma-pair"
+printf '%s\n' "$SENT_HOST;$SENT_HOST semicolon-pair"
+printf '%s\n' "/dev/mapper/$SENT_MAPPER"
+printf '%s\n' "/dev/serial/by-id/usb-$SENT_SERIAL_BYID-part1"
+printf '%s\n' "eui64 $SENT_EUI64 end"
+printf '%s\n' "eui64hyph $SENT_EUI64_HYPH end"
+printf '%s\n' "mapped ::ffff:$SENT_MAPPED_IP end"
+printf '%s\n' "/home/$SENT_HOME_PCT_HEAD%$SENT_HOME_PCT_TAIL"
+printf '%s\n' "wlan_mac=$SENT_WLAN_MAC"
+printf '%s\n' "organicdeadbeef0011 benign"
 EOF
 cat > "$SANDBOX/bin/wpctl" << EOF
 #!/bin/sh
@@ -383,7 +435,17 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_SER_NO" "$SENT_SER_ISN3" "$SENT_SER_ISERBARE" \
         "$SENT_CMD_BYID" "$SENT_CMD_LUKS" "$SENT_CMD_HOST" "$SENT_CMD_LABEL" \
         "$SENT_VFAT_UUID" "$SENT_HEX32" "$SENT_HEX32_BARE" "$SENT_MAC12" \
-        "$SENT_MAC_NOSEP"; do
+        "$SENT_MAC_NOSEP" \
+        "$SENT_BARE_SERIAL" "$SENT_BARE_MIXED" "$SENT_BARE_ALPHA" \
+        "$SENT_QSER_HEAD" "$SENT_QSER_TAIL" "$SENT_QSER_SQ_HEAD" \
+        "$SENT_QSER_SQ_TAIL" "$SENT_JSONSER_HEAD" "$SENT_JSONSER_TAIL" \
+        "$SENT_QROOT_HEAD" "$SENT_QROOT_TAIL" "$SENT_QHOST_HEAD" \
+        "$SENT_QHOST_TAIL" "$SENT_MAPPER" "$SENT_SERIAL_BYID" \
+        "$SENT_EUI64" "$SENT_EUI64_TAIL" "$SENT_EUI64_HYPH" \
+        "$SENT_EUI64_HYPH_TAIL" "$SENT_RD_LUKS" "$SENT_RD_LVM" \
+        "$SENT_RD_MD_HEAD" "$SENT_RD_MD_TAIL" "$SENT_ESC_ROOT_HEAD" \
+        "$SENT_ESC_ROOT_TAIL" "$SENT_ALSA_COLON" "$SENT_MAPPED_IP" \
+        "$SENT_HOME_PCT_HEAD" "$SENT_HOME_PCT_TAIL" "$SENT_WLAN_MAC"; do
         if grep -R -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null; then
             fail "sentinel secret leaked into tarball: $secret"
         else
@@ -417,6 +479,28 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "mac-nosep=<MAC>" "labelled mac-nosep 12+ hex MAC should be redacted"
     assert_file_contains "$SANDBOX/extract/hardware/lsusb.txt" "iSerial" "lsusb iSerial label should be kept"
     assert_file_contains "$SANDBOX/extract/hardware/lsusb.txt" "<SERIAL>" "lsusb iSerial value should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/cmdline.txt" "rd.luks.name=<DEVICE>" "cmdline rd.luks.name= value should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/cmdline.txt" "rd.lvm.lv=<DEVICE>" "cmdline rd.lvm.lv= value should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/cmdline.txt" "rd.md.uuid=<DEVICE>" "cmdline rd.md.uuid= value should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/cmdline.txt" "serial port ttyS0" "benign 'serial port ttyS0' in cmdline should be preserved"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial port ttyS0" "benign 'serial port ttyS0' in dmesg should be preserved"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "Serial <SERIAL>" "bare serial value should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "SeRiAl <SERIAL>" "mixed-case bare serial value should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number=\"<SERIAL>\"" "double-quoted serial should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number='<SERIAL>'" "single-quoted serial should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" '"serial": "<SERIAL>"' "JSON serial should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "root=<DEVICE>" "quoted root= value in dmesg should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "hostname=<HOSTNAME>" "quoted hostname= value in dmesg should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "<HOSTNAME>,<HOSTNAME>" "comma-separated hostname pair should both be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "<HOSTNAME>;<HOSTNAME>" "semicolon-separated hostname pair should both be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "<DEVICE>" "/dev/mapper and /dev/serial/by-id values should be redacted to <DEVICE>"
+    assert_file_not_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "/dev/mapper/$SENT_MAPPER" "/dev/mapper sentinel should not remain in dmesg"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "eui64 <MAC> end" "EUI-64 colon form should be redacted as one <MAC>"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "eui64hyph <MAC> end" "EUI-64 hyphen form should be redacted as one <MAC>"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "mapped <IP6> end" "IPv4-mapped IPv6 should be redacted as one <IP6>"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "/home/<USER>" "/home user with % suffix should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "wlan_mac=<MAC>" "labelled wlan_mac MAC should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "organicdeadbeef0011" "unlabelled hex-like suffix inside a word should be preserved"
 
     # pw-dump: only ALSA node.name lines survive.
     assert_file_contains "$SANDBOX/extract/audio/pw-dump.json" '"node.name": "alsa_output.platform-avs_ssm4567"' "pw-dump ALSA node.name should be kept"
@@ -437,6 +521,7 @@ if [ -f "$ARCHIVE" ]; then
     # Generic redaction markers in uname output.
     assert_file_contains "$SANDBOX/extract/system/uname.txt" "<MAC>" "MAC should be redacted"
     assert_file_contains "$SANDBOX/extract/system/uname.txt" "<HOSTNAME>" "hostname should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/uname.txt" "<HOSTNAME> <HOSTNAME> <HOSTNAME>" "adjacent hostname repetitions in uname should all be redacted"
     assert_file_contains "$SANDBOX/extract/system/uname.txt" "<SERIAL>" "structured serial should be redacted"
 fi
 assert_no_staging_left "normal run should remove its staging dir"
