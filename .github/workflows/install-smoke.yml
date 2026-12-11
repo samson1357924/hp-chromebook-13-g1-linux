@@ -154,6 +154,9 @@ jobs:
         run: |
           apt-get update -y
           apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3
+          # Real alice account so the user-scope ownership fallback
+          # assert in tests/rollback-test.sh (#44) can run.
+          id alice > /dev/null 2>&1 || useradd -m alice
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

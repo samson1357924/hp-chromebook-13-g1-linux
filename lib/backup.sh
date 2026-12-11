@@ -15,6 +15,15 @@ BACKUP_BASE_DIR="${CROS_ENABLEMENT_BACKUP_DIR:-/var/backups/cros-enablement}"
 MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
+# User-scoped manifest records (#48, shared contract with #47): a record
+# may carry "user": "<username>" (absent = system/root record, as before).
+# rollback_component scopes such a record to its owner's home only —
+# /home/<user>/ (or /root/ when user=root) — never a blanket /home, and
+# writers validate the value against ^[a-z_][a-z0-9_-]*$ (root matches);
+# a malformed user field is treated like a malformed "components" field:
+# corrupt-abort for manifest writers/readers, per-record isolation on
+# rollback, and a warning from the dry-run validator.
+
 manifest_has_target() {
     # $1=target; returns 0 if already tracked in the manifest, 1 if absent
     # or untracked, and 2 if the manifest exists but is corrupt/unreadable.
@@ -25,7 +34,7 @@ manifest_has_target() {
     [ -f "$MANIFEST_FILE" ] || return 1
     local rc=0
     python3 -c '
-import json, sys, os
+import json, re, sys, os
 mp, t = sys.argv[1], sys.argv[2]
 if not os.path.exists(mp):
     sys.exit(1)
@@ -40,6 +49,10 @@ try:
             comps = r["components"]
             if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
                 raise ValueError("\"components\" is not a list of non-empty strings")
+        if isinstance(r, dict) and "user" in r:
+            u = r["user"]
+            if not isinstance(u, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", u or ""):
+                raise ValueError("\"user\" is not a valid username")
 except Exception as e:
     print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
     sys.exit(2)
@@ -64,8 +77,38 @@ sys.exit(0 if any(isinstance(r, dict) and r.get("target") == t for r in records)
     return 0
 }
 
+manifest_recorded_backup_path() {
+    # $1=target; print the backup_path recorded for the first matching
+    # manifest record, or nothing when absent/corrupt/unreadable.
+    # Mirrors manifest_has_target's reader; emptiness is NOT proof of
+    # "untracked" (a corrupt manifest also yields empty) — callers
+    # making safety decisions must still go through the aware writer,
+    # which aborts loudly on a corrupt manifest before mutating.
+    [ -f "$MANIFEST_FILE" ] || return 0
+    python3 -c '
+import json, sys, os
+mp, t = sys.argv[1], sys.argv[2]
+if not os.path.exists(mp):
+    raise SystemExit
+try:
+    with open(mp) as f:
+        d = json.load(f)
+except Exception:
+    raise SystemExit
+if not isinstance(d, dict):
+    raise SystemExit
+for r in d.get("records", []):
+    if isinstance(r, dict) and r.get("target") == t:
+        bp = r.get("backup_path")
+        if isinstance(bp, str):
+            print(bp)
+        break
+' "$MANIFEST_FILE" "$1" 2> /dev/null || true
+}
+
 backup_file_manifest_aware() {
     # $1=target $2=component [$3=force refresh: 1 backs up even if tracked]
+    # [$4=user: owning username for user-scoped records; empty = system]
     # On re-install of an already-tracked target, keep the ORIGINAL backup
     # (first backup) instead of overwriting it with our custom version, so
     # rollback can always restore the pre-customization file. Force refresh is
@@ -77,7 +120,11 @@ backup_file_manifest_aware() {
     # "components" owners, and the file is only restored/removed when the
     # LAST owner rolls back. The legacy "component" field stays populated
     # with the first owner for downgrade/mixed-version readers.
-    local target="$1" component="$2" force="${3:-0}"
+    local target="$1" component="$2" force="${3:-0}" user="${4:-}"
+    if [ -n "$user" ] && ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_error "Invalid user '$user' for user-scoped backup of $target; refusing to record it."
+        return 1
+    fi
     local existed=0
     if [ -e "$target" ] || [ -L "$target" ]; then
         existed=1
@@ -109,7 +156,7 @@ backup_file_manifest_aware() {
         # backup, was_existing, or installed_at. No re-backup happens here,
         # so the first-install baseline survives. In dry-run
         # manifest_add_entry is a no-op preview and nothing is persisted.
-        if ! manifest_add_entry "$target" "$component" "$existed" ""; then
+        if ! manifest_add_entry "$target" "$component" "$existed" "" "" "$user"; then
             log_error "Failed to record component '$component' as co-owner of $target in install manifest; aborting."
             return 1
         fi
@@ -120,7 +167,7 @@ backup_file_manifest_aware() {
     backup_file "$target" || return 1
     # $force is forwarded so a refresh updates the baseline backup while
     # preserving any existing co-owners (see manifest_add_entry).
-    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}" "$force"; then
+    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}" "$force" "$user"; then
         log_error "Failed to record backup for $target in install manifest; aborting."
         return 1
     fi
@@ -417,6 +464,7 @@ backup_file() {
 
 manifest_add_entry() {
     # $1=target $2=component $3=was_existing $4=backup_path [$5=force refresh]
+    # [$6=user: owning username for user-scoped records; empty = system]
     # Records are keyed by target and reference-counted by component: if the
     # target is already recorded, this MERGES instead of replacing — the
     # calling component is appended to "components" if new (legacy records
@@ -436,6 +484,11 @@ manifest_add_entry() {
     local was_existing="$3" # 1 = yes, 0 = created new
     local backup_path="${4:-}"
     local refresh="${5:-0}"
+    local user="${6:-}"
+    if [ -n "$user" ] && ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_error "Invalid user '$user' for manifest record of $target; refusing to record it."
+        return 1
+    fi
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
@@ -457,7 +510,7 @@ manifest_add_entry() {
         return 1
     fi
     sudo python3 -c '
-import json, sys, os
+import json, re, sys, os
 manifest_path = sys.argv[1]
 target = sys.argv[2]
 comp = sys.argv[3]
@@ -465,6 +518,10 @@ existing = sys.argv[4] == "1"
 ts = sys.argv[5]
 bp = sys.argv[6] if len(sys.argv) > 6 else ""
 refresh = len(sys.argv) > 7 and sys.argv[7] == "1"
+rec_user = sys.argv[8] if len(sys.argv) > 8 else ""
+if rec_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", rec_user):
+    print(f"Error: invalid user {rec_user!r} for manifest record of {target}", file=sys.stderr)
+    sys.exit(1)
 
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(manifest_path):
@@ -494,6 +551,11 @@ for r in data["records"]:
         comps = r["components"]
         if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
             print(f"Error: corrupt install manifest {manifest_path}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+            sys.exit(1)
+    if isinstance(r, dict) and "user" in r:
+        u = r["user"]
+        if not isinstance(u, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", u or ""):
+            print(f"Error: corrupt install manifest {manifest_path}: \"user\" is not a valid username", file=sys.stderr)
             sys.exit(1)
 owners = []
 existing_rec = None
@@ -532,21 +594,32 @@ if existing_rec is not None:
         existing_rec["was_existing"] = existing
         existing_rec["installed_at"] = ts
         existing_rec["backup_path"] = bp
+        # A refresh without a user preserves an existing user scope;
+        # only a non-empty user re-scopes the refreshed baseline.
+        if rec_user:
+            existing_rec["user"] = rec_user
+    elif rec_user and "user" not in existing_rec:
+        # Upgrade a legacy system record to user-scoped; an existing
+        # user field is first-wins like the baseline backup fields.
+        existing_rec["user"] = rec_user
 else:
-    data["records"].append({
+    new_rec = {
         "target": target,
         "component": comp,
         "components": [comp] if comp else [],
         "was_existing": existing,
         "installed_at": ts,
         "backup_path": bp
-    })
+    }
+    if rec_user:
+        new_rec["user"] = rec_user
+    data["records"].append(new_rec)
 
 tmp_manifest = manifest_path + ".tmp"
 with open(tmp_manifest, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp_manifest, manifest_path)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh" || return 1
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh" "$user" || return 1
 }
 
 rollback_component() {
@@ -572,7 +645,7 @@ rollback_component() {
         if ! command -v python3 > /dev/null 2>&1; then
             log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
         elif ! sudo -n python3 -c '
-import json, sys
+import json, re, sys
 try:
     with open(sys.argv[1]) as f:
         d = json.load(f)
@@ -586,6 +659,10 @@ try:
             comps = r["components"]
             if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
                 sys.exit(1)
+        if isinstance(r, dict) and "user" in r:
+            u = r["user"]
+            if not isinstance(u, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", u or ""):
+                sys.exit(1)
 except Exception:
     sys.exit(1)
 ' "$MANIFEST_FILE" 2> /dev/null; then
@@ -596,19 +673,47 @@ except Exception:
 
     if command -v python3 > /dev/null 2>&1; then
         local allowed_prefixes
-        allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+        # /var/lib/alsa/ is alsactl persistent state (asound.state), a
+        # component-managed file the audio installer snapshots (#48).
+        allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /var/lib/alsa/}"
         local py_rc=0
         sudo python3 -c '
-import json, os, sys, shutil, glob, fnmatch, tempfile
+import json, os, pwd, re, sys, shutil, glob, fnmatch, tempfile
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
 backup_base = sys.argv[3]
 allowed_prefixes = tuple(sys.argv[4].split())
 
+USER_RE = re.compile(r"[a-z_][a-z0-9_-]*")
+
 def in_scope(path):
     # Literal prefix (system defaults like /etc/) or glob pattern (tests)
     return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+
+def in_user_scope(path, user):
+    # User-scoped record (#48): in scope iff under the RECORD OWNER
+    # home — per-record, never blanket /home. The home is the pw_dir
+    # of the pwd entry (covers non-/home homes like /var/home/<user>);
+    # unknown users fall back to /home/<user>/. Test sandboxes may
+    # add an allowed prefix that is exactly a fake
+    # <root>/home/<user>/ (or /root/) tree via
+    # CROS_ENABLEMENT_ALLOWED_PREFIXES; production defaults add none.
+    # The suffix escape hatch is checked independently of pw_dir.
+    prefixes = []
+    try:
+        pw_dir = pwd.getpwnam(user).pw_dir.rstrip("/")
+        if pw_dir:
+            prefixes.append(pw_dir + "/")
+    except KeyError:
+        pass
+    prefixes.append(f"/home/{user}/")
+    if user == "root":
+        prefixes.append("/root/")
+    for p in allowed_prefixes:
+        if p.endswith(f"/home/{user}/") or (user == "root" and p.endswith("/root/")):
+            prefixes.append(p)
+    return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in prefixes)
 
 def find_backup(rec, target):
     # Prefer the backup recorded at install time. This is the
@@ -630,7 +735,7 @@ def find_backup(rec, target):
     matches = sorted(glob.glob(pattern))
     return matches[0] if matches else None
 
-def restore_backup(original_backup, target):
+def restore_backup(original_backup, target, rec_user=None):
     # Atomic restore: build the restored content at a unique temp sibling
     # in the target parent directory, then rename it into place. Any
     # validation/copy failure removes only the temp and leaves the
@@ -713,9 +818,20 @@ def restore_backup(original_backup, target):
     # Best-effort ownership: when running as root, restored paths are
     # newly created root-owned files; chown them back to the backup
     # owner. Failures (e.g. PermissionError) never fail the restore.
+    # User-scoped fallback (#48): a backup made as the owning user
+    # (cp -a run as that user) already lstats to that user, but a
+    # root-made backup whose owner is root is chowned to the record
+    # owner instead, so the restored file lands in the right home.
     if os.geteuid() == 0:
+        uid, gid = backup_stat.st_uid, backup_stat.st_gid
+        if rec_user and rec_user != "root" and uid == 0:
+            try:
+                pw = pwd.getpwnam(rec_user)
+                uid, gid = pw.pw_uid, pw.pw_gid
+            except KeyError:
+                pass
         try:
-            os.lchown(target, backup_stat.st_uid, backup_stat.st_gid)
+            os.lchown(target, uid, gid)
         except OSError:
             pass
 
@@ -852,8 +968,14 @@ for rec in records:
         recorded_backup = rec.get("backup_path")
         if recorded_backup is not None and not isinstance(recorded_backup, str):
             raise ValueError(f"malformed record (backup_path is not a string): {rec!r}")
+        rec_user = rec.get("user")
+        if "user" in rec and (not isinstance(rec_user, str) or not USER_RE.fullmatch(rec_user or "")):
+            raise ValueError(f"malformed record (user is not a valid username): {rec!r}")
         real = os.path.realpath(target)
-        if real in PROTECTED_DIRS or not in_scope(real):
+        # Per-record scope: a user record is judged against its OWN
+        # user home; system records keep the allowed-prefix logic.
+        scoped = in_user_scope(real, rec_user) if rec_user else in_scope(real)
+        if real in PROTECTED_DIRS or not scoped:
             # Out-of-scope records stay wholly untouched (owners intact),
             # exactly like sole-owner records: no file mutation and no
             # manifest bookkeeping mutation, so a retry after fixing the
@@ -893,7 +1015,7 @@ for rec in records:
                 failures += 1
                 continue
             print(f"  [RESTORING MISSING FILE] {original_backup} -> {target}")
-            restore_backup(original_backup, target)
+            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None)
             continue
         if not was_existing:
             if os.path.isdir(target) and not os.path.islink(target):
@@ -910,7 +1032,7 @@ for rec in records:
         original_backup = find_backup(rec, target)
         if original_backup:
             print(f"  [RESTORING PREVIOUS BACKUP] {original_backup} -> {target}")
-            restore_backup(original_backup, target)
+            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None)
         else:
             print(f"  [FAILED] {target} existed prior to install but no backup was found; leaving intact and keeping record.", file=sys.stderr)
             remaining_records.append(rec)

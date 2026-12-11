@@ -31,6 +31,12 @@ AVS_KERNEL_RELEASE="${CROS_AVS_KERNEL_RELEASE:-}"
 AVS_MODPROBE_DIR="${CROS_AVS_MODPROBE_DIR:-/etc/modprobe.d}"
 AVS_CMDLINE_FILE="${CROS_AVS_CMDLINE_FILE:-/proc/cmdline}"
 
+# ALSA persistent mixer state (alsactl store target). Snapshotted before
+# alsactl init/store and fix_mixers mutate it (#48) so uninstall can
+# restore it (or remove the file alsactl created). Pointed at a fixture
+# by the hermetic tests.
+ASOUND_STATE="${CROS_ASOUND_STATE_FILE:-/var/lib/alsa/asound.state}"
+
 # UCM files that may carry the front-end PCM index for the Chell AVS cards.
 # Printed as a function so tests can override UCM_DST after sourcing.
 ucm_pcm_files() {
@@ -171,21 +177,189 @@ wpctl_as_real_user() {
     fi
 }
 
-wpctl_set_default() {
-    # Preserve wpctl's exit status so the caller can report a failed pin.
-    local id="$1" real_user real_uid me
-    real_user="$(get_real_user 2> /dev/null || true)"
-    real_uid="$(get_real_user_uid 2> /dev/null || true)"
+wpctl_set_default_for_user() {
+    # $1=user $2=id — preserve wpctl's exit status so callers can react.
+    local user="$1" id="$2" uid me
     me="$(id -un 2> /dev/null || true)"
-    if [ -n "$real_user" ] && [ "$real_user" != "root" ] && [ -d "/run/user/$real_uid" ]; then
-        if [ "$real_user" = "$me" ]; then
-            XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl set-default "$id" 2> /dev/null
+    uid="$(id -u "$user" 2> /dev/null || get_real_user_uid 2> /dev/null || true)"
+    if [ -n "$user" ] && [ "$user" != "root" ] && [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
+        if [ "$user" = "$me" ]; then
+            XDG_RUNTIME_DIR="/run/user/$uid" wpctl set-default "$id" 2> /dev/null
         else
-            sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl set-default "$id" 2> /dev/null
+            sudo -u "$user" XDG_RUNTIME_DIR="/run/user/$uid" wpctl set-default "$id" 2> /dev/null
         fi
     else
         wpctl set-default "$id" 2> /dev/null
     fi
+}
+
+wpctl_set_default() {
+    # Preserve wpctl's exit status so the caller can report a failed pin.
+    local id="$1"
+    wpctl_set_default_for_user "$(get_real_user 2> /dev/null || true)" "$id"
+}
+
+wpctl_default_sink_id() {
+    # $1 = wpctl status output; print the numeric id of the *-marked
+    # (default) sink in the Sinks section, or nothing when there is none.
+    printf '%s\n' "$1" \
+        | sed -n '/Sinks:/,/Sources:/p' \
+        | grep -E '\*' | head -n 1 \
+        | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/' || true
+}
+
+wpctl_default_sink_name() {
+    # $1 = wpctl status output; print the name (node name for
+    # `status -n`, friendly description otherwise) of the *-marked
+    # sink in the Sinks section, or nothing. Node ids are assigned
+    # per WirePlumber session, so the name is the durable identity
+    # of the pre-install default (#48 fix-up); the id is only a
+    # fallback for restore resolution.
+    printf '%s\n' "$1" \
+        | sed -n '/Sinks:/,/Sources:/p' \
+        | grep -E '\*' | head -n 1 \
+        | sed -E 's/^[^0-9]*[0-9]+\.[[:space:]]*//; s/[[:space:]]*\[.*$//' || true
+}
+
+wpctl_sink_id_for_name() {
+    # $1 = wpctl status -n output $2 = sink node name; print the
+    # current numeric id of the named sink in the Sinks section.
+    # Exact name match (parsed like wpctl_default_sink_name: strip
+    # the leading "id." segment and trailing " [vol...]")), never a
+    # substring match — a superstring sink listed first (e.g.
+    # ...-analog-stereo-surround before ...-analog-stereo) must not
+    # shadow the exact node.
+    local line id candidate sink_section
+    sink_section="$(printf '%s\n' "$1" | sed -n '/Sinks:/,/Sources:/p')"
+    while IFS= read -r line; do
+        candidate="$(printf '%s' "$line" | sed -E 's/^[^0-9]*[0-9]+\.[[:space:]]*//; s/[[:space:]]*\[.*$//')"
+        if [ "$candidate" = "$2" ]; then
+            id="$(printf '%s' "$line" | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/')"
+            case "$id" in
+                '' | *[!0-9]*) ;;
+                *)
+                    printf '%s\n' "$id"
+                    return 0
+                    ;;
+            esac
+        fi
+    done <<< "$sink_section"
+    return 0
+}
+
+wpctl_status_for_user() {
+    # $1=user; remaining args go to wpctl (e.g. status -n). Mirrors
+    # wpctl_as_real_user but for an explicit user (sidecar owner).
+    local user="$1"
+    shift
+    local uid me
+    me="$(id -un 2> /dev/null || true)"
+    uid="$(id -u "$user" 2> /dev/null || get_real_user_uid 2> /dev/null || true)"
+    if [ -n "$user" ] && [ "$user" != "root" ] && [ -n "$uid" ] && [ -d "/run/user/$uid" ]; then
+        if [ "$user" = "$me" ]; then
+            XDG_RUNTIME_DIR="/run/user/$uid" wpctl "$@" 2> /dev/null || true
+        else
+            sudo -u "$user" XDG_RUNTIME_DIR="/run/user/$uid" wpctl "$@" 2> /dev/null || true
+        fi
+    else
+        wpctl "$@" 2> /dev/null || true
+    fi
+}
+
+wpctl_default_sidecar() {
+    # $1=user — sidecar holding that user's pre-install default sink id.
+    printf '%s/wpctl-default-%s.txt' "$BACKUP_BASE_DIR" "$1"
+}
+
+snapshot_wpctl_default() {
+    # $1=prior default sink id (may be empty) $2=prior sink node name
+    # (may be empty) $3=owning user
+    # The prior WirePlumber default is session state, not a deployed
+    # file, so it is kept in a sidecar next to the backups rather than
+    # inventing a non-file manifest record (#48). Sidecar format:
+    # line 1 = captured id, line 2 = captured node name (ids are
+    # session-scoped, so restore resolves the name to the then-current
+    # id and only falls back to line 1). First snapshot wins: a
+    # reinstall must not overwrite the pre-install default (which is
+    # exactly the state our first pin replaced) with the pinned id.
+    # An empty prior id means there was nothing capturable to restore,
+    # so the pin may still proceed; a write failure refuses the pin.
+    local prior_id="$1" prior_name="${2:-}" user="${3:-}"
+    [ -n "$user" ] || user="$(get_real_user 2> /dev/null || true)"
+    [ -n "$user" ] || user="$(id -un 2> /dev/null || true)"
+    if [ -z "$prior_id" ]; then
+        log_info "No prior default sink captured; nothing to snapshot for wpctl default restore."
+        return 0
+    fi
+    if ! [[ "$prior_id" =~ ^[0-9]+$ ]]; then
+        log_warn "Ignoring non-numeric prior default sink id '$prior_id'; nothing to snapshot."
+        return 0
+    fi
+    if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_warn "Cannot snapshot wpctl default for invalid user '$user'."
+        return 1
+    fi
+    local sidecar
+    sidecar="$(wpctl_default_sidecar "$user")"
+    if [ -e "$sidecar" ]; then
+        log_info "Keeping first wpctl default snapshot: $sidecar"
+        return 0
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would snapshot wpctl default sink $prior_id for $user to $sidecar"
+        return 0
+    fi
+    if [[ "$prior_name" == *$'\n'* || "$prior_name" == *$'\r'* ]]; then
+        prior_name=""
+    fi
+    sudo mkdir -p "$BACKUP_BASE_DIR" || return 1
+    {
+        printf '%s\n' "$prior_id"
+        printf '%s\n' "$prior_name"
+    } | sudo tee "$sidecar" > /dev/null || return 1
+}
+
+restore_wpctl_default() {
+    # Restore the wpctl default from each sidecar as its owning user,
+    # then remove the sidecar after the attempt (success or failure):
+    # keeping a failed snapshot would pin an ancient id again on the
+    # next install's first-wins snapshot. Best-effort: never fails.
+    local sidecar user prior_id prior_name="" live_status="" resolved_id=""
+    for sidecar in "$BACKUP_BASE_DIR"/wpctl-default-*.txt; do
+        [ -e "$sidecar" ] || continue
+        user="${sidecar##*/wpctl-default-}"
+        user="${user%.txt}"
+        prior_id="$(sed -n '1p' "$sidecar" 2> /dev/null | tr -d '[:space:]' || true)"
+        prior_name="$(sed -n '2p' "$sidecar" 2> /dev/null || true)"
+        if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]] || ! [[ "$prior_id" =~ ^[0-9]+$ ]]; then
+            log_warn "Ignoring malformed wpctl default sidecar $sidecar; removing it."
+            if [ "${DRY_RUN:-0}" != "1" ]; then
+                sudo rm -f "$sidecar" 2> /dev/null || true
+            fi
+            continue
+        fi
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Would restore wpctl default sink $prior_id for $user"
+            continue
+        fi
+        # Ids are session-scoped: resolve the stored node name to its
+        # current id via a live status -n; fall back to the stored id
+        # when the name is absent or no longer resolves.
+        if [ -n "$prior_name" ]; then
+            live_status="$(wpctl_status_for_user "$user" status -n)"
+            resolved_id="$(wpctl_sink_id_for_name "$live_status" "$prior_name")"
+            if [ -n "$resolved_id" ]; then
+                prior_id="$resolved_id"
+            fi
+        fi
+        if wpctl_set_default_for_user "$user" "$prior_id"; then
+            log_success "Restored wpctl default sink $prior_id for $user."
+        else
+            log_warn "Could not restore wpctl default sink $prior_id for $user; removing sidecar after the attempt."
+        fi
+        sudo rm -f "$sidecar" 2> /dev/null || true
+    done
+    return 0
 }
 
 show_help() {
@@ -344,6 +518,9 @@ check_audio_status() {
 uninstall_audio() {
     log_section "Uninstalling Chell AVS Audio Configs"
     if [ ! -f "$MANIFEST_FILE" ]; then
+        # The wpctl sidecar can outlive a manually deleted manifest, so
+        # still attempt its restore before the no-op return.
+        restore_wpctl_default
         # Idempotent no-op, matching the other components: a clean system has
         # nothing to roll back and `setup.sh --uninstall --dry-run` must pass.
         log_warn "No install manifest found at $MANIFEST_FILE; nothing to roll back."
@@ -355,6 +532,16 @@ uninstall_audio() {
         log_error "Audio rollback failed; not pruning directories or restarting services."
         return "$rc"
     fi
+    # Restoring asound.state (via the manifest record taken in
+    # install_audio) only fixes the file; reapply it to the running
+    # cards so the pre-install mixer state is live again, not just on
+    # disk. Best-effort: when the snapshot recorded was_existing=false
+    # the file was removed and alsactl restore may legitimately fail.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would run alsactl restore to reapply restored $ASOUND_STATE"
+    else
+        sudo alsactl restore 2> /dev/null || log_warn "alsactl restore failed (best effort); restored ALSA state $ASOUND_STATE will apply on next boot/login."
+    fi
     # Extra cleanup for empty conf.d dirs that were never tracked (if user
     # manually created). Never remove the package-owned conf.d parent: only
     # the avs_* directories that this installer may have created.
@@ -365,6 +552,9 @@ uninstall_audio() {
     else
         log_dryrun "Would prune empty $UCM_DST/conf.d/avs_* if empty"
     fi
+    # Restore the pre-install wpctl default sink (sidecar; handles its
+    # own dry-run preview and removing itself after the attempt).
+    restore_wpctl_default
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would restart PipeWire/WirePlumber for the real user session"
     else
@@ -372,8 +562,12 @@ uninstall_audio() {
         local real_user real_uid
         real_user="$(get_real_user)"
         real_uid="$(get_real_user_uid)"
-        if [ -n "$real_user" ] && [ -d "/run/user/$real_uid" ]; then
+        # Mirror install_audio's restart logic (incl. the current-user
+        # fallback) so uninstall behaves the same in a root session.
+        if [ -n "$real_user" ] && [ "$real_user" != "root" ] && [ -d "/run/user/$real_uid" ]; then
             sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$real_uid" systemctl --user restart pipewire wireplumber 2> /dev/null || true
+        elif systemctl --user restart wireplumber 2> /dev/null; then
+            :
         fi
         log_success "Rollback complete."
     fi
@@ -615,6 +809,21 @@ fix_ucm_pcm_index() {
     return "$fail"
 }
 
+snapshot_asound_state() {
+    # Snapshot $ASOUND_STATE before anything mutates mixer state
+    # (alsactl init, fix_mixers, alsactl store) in install_audio (#48).
+    # backup_file_manifest_aware is first-wins (a reinstall keeps the
+    # pre-install state) and records was_existing=false when the file
+    # is absent, so rollback removes a state file alsactl created.
+    # Raw amixer sets in fix_mixers need no per-control snapshot: their
+    # persistent result IS asound.state, and uninstall reapplies the
+    # restored file to the running cards with alsactl restore.
+    if ! backup_file_manifest_aware "$ASOUND_STATE" "audio"; then
+        log_error "Failed to snapshot ALSA state $ASOUND_STATE; refusing to mutate mixer state without a rollback snapshot."
+        return 1
+    fi
+}
+
 fix_mixers() {
     log_info "Unmuting & setting ALSA mixers (using ALSA IDs) ..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -672,7 +881,18 @@ deploy_wireplumber() {
             log_error "  Failed to install: $dst"
         fi
     done
-    # Clean up legacy per-user WirePlumber override that shadows /etc (review finding)
+    # Clean up legacy per-user WirePlumber override that shadows /etc
+    # (review finding). Scope (A3): only the invoking (real) user's home
+    # is cleaned and recorded; other users' homes are intentionally
+    # untouched (their overrides, if any, are theirs to remove).
+    # Each legacy file is backed up first via
+    # backup_file_manifest_aware (%N-precision timestamp under
+    # $BACKUP_BASE_DIR, so same-second installs cannot overwrite) with
+    # a user-scoped manifest record (user=$real_user, backup_path =
+    # that timestamped copy); uninstall then restores it with the
+    # owner's uid/gid instead of losing the user's settings (#48).
+    # If the backup or the manifest record fails, the legacy file is
+    # left in place (same failure posture as the pre-manifest code).
     local real_user real_uid
     real_user="$(get_real_user)"
     real_uid="$(get_real_user_uid)"
@@ -687,14 +907,32 @@ deploy_wireplumber() {
                 if [ "${DRY_RUN:-0}" = "1" ]; then
                     log_dryrun "Would backup & remove $legacy (shadowing /etc)"
                 else
-                    local ts
-                    ts=$(date '+%Y%m%d_%H%M%S')
-                    local backup_path="$BACKUP_BASE_DIR/${ts}${legacy}"
-                    if sudo mkdir -p "$(dirname "$backup_path")" \
-                        && sudo cp -a "$legacy" "$backup_path" 2> /dev/null; then
+                    # Reinstall guard: this loop only runs for files
+                    # that exist now. If a tracked override was
+                    # recreated by the user with NEW content (or its
+                    # recorded backup is gone), a force-0 aware call
+                    # would keep the stale first backup and the rm
+                    # below would delete the new content unrestored.
+                    # Refresh the baseline in that case; an identical
+                    # recreate (or an untracked first sighting, where
+                    # force is equivalent) keeps force=0/first-wins.
+                    # Empty recorded backup (untracked, or corrupt
+                    # manifest) also selects force=1 — the aware call
+                    # then aborts loudly on a corrupt manifest before
+                    # anything is removed.
+                    local legacy_force=0 recorded_backup
+                    recorded_backup="$(manifest_recorded_backup_path "$legacy")"
+                    if [ -z "$recorded_backup" ]; then
+                        legacy_force=1
+                    elif [ ! -e "$recorded_backup" ] && [ ! -L "$recorded_backup" ]; then
+                        legacy_force=1
+                    elif ! cmp -s "$legacy" "$recorded_backup"; then
+                        legacy_force=1
+                    fi
+                    if backup_file_manifest_aware "$legacy" "audio" "$legacy_force" "$real_user"; then
                         # Remove as the owning user to avoid root-owned leftover
                         if sudo -u "$real_user" rm -f "$legacy" 2> /dev/null || sudo rm -f "$legacy" 2> /dev/null; then
-                            log_success "  Removed legacy per-user config (backed up to $backup_path)"
+                            log_success "  Removed legacy per-user config $legacy (backup recorded in install manifest)"
                         else
                             log_warn "  Backed up but could not remove $legacy"
                         fi
@@ -729,6 +967,13 @@ install_audio() {
     deploy_wireplumber
 
     log_step 3 5 "Initializing ALSA controls..."
+    # Snapshot asound.state BEFORE alsactl init / fix_mixers / alsactl
+    # store mutate it, so uninstall can restore the pre-install mixer
+    # state (#48). A failed snapshot aborts before any mutation.
+    if ! snapshot_asound_state; then
+        log_error "ALSA state snapshot failed; aborting install before alsactl init."
+        return 1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "sudo alsactl init"
     else
@@ -737,7 +982,7 @@ install_audio() {
     fi
 
     log_step 4 5 "Restarting PipeWire & WirePlumber..."
-    local real_user real_uid ssm_sink wp_status wp_names sink_section restarted=0
+    local real_user real_uid ssm_sink wp_status wp_names sink_section restarted=0 prior_default prior_name
     real_user="$(get_real_user)"
     real_uid="$(get_real_user_uid)"
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -773,7 +1018,22 @@ install_audio() {
             ssm_sink="$(printf '%s\n' "$sink_section" | grep -i "ssm4567" | head -n1 | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/')"
             case "$ssm_sink" in '' | *[!0-9]*) ssm_sink="" ;; esac
             if [ -n "$ssm_sink" ]; then
-                if wpctl_set_default "$ssm_sink"; then
+                # Snapshot the current (pre-pin) default first (#48):
+                # first-wins sidecar, restored by uninstall. Books
+                # are kept before wpctl set-default persists the pin.
+                prior_default="$(wpctl_default_sink_id "$wp_status")"
+                if [ -z "$prior_default" ]; then
+                    prior_default="$(wpctl_default_sink_id "$wp_names")"
+                fi
+                # Node name (status -n) is the durable identity; the
+                # friendly description is only a fallback capture.
+                prior_name="$(wpctl_default_sink_name "$wp_names")"
+                if [ -z "$prior_name" ]; then
+                    prior_name="$(wpctl_default_sink_name "$wp_status")"
+                fi
+                if ! snapshot_wpctl_default "$prior_default" "$prior_name" "$real_user"; then
+                    log_warn "Could not snapshot prior default sink; leaving default unchanged."
+                elif wpctl_set_default "$ssm_sink"; then
                     log_info "Pinned default sink to SSM4567 ($ssm_sink)."
                 else
                     log_info "SSM4567 sink $ssm_sink found, but set-default failed; leaving default unchanged."
