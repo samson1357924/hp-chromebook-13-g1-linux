@@ -52,6 +52,29 @@ assert_file_unchanged() {
     fi
 }
 
+manifest_shared_summary() {
+    # $1=sandbox $2=target; prints "<components-json>|<component>|<was_existing>"
+    # for the first record for $2, or NORECORD/NOMANIFEST. Legacy records
+    # without "components" print "null" for the components field.
+    python3 -c '
+import json, os, sys
+mp, target = sys.argv[1], sys.argv[2]
+if not os.path.exists(mp):
+    print("NOMANIFEST")
+    raise SystemExit
+for r in json.load(open(mp)).get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        print("%s|%s|%s" % (json.dumps(r.get("components")), r.get("component"), r.get("was_existing")))
+        raise SystemExit
+print("NORECORD")
+' "$1/manifest/install-manifest.json" "$2"
+}
+
+manifest_record_count() {
+    # $1=sandbox; prints the number of records in the sandbox manifest
+    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$1/manifest/install-manifest.json"
+}
+
 # Sandbox helper: run a backup.sh snippet with sandboxed dirs and an
 # extended ALLOWED_PREFIXES so targets under the sandbox stay in scope.
 run_sandboxed() {
@@ -73,7 +96,7 @@ run_sandboxed_capture() {
     local sandbox="$1" outfile="$2" snippet="$3"
     local rc=0
     set +e
-    run_sandboxed "$sandbox" "$snippet" > "$outfile" 2>&1 || rc=$?
+    run_sandboxed "$sandbox" "$snippet" "${@:4}" > "$outfile" 2>&1 || rc=$?
     set -e
     echo "$rc"
 }
@@ -1190,6 +1213,814 @@ test_dry_run_rollback_structural_corrupt() {
 }
 
 # ---------------------------------------------------------------------------
+# 29. shared target (reference-counted owners): both install orders x both
+#     uninstall orders on a pre-existing file — the file persists with its
+#     content until the LAST owner rolls back, then the original baseline
+#     is restored
+# ---------------------------------------------------------------------------
+# Shared-ownership scenario helper (#46): install $2 then $3 as co-owners of
+# the same target (mode $1: "existing" = pre-existing file restored at the
+# end, "new" = created file removed at the end), then roll back $4 then $5.
+# Asserts the file content and the manifest owners list at every stage.
+run_shared_scenario() {
+    local mode="$1" first="$2" second="$3" un_first="$4" un_second="$5"
+    local slug="${mode}-${first}-${second}-${un_first}-${un_second}"
+    local sandbox="/tmp/rollback-test-shared-${slug}"
+    local target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    local was_existing="False"
+    if [ "$mode" = "existing" ]; then
+        echo "ORIGINAL" > "$target"
+        was_existing="True"
+    fi
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "$3"
+    ' "$first"
+    printf 'CUSTOM-%s\n' "$first" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "$3"
+    ' "$second"
+    printf 'CUSTOM-%s\n' "$second" > "$target"
+
+    # Both installed: single record, both owners (in install order), first
+    # owner in the legacy "component" field, was_existing from the FIRST
+    # install preserved even though the file existed by the second install
+    # in "new" mode, and a single baseline backup ("existing") or none
+    # ("new", there was nothing to back up).
+    assert_eq "[\"$first\", \"$second\"]|$first|$was_existing" "$(manifest_shared_summary "$sandbox" "$target")" "shared ($slug): owners after both installs"
+    local backup_count=0
+    if [ "$mode" = "existing" ]; then
+        backup_count=1
+    fi
+    assert_eq "$backup_count" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "shared ($slug): baseline backup count after both installs"
+    assert_eq "CUSTOM-$second" "$(cat "$target")" "shared ($slug): content after both installs"
+
+    local remaining="$second"
+    if [ "$un_first" = "$second" ]; then
+        remaining="$first"
+    fi
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$un_first")"
+    assert_eq "0" "$rc" "shared ($slug): first uninstall succeeds"
+    assert_contains "still owned by $remaining" "$(cat "$sandbox/out.txt")" "shared ($slug): first uninstall logs the remaining owner"
+    assert_eq "CUSTOM-$second" "$(cat "$target")" "shared ($slug): file persists after first uninstall"
+    assert_eq "[\"$remaining\"]|$remaining|$was_existing" "$(manifest_shared_summary "$sandbox" "$target")" "shared ($slug): owners after first uninstall"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$un_second")"
+    assert_eq "0" "$rc" "shared ($slug): last-owner uninstall succeeds"
+    if [ "$mode" = "existing" ]; then
+        assert_eq "ORIGINAL" "$(cat "$target")" "shared ($slug): last owner restores the original"
+    else
+        if [ ! -e "$target" ]; then ok; else fail "shared ($slug): last owner removes the created file"; fi
+    fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "shared ($slug): record dropped after last owner"
+}
+
+test_shared_existing_both_orders() {
+    run_shared_scenario "existing" "audio" "power" "audio" "power"
+    run_shared_scenario "existing" "audio" "power" "power" "audio"
+    run_shared_scenario "existing" "power" "audio" "power" "audio"
+    run_shared_scenario "existing" "power" "audio" "audio" "power"
+}
+
+# ---------------------------------------------------------------------------
+# 30. shared newly-created file: persists until the last owner rolls back,
+#     then is removed (both install orders, opposite uninstall orders)
+# ---------------------------------------------------------------------------
+test_shared_new_file_last_owner_removes() {
+    run_shared_scenario "new" "audio" "power" "power" "audio"
+    run_shared_scenario "new" "power" "audio" "audio" "power"
+}
+
+# ---------------------------------------------------------------------------
+# 31. same-component reinstall: single baseline backup, owners unchanged
+#     (solo, and as one of two co-owners)
+# ---------------------------------------------------------------------------
+test_shared_same_component_reinstall() {
+    local sandbox="/tmp/rollback-test-shared-reinstall"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+
+    local i
+    for i in 1 2 3; do
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+        '
+        printf 'CUSTOM-%s\n' "$i" > "$sandbox/etc/shared.conf"
+    done
+
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "solo reinstall: owners unchanged, no duplicate owner"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "solo reinstall: single baseline backup"
+    assert_eq "CUSTOM-3" "$(cat "$sandbox/etc/shared.conf")" "solo reinstall: latest deployed content in place"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/shared.conf")" "solo reinstall: rollback restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "solo reinstall: record dropped"
+
+    # Co-owned: reinstalling one owner must not duplicate or drop owners.
+    sandbox="/tmp/rollback-test-shared-reinstall-co"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A2" > "$sandbox/etc/shared.conf"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "co-owner reinstall: owners unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "co-owner reinstall: single baseline backup"
+    assert_eq "CUSTOM-A2" "$(cat "$sandbox/etc/shared.conf")" "co-owner reinstall: latest deployed content in place"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-A2" "$(cat "$sandbox/etc/shared.conf")" "co-owner reinstall: file persists after non-owner-first rollback"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "co-owner reinstall: remaining owner recorded"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/shared.conf")" "co-owner reinstall: last owner restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "co-owner reinstall: record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 32. legacy manifest records (only "component", no "components"): rollback
+#     by that component works, rollback by another component is a no-op
+#     keeping the file, and a legacy record gains co-owners on install
+# ---------------------------------------------------------------------------
+test_shared_legacy_manifest() {
+    # Pre-existing file: non-owner rollback no-ops, owner restores.
+    local sandbox="/tmp/rollback-test-shared-legacy"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/legacy.conf"
+    echo "CUSTOM" > "$sandbox/etc/legacy.conf"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","was_existing":true,"backup_path":"%s"}],"services":[],"groups":[]}' \
+        "$sandbox/etc/legacy.conf" "$sandbox/backups/manual/legacy.conf" > "$sandbox/manifest/install-manifest.json"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "legacy existing: non-owner rollback succeeds as a no-op"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/legacy.conf")" "legacy existing: non-owner rollback keeps the file"
+    assert_eq "null|audio|True" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/legacy.conf")" "legacy existing: non-owner rollback keeps the record"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/legacy.conf")" "legacy existing: owner rollback restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "legacy existing: record dropped"
+
+    # Newly-created file: non-owner rollback no-ops, owner removes.
+    sandbox="/tmp/rollback-test-shared-legacy-new"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$sandbox/etc/legacy-new.conf"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"power","was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+        "$sandbox/etc/legacy-new.conf" > "$sandbox/manifest/install-manifest.json"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "legacy new: non-owner rollback succeeds as a no-op"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/legacy-new.conf")" "legacy new: non-owner rollback keeps the file"
+    assert_eq "null|power|False" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/legacy-new.conf")" "legacy new: non-owner rollback keeps the record"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    if [ ! -e "$sandbox/etc/legacy-new.conf" ]; then ok; else fail "legacy new: owner rollback removes the created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "legacy new: record dropped"
+
+    # A second component installing over a legacy record becomes a
+    # co-owner (components materializes, legacy component/first owner and
+    # the baseline are preserved, no re-backup).
+    sandbox="/tmp/rollback-test-shared-legacy-co"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/legacy-co.conf"
+    echo "CUSTOM-A" > "$sandbox/etc/legacy-co.conf"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","was_existing":true,"backup_path":"%s"}],"services":[],"groups":[]}' \
+        "$sandbox/etc/legacy-co.conf" "$sandbox/backups/manual/legacy-co.conf" > "$sandbox/manifest/install-manifest.json"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/legacy-co.conf" "power"
+    '
+    echo "CUSTOM-P" > "$sandbox/etc/legacy-co.conf"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/legacy-co.conf")" "legacy co-owner: owners materialized, first owner kept"
+    assert_eq "1" "$(find "$sandbox/backups" -name legacy-co.conf 2> /dev/null | wc -l)" "legacy co-owner: no re-backup"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-P" "$(cat "$sandbox/etc/legacy-co.conf")" "legacy co-owner: file persists after first owner rollback"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/legacy-co.conf")" "legacy co-owner: remaining owner recorded"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/legacy-co.conf")" "legacy co-owner: last owner restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "legacy co-owner: record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 33. force refresh: baseline backup updated to the current (package
+#     upgraded) file, co-owners preserved; last-owner rollback restores
+#     the refreshed baseline, not the first-install original
+# ---------------------------------------------------------------------------
+test_shared_force_refresh_preserves_owners() {
+    local sandbox="/tmp/rollback-test-shared-force"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    # Package upgrade reverts the file to a new package-provided V2; the
+    # audio installer refreshes its baseline backup (force) before
+    # redeploying. Owners must survive the refresh.
+    echo "V2" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio" 1
+    '
+    echo "CUSTOM-FINAL" > "$sandbox/etc/shared.conf"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "force refresh: co-owners preserved"
+    local v2backup
+    v2backup="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "V2" "$(cat "$v2backup")" "force refresh: baseline backup now holds V2"
+    assert_eq "2" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "force refresh: V1 and V2 backups both on disk"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-FINAL" "$(cat "$sandbox/etc/shared.conf")" "force refresh: file persists after first owner rollback"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "force refresh: remaining owner recorded"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "V2" "$(cat "$sandbox/etc/shared.conf")" "force refresh: last owner restores the refreshed V2 baseline"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "force refresh: record dropped"
+
+    # Force refresh by a component that is not yet an owner appends it
+    # while preserving the existing owner (no silent transfer).
+    sandbox="/tmp/rollback-test-shared-force-new"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "V2" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power" 1
+    '
+    echo "CUSTOM-FINAL" > "$sandbox/etc/shared.conf"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "force refresh by non-owner: existing owner preserved, caller appended"
+    v2backup="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "V2" "$(cat "$v2backup")" "force refresh by non-owner: baseline backup now holds V2"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-FINAL" "$(cat "$sandbox/etc/shared.conf")" "force refresh by non-owner: file persists after original owner rollback"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "force refresh by non-owner: remaining owner recorded"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "V2" "$(cat "$sandbox/etc/shared.conf")" "force refresh by non-owner: last owner restores the refreshed V2 baseline"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "force refresh by non-owner: record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 34. dry-run with a co-owner: rollback preview and co-owner registration
+#     preview mutate nothing (manifest byte-for-byte, file, backups)
+# ---------------------------------------------------------------------------
+test_shared_dry_run_coowner() {
+    local sandbox="/tmp/rollback-test-shared-dryrun"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$sandbox/etc/shared.conf"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "dry-run shared rollback succeeds as a preview"
+    assert_eq "CUSTOM-P" "$(cat "$sandbox/etc/shared.conf")" "dry-run shared rollback leaves the file untouched"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run shared rollback leaves the manifest untouched"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "dry-run shared rollback keeps both owners recorded"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "$3"
+    ' "graphics")"
+    assert_eq "0" "$rc" "dry-run co-owner registration succeeds as a preview"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run co-owner registration leaves the manifest untouched"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "dry-run co-owner registration creates no backup"
+}
+
+# ---------------------------------------------------------------------------
+# 35. malformed "components" on rollback: isolated per-record failure —
+#     the bad record is kept and fails the run, siblings still restored
+# ---------------------------------------------------------------------------
+test_shared_malformed_components_isolation() {
+    local sandbox="/tmp/rollback-test-shared-malformed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL-A" > "$sandbox/etc/a.conf"
+    echo "ORIGINAL-B" > "$sandbox/etc/b.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/b.conf" "demo"
+        backup_file_manifest_aware "$2/etc/a.conf" "demo"
+    '
+    echo "CUSTOM-A" > "$sandbox/etc/a.conf"
+    echo "CUSTOM-B" > "$sandbox/etc/b.conf"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"].endswith("/b.conf"):
+        r["components"] = [123]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "malformed components must fail the rollback run (rc=$rc)"; fi
+    assert_contains "components is not a list" "$(cat "$sandbox/out.txt")" "malformed components are reported"
+    if grep -q "Traceback" "$sandbox/out.txt"; then
+        fail "malformed components must not abort the run with a traceback"
+    else
+        ok
+    fi
+    assert_eq "ORIGINAL-A" "$(cat "$sandbox/etc/a.conf")" "good sibling still restored despite malformed components"
+    assert_eq "CUSTOM-B" "$(cat "$sandbox/etc/b.conf")" "malformed record target left intact"
+    assert_eq "[123]|demo|True" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/b.conf")" "malformed record kept unchanged"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "only the malformed record remains"
+}
+
+# ---------------------------------------------------------------------------
+# 36. malformed "components" in writers/readers: manifest_has_target
+#     reports corrupt (rc=2) and backup/manifest_add_entry abort before
+#     backing up or touching the manifest
+# ---------------------------------------------------------------------------
+test_shared_malformed_components_writers() {
+    local sandbox="/tmp/rollback-test-shared-malformed-writer"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$sandbox/etc/demo.conf"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","components":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' \
+        "$sandbox/etc/demo.conf" > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local has_rc_file="$sandbox/has.rc"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" || rc=$?
+        echo "$rc" > "$2/has.rc"
+    '
+    assert_eq "2" "$(cat "$has_rc_file")" "malformed components is corrupt for manifest_has_target (rc=2)"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/has.err")" "malformed components is reported on stderr"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "power"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "aware install must abort on malformed components (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "aware abort preserves the manifest byte-for-byte"
+    assert_eq "0" "$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)" "aware abort creates no backup"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "power" "1" ""
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest_add_entry must abort on malformed components (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest_add_entry abort preserves the manifest byte-for-byte"
+}
+
+# ---------------------------------------------------------------------------
+# 37. graphics skip-path dependency registration (fix-graphics.sh else
+#     branch sequence): power deployed the modprobe file first, graphics
+#     finds correct content and registers as dependency co-owner only
+#     because the file is already tracked; a power-only uninstall then
+#     keeps the file. An untracked correct file stays unclaimed.
+# ---------------------------------------------------------------------------
+test_shared_graphics_skip_registration() {
+    local sandbox="/tmp/rollback-test-shared-graphics-skip"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+
+    # Power deploys first (file absent at backup time).
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-POWER" > "$sandbox/etc/shared.conf"
+
+    # Graphics skip-path sequence, mirroring fix-graphics.sh: content is
+    # already correct, so no deploy — register dependency ownership only
+    # if the target is already tracked (manifest_has_target rc=0).
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        has_rc=0
+        manifest_has_target "$2/etc/shared.conf" || has_rc=$?
+        if [ "$has_rc" -eq 0 ]; then
+            backup_file_manifest_aware "$2/etc/shared.conf" "graphics"
+        fi
+    '
+
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "graphics skip: dependency co-owner registered on tracked file"
+    assert_eq "0" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "graphics skip: registration creates no backup"
+    assert_eq "CUSTOM-POWER" "$(cat "$sandbox/etc/shared.conf")" "graphics skip: registration does not redeploy the file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-POWER" "$(cat "$sandbox/etc/shared.conf")" "graphics skip: power-only uninstall keeps the file graphics depends on"
+    assert_eq '["graphics"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "graphics skip: graphics remains sole owner"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "graphics"
+    '
+    if [ ! -e "$sandbox/etc/shared.conf" ]; then ok; else fail "graphics skip: graphics rollback removes the power-created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "graphics skip: record dropped"
+
+    # Untracked file with correct content: the same sequence must not
+    # claim it (no manifest record created, file untouched).
+    sandbox="/tmp/rollback-test-shared-graphics-untracked"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-USER" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        has_rc=0
+        manifest_has_target "$2/etc/shared.conf" || has_rc=$?
+        if [ "$has_rc" -eq 0 ]; then
+            backup_file_manifest_aware "$2/etc/shared.conf" "graphics"
+        fi
+    '
+
+    assert_eq "CUSTOM-USER" "$(cat "$sandbox/etc/shared.conf")" "graphics skip untracked: user file untouched"
+    if [ ! -f "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "graphics skip untracked: no manifest record must be created"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 38. out-of-scope shared record: rollback by one owner leaves the record
+#     wholly untouched (owners intact, manifest byte-identical, rc=0 like
+#     sole-owner out-of-scope records in #40)
+# ---------------------------------------------------------------------------
+test_shared_out_of_scope_untouched() {
+    local sandbox="/tmp/rollback-test-shared-scope"
+    local target="/var/log/rollback-test-shared-scope.conf"
+    rm -rf "$sandbox"
+    rm -f "$target"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio", "power"], "was_existing": True, "backup_path": ""}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "out-of-scope shared: rollback by one owner succeeds as a no-op"
+    assert_contains "SKIPPED OUT-OF-SCOPE TARGET" "$(cat "$sandbox/out.txt")" "out-of-scope shared: skip is reported"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "out-of-scope shared: manifest byte-identical (owners not mutated)"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "out-of-scope shared: both owners intact"
+    assert_eq "CUSTOM" "$(cat "$target")" "out-of-scope shared: file untouched"
+    rm -f "$target"
+}
+
+# ---------------------------------------------------------------------------
+# 39. dry-run rollback validator mirrors the real components check:
+#     malformed "components" warns (preview rc=0) and mutates nothing
+# ---------------------------------------------------------------------------
+test_shared_dry_run_malformed_components() {
+    local sandbox="/tmp/rollback-test-shared-drymalformed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "demo"
+    '
+    echo "CUSTOM" > "$sandbox/etc/shared.conf"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"][0]["components"] = [123]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run malformed components: preview succeeds"
+    assert_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "dry-run malformed components: validator warns"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run malformed components: manifest untouched"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/shared.conf")" "dry-run malformed components: file untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 40. empty "components" list falls back to legacy [component]; rollback
+#     "all" on a shared record restores/removes once and drops the record
+# ---------------------------------------------------------------------------
+test_shared_empty_components_and_rollback_all() {
+    local sandbox="/tmp/rollback-test-shared-emptycomp"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$sandbox/etc/shared.conf"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","components":[],"was_existing":true,"backup_path":"%s"}],"services":[],"groups":[]}' \
+        "$sandbox/etc/shared.conf" "$sandbox/backups/manual/shared.conf" > "$sandbox/manifest/install-manifest.json"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "empty components: non-owner rollback is a no-op"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/shared.conf")" "empty components: non-owner keeps the file"
+    assert_eq '[]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "empty components: record kept as-is"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/shared.conf")" "empty components: legacy owner rollback restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "empty components: record dropped"
+
+    # Rollback "all" on a shared pre-existing file.
+    sandbox="/tmp/rollback-test-shared-all-existing"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/shared.conf")" "rollback all existing: original restored once"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "rollback all existing: record dropped"
+
+    # Rollback "all" on a shared newly-created file.
+    sandbox="/tmp/rollback-test-shared-all-new"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$sandbox/etc/shared.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    '
+    if [ ! -e "$sandbox/etc/shared.conf" ]; then ok; else fail "rollback all new: created file removed"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "rollback all new: record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 41. duplicate owners in a hand-written record are deduplicated across
+#     install (same-component reinstall, then a new component appends)
+# ---------------------------------------------------------------------------
+test_shared_duplicate_owners_dedup() {
+    local sandbox="/tmp/rollback-test-shared-dupowners"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$sandbox/etc/shared.conf"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/shared.conf" "$sandbox/backups/manual/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio", "audio", "power", "audio"], "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "duplicate owners: deduplicated on same-component reinstall"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "duplicate owners: still one record"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "graphics"
+    '
+    assert_eq '["audio", "power", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "duplicate owners: new component appends after dedupe"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/shared.conf")" "duplicate owners: rollback all restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "duplicate owners: record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 42. duplicate-target records collapse first-wins on install: owners are
+#     unioned, but the FIRST record baseline (backup_path) is kept and is
+#     what the last owner restores
+# ---------------------------------------------------------------------------
+test_shared_duplicate_target_first_wins() {
+    local sandbox="/tmp/rollback-test-shared-duptarget"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$sandbox/etc/shared.conf"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/shared.conf" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": first},
+    {"target": target, "component": "power", "components": ["power"], "was_existing": True, "backup_path": second},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "graphics"
+    '
+
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "duplicate target: collapsed to one record on install"
+    assert_eq '["audio", "power", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "duplicate target: owners unioned in record order"
+    local backup_path
+    backup_path="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "$sandbox/backups/first/shared.conf" "$backup_path" "duplicate target: first baseline backup_path kept"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "graphics"
+    '
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/shared.conf")" "duplicate target: file persists after graphics rollback"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/shared.conf")" "duplicate target: file persists after power rollback"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "FIRST" "$(cat "$sandbox/etc/shared.conf")" "duplicate target: last owner restores the first baseline, not the second"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "duplicate target: record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 43. components=[""] (empty-string owner) is malformed on rollback:
+#     isolated failure, record and file kept
+# ---------------------------------------------------------------------------
+test_shared_empty_string_owner_malformed() {
+    local sandbox="/tmp/rollback-test-shared-emptyowner"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "demo"
+    '
+    echo "CUSTOM" > "$sandbox/etc/shared.conf"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"][0]["components"] = [""]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "empty-string owner must fail the rollback run (rc=$rc)"; fi
+    assert_contains "components is not a list" "$(cat "$sandbox/out.txt")" "empty-string owner is reported as malformed components"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/shared.conf")" "empty-string owner: file left intact"
+    assert_eq '[""]|demo|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "empty-string owner: record kept unchanged"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "empty-string owner: record retained for retry"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -1220,6 +2051,21 @@ test_malformed_types_isolation
 test_service_restore_failure
 test_present_target_no_backup
 test_dry_run_rollback_structural_corrupt
+test_shared_existing_both_orders
+test_shared_new_file_last_owner_removes
+test_shared_same_component_reinstall
+test_shared_legacy_manifest
+test_shared_force_refresh_preserves_owners
+test_shared_dry_run_coowner
+test_shared_malformed_components_isolation
+test_shared_malformed_components_writers
+test_shared_graphics_skip_registration
+test_shared_out_of_scope_untouched
+test_shared_dry_run_malformed_components
+test_shared_empty_components_and_rollback_all
+test_shared_duplicate_owners_dedup
+test_shared_duplicate_target_first_wins
+test_shared_empty_string_owner_malformed
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

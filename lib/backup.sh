@@ -35,6 +35,11 @@ try:
     records = d.get("records", [])
     if not isinstance(records, list):
         raise ValueError("\"records\" is not a list")
+    for r in records:
+        if isinstance(r, dict) and "components" in r:
+            comps = r["components"]
+            if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+                raise ValueError("\"components\" is not a list of non-empty strings")
 except Exception as e:
     print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
     sys.exit(2)
@@ -66,6 +71,12 @@ backup_file_manifest_aware() {
     # rollback can always restore the pre-customization file. Force refresh is
     # used when the target has reverted to a package-provided file (e.g. after
     # an alsa-ucm-conf upgrade) so rollback restores the upgraded file.
+    # Shared targets (e.g. a WirePlumber drop-in deployed by both audio and
+    # power) are reference-counted: a second component installing an already
+    # tracked target does not re-back up, but is appended to the record's
+    # "components" owners, and the file is only restored/removed when the
+    # LAST owner rolls back. The legacy "component" field stays populated
+    # with the first owner for downgrade/mixed-version readers.
     local target="$1" component="$2" force="${3:-0}"
     local existed=0
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -93,12 +104,23 @@ backup_file_manifest_aware() {
 
     if [ "$force" != "1" ] && [ "$has_rc" -eq 0 ]; then
         log_info "Reinstall: keeping original backup for $target"
+        # Co-owner registration only: manifest_add_entry merge semantics
+        # append $component (idempotently) without touching the baseline
+        # backup, was_existing, or installed_at. No re-backup happens here,
+        # so the first-install baseline survives. In dry-run
+        # manifest_add_entry is a no-op preview and nothing is persisted.
+        if ! manifest_add_entry "$target" "$component" "$existed" ""; then
+            log_error "Failed to record component '$component' as co-owner of $target in install manifest; aborting."
+            return 1
+        fi
         return 0
     fi
 
     BACKUP_LAST_PATH=""
     backup_file "$target" || return 1
-    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}"; then
+    # $force is forwarded so a refresh updates the baseline backup while
+    # preserving any existing co-owners (see manifest_add_entry).
+    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}" "$force"; then
         log_error "Failed to record backup for $target in install manifest; aborting."
         return 1
     fi
@@ -394,10 +416,26 @@ backup_file() {
 }
 
 manifest_add_entry() {
+    # $1=target $2=component $3=was_existing $4=backup_path [$5=force refresh]
+    # Records are keyed by target and reference-counted by component: if the
+    # target is already recorded, this MERGES instead of replacing — the
+    # calling component is appended to "components" if new (legacy records
+    # without "components" read as [component], and "component" is kept as
+    # the first owner), while was_existing/backup_path/installed_at (the
+    # first-install baseline) are preserved. Idempotent for a repeat install
+    # by the same component. With $5=1 (force refresh from
+    # backup_file_manifest_aware) the baseline fields are updated to the
+    # freshly taken backup, but the owners list is still preserved (plus
+    # the calling component if it is new). Force refresh is a trusted
+    # rebaseline: callers must only pass $5=1 when the current file is
+    # the intended new baseline (e.g. reverted by a package upgrade),
+    # because rollback will restore it instead of the first-install
+    # original.
     local target="$1"
     local component="$2"
     local was_existing="$3" # 1 = yes, 0 = created new
     local backup_path="${4:-}"
+    local refresh="${5:-0}"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
@@ -426,6 +464,7 @@ comp = sys.argv[3]
 existing = sys.argv[4] == "1"
 ts = sys.argv[5]
 bp = sys.argv[6] if len(sys.argv) > 6 else ""
+refresh = len(sys.argv) > 7 and sys.argv[7] == "1"
 
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(manifest_path):
@@ -450,20 +489,64 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {manifest_path}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
-data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and r.get("target") == target)]
-data["records"].append({
-    "target": target,
-    "component": comp,
-    "was_existing": existing,
-    "installed_at": ts,
-    "backup_path": bp
-})
+for r in data["records"]:
+    if isinstance(r, dict) and "components" in r:
+        comps = r["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            print(f"Error: corrupt install manifest {manifest_path}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+            sys.exit(1)
+owners = []
+existing_rec = None
+for r in data["records"]:
+    if not (isinstance(r, dict) and r.get("target") == target):
+        continue
+    if existing_rec is None:
+        existing_rec = r
+    comps = r.get("components")
+    if comps:
+        rec_owners = comps
+    elif isinstance(r.get("component"), str) and r.get("component"):
+        rec_owners = [r["component"]]
+    else:
+        rec_owners = []
+    for owner in rec_owners:
+        if owner not in owners:
+            owners.append(owner)
+if existing_rec is not None:
+    if comp and comp not in owners:
+        owners.append(comp)
+    # Drop any duplicate records for the same target (legacy manifests
+    # could carry them), keeping the first record and its position.
+    deduped = []
+    seen_target = False
+    for r in data["records"]:
+        if isinstance(r, dict) and r.get("target") == target:
+            if seen_target:
+                continue
+            seen_target = True
+        deduped.append(r)
+    data["records"] = deduped
+    existing_rec["components"] = owners
+    existing_rec["component"] = owners[0] if owners else comp
+    if refresh:
+        existing_rec["was_existing"] = existing
+        existing_rec["installed_at"] = ts
+        existing_rec["backup_path"] = bp
+else:
+    data["records"].append({
+        "target": target,
+        "component": comp,
+        "components": [comp] if comp else [],
+        "was_existing": existing,
+        "installed_at": ts,
+        "backup_path": bp
+    })
 
 tmp_manifest = manifest_path + ".tmp"
 with open(tmp_manifest, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp_manifest, manifest_path)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" || return 1
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh" || return 1
 }
 
 rollback_component() {
@@ -482,7 +565,8 @@ rollback_component() {
         # anything; a real rollback would fail before touching any file.
         # Validation mirrors the real rollback exactly (dict top level;
         # records/services/groups must be lists when present, missing
-        # keys default to empty) and reads via sudo -n like the real
+        # keys default to empty; any present "components" must be a list
+        # of non-empty strings) and reads via sudo -n like the real
         # rollback, so a root-owned 0600 manifest does not warn spuriously
         # for an unprivileged caller.
         if ! command -v python3 > /dev/null 2>&1; then
@@ -497,6 +581,11 @@ try:
     for key in ("records", "services", "groups"):
         if not isinstance(d.get(key, []), list):
             sys.exit(1)
+    for r in d.get("records", []):
+        if isinstance(r, dict) and "components" in r:
+            comps = r["components"]
+            if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+                sys.exit(1)
 except Exception:
     sys.exit(1)
 ' "$MANIFEST_FILE" 2> /dev/null; then
@@ -696,6 +785,24 @@ failures = 0
 matched = 0
 PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
 
+def rec_owners(rec):
+    # Owners are reference-counted in "components"; legacy records without
+    # it (or with an empty list) read as [component]. Returns (owners,
+    # malformed): malformed is True when "components" is present but is not
+    # a list of non-empty strings, so ownership cannot be trusted.
+    if "components" in rec:
+        comps = rec["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return None, True
+        if comps:
+            owners = []
+            for c in comps:
+                if c not in owners:
+                    owners.append(c)
+            return owners, False
+    comp = rec.get("component")
+    return ([comp] if isinstance(comp, str) and comp else []), False
+
 for rec in records:
     if not isinstance(rec, dict):
         print(f"  [FAILED] malformed record (not an object): {rec!r}", file=sys.stderr)
@@ -705,8 +812,29 @@ for rec in records:
     comp = rec.get("component", "")
     target = rec.get("target", "")
     was_existing = rec.get("was_existing", False)
+    owners_list, owners_malformed = rec_owners(rec)
 
-    if target_comp != "all" and comp != target_comp:
+    if owners_malformed:
+        # Ownership cannot be trusted from "components"; fall back to the
+        # legacy component field only to decide whether this record belongs
+        # to the requested rollback. A record we cannot attribute to this
+        # component is preserved untouched (it surfaces on an "all"
+        # rollback or when its legacy component rolls back); an attributed
+        # one is an isolated failure -- kept for retry, siblings proceed.
+        if target_comp == "all" or comp == target_comp:
+            print(f"  [FAILED] malformed record (components is not a list of non-empty strings): {rec!r}", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+            matched += 1
+        else:
+            remaining_records.append(rec)
+        continue
+
+    if target_comp == "all":
+        remaining_owners = []
+    elif target_comp in owners_list:
+        remaining_owners = [o for o in owners_list if o != target_comp]
+    else:
         remaining_records.append(rec)
         continue
     matched += 1
@@ -714,8 +842,10 @@ for rec in records:
     # Per-record isolation: type/scope validation and the restore itself
     # all run inside this try, so one malformed or failing record cannot
     # abort rollback of its siblings. Successes are persisted (dropped
-    # from the manifest below); failures keep their record and fail the
-    # run overall.
+    # from the manifest below, or — when other owners remain — kept with
+    # the rolled-back component removed); failures keep their original
+    # record (owners intact, so the same component can retry) and fail
+    # the run overall.
     try:
         if not isinstance(target, str) or not target:
             raise ValueError(f"malformed record (target is not a non-empty string): {rec!r}")
@@ -724,10 +854,28 @@ for rec in records:
             raise ValueError(f"malformed record (backup_path is not a string): {rec!r}")
         real = os.path.realpath(target)
         if real in PROTECTED_DIRS or not in_scope(real):
+            # Out-of-scope records stay wholly untouched (owners intact),
+            # exactly like sole-owner records: no file mutation and no
+            # manifest bookkeeping mutation, so a retry after fixing the
+            # scope/manifest sees the record as it was.
             print(f"  [SKIPPED OUT-OF-SCOPE TARGET] {target}", file=sys.stderr)
             remaining_records.append(rec)
             continue
         print(f"Processing rollback for: {target} (component: {comp})")
+        if remaining_owners:
+            # Shared file with other owners remaining: release only this
+            # component. The file (and its first-install baseline backup)
+            # must stay in place for the remaining owners, so no filesystem
+            # action happens here. Persist the record with the remaining
+            # owners ("component" tracks the first remaining owner for
+            # legacy readers).
+            released = dict(rec)
+            released["components"] = remaining_owners
+            released["component"] = remaining_owners[0]
+            remaining_records.append(released)
+            remaining_str = ", ".join(remaining_owners)
+            print(f"  [KEPT SHARED FILE] {target}: still owned by {remaining_str} after releasing {target_comp}; leaving file in place.")
+            continue
         if not os.path.lexists(target):
             if not was_existing:
                 print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
@@ -776,7 +924,9 @@ if matched == 0:
     print(f"Warning: no manifest records matched component {target_comp}; nothing to rollback.", file=sys.stderr)
 
 # Persist successes even when some records failed: remaining_records holds
-# only other-component, out-of-scope, and failed records.
+# only other-component, out-of-scope, and failed records, plus shared
+# records whose remaining owners still need the file (with the rolled-back
+# component removed from their owners list).
 tmp_manifest = manifest_path + ".tmp"
 data["records"] = remaining_records
 with open(tmp_manifest, "w") as f:

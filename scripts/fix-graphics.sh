@@ -288,6 +288,15 @@ fi
 
 # 2. Check and configure modprobe parameters
 MODPROBE_CONF="/etc/modprobe.d/99-hp-chell-power.conf"
+# NOTE (shared ownership, lib/backup.sh refcounts manifest owners): power
+# deploys this same file. Deploying it below registers "graphics" as a
+# co-owner of the record. If it already exists with enable_psr=0 (e.g.
+# power deployed it first), the else branch below registers "graphics" as
+# a dependency co-owner ONLY when the file is already tracked in the
+# manifest, so a later power-only uninstall keeps the file graphics
+# depends on until graphics also rolls back. An untracked file with
+# correct content stays unclaimed (user-owned; graphics did not deploy
+# it, and claiming it would make a graphics uninstall remove it).
 if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
     log_info "Configuring i915 tuning in $MODPROBE_CONF..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -309,6 +318,28 @@ CONF_EOF
             sudo chmod 644 "$MODPROBE_CONF"
         fi
         log_success "Installed $MODPROBE_CONF"
+    fi
+else
+    # File already has the correct content (typically deployed by power):
+    # register dependency ownership only if it is already tracked, so
+    # power's uninstall cannot remove the file out from under graphics.
+    # backup_file_manifest_aware on a tracked target only appends the
+    # "graphics" co-owner (no re-backup, no redeploy; dry-run-safe).
+    # Best-effort: dependency registration is manifest bookkeeping for a
+    # file graphics did not deploy, and the graphics config itself is
+    # already correct in place — failing the whole install (possibly
+    # after the GRUB edit above) over bookkeeping would leave the system
+    # half-configured, so warn and continue instead. rc=1 (untracked
+    # user file) stays unclaimed; rc>1 means a corrupt/unreadable
+    # manifest, which power's own uninstall will fail loudly on.
+    modprobe_has_rc=0
+    manifest_has_target "$MODPROBE_CONF" || modprobe_has_rc=$?
+    if [ "$modprobe_has_rc" -eq 0 ]; then
+        if ! backup_file_manifest_aware "$MODPROBE_CONF" "graphics"; then
+            log_warn "Could not register graphics dependency ownership for $MODPROBE_CONF; continuing. A power uninstall may remove/restore this file; rerun fix-graphics to retry registration."
+        fi
+    elif [ "$modprobe_has_rc" -gt 1 ]; then
+        log_warn "Could not check install manifest (rc=$modprobe_has_rc) to register graphics dependency ownership for $MODPROBE_CONF; continuing. Fix or remove the corrupt manifest manually."
     fi
 fi
 
