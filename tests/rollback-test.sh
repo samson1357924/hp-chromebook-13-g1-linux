@@ -2278,7 +2278,8 @@ test_user_force_refresh_preserves_user() {
 write_user_service_stubs() {
     # $1=sandbox — fake sudo (exec stub preserving PATH), systemctl
     # (--user state machine over $STUB_STATE_DIR flag files; bus-down
-    # mode via $STUB_BUS_DOWN_FILE), and id (alice -> 1000) stubs.
+    # mode via $STUB_BUS_DOWN_FILE), and id (alice -> real uid if a
+    # real alice exists, else fake 1000) stubs.
     local sandbox="$1"
     mkdir -p "$sandbox/stub" "$sandbox/state"
     cat > "$sandbox/stub/sudo" << 'EOF'
@@ -2339,7 +2340,16 @@ esac
 EOF
     cat > "$sandbox/stub/id" << 'EOF'
 #!/usr/bin/env bash
+# alice -> real uid when a real alice account exists (CI container),
+# else the fake 1000: the stub must agree with pwd/id in BOTH the
+# capture shell and the rollback python, or the asserted
+# XDG_RUNTIME_DIR=/run/user/<uid> diverges by environment.
 if [ "${1:-}" = "-u" ] && [ "${2:-}" = "alice" ]; then
+    for real_id in /usr/bin/id /bin/id; do
+        if [ -x "$real_id" ] && "$real_id" -u alice > /dev/null 2>&1; then
+            exec "$real_id" "$@"
+        fi
+    done
     echo 1000
     exit 0
 fi
@@ -2372,9 +2382,16 @@ test_user_service_capture() {
         manifest_add_service_user "demo-user.service" "demo" "alice"
     '
 
+    # Expected uid from the same source the stub now uses: real alice
+    # uid when present (CI), fake 1000 when absent (dev host).
     local alice_uid="1000"
     if id -u alice > /dev/null 2>&1; then
         alice_uid="$(id -u alice)"
+    fi
+    if grep -qE 'XDG_RUNTIME_DIR=/run/user/[0-9]+ --user show-environment' "$sandbox/systemctl.log"; then
+        ok
+    else
+        fail "user capture probes the owner bus with an explicit numeric runtime dir"
     fi
     assert_contains "XDG_RUNTIME_DIR=/run/user/$alice_uid" "$(cat "$sandbox/systemctl.log")" "user capture probes the owner bus with an explicit runtime dir"
     assert_contains "--user show-environment" "$(cat "$sandbox/systemctl.log")" "user capture probes bus reachability via show-environment"

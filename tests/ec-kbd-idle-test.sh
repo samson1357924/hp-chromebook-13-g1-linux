@@ -168,7 +168,15 @@ cat > "$SANDBOX/bin/id" << 'EOF'
 #!/bin/sh
 if [ "${1:-}" = "-u" ]; then
     case "${2:-}" in
-        alice) echo 1000; exit 0 ;;
+        alice)
+            # Real uid when a real alice exists, else fake 1000: keep
+            # stub, pwd and any uid-derived asserts in agreement.
+            for real_id in /usr/bin/id /bin/id; do
+                if [ -x "$real_id" ] && "$real_id" -u alice > /dev/null 2>&1; then
+                    exec "$real_id" "$@"
+                fi
+            done
+            echo 1000; exit 0 ;;
         root) echo 0; exit 0 ;;
     esac
 fi
