@@ -45,6 +45,7 @@ CHARGE_ECTOOL_RC=1
 CHARGE_CONFIRMED_BY=""
 BATTERY_EVAL_FAIL_REASON=""
 BATTERY_EVAL_DEGRADED_REASON=""
+AC_STATE="unknown"
 
 show_help() {
     echo "HP Chromebook 13 G1 ChromeOS Embedded Controller (EC) Control Utility"
@@ -53,15 +54,15 @@ show_help() {
     echo ""
     echo "Commands:"
     echo "  status               Show comprehensive EC dashboard (Battery, Fan, Thermal, Backlight)"
-    echo "  battery-limit [PCT]  Set and evaluate battery charge limit (default: 90, range: 20-95; one-shot only — restart the running c640-battery-limit service to change its enforced limit)"
+    echo "  battery-limit [PCT]  Set and evaluate battery charge limit (default: 90, range: 20-95; one-shot only — to persist, run ./ec/install-ec.sh --enable-battery-limit <pct> or set BATTERY_LIMIT=<pct> in /etc/default/c640-battery-limit and sudo systemctl restart c640-battery-limit)"
     echo "  battery-eval [PCT]   One-shot evaluation of charge limit (used by sleep hooks)"
     echo "  battery-daemon [PCT] Run charge limit protection daemon loop (used by systemd)"
     echo "  battery-full         Restore 100% full charging mode"
-    echo "  battery-idle         Bypass battery and run strictly on AC power"
+    echo "  battery-idle         Pause battery charging (requires AC power connected)"
     echo "  fan-silent           Set fan to zero-RPM silent mode for quiet typing"
     echo "  fan-auto             Restore automatic EC thermal fan control"
-    echo "  fan-speed [RPM]      Set target fan speed in RPM (e.g. 3000)"
-    echo "  kblight [PCT]        Set keyboard backlight brightness percentage (0-100)"
+    echo "  fan-speed [RPM]      Set target fan speed in RPM (default: 3000)"
+    echo "  kblight [PCT]        Set keyboard backlight brightness percentage (default: 50%, 0-100)"
     echo "  help                 Show this help message"
 }
 
@@ -309,6 +310,66 @@ _charge_failure_reason() {
     printf 'sysfs: %s; ectool: %s' "$sysfs_reason" "$ectool_reason"
 }
 
+_ac_online_state() {
+    # Tri-state AC presence in AC_STATE: online iff any listed charger
+    # file reads trimmed "1" (even if earlier files read "0" or are
+    # unreadable); off iff no file reads "1" and at least one reads
+    # trimmed "0"; otherwise unknown (no charger files, or all
+    # unreadable/garbage). Each cat's result is captured first so a
+    # read failure is real, never masked by a downstream pipe.
+    AC_STATE="unknown"
+    local ac_name ac_path raw val
+    local seen_off=0
+    for ac_name in AC ADP1 ACAD CROS_USBPD_CHARGER0 CROS_USBPD_CHARGER1; do
+        ac_path="$AC_DIR/$ac_name/online"
+        if [ ! -f "$ac_path" ]; then
+            continue
+        fi
+        if ! raw=$(cat "$ac_path" 2> /dev/null); then
+            continue
+        fi
+        val=$(printf '%s' "$raw" | tr -d ' \r\n\t')
+        case "$val" in
+            1)
+                AC_STATE="online"
+                return 0
+                ;;
+            0)
+                seen_off=1
+                ;;
+            *) ;;
+        esac
+    done
+    if [ "$seen_off" -eq 1 ]; then
+        AC_STATE="off"
+    fi
+    return 0
+}
+
+_warn_charge_degraded() {
+    # Degraded-success warning for one-shot paths (eval, full, idle):
+    # a backend confirmed $1, but the other backend did not confirm.
+    # Prefer BATTERY_EVAL_DEGRADED_REASON over a fresh
+    # _charge_failure_reason: eval appends capacity/AC-unknown
+    # suffixes to it after _apply_charge_state. No stale value is
+    # possible: _apply_charge_state clears it on every call and
+    # re-sets it (to the failure reason) on single-backend success.
+    # For full/idle that reason equals _charge_failure_reason.
+    local want="$1"
+    if [ "$CHARGE_SYSFS_RC" -ne 0 ] || [ "$CHARGE_ECTOOL_RC" -ne 0 ]; then
+        local reason="${BATTERY_EVAL_DEGRADED_REASON:-$(_charge_failure_reason)}"
+        log_warn "Battery charge state '$want' confirmed by $CHARGE_CONFIRMED_BY only (degraded): $reason"
+    fi
+}
+
+_warn_daemon_will_reapply() {
+    # One-shot full/idle changes are undone by a running daemon, which
+    # re-applies its startup-captured limit within one interval.
+    if command -v systemctl > /dev/null 2>&1 && systemctl is-active --quiet c640-battery-limit.service; then
+        log_warn "c640-battery-limit service is active and will re-apply its captured limit within one interval, undoing this one-shot change; stop the service (sudo systemctl stop c640-battery-limit) for it to persist."
+    fi
+}
+
 eval_battery_limit() {
     # $1 = pct, $2 = optional mode ("daemon" suppresses per-iteration
     # error/degraded logging; the daemon logs failures/degraded
@@ -317,35 +378,40 @@ eval_battery_limit() {
     # backend confirmed the requested state, else 1.
     local pct="${1:-90}"
     local mode="${2:-}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
+    # Strict percent parsing: the length-bounded regex runs BEFORE any
+    # arithmetic test, so huge digit strings cannot overflow `[ -lt ]`;
+    # 10# normalization then makes leading zeros decimal (085 == 85).
+    if ! [[ "$pct" =~ ^[0-9]{1,3}$ ]]; then
+        BATTERY_EVAL_FAIL_REASON="invalid battery limit '$pct' (must be an integer 20-95)"
+        BATTERY_EVAL_DEGRADED_REASON=""
+        log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
+        return 1
+    fi
+    pct=$((10#$pct))
+    if [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
         BATTERY_EVAL_FAIL_REASON="invalid battery limit '$pct' (must be an integer 20-95)"
         BATTERY_EVAL_DEGRADED_REASON=""
         log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
         return 1
     fi
 
+    # Chell uses USB-PD via CROS_USBPD_CHARGER0/1 in addition to legacy AC.
+    _ac_online_state
     local online="0"
-    # Chell uses USB-PD via CROS_USBPD_CHARGER0/1 in addition to legacy AC
-    local ac_name ac_path val
-    for ac_name in AC ADP1 ACAD CROS_USBPD_CHARGER0 CROS_USBPD_CHARGER1; do
-        ac_path="$AC_DIR/$ac_name"
-        if [ -f "$ac_path/online" ]; then
-            val=$(cat "$ac_path/online" 2> /dev/null | tr -d ' \r\n' || echo "0")
-            if [ "$val" = "1" ]; then
-                online="1"
-                break
-            fi
-        fi
-    done
-    [[ "$online" =~ ^[0-9]+$ ]] || online=0
+    if [ "$AC_STATE" = "online" ]; then
+        online="1"
+    fi
 
-    local cap="" cap_known=0
+    local cap="" cap_known=0 cap_raw=""
     if [ -f "$BAT0_DIR/capacity" ]; then
-        cap=$(cat "$BAT0_DIR/capacity" 2> /dev/null | tr -d ' \r\n' || true)
-        if [[ "$cap" =~ ^[0-9]+$ ]]; then
-            cap_known=1
-        else
-            cap=""
+        if cap_raw=$(cat "$BAT0_DIR/capacity" 2> /dev/null); then
+            cap=$(printf '%s' "$cap_raw" | tr -d ' \r\n\t')
+            if [[ "$cap" =~ ^[0-9]{1,3}$ ]]; then
+                cap=$((10#$cap))
+                cap_known=1
+            else
+                cap=""
+            fi
         fi
     fi
 
@@ -361,14 +427,32 @@ eval_battery_limit() {
         ectool_state="normal"
     fi
 
-    if [ "$cap_known" -eq 0 ] && [ "$mode" != "daemon" ]; then
-        log_warn "Battery capacity unavailable ($BAT0_DIR/capacity missing/unreadable); charge level unknown, evaluating as below limit (requested '$want')."
-    fi
-
     if _apply_charge_state "$want" "$ectool_state"; then
         BATTERY_EVAL_FAIL_REASON=""
-        if [ "$mode" != "daemon" ] && { [ "$CHARGE_SYSFS_RC" -ne 0 ] || [ "$CHARGE_ECTOOL_RC" -ne 0 ]; }; then
-            log_warn "Battery charge state '$want' confirmed by $CHARGE_CONFIRMED_BY only (degraded): $(_charge_failure_reason)"
+        # Unknown capacity / AC presence degrade the evaluation: append
+        # them to the degraded reason so the one-shot warning below and
+        # the daemon's degraded transition both surface them instead of
+        # silently evaluating as auto. (On failure the log line below
+        # still reports cap=unknown.)
+        if [ "$cap_known" -ne 1 ]; then
+            if [ -n "$BATTERY_EVAL_DEGRADED_REASON" ]; then
+                BATTERY_EVAL_DEGRADED_REASON="$BATTERY_EVAL_DEGRADED_REASON; capacity unknown"
+            else
+                BATTERY_EVAL_DEGRADED_REASON="capacity unknown"
+            fi
+        fi
+        if [ "$AC_STATE" = "unknown" ]; then
+            if [ -n "$BATTERY_EVAL_DEGRADED_REASON" ]; then
+                BATTERY_EVAL_DEGRADED_REASON="$BATTERY_EVAL_DEGRADED_REASON; AC presence unknown"
+            else
+                BATTERY_EVAL_DEGRADED_REASON="AC presence unknown"
+            fi
+        fi
+        if [ "$mode" != "daemon" ] && { [ "$CHARGE_SYSFS_RC" -ne 0 ] || [ "$CHARGE_ECTOOL_RC" -ne 0 ] || [ -n "$BATTERY_EVAL_DEGRADED_REASON" ]; }; then
+            _warn_charge_degraded "$want"
+            if [ "$CHARGE_SYSFS_RC" -eq 0 ] && [ "$CHARGE_ECTOOL_RC" -eq 0 ] && [ -n "$BATTERY_EVAL_DEGRADED_REASON" ]; then
+                log_warn "Battery charge state '$want' confirmed by $CHARGE_CONFIRMED_BY (degraded): $BATTERY_EVAL_DEGRADED_REASON"
+            fi
         fi
         return 0
     fi
@@ -382,7 +466,12 @@ eval_battery_limit() {
 
 daemon_battery_limit() {
     local pct="${1:-90}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
+    if ! [[ "$pct" =~ ^[0-9]{1,3}$ ]]; then
+        log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
+        return 1
+    fi
+    pct=$((10#$pct))
+    if [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
         log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
         return 1
     fi
@@ -459,7 +548,12 @@ daemon_battery_limit() {
 
 set_battery_limit() {
     local pct="${1:-90}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
+    if ! [[ "$pct" =~ ^[0-9]{1,3}$ ]]; then
+        log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
+        return 1
+    fi
+    pct=$((10#$pct))
+    if [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
         log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
         return 1
     fi
@@ -470,14 +564,14 @@ set_battery_limit() {
         return 1
     fi
     if [ "$CHARGE_WANT" = "inhibit-charge" ]; then
-        log_success "Battery limit set to $pct%. Requested inhibit-charge confirmed by $CHARGE_CONFIRMED_BY (AC bypass active)."
+        log_success "Battery limit set to $pct%. Requested inhibit-charge confirmed by $CHARGE_CONFIRMED_BY (AC bypass active). One-shot evaluation only; /etc/default/c640-battery-limit was not changed."
     else
-        log_success "Battery limit set to $pct% (requested auto confirmed by $CHARGE_CONFIRMED_BY; inhibit-charge engages at >=$pct% on AC)."
+        log_success "Battery limit set to $pct% (requested auto confirmed by $CHARGE_CONFIRMED_BY; inhibit-charge engages at >=$pct% on AC). One-shot evaluation only; /etc/default/c640-battery-limit was not changed."
     fi
     # One-shot only: a running daemon captured its limit at startup
-    # and keeps enforcing it until restarted.
+    # and keeps enforcing it until restarted with a persisted config.
     if command -v systemctl > /dev/null 2>&1 && systemctl is-active --quiet c640-battery-limit.service; then
-        log_warn "c640-battery-limit service is active and still enforces the previous limit captured at startup until it is restarted; restart it with: systemctl restart c640-battery-limit"
+        log_warn "c640-battery-limit service is active and still enforces the startup-captured limit; this one-shot evaluation was not persisted. To persist limit $pct%, run ./ec/install-ec.sh --enable-battery-limit $pct or set BATTERY_LIMIT=$pct in /etc/default/c640-battery-limit and run: sudo systemctl restart c640-battery-limit"
     fi
     return 0
 }
@@ -489,16 +583,29 @@ set_battery_full() {
         return 1
     fi
     log_success "Battery charge control restored to 100% standard mode (requested auto confirmed by $CHARGE_CONFIRMED_BY)."
+    _warn_charge_degraded "auto"
+    _warn_daemon_will_reapply
     return 0
 }
 
 set_battery_idle() {
-    log_info "Switching to pure AC Bypass mode (battery idle)..."
+    log_info "Pausing battery charging (battery idle)..."
+    _ac_online_state
+    if [ "$AC_STATE" = "off" ]; then
+        log_error "Failed to enter AC bypass: AC not connected (known off); refusing battery-idle."
+        return 1
+    fi
     if ! _apply_charge_state "inhibit-charge" "idle"; then
         log_error "Failed to enter AC bypass: requested inhibit-charge not confirmed by any backend — $(_charge_failure_reason)"
         return 1
     fi
-    log_success "Battery charging paused; requested inhibit-charge confirmed by $CHARGE_CONFIRMED_BY (AC bypass active)."
+    if [ "$AC_STATE" = "unknown" ]; then
+        log_success "Battery charging paused; requested inhibit-charge confirmed by $CHARGE_CONFIRMED_BY (AC presence unconfirmed: not claiming AC bypass)."
+    else
+        log_success "Battery charging paused; requested inhibit-charge confirmed by $CHARGE_CONFIRMED_BY (AC bypass active)."
+    fi
+    _warn_charge_degraded "inhibit-charge"
+    _warn_daemon_will_reapply
     return 0
 }
 
@@ -551,16 +658,29 @@ set_fan_speed() {
 
 set_kblight() {
     local pct="${1:-50}"
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 0 ] || [ "$pct" -gt 100 ]; then
+    if ! [[ "$pct" =~ ^[0-9]{1,3}$ ]]; then
+        log_error "Keyboard backlight must be an integer between 0 and 100 (got: $pct)."
+        return 1
+    fi
+    # 10# normalization: leading zeros are decimal (010 == 10, 08 == 8)
+    # and can never abort the arithmetic below as an invalid octal.
+    pct=$((10#$pct))
+    if [ "$pct" -lt 0 ] || [ "$pct" -gt 100 ]; then
         log_error "Keyboard backlight must be an integer between 0 and 100 (got: $pct)."
         return 1
     fi
     local brightness_file="$KBLIGHT_DIR/brightness"
     if [ -f "$brightness_file" ]; then
-        local max val current
-        max=$(cat "$KBLIGHT_DIR/max_brightness" 2> /dev/null | tr -d ' \r\n' || echo "100")
+        local max val current max_raw current_raw
+        max=""
+        max_raw=""
+        if max_raw=$(cat "$KBLIGHT_DIR/max_brightness" 2> /dev/null); then
+            max=$(printf '%s' "$max_raw" | tr -d ' \r\n\t')
+        fi
         if ! [[ "$max" =~ ^[0-9]+$ ]]; then
             max=100
+        else
+            max=$((10#$max))
         fi
         val=$((pct * max / 100))
         if [ -w "$brightness_file" ]; then
@@ -572,7 +692,11 @@ set_kblight() {
             log_error "Keyboard backlight $pct% not applied: sysfs write to $brightness_file failed."
             return 1
         fi
-        current=$(cat "$brightness_file" 2> /dev/null | tr -d ' \r\n' || echo "")
+        current=""
+        current_raw=""
+        if current_raw=$(cat "$brightness_file" 2> /dev/null); then
+            current=$(printf '%s' "$current_raw" | tr -d ' \r\n\t')
+        fi
         if [ "$current" != "$val" ]; then
             log_error "Keyboard backlight $pct% not confirmed: sysfs readback '$current' != '$val'."
             return 1
@@ -594,41 +718,96 @@ set_kblight() {
 
 case "${1:-status}" in
     status)
+        if [ $# -gt 1 ]; then
+            log_error "status takes no arguments (got: $2)."
+            show_help >&2
+            exit 1
+        fi
         show_status
         ;;
     battery-limit)
+        if [ $# -gt 2 ]; then
+            log_error "battery-limit takes at most one argument (got extra: $3)."
+            show_help >&2
+            exit 1
+        fi
         set_battery_limit "${2:-90}"
         ;;
     battery-eval)
+        if [ $# -gt 2 ]; then
+            log_error "battery-eval takes at most one argument (got extra: $3)."
+            show_help >&2
+            exit 1
+        fi
         eval_battery_limit "${2:-90}"
         ;;
     battery-daemon)
+        if [ $# -gt 2 ]; then
+            log_error "battery-daemon takes at most one argument (got extra: $3)."
+            show_help >&2
+            exit 1
+        fi
         daemon_battery_limit "${2:-90}"
         ;;
     battery-full)
+        if [ $# -gt 1 ]; then
+            log_error "battery-full takes no arguments (got: $2)."
+            show_help >&2
+            exit 1
+        fi
         set_battery_full
         ;;
     battery-idle)
+        if [ $# -gt 1 ]; then
+            log_error "battery-idle takes no arguments (got: $2)."
+            show_help >&2
+            exit 1
+        fi
         set_battery_idle
         ;;
     fan-silent)
+        if [ $# -gt 1 ]; then
+            log_error "fan-silent takes no arguments (got: $2)."
+            show_help >&2
+            exit 1
+        fi
         set_fan_silent
         ;;
     fan-auto)
+        if [ $# -gt 1 ]; then
+            log_error "fan-auto takes no arguments (got: $2)."
+            show_help >&2
+            exit 1
+        fi
         set_fan_auto
         ;;
     fan-speed)
+        if [ $# -gt 2 ]; then
+            log_error "fan-speed takes at most one argument (got extra: $3)."
+            show_help >&2
+            exit 1
+        fi
         set_fan_speed "${2:-3000}"
         ;;
     kblight)
+        if [ $# -gt 2 ]; then
+            log_error "kblight takes at most one argument (got extra: $3)."
+            show_help >&2
+            exit 1
+        fi
         set_kblight "${2:-50}"
         ;;
     help | --help | -h)
+        if [ $# -gt 1 ]; then
+            log_error "help takes no arguments (got: $2)."
+            show_help >&2
+            exit 1
+        fi
         show_help
         ;;
     *)
         log_error "Unknown command: $1"
-        show_help
+        show_help >&2
         exit 1
         ;;
 esac
