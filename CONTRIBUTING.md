@@ -8,6 +8,12 @@ Thank you for your interest in improving hardware support for the HP Chromebook 
 
 ## 🛠️ Development & Testing
 
+* **Shell scripts**: run the same ShellCheck invocation as CI (`.github/workflows/lint-and-validate.yml`); `.shellcheckrc` mirrors its `-S warning` severity for plain local runs:
+
+  ```bash
+  find . -type f -name "*.sh" -not -path "*/.*/*" -print0 | xargs -0 shellcheck -S warning -x -P lib:scripts:audio:keyboard:power:ec -s bash
+  ```
+
 ### 1. Fingerprint Driver (`crfpmoc`) — *Not applicable to Chell*
 
 > **Chell (HP Chromebook 13 G1) has no fingerprint hardware.** This section is retained for legacy `c640` compatibility only.

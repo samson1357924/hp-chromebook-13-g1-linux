@@ -5,9 +5,15 @@ shell=bash
 # Enable all optional checks
 enable=all
 
-# Severity threshold: style, info, warning, error
-severity=style
-
 # Disables:
 # SC1091: Not following dynamic sourced files (/etc/os-release, etc.)
-disable=SC1091
+# Sub-warning codes only: CI (lint-and-validate.yml) runs with
+# `-S warning`, which filters style/info findings. .shellcheckrc has no
+# severity directive (ShellCheck 0.11 ignores `severity=` there), so the
+# style/info codes below are disabled here to make plain local runs match
+# CI severity instead of emitting them (2719 notes repo-wide at HEAD).
+# Optional checks at warning-or-above remain enabled via enable=all above.
+#   (all codes below are style/info level in the repo-wide run at HEAD,
+#   hence already filtered by CI's `-S warning`; SC2329 (info) likewise
+#   appears in bare runs without -x and is filtered by CI)
+disable=SC1091,SC2002,SC2012,SC2016,SC2248,SC2249,SC2250,SC2292,SC2310,SC2311,SC2312,SC2329
