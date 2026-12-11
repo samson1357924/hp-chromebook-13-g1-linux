@@ -211,7 +211,7 @@ class AgentOrchestrator:
                 f"CLASSIFICATION\n- bug\n\n"
                 f"ACTIONABILITY\n- needs-info\n"
                 f"- BLOCKING_MISSING: Automated triage unavailable ({exc})\n"
-                f"- NEXT_ACTION_REPORTER: Please attach diagnostic logs via `./scripts/sysreport.sh`\n"
+                f"- NEXT_ACTION_REPORTER: Please attach diagnostic logs via `./scripts/sysreport.sh` (generates full `chell-diagnostic-*.tar.gz` bundle; review it for personal data before sharing)\n"
                 f"- NEXT_ACTION_MAINTAINER: Manual review required\n\n"
                 f"SUMMARY\nIssue received: {self._sanitize_title(context.title)}. Automated triage agent encountered error: {exc}.\n\n"
                 f"EVIDENCE_USED\n- Issue Title: {self._sanitize_title(context.title)}\n\n"
@@ -226,7 +226,7 @@ class AgentOrchestrator:
                 f"- reproduction: 10/20\n"
                 f"- expected vs actual: 10/20\n"
                 f"- evidence: 5/20\n\n"
-                f"MISSING_INFO\n- [ ] Full diagnostic bundle (`c640-diagnostic-*.tar.gz`)\n\n"
+                f"MISSING_INFO\n- [ ] Full diagnostic bundle (`chell-diagnostic-*.tar.gz`; review it for personal data before sharing)\n\n"
                 f"RISK\n- low: Triage fallback activated.\n\n"
                 f"SECURITY_ROUTING\n- public"
             )

@@ -22,21 +22,60 @@ fail() {
 }
 ok() { PASS=$((PASS + 1)); }
 assert_contains() {
-    if printf '%s' "$2" | grep -qF -- "$1"; then ok; else fail "$3 (missing: $1)"; fi
+    local grc=0
+    printf '%s' "$2" | grep -qF -- "$1" || grc=$?
+    if [ "$grc" -eq 0 ]; then
+        ok
+    elif [ "$grc" -ge 2 ]; then
+        fail "$3 (grep error rc=$grc: $1)"
+    else
+        fail "$3 (missing: $1)"
+    fi
 }
 assert_not_contains() {
-    if printf '%s' "$2" | grep -qF -- "$1"; then fail "$3 (unexpected: $1)"; else ok; fi
+    local grc=0
+    printf '%s' "$2" | grep -qF -- "$1" || grc=$?
+    if [ "$grc" -eq 1 ]; then
+        ok
+    elif [ "$grc" -eq 0 ]; then
+        fail "$3 (unexpected: $1)"
+    else
+        fail "$3 (grep error rc=$grc: $1)"
+    fi
 }
 assert_file_contains() {
-    if grep -qF -- "$2" "$1" 2> /dev/null; then ok; else fail "$3 (missing in $1: $2)"; fi
+    local grc=0
+    grep -qF -- "$2" "$1" 2> /dev/null || grc=$?
+    if [ "$grc" -eq 0 ]; then
+        ok
+    elif [ "$grc" -ge 2 ]; then
+        fail "$3 (grep error rc=$grc in $1: $2)"
+    else
+        fail "$3 (missing in $1: $2)"
+    fi
 }
 assert_file_not_contains() {
-    if grep -qF -- "$2" "$1" 2> /dev/null; then fail "$3 (unexpected in $1: $2)"; else ok; fi
+    local grc=0
+    if [ ! -f "$1" ]; then
+        fail "$3 (file missing: $1)"
+    else
+        grep -qF -- "$2" "$1" 2> /dev/null || grc=$?
+        if [ "$grc" -eq 1 ]; then
+            ok
+        elif [ "$grc" -eq 0 ]; then
+            fail "$3 (unexpected in $1: $2)"
+        else
+            fail "$3 (grep error rc=$grc in $1: $2)"
+        fi
+    fi
 }
 assert_no_staging_left() {
     local leftover
-    leftover="$(find "$SANDBOX/tmpdir" -mindepth 1 -name 'chell-sysreport-*' -print 2> /dev/null)"
-    if [ -n "$leftover" ]; then
+    local frc=0
+    leftover="$(find "$SANDBOX/tmpdir" -mindepth 1 -name 'chell-sysreport-*' -print 2> /dev/null)" || frc=$?
+    if [ "$frc" -ne 0 ]; then
+        fail "$1 (find error rc=$frc)"
+    elif [ -n "$leftover" ]; then
         fail "$1 (staging left: $leftover)"
     else
         ok
@@ -140,7 +179,8 @@ mkdir -p "$SANDBOX/bin" "$SANDBOX/failbin" "$SANDBOX/failallbin" "$SANDBOX/dmi" 
     "$SANDBOX/finddupextrabin" "$SANDBOX/finddupreplacebin" \
     "$SANDBOX/finddotaliasbin" "$SANDBOX/findtraversalbin" \
     "$SANDBOX/mvredactfailbin" "$SANDBOX/mvpublishfailbin" \
-    "$SANDBOX/tarfailbin" "$SANDBOX/tarplantbin" "$SANDBOX/tarverifyfailbin"
+    "$SANDBOX/tarfailbin" "$SANDBOX/tarplantbin" "$SANDBOX/tarverifyfailbin" \
+    "$SANDBOX/latesedbin"
 
 # --- Fixtures ----------------------------------------------------------------
 for f in board_name product_name product_family sys_vendor board_vendor \
@@ -302,6 +342,30 @@ echo "stub sed: forced failure" >&2
 exit 1
 EOF
 chmod +x "$SANDBOX/failallbin/sed"
+
+# Late-failing sed stub: delegate the first 3 redaction (-E) invocations to
+# the real sed, then fail. The invocation count lives in $LATESED_COUNT_FILE
+# (passed through run_sysreport); non-`-E` calls (the hostname-escape rule
+# setup) always delegate, as with failbin above.
+cat > "$SANDBOX/latesedbin/sed" << 'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-E" ]; then
+    late_count=0
+    if [ -n "${LATESED_COUNT_FILE:-}" ] && [ -f "$LATESED_COUNT_FILE" ]; then
+        late_count="$(cat "$LATESED_COUNT_FILE")"
+    fi
+    late_count=$((late_count + 1))
+    if [ -n "${LATESED_COUNT_FILE:-}" ]; then
+        printf '%s\n' "$late_count" > "$LATESED_COUNT_FILE"
+    fi
+    if [ "$late_count" -gt 3 ]; then
+        echo "stub sed: forced late redaction failure" >&2
+        exit 1
+    fi
+fi
+exec "${REAL_SED:-/usr/bin/sed}" "$@"
+EOF
+chmod +x "$SANDBOX/latesedbin/sed"
 
 # hostname command failing (uname -n in bin/ still supplies the fallback).
 cat > "$SANDBOX/hostfb1bin/hostname" << 'EOF'
@@ -559,6 +623,7 @@ NORMAL_PATH="$SANDBOX/bin:$PATH"
 PLAIN_PATH="$SANDBOX/plainwpctlbin:$SANDBOX/bin:$PATH"
 FAIL_PATH="$SANDBOX/failbin:$SANDBOX/bin:$PATH"
 FAILALL_PATH="$SANDBOX/failallbin:$SANDBOX/bin:$PATH"
+LATESED_PATH="$SANDBOX/latesedbin:$SANDBOX/bin:$PATH"
 HOSTFB_PATH="$SANDBOX/hostfb1bin:$SANDBOX/bin:$PATH"
 HOSTABORT_PATH="$SANDBOX/hostabortbin:$SANDBOX/bin:$PATH"
 FINDFAIL_PATH="$SANDBOX/findfailbin:$SANDBOX/bin:$PATH"
@@ -598,6 +663,7 @@ run_sysreport() {
         REAL_FIND="$REAL_FIND" \
         PLANT_MODE="${PLANT_MODE:-}" \
         PLANT_VICTIM="${PLANT_VICTIM:-}" \
+        LATESED_COUNT_FILE="$SANDBOX/latesed-count" \
         PW_DUMP_FILE="$SANDBOX/pw-dump-input" \
         SYSREPORT_DMI_DIR="$SANDBOX/dmi" \
         SYSREPORT_PROC_CMDLINE="$SANDBOX/cmdline" \
@@ -645,10 +711,17 @@ if [ -f "$ARCHIVE" ]; then ok; else fail "normal run should create the tarball";
 if [ -f "$ARCHIVE" ]; then
     tar -tzf "$ARCHIVE" > "$SANDBOX/listing.txt"
     for expected in hardware/lspci.txt hardware/lsusb.txt hardware/dmi_board \
+        hardware/dmi_product hardware/dmi_family hardware/dmi_vendor \
+        hardware/dmi_board_vendor hardware/bios_version hardware/bios_vendor \
+        hardware/bios_date hardware/dmi_modalias hardware/dmi_uevent \
         system/cmdline.txt system/uname.txt system/os-release.txt \
         system/mem_sleep.txt system/dmesg_warnings.txt \
         audio/aplay.txt audio/arecord.txt audio/wpctl.txt \
-        audio/pw-dump.txt audio/cards.txt ec/battery.txt; do
+        audio/pw-dump.txt audio/cards.txt ec/battery.txt \
+        audio/amixer-c0.txt audio/amixer-c2.txt audio/amixer-c3.txt \
+        audio/amixer-c4.txt audio/alsaucm-hw0.txt audio/alsaucm-hw2.txt \
+        audio/alsaucm-hw3.txt audio/alsaucm-hw4.txt \
+        ec/dev_nodes.txt audio/wireplumber-confs.txt; do
         assert_file_contains "$SANDBOX/listing.txt" "$expected" "tarball should contain $expected"
     done
     tar -xzf "$ARCHIVE" -C "$SANDBOX/extract"
@@ -679,10 +752,14 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_WPCTL_BT" "$SENT_WPCTL_LIVING" "$SENT_WPCTL_STREAM" \
         "$SENT_WPCTL_CLIENT" "$SENT_WPCTL_ENDPOINT" "$SENT_WPCTL_VIDEO" \
         "$SENT_WPCTL_COLON" "$SENT_WPCTL_VOL"; do
-        if grep -R -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null; then
+        sentinel_grc=0
+        grep -R -a -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null || sentinel_grc=$?
+        if [ "$sentinel_grc" -eq 1 ]; then
+            ok
+        elif [ "$sentinel_grc" -eq 0 ]; then
             fail "sentinel secret leaked into tarball: $secret"
         else
-            ok
+            fail "grep error during sentinel scan (rc=$sentinel_grc): $secret"
         fi
     done
 
@@ -766,10 +843,23 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "Sink endpoints:" "wpctl Sink endpoints section should be dropped"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "Video" "wpctl Video section should be dropped"
 
-    # Tar metadata must not leak the collecting username (stored as 0/0),
-    # and no mktemp archive temp file may be left behind.
+    # Tar metadata must not leak the collecting username (every entry
+    # stored as 0/0), and no mktemp archive temp file may be left behind.
     tar -tvf "$ARCHIVE" > "$SANDBOX/tar-listing.txt"
-    assert_file_contains "$SANDBOX/tar-listing.txt" " 0/0 " "tar entries should be owned by numeric 0/0"
+    if awk 'NF<2 || $2!="0/0" {bad++} END {exit !(NR>0 && bad==0)}' "$SANDBOX/tar-listing.txt"; then
+        ok
+    else
+        fail "tar entries should all be owned by numeric 0/0"
+    fi
+    tar_listing_lines="$(wc -l < "$SANDBOX/tar-listing.txt")"
+    tar_listing_lines="${tar_listing_lines//[[:space:]]/}"
+    tar_member_lines="$(tar -tzf "$ARCHIVE" | wc -l)"
+    tar_member_lines="${tar_member_lines//[[:space:]]/}"
+    if [ "$tar_listing_lines" = "$tar_member_lines" ]; then
+        ok
+    else
+        fail "tar listing line count should equal member count ($tar_listing_lines vs $tar_member_lines)"
+    fi
     assert_file_not_contains "$SANDBOX/tar-listing.txt" "$TEST_USER" "tar metadata should not contain the username"
     if [ -n "$(find "$SANDBOX/out-normal" -name '.chell-diagnostic.*' -print)" ]; then
         fail "archive temp file should not be left behind"
@@ -845,10 +935,14 @@ if [ "$rc" -eq 0 ]; then ok; else fail "hostname-fallback run should exit 0 (got
 if [ -f "$SANDBOX/out-hostfb/chell-diagnostic-test.tar.gz" ]; then
     ok
     tar -xzf "$SANDBOX/out-hostfb/chell-diagnostic-test.tar.gz" -C "$SANDBOX/extract-hostfb"
-    if grep -R -qF -- "$SENT_HOST" "$SANDBOX/extract-hostfb" 2> /dev/null; then
+    hostfb_grc=0
+    grep -R -a -qF -- "$SENT_HOST" "$SANDBOX/extract-hostfb" 2> /dev/null || hostfb_grc=$?
+    if [ "$hostfb_grc" -eq 1 ]; then
+        ok
+    elif [ "$hostfb_grc" -eq 0 ]; then
         fail "fallback hostname leaked into tarball"
     else
-        ok
+        fail "grep error during sentinel scan (rc=$hostfb_grc): fallback hostname scan"
     fi
     assert_file_contains "$SANDBOX/extract-hostfb/system/uname.txt" "<HOSTNAME>" "fallback hostname should still be redacted"
 else
@@ -1345,6 +1439,71 @@ else
     fail "tar-verify-failure published archive should be removed from the destination"
 fi
 if [ -z "$(find "$SANDBOX/out-tarverifyfail" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "tar-verify-failure run left archive temp files"; fi
+
+# ---------------------------------------------------------------------------
+# 20. Proc-hostname fallback success: hostname + uname -n both fail (the
+#     hostabortbin stubs from section 5), but the default proc-hostname
+#     fixture (4th run_sysreport arg omitted, so $SANDBOX/kernel-hostname
+#     holding SENT_HOST is used) supplies the hostname, so redaction still
+#     works and the bundle is produced without leaking SENT_HOST.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-hostproc" "$SANDBOX/extract-hostproc"
+set +e
+run_sysreport "$SANDBOX/out-hostproc" "$HOSTABORT_PATH" "chell-diagnostic-test.tar.gz" > "$SANDBOX/hostproc.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "proc-hostname fallback run should exit 0 (got $rc)"; fi
+if [ -f "$SANDBOX/out-hostproc/chell-diagnostic-test.tar.gz" ]; then
+    ok
+    tar -xzf "$SANDBOX/out-hostproc/chell-diagnostic-test.tar.gz" -C "$SANDBOX/extract-hostproc"
+    hostproc_grc=0
+    grep -R -a -qF -- "$SENT_HOST" "$SANDBOX/extract-hostproc" 2> /dev/null || hostproc_grc=$?
+    if [ "$hostproc_grc" -eq 1 ]; then
+        ok
+    elif [ "$hostproc_grc" -eq 0 ]; then
+        fail "proc-hostname fallback hostname leaked into tarball"
+    else
+        fail "grep error during sentinel scan (rc=$hostproc_grc): proc-hostname fallback SENT_HOST scan"
+    fi
+    assert_file_contains "$SANDBOX/extract-hostproc/system/uname.txt" "<HOSTNAME>" "proc-hostname fallback hostname should still be redacted"
+else
+    fail "proc-hostname fallback run should create the tarball"
+fi
+assert_no_staging_left "proc-hostname fallback run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 21. Archive-name variants rejected: ".", "..", a trailing slash and an
+#     absolute path must each fail closed with "Invalid archive name"
+#     (section 7 covers a separator in the middle). The empty name is not
+#     fixtured: SYSREPORT_ARCHIVE_NAME's `:-` default in run_sysreport /
+#     sysreport.sh substitutes it before the case, so it is unreachable.
+# ---------------------------------------------------------------------------
+bad_name_i=0
+for bad_name in "." ".." "trailing/" "/abs/path.tar.gz"; do
+    bad_name_i=$((bad_name_i + 1))
+    mkdir -p "$SANDBOX/out-badname$bad_name_i"
+    set +e
+    run_sysreport "$SANDBOX/out-badname$bad_name_i" "$NORMAL_PATH" "$bad_name" > "$SANDBOX/badname$bad_name_i.log" 2>&1
+    rc=$?
+    set -e
+    check_failed_run "invalid-archive-name[$bad_name] run" "$SANDBOX/badname$bad_name_i.log" "$SANDBOX/out-badname$bad_name_i" "Invalid archive name"
+done
+
+# ---------------------------------------------------------------------------
+# 22. Late redaction failure: the latesedbin sed stub delegates the first
+#     3 redaction (-E) invocations and fails the 4th, mid-redaction, after
+#     some staging files were already rewritten. The run must still fail
+#     closed: nonzero, "Redaction failed", no success claim, no archive
+#     files and no staging left behind.
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-latesed"
+rm -f "$SANDBOX/latesed-count"
+set +e
+run_sysreport "$SANDBOX/out-latesed" "$LATESED_PATH" > "$SANDBOX/latesed.log" 2>&1
+rc=$?
+set -e
+check_failed_run "late-redaction-failure run" "$SANDBOX/latesed.log" "$SANDBOX/out-latesed" "Redaction failed"
+assert_file_not_contains "$SANDBOX/latesed.log" "generated successfully" "late-redaction-failure run must not claim success"
 
 echo ""
 echo "sysreport tests: $PASS passed, $FAIL failed"
