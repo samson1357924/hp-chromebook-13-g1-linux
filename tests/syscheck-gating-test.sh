@@ -32,6 +32,9 @@ export CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups"
 export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
 mkdir -p "$CROS_ENABLEMENT_BACKUP_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
 
+# Hermetic start: gate inputs must not leak in from the caller's env.
+unset DRY_RUN CROS_ENABLEMENT_ALLOW_UNVERIFIED CROS_DMI_DIR
+
 PASS=0
 FAIL=0
 
@@ -127,6 +130,64 @@ assert_require() {
     fi
 }
 
+assert_require_real_source() {
+    # $1=expected rc $2=fixture $3=component $4=policy $5=label
+    # Stubbed real source: _syscheck_dmi_simulated is overridden to
+    # return 1 (not simulated) in a subshell, the same technique as
+    # the missing-helper stub below, so the fixture DMI is treated as
+    # the real /sys source with DRY_RUN=0 / ALLOW=0.
+    local expected="$1" fixture="$2" component="$3" policy="$4" label="$5" rc=0
+    (
+        export CROS_DMI_DIR="$fixture"
+        export DRY_RUN=0
+        export CROS_ENABLEMENT_ALLOW_UNVERIFIED=0
+        _syscheck_dmi_simulated() { return 1; }
+        if [ -n "$policy" ]; then
+            syscheck_require_mutation_allowed "$component" "$policy"
+        else
+            syscheck_require_mutation_allowed "$component"
+        fi
+    ) > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq "$expected" ]; then
+        ok
+    else
+        fail "$label: expected require (stubbed real source) rc $expected, got $rc"
+    fi
+}
+
+assert_simulated() {
+    # $1=expected rc (0 = simulated, 1 = real) $2=CROS_DMI_DIR value
+    # ("__UNSET__" sentinel for unset) $3=label
+    local expected="$1" value="$2" label="$3" rc=0
+    (
+        if [ "$value" = "__UNSET__" ]; then
+            unset CROS_DMI_DIR
+        else
+            export CROS_DMI_DIR="$value"
+        fi
+        _syscheck_dmi_simulated
+    ) > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq "$expected" ]; then
+        ok
+    else
+        fail "$label: expected _syscheck_dmi_simulated rc $expected, got $rc"
+    fi
+}
+
+assert_keyboard_hwdb() {
+    # $1=expected rc (0 = applies, 1 = not) $2=fixture dir $3=label
+    local expected="$1" fixture="$2" label="$3" rc=0
+    (
+        export CROS_DMI_DIR="$fixture"
+        syscheck_keyboard_hwdb_applies
+    ) > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq "$expected" ]; then
+        ok
+    else
+        fail "$label: expected syscheck_keyboard_hwdb_applies rc $expected, got $rc"
+    fi
+}
+
 RUN_OUT=""
 RUN_RC=0
 
@@ -158,12 +219,17 @@ assert_run_not_contains() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Tier matrix (exact wins across ALL fields, then related)
+# 1. Tier matrix (product decides first; board only when product is none;
+#    vendor only feeds the HP product fallback; family never classifies)
 # ---------------------------------------------------------------------------
 
-make_dmi exact-chell-board "Chell" "Unrelated Product" "QEMU" "Unrelated Family"
-FIX_EXACT_CHELL="$DMI_FIXTURE"
-assert_tier "exact" "$FIX_EXACT_CHELL" "exact Chell board beats unrelated other fields"
+make_dmi unrelated-chell-board "Chell" "Unrelated Product" "QEMU" "Unrelated Family"
+FIX_UNRELATED_CHELL_BOARD="$DMI_FIXTURE"
+assert_tier "unrelated" "$FIX_UNRELATED_CHELL_BOARD" "Chell board + unrelated product is unrelated (product decides)"
+
+make_dmi exact-canonical "Chell" "Chell" "Google" "Google_Glados"
+FIX_EXACT_CANONICAL="$DMI_FIXTURE"
+assert_tier "exact" "$FIX_EXACT_CANONICAL" "canonical Google/Chell is exact"
 
 make_dmi exact-hp-product "Base Board" "HP Chromebook 13 G1" "HP" "Unrelated Family"
 FIX_EXACT_HP="$DMI_FIXTURE"
@@ -171,19 +237,19 @@ assert_tier "exact" "$FIX_EXACT_HP" "exact HP Chromebook 13 G1 product"
 
 make_dmi exact-hewlett "Base Board" "HP Chromebook 13 G1" "Hewlett-Packard" "Unrelated Family"
 FIX_EXACT_HEWLETT="$DMI_FIXTURE"
-assert_tier "exact" "$FIX_EXACT_HEWLETT" "exact Hewlett-Packard vendor + HP product"
+assert_tier "exact" "$FIX_EXACT_HEWLETT" "exact Hewlett-Packard vendor + HP product + Base Board"
 
-make_dmi exact-chell-family "Base Board" "Unrelated Product" "QEMU" "Chell"
-FIX_EXACT_FAMILY="$DMI_FIXTURE"
-assert_tier "exact" "$FIX_EXACT_FAMILY" "exact Chell family (family list includes chell)"
+make_dmi unrelated-chell-family "Base Board" "Unrelated Product" "QEMU" "Chell"
+FIX_UNRELATED_FAMILY_CHELL="$DMI_FIXTURE"
+assert_tier "unrelated" "$FIX_UNRELATED_FAMILY_CHELL" "Chell family-only with unrelated product is unrelated"
 
-make_dmi related-lars-board "Lars" "Unrelated Product" "QEMU" "Unrelated Family"
+make_dmi related-lars "Lars" "Lars" "Google" "Google_Glados"
 FIX_RELATED_LARS="$DMI_FIXTURE"
-assert_tier "related" "$FIX_RELATED_LARS" "related Lars board"
+assert_tier "related" "$FIX_RELATED_LARS" "related Lars product"
 
-make_dmi related-glados-family "Base Board" "Unrelated Product" "QEMU" "Glados"
-FIX_RELATED_GLADOS_FAMILY="$DMI_FIXTURE"
-assert_tier "related" "$FIX_RELATED_GLADOS_FAMILY" "related Glados family-only"
+make_dmi unrelated-glados-family "Base Board" "Unrelated Product" "QEMU" "Glados"
+FIX_UNRELATED_GLADOS_FAMILY="$DMI_FIXTURE"
+assert_tier "unrelated" "$FIX_UNRELATED_GLADOS_FAMILY" "Glados family-only with unrelated product is unrelated"
 
 make_dmi related-glados-product "Base Board" "Glados" "Google" "Unrelated Family"
 FIX_RELATED_GLADOS_PRODUCT="$DMI_FIXTURE"
@@ -201,13 +267,13 @@ make_dmi unknown-empty "" "" "" ""
 FIX_UNKNOWN="$DMI_FIXTURE"
 assert_tier "unknown" "$FIX_UNKNOWN" "unknown empty DMI dir"
 
-make_dmi mixed-lars-board-chell-family "Lars" "Unrelated Product" "QEMU" "Chell"
-FIX_MIXED_EXACT="$DMI_FIXTURE"
-assert_tier "exact" "$FIX_MIXED_EXACT" "mixed fields: Lars board + Chell family is exact (exact-first)"
+make_dmi unrelated-lars-board-chell-family "Lars" "Unrelated Product" "QEMU" "Chell"
+FIX_UNRELATED_MIXED="$DMI_FIXTURE"
+assert_tier "unrelated" "$FIX_UNRELATED_MIXED" "Lars board + unrelated product + Chell family is unrelated"
 
-make_dmi exact-uppercase "CHELL" "Unrelated Product" "QEMU" "Unrelated Family"
-FIX_EXACT_UPPER="$DMI_FIXTURE"
-assert_tier "exact" "$FIX_EXACT_UPPER" "uppercase CHELL board is exact (case-insensitive)"
+make_dmi unrelated-uppercase-board "CHELL" "Unrelated Product" "QEMU" "Unrelated Family"
+FIX_UNRELATED_UPPER="$DMI_FIXTURE"
+assert_tier "unrelated" "$FIX_UNRELATED_UPPER" "uppercase CHELL board + unrelated product is unrelated"
 
 make_dmi unknown-whitespace "   " " " "  " "   "
 FIX_UNKNOWN_WS="$DMI_FIXTURE"
@@ -223,24 +289,132 @@ printf '' > "$DMI_FIXTURE/product_family"
 FIX_UNKNOWN_FILES="$DMI_FIXTURE"
 assert_tier "unknown" "$FIX_UNKNOWN_FILES" "unknown all-empty DMI files"
 
+# Whole-token matching: substrings in other fields/products must not match.
+make_dmi unrelated-mitchell-vendor "Standard Board" "Standard PC" "Mitchell Systems" "Standard PC"
+FIX_UNRELATED_MITCHELL_VENDOR="$DMI_FIXTURE"
+assert_tier "unrelated" "$DMI_FIXTURE" "Mitchell Systems vendor (substring chell) is unrelated"
+
+make_dmi unrelated-g10 "Base Board" "HP Chromebook 13 G10" "HP" "Unrelated Family"
+FIX_UNRELATED_G10="$DMI_FIXTURE"
+assert_tier "unrelated" "$DMI_FIXTURE" "HP Chromebook 13 G10 is unrelated"
+
+make_dmi unrelated-g1x "Base Board" "HP Chromebook 13 G1x" "HP" "Unrelated Family"
+FIX_UNRELATED_G1X="$DMI_FIXTURE"
+assert_tier "unrelated" "$DMI_FIXTURE" "HP Chromebook 13 G1x is unrelated"
+
+make_dmi unrelated-chell-vendor "Base Board" "Standard PC" "Chell" "Standard PC"
+assert_tier "unrelated" "$DMI_FIXTURE" "vendor-only Chell is unrelated"
+
+make_dmi exact-lars-board-chell-product "Lars" "Chell" "Google" "Glados"
+assert_tier "exact" "$DMI_FIXTURE" "Lars board + Chell product + Google + Glados family is exact"
+
+make_dmi exact-chromebook13-hp "Base Board" "Chromebook 13 G1" "HP" "Unrelated Family"
+assert_tier "exact" "$DMI_FIXTURE" "Chromebook 13 G1 product + HP vendor is exact"
+
+make_dmi unrelated-chromebook13-google "Base Board" "Chromebook 13 G1" "Google" "Unrelated Family"
+assert_tier "unrelated" "$DMI_FIXTURE" "Chromebook 13 G1 product + Google vendor is unrelated"
+
+make_dmi exact-chell-board-empty-product "Chell" "" "Google" "Google_Glados"
+assert_tier "exact" "$DMI_FIXTURE" "Chell board + empty product is exact"
+
+make_dmi related-chell-board-lars-product "Chell" "Lars" "Google" "Glados"
+assert_tier "related" "$DMI_FIXTURE" "Chell board + Lars product is related (product decides)"
+
+make_dmi related-lars-product-chell-family "Base Board" "Lars" "Google" "Chell"
+FIX_RELATED_LARS_CHELL_FAMILY="$DMI_FIXTURE"
+assert_tier "related" "$DMI_FIXTURE" "Lars product + Chell family is related (family ignored)"
+
+make_dmi unknown-chell-family-only "" "" "" "Chell"
+assert_tier "unknown" "$DMI_FIXTURE" "Chell family with empty identity is unknown"
+
+make_dmi unknown-google-vendor-only "" "" "Google" ""
+assert_tier "unknown" "$DMI_FIXTURE" "Google vendor-only is unknown"
+
+make_dmi unknown-base-board-only "Base Board" "" "" ""
+assert_tier "unknown" "$DMI_FIXTURE" "Base Board only is unknown"
+
+make_dmi exact-padded-upper "Base Board" "  CHELL  " "Google" ""
+assert_tier "exact" "$DMI_FIXTURE" "padded uppercase CHELL product is exact (normalised)"
+
+make_dmi exact-hyphenated-g1 "Base Board" "hp-chromebook-13-g1" "HP" ""
+assert_tier "exact" "$DMI_FIXTURE" "hyphenated hp-chromebook-13-g1 product is exact (normalised)"
+
+make_dmi unrelated-chella "Base Board" "Chella" "Google" ""
+assert_tier "unrelated" "$DMI_FIXTURE" "Chella product is unrelated (whole token)"
+
+make_dmi unrelated-mitchell-product "Base Board" "Mitchell" "Mitchell Systems" ""
+FIX_UNRELATED_MITCHELL_PRODUCT="$DMI_FIXTURE"
+assert_tier "unrelated" "$DMI_FIXTURE" "Mitchell product is unrelated (whole token)"
+
+make_dmi unrelated-multiline-product "Base Board" "Standard PC" "Google" ""
+printf 'Standard PC\nChell\n' > "$DMI_FIXTURE/product_name"
+assert_tier "unrelated" "$DMI_FIXTURE" "multi-line product (first line Standard PC, then Chell) is unrelated"
+
+make_dmi unrelated-chell-lars-product "Base Board" "Chell Lars" "Google" ""
+assert_tier "unrelated" "$DMI_FIXTURE" "Chell Lars product is unrelated (intra-field conflict)"
+
+# The full HP sequence is vendor-gated like the bare sequence: it is
+# exact only as a product with an HP-family vendor (see the exact HP /
+# Hewlett asserts above), never on vendor, board, or casing alone.
+make_dmi unrelated-hp-g1-google "Base Board" "HP Chromebook 13 G1" "Google" ""
+assert_tier "unrelated" "$DMI_FIXTURE" "full HP G1 product + Google vendor is unrelated (vendor-gated sequence)"
+
+make_dmi unrelated-hp-g1-empty-vendor "Base Board" "HP Chromebook 13 G1" "" ""
+assert_tier "unrelated" "$DMI_FIXTURE" "full HP G1 product + empty vendor is unrelated (vendor-gated sequence)"
+
+make_dmi unrelated-hp-g1-board "HP Chromebook 13 G1" "" "HP" ""
+assert_tier "unrelated" "$DMI_FIXTURE" "HP G1 board + empty product + HP vendor is unrelated (board gets no vendor fallback)"
+
+make_dmi unrelated-hp-g1-lars-conflict "Base Board" "HP Chromebook 13 G1 Lars" "HP" ""
+assert_tier "unrelated" "$DMI_FIXTURE" "HP G1 Lars product + HP vendor is unrelated (intra-field conflict)"
+
+# Generic placeholder products are none-class, so the board decides.
+make_dmi exact-chell-board-not-specified "Chell" "Not Specified" "Google" ""
+assert_tier "exact" "$DMI_FIXTURE" "Chell board + Not Specified product is exact (none-class fallback)"
+
+make_dmi exact-chell-board-base-board-product "Chell" "Base Board" "Google" ""
+assert_tier "exact" "$DMI_FIXTURE" "Chell board + Base Board product is exact (none-class fallback)"
+
+# Locking fixtures: a Chell product token is exact regardless of vendor.
+make_dmi exact-chell-qemu-vendor "Base Board" "Chell" "QEMU" ""
+assert_tier "exact" "$DMI_FIXTURE" "Chell product + QEMU vendor is exact (vendor-agnostic)"
+
+make_dmi unrelated-qemu-chell-family "QEMU" "Standard PC (i440FX + PIIX, 1996)" "QEMU" "Chell"
+FIX_UNRELATED_QEMU_CHELL_FAMILY="$DMI_FIXTURE"
+assert_tier "unrelated" "$DMI_FIXTURE" "QEMU product + Chell family is unrelated (family ignored)"
+
+# Dratini is not a Chell tier match, but pairs with Google for keyboards.
+make_dmi unrelated-dratini-google "Dratini" "Dratini" "Google" "Hatch"
+FIX_UNRELATED_DRATINI_GOOGLE="$DMI_FIXTURE"
+assert_tier "unrelated" "$DMI_FIXTURE" "Dratini product + Google vendor is unrelated tier"
+assert_keyboard_hwdb 0 "$FIX_UNRELATED_DRATINI_GOOGLE" "Dratini product + Google vendor pair applies"
+
 # check_dmi_board compat wrapper: rc 0 for exact+related, rc 1 otherwise.
-assert_check_rc 0 "$FIX_EXACT_CHELL" "compat exact rc0"
+assert_check_rc 0 "$FIX_EXACT_CANONICAL" "compat exact rc0"
 assert_check_rc 0 "$FIX_RELATED_LARS" "compat related rc0"
 assert_check_rc 1 "$FIX_UNRELATED_QEMU" "compat unrelated rc1"
 assert_check_rc 1 "$FIX_UNKNOWN" "compat unknown rc1"
+assert_check_rc 1 "$FIX_UNRELATED_CHELL_BOARD" "compat Chell-board-only rc1"
 
 # ---------------------------------------------------------------------------
 # 2. Mutation gate (syscheck_require_mutation_allowed)
 # ---------------------------------------------------------------------------
 
-assert_require 0 "$FIX_EXACT_CHELL" power "" 0 0 "exact power allowed without opt-in"
-assert_require 0 "$FIX_EXACT_HP" audio "" 0 0 "exact HP audio allowed without opt-in"
+# Fixture DMI is a simulated source, so even an exact-tier fixture is not
+# verified hardware: real mutations need the explicit opt-in (rc 1 below),
+# while DRY_RUN preview and --allow-unverified still pass.
+assert_require 1 "$FIX_EXACT_CANONICAL" power "" 0 0 "exact fixture (simulated) power blocked without opt-in"
+assert_require 0 "$FIX_EXACT_CANONICAL" power "" 0 1 "exact fixture (simulated) power allowed with opt-in env"
+assert_require 0 "$FIX_EXACT_CANONICAL" power "" 1 0 "exact fixture (simulated) power allowed in DRY_RUN"
+assert_require 1 "$FIX_EXACT_HP" audio "" 0 0 "exact HP fixture (simulated) audio blocked without opt-in"
+assert_require 0 "$FIX_EXACT_HP" audio "" 0 1 "exact HP fixture (simulated) audio allowed with opt-in env"
 assert_require 1 "$FIX_RELATED_LARS" power "" 0 0 "related power blocked without opt-in"
 assert_require 0 "$FIX_RELATED_LARS" power "" 0 1 "related power allowed with opt-in env"
 assert_require 0 "$FIX_RELATED_LARS" power "" 1 0 "related power allowed in DRY_RUN"
-assert_require 0 "$FIX_RELATED_LARS" keyboard allow-related 0 0 "related keyboard allowed by policy"
-assert_require 1 "$FIX_RELATED_GLADOS_FAMILY" keyboard "" 0 0 "related keyboard without policy blocked"
-assert_require 1 "$FIX_UNRELATED_QEMU" keyboard allow-related 0 0 "unrelated keyboard blocked despite related policy"
+assert_require 1 "$FIX_RELATED_LARS" keyboard allow-keyboard-hwdb 0 0 "simulated keyboard pair blocked despite hwdb policy"
+assert_require 1 "$FIX_RELATED_GLADOS_PRODUCT" keyboard "" 0 0 "related keyboard without policy blocked"
+assert_require 1 "$FIX_UNRELATED_QEMU" keyboard allow-keyboard-hwdb 0 0 "unrelated keyboard blocked despite hwdb policy"
+assert_require 1 "$FIX_RELATED_LARS" keyboard allow-related 0 0 "legacy allow-related policy fails closed"
 assert_require 1 "$FIX_UNRELATED_QEMU" power "" 0 0 "unrelated power blocked"
 assert_require 0 "$FIX_UNRELATED_QEMU" power "" 0 1 "unrelated power allowed with opt-in env"
 assert_require 0 "$FIX_UNRELATED_VMWARE" ec "" 1 0 "unrelated ec allowed in DRY_RUN"
@@ -248,6 +422,156 @@ assert_require 1 "$FIX_UNKNOWN" power "" 0 0 "unknown power blocked"
 assert_require 0 "$FIX_UNKNOWN" graphics "" 0 1 "unknown graphics allowed with opt-in env"
 assert_require 0 "$FIX_UNKNOWN_FILES" audio "" 1 0 "unknown (empty files) audio allowed in DRY_RUN"
 assert_require 1 "$FIX_RELATED_LARS" power bogus-policy 0 0 "unknown policy fails closed (exact-only)"
+
+# Gate rc for the whole-token / family-only traps (all simulated, no opt-in).
+assert_require 1 "$FIX_UNRELATED_MITCHELL_VENDOR" power "" 0 0 "Mitchell vendor power blocked without opt-in"
+assert_require 1 "$FIX_UNRELATED_MITCHELL_PRODUCT" power "" 0 0 "Mitchell product power blocked without opt-in"
+assert_require 1 "$FIX_UNRELATED_G10" power "" 0 0 "G10 power blocked without opt-in"
+assert_require 1 "$FIX_UNRELATED_G1X" power "" 0 0 "G1x power blocked without opt-in"
+assert_require 1 "$FIX_RELATED_LARS_CHELL_FAMILY" power "" 0 0 "Lars product + Chell family power blocked without opt-in"
+assert_require 1 "$FIX_RELATED_LARS_CHELL_FAMILY" keyboard allow-keyboard-hwdb 0 0 "Lars product + Chell family keyboard pair blocked on simulated source"
+assert_require 1 "$FIX_UNRELATED_QEMU_CHELL_FAMILY" power "" 0 0 "QEMU + Chell family power blocked without opt-in"
+assert_require 1 "$FIX_UNRELATED_CHELL_BOARD" power "" 0 0 "flipped Chell board + unrelated product power blocked without opt-in"
+assert_require 1 "$FIX_UNRELATED_GLADOS_FAMILY" power "" 0 0 "Glados family-only power blocked without opt-in"
+
+# Stubbed real source: the exact tier and the keyboard pair pass without
+# opt-in, while unknown/legacy policies still fail closed (exact precedes
+# the policy check, so a bogus policy does not block exact hardware).
+assert_require_real_source 0 "$FIX_RELATED_LARS" keyboard allow-keyboard-hwdb "Google+Lars keyboard pair allowed on stubbed real source"
+assert_require_real_source 1 "$FIX_RELATED_LARS" keyboard allow-related "Google+Lars keyboard legacy allow-related fails closed on stubbed real source"
+assert_require_real_source 1 "$FIX_RELATED_LARS" power bogus-policy "related power bogus policy fails closed on stubbed real source"
+assert_require_real_source 0 "$FIX_EXACT_CANONICAL" power bogus-policy "exact power bogus policy allowed on stubbed real source (exact precedes policy)"
+
+# Simulated-source helper: only the real /sys/class/dmi/id path is real.
+assert_simulated 1 "__UNSET__" "unset CROS_DMI_DIR is real"
+assert_simulated 1 "" "empty CROS_DMI_DIR is real"
+assert_simulated 1 "/sys/class/dmi/id" "real DMI path is real"
+assert_simulated 1 "/sys/class/dmi/id/" "real DMI path with trailing slash is real"
+assert_simulated 1 "/sys/class/dmi/id//" "real DMI path with trailing slashes is real"
+assert_simulated 0 "$FIX_EXACT_CANONICAL" "fixture dir is simulated"
+assert_simulated 0 "$FIX_EXACT_CANONICAL/" "fixture dir with trailing slash is simulated"
+assert_simulated 0 "relative/fixture" "relative CROS_DMI_DIR is simulated"
+
+# Simulated gate output: warns SIMULATED, refuses, and never claims the
+# fixture DMI was verified; the remedy points at --allow-unverified.
+RUN_RC=0
+RUN_OUT="$(
+    export CROS_DMI_DIR="$FIX_EXACT_CANONICAL"
+    export DRY_RUN=0
+    export CROS_ENABLEMENT_ALLOW_UNVERIFIED=0
+    syscheck_require_mutation_allowed power 2>&1
+)" || RUN_RC=$?
+assert_run_rc 1 "simulated exact fixture blocked without opt-in"
+assert_run_contains "SIMULATED" "simulated exact fixture blocked without opt-in"
+assert_run_contains "tier: exact" "simulated exact fixture blocked without opt-in"
+assert_run_contains "refusing to mutate unverified hardware" "simulated exact fixture blocked without opt-in"
+assert_run_contains "fixture/simulated" "simulated exact fixture remedy mentions fixture source"
+assert_run_contains "--allow-unverified" "simulated exact fixture remedy mentions opt-in"
+assert_run_not_contains "DMI verified" "simulated exact fixture makes no verified claim"
+
+# The keyboard hwdb pair branch is blocked for simulated sources too.
+RUN_RC=0
+RUN_OUT="$(
+    export CROS_DMI_DIR="$FIX_RELATED_LARS"
+    export DRY_RUN=0
+    export CROS_ENABLEMENT_ALLOW_UNVERIFIED=0
+    syscheck_require_mutation_allowed keyboard allow-keyboard-hwdb 2>&1
+)" || RUN_RC=$?
+assert_run_rc 1 "simulated keyboard pair blocked despite hwdb policy"
+assert_run_contains "SIMULATED" "simulated keyboard pair blocked despite hwdb policy"
+assert_run_not_contains "allowed by component policy" "simulated keyboard pair blocked despite hwdb policy"
+
+# Keyboard hwdb pair helper (direct): vendor+product must match a rule.
+make_dmi kb-google-lars "Lars" "Lars" "Google" "Google_Glados"
+FIX_KB_GOOGLE_LARS="$DMI_FIXTURE"
+assert_keyboard_hwdb 0 "$FIX_KB_GOOGLE_LARS" "Google+Lars pair applies"
+
+make_dmi kb-google-dratini "Dratini" "Dratini" "Google" "Hatch"
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google+Dratini pair applies"
+
+make_dmi kb-hp-c640 "Base Board" "HP Pro c640 Chromebook" "HP" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "HP+c640 product pair applies"
+
+make_dmi kb-qemu-glados "Base Board" "Glados" "QEMU" "Glados"
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "QEMU vendor + Glados product pair does not apply"
+
+make_dmi kb-hp-lars "Lars" "Lars" "HP" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+Lars pair does not apply"
+
+make_dmi kb-google-unrelated "Base Board" "Unrelated Product" "Google" "Unrelated Family"
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Google+Unrelated pair does not apply"
+
+# Remaining shipped hwdb rows (keyboard/90-chromebook-keyboard.hwdb L7-15).
+make_dmi kb-google-glados "Base Board" "Glados" "Google" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google+Glados pair applies"
+
+make_dmi kb-google-hatch "Base Board" "Hatch" "Google" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google+Hatch pair applies"
+
+make_dmi kb-google-chell "Base Board" "Chell" "Google" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google+Chell pair applies"
+
+make_dmi kb-hp-chell "Base Board" "Chell" "HP" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "HP+Chell pair applies"
+
+make_dmi kb-hp-g1 "Base Board" "HP Chromebook 13 G1" "HP" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "HP+HP Chromebook 13 G1 pair applies"
+
+make_dmi kb-hewlett-chell "Base Board" "Chell" "Hewlett-Packard" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Hewlett-Packard+Chell pair applies"
+
+make_dmi kb-hewlett-g1 "Base Board" "HP Chromebook 13 G1" "Hewlett-Packard" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Hewlett-Packard+HP Chromebook 13 G1 pair applies"
+
+# Vendor anchoring: svn prefix means the leading vendor token(s) decide.
+make_dmi kb-not-google-lars "Lars" "Lars" "Not Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Not Google+Lars pair does not apply (google is not the leading token)"
+
+make_dmi kb-hp-google-lars "Lars" "Lars" "HP Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP Google+Lars pair does not apply (first token hp, lars not an HP product)"
+
+make_dmi kb-hewlett-enterprise-c640 "Base Board" "HP Pro c640 Chromebook" "Hewlett Packard Enterprise" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Hewlett Packard Enterprise+c640 pair applies (leading hewlett packard prefix)"
+
+make_dmi kb-hp-bare-g1 "Base Board" "Chromebook 13 G1" "HP" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+bare Chromebook 13 G1 pair does not apply (full sequence required)"
+
+# Invalid opt-in spellings are not recognised as "1" (treated as 0).
+assert_require 1 "$FIX_EXACT_CANONICAL" power "" 0 true "allow-unverified=true is not recognised"
+assert_require 1 "$FIX_EXACT_CANONICAL" power "" 0 01 "allow-unverified=01 is not recognised"
+assert_require 1 "$FIX_UNRELATED_QEMU" power "" 0 yes "allow-unverified=yes is not recognised"
+
+RUN_RC=0
+RUN_OUT="$(
+    export CROS_DMI_DIR="$FIX_UNRELATED_QEMU"
+    unset DRY_RUN
+    export CROS_ENABLEMENT_ALLOW_UNVERIFIED=true
+    syscheck_require_mutation_allowed power 2>&1
+)" || RUN_RC=$?
+assert_run_rc 1 "invalid ALLOW=true blocked on unrelated"
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED='true'" "invalid ALLOW=true warns with quoted value"
+assert_run_contains "not recognised" "invalid ALLOW=true warns not recognised"
+
+RUN_RC=0
+RUN_OUT="$(
+    export CROS_DMI_DIR="$FIX_EXACT_CANONICAL"
+    export DRY_RUN=true
+    unset CROS_ENABLEMENT_ALLOW_UNVERIFIED
+    syscheck_require_mutation_allowed power 2>&1
+)" || RUN_RC=$?
+assert_run_rc 1 "invalid DRY_RUN=true is a real run on simulated exact fixture"
+assert_run_contains "DRY_RUN='true'" "invalid DRY_RUN=true warns with quoted value"
+assert_run_contains "not recognised" "invalid DRY_RUN=true warns not recognised"
+
+RUN_RC=0
+RUN_OUT="$(
+    export CROS_DMI_DIR="$FIX_EXACT_CANONICAL"
+    export DRY_RUN=0
+    export CROS_ENABLEMENT_ALLOW_UNVERIFIED=0
+    syscheck_require_mutation_allowed power 2>&1
+)" || RUN_RC=$?
+assert_run_rc 1 "canonical DRY_RUN=0/ALLOW=0 blocked on simulated exact fixture"
+assert_run_not_contains "not recognised" "canonical DRY_RUN=0/ALLOW=0 produce no invalid-value warning"
 
 # Gate-before-mutation pattern: a blocked gate must not reach the marker,
 # mirroring `syscheck_require_mutation_allowed X || return 1` in installers.
@@ -334,10 +658,11 @@ RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" bash "$REPO_ROOT/ec/install-ec.sh"
 RUN_RC=$?
 assert_run_rc 0 "ec --enable-battery-limit --dry-run on unrelated"
 
-RUN_OUT="$(CROS_DMI_DIR="$FIX_RELATED_LARS" bash "$REPO_ROOT/keyboard/install-keyboard.sh" --install --dry-run 2>&1)"
+RUN_OUT="$(CROS_DMI_DIR="$FIX_KB_GOOGLE_LARS" bash "$REPO_ROOT/keyboard/install-keyboard.sh" --install --dry-run 2>&1)"
 RUN_RC=$?
-assert_run_rc 0 "keyboard --install --dry-run on related Lars"
-assert_run_contains "allowed by component policy" "keyboard --install --dry-run on related Lars"
+assert_run_rc 0 "keyboard --install --dry-run on Google+Lars pair (simulated)"
+assert_run_contains "SIMULATED" "keyboard --install --dry-run on Google+Lars pair (simulated)"
+assert_run_contains "mutation gate bypassed" "keyboard --install --dry-run on Google+Lars pair (simulated)"
 
 RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" bash "$REPO_ROOT/keyboard/install-keyboard.sh" --install --dry-run 2>&1)"
 RUN_RC=$?
@@ -359,10 +684,11 @@ RUN_RC=$?
 assert_run_rc 0 "graphics --install-service --dry-run on unrelated"
 assert_run_contains "mutation gate bypassed" "graphics --install-service --dry-run on unrelated"
 
-RUN_OUT="$(CROS_DMI_DIR="$FIX_EXACT_CHELL" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service --dry-run 2>&1)"
+RUN_OUT="$(CROS_DMI_DIR="$FIX_EXACT_CANONICAL" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service --dry-run 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "graphics --install-service --dry-run on exact Chell"
 assert_run_contains "tier: exact" "graphics --install-service --dry-run on exact Chell"
+assert_run_contains "SIMULATED" "graphics --install-service --dry-run on exact Chell (simulated source)"
 
 # setup.sh preflight in dry-run mode: warns via the gate, then the EC
 # installer (world-executable in git) runs its own dry-run install.

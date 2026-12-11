@@ -76,19 +76,50 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
-          # Exact-Chell DMI fixture (#42): the mutation gate requires the
-          # exact tier for real installs; the runner DMI is unknown. Do NOT
-          # bypass with CROS_ENABLEMENT_ALLOW_UNVERIFIED here.
+          # Exact-Chell DMI fixture (#42), but CROS_DMI_DIR is a simulated
+          # source, so the fixture alone must NOT authorise a real install:
+          # the gate refuses it as unverified hardware. This step runs in a
+          # disposable container with stubbed tools (systemctl/udevadm/
+          # ectool) and tests only the install mechanics, not the
+          # real-hardware gate; the exact-positive gate on a real source
+          # is covered by the unit tests with a stubbed-real-source
+          # override (tests/syscheck-gating-test.sh). The fixture-only run
+          # below must fail with its sentinel intact, then the same install
+          # proceeds only via the explicit --allow-unverified opt-in.
           dmi_chell="$(mktemp -d)"
           printf 'Chell\n' > "$dmi_chell/board_name"
           printf 'HP Chromebook 13 G1\n' > "$dmi_chell/product_name"
           printf 'Hewlett-Packard\n' > "$dmi_chell/sys_vendor"
           printf 'Chell\n' > "$dmi_chell/product_family"
           export CROS_DMI_DIR="$dmi_chell"
+          printf 'c640-ec-control SENTINEL simulated-gate\n' > "$dmi_chell/sentinel.expected"
+          cp "$dmi_chell/sentinel.expected" /usr/local/bin/c640-ec-control
+          chmod +x /usr/local/bin/c640-ec-control
           # Non-root USER exercises the plugdev was_member snapshot path.
           useradd -m smoketest
-          USER=smoketest bash ec/install-ec.sh --install
-          USER=smoketest bash ec/install-ec.sh --enable-battery-limit
+          if ! blocked_out="$(USER=smoketest bash ec/install-ec.sh --install 2>&1)"; then
+            printf '%s\n' "$blocked_out"
+          else
+            printf '%s\n' "$blocked_out"
+            echo "::error::ec --install must fail on simulated fixture DMI without --allow-unverified"
+            exit 1
+          fi
+          if ! printf '%s' "$blocked_out" | grep -qF "SIMULATED"; then
+            echo "::error::blocked simulated ec --install output must mention 'SIMULATED'"
+            exit 1
+          fi
+          cmp "$dmi_chell/sentinel.expected" /usr/local/bin/c640-ec-control
+          install_out="$(USER=smoketest bash ec/install-ec.sh --install --allow-unverified 2>&1)"
+          printf '%s\n' "$install_out"
+          if ! printf '%s' "$install_out" | grep -qF "SIMULATED"; then
+            echo "::error::opted-in ec --install output must mention 'SIMULATED'"
+            exit 1
+          fi
+          if ! printf '%s' "$install_out" | grep -qF "unverified"; then
+            echo "::error::opted-in ec --install output must mention 'unverified'"
+            exit 1
+          fi
+          USER=smoketest bash ec/install-ec.sh --enable-battery-limit --allow-unverified
 
       - name: "Assert Installed Layout Is Self-Sufficient (regression: missing libs)"
         run: |
