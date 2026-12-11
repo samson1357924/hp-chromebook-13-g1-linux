@@ -53,15 +53,15 @@ uninstall_keyboard() {
 
 install_keyboard() {
     log_section "Installing Chromebook Top-Row Function Keys Mapping"
-    # Mutation gate (#42): exact Chell, plus the related Lars/Glados tier
-    # without opt-in (keyboard/90-chromebook-keyboard.hwdb also targets
-    # Lars/Glados). Unrelated/unknown still require --allow-unverified.
-    # A missing syscheck helper fails closed.
+    # Mutation gate (#42): exact Chell, plus the keyboard hwdb pair
+    # exception without opt-in only when vendor+product match a shipped
+    # rule in keyboard/90-chromebook-keyboard.hwdb. Everything else still
+    # requires --allow-unverified. A missing syscheck helper fails closed.
     if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
         log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
         return 1
     fi
-    syscheck_require_mutation_allowed keyboard allow-related || return 1
+    syscheck_require_mutation_allowed keyboard allow-keyboard-hwdb || return 1
 
     log_step 1 3 "Installing hwdb mapping to $HWDB_DST..."
     backup_file_manifest_aware "$HWDB_DST" "keyboard"
