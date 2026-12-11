@@ -181,22 +181,43 @@ enable_battery_service() {
 
 uninstall_ec_tools() {
     log_section "Uninstalling ChromeOS EC Utilities"
+    # Hermetic-test seams (default: the real installed paths).
+    local ec_control_bin="${CROS_EC_CONTROL_BIN:-/usr/local/bin/c640-ec-control}"
+    local battery_unit_file="${CROS_BATTERY_LIMIT_UNIT_FILE:-/etc/systemd/system/c640-battery-limit.service}"
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        if [ -x "/usr/local/bin/c640-ec-control" ]; then
-            /usr/local/bin/c640-ec-control battery-full 2> /dev/null || true
-            /usr/local/bin/c640-ec-control fan-auto 2> /dev/null || true
+        # Reset the EC charge behaviour only when the battery-limit
+        # feature was actually opt-in enabled by this installer: its
+        # unit file is manifest-tracked (enable_battery_service records
+        # it via backup_file_manifest_aware), so manifest_has_target is
+        # the tracked check. rc=2 (corrupt manifest) is not tracked —
+        # never reset EC state on an untrusted manifest; the rollback
+        # below fails loudly on it anyway. Best-effort only: a failed
+        # reset warns and uninstall continues (the tracked-file
+        # rollback below is the contract).
+        local battery_has_rc=0
+        manifest_has_target "$battery_unit_file" || battery_has_rc=$?
+        if [ "$battery_has_rc" -eq 0 ] && [ -x "$ec_control_bin" ]; then
+            if ! "$ec_control_bin" battery-full 2> /dev/null; then
+                log_warn "battery-full reset failed during uninstall; continuing (tracked-file rollback is authoritative)."
+            fi
         fi
-        sudo systemctl disable --now c640-battery-limit.service 2> /dev/null || true
-        # Optional kbd follow idle cleanup (user service, not tracked in manifest)
-        local real_user
-        real_user="$(get_real_user)"
-        if [ -n "$real_user" ]; then
-            sudo -u "$real_user" systemctl --user disable --now kbd-backlight-follow-idle.service 2> /dev/null || true
-            local user_sd
-            user_sd="$(getent passwd "$real_user" | cut -d: -f6)/.config/systemd/user/kbd-backlight-follow-idle.service"
-            [ -f "$user_sd" ] && rm -f "$user_sd" 2> /dev/null || true
-            sudo rm -f /usr/local/bin/kbd-follow-idle.sh 2> /dev/null || true
+        if [ "$battery_has_rc" -eq 0 ]; then
+            # Stop the tracked battery service before rollback removes
+            # its unit (covers tracked installs that predate the
+            # service-state record; rollback below remains authoritative
+            # for the final state and re-enables it if it was enabled
+            # before install). Untracked/foreign units are not disabled.
+            sudo systemctl disable --now c640-battery-limit.service 2> /dev/null || true
         fi
+        # Deliberately no fan-auto reset here: fan state is untracked
+        # EC state, so resetting it would clobber manual choices even
+        # when the fan features were never enabled (#47 E6).
+        # Deliberately no explicit systemctl --user disable/rm for the
+        # kbd-follow-idle service either: rollback_component below
+        # restores tracked service state (including per-user services,
+        # #47) and tracked files. Anything not tracked — a pre-existing
+        # foreign user unit/script, or a service the user enabled
+        # themselves — is left completely untouched.
     fi
 
     # Capture the rollback result (audio-pattern) instead of aborting
@@ -207,9 +228,10 @@ uninstall_ec_tools() {
     remove_group_membership "plugdev" "$(get_real_user)" "ec" || rc=1
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
+        # System daemon only: any per-user service state was already
+        # restored by rollback_component, so uninstall makes no --user
+        # calls of its own (#47).
         sudo systemctl daemon-reload
-        # Reload user daemon if kbd follow was enabled
-        sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
     fi
     if [ "$rc" -ne 0 ]; then
         log_error "EC rollback failed; some files may need manual restoration."
@@ -223,7 +245,10 @@ ENABLE_BATTERY=0
 BATTERY_PCT="90"
 ENABLE_KBD_FOLLOW=0
 
-while [ $# -gt 0 ]; do
+# CLI parsing/dispatch runs only when executed directly, so hermetic
+# tests can source this file and call its functions (mirrors
+# audio/install-audio.sh); conditioning the loop avoids re-indenting it.
+while [ "${BASH_SOURCE[0]}" = "$0" ] && [ $# -gt 0 ]; do
     case "$1" in
         --install | -i)
             ACTION="install"
@@ -312,40 +337,92 @@ enable_kbd_follow_idle() {
         return 0
     fi
     local user_systemd_dir="$user_home/.config/systemd/user"
+    local unit_name="kbd-backlight-follow-idle.service"
+    local unit_dst="$user_systemd_dir/$unit_name"
+    # Hermetic-test seam (default: the real installed path).
+    local script_dst="${CROS_KBD_FOLLOW_IDLE_SCRIPT:-/usr/local/bin/kbd-follow-idle.sh}"
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Install kbd-follow-idle.sh and enable user service"
+        log_dryrun "Back up $unit_dst (user: $real_user), record its service state, install $script_dst and enable $unit_name for $real_user"
         return 0
     fi
-    sudo -u "$real_user" mkdir -p "$user_systemd_dir" 2> /dev/null || mkdir -p "$user_systemd_dir" 2> /dev/null || true
-    # Install script to /usr/local/bin (track backup/manifest)
-    backup_file_manifest_aware "/usr/local/bin/kbd-follow-idle.sh" "ec"
-    sudo install -D -m 0755 "$script_src" /usr/local/bin/kbd-follow-idle.sh
-    # Install user service if present
-    if [ -f "$src_dir/kbd-backlight-follow-idle.service" ]; then
-        sudo -u "$real_user" mkdir -p "$user_systemd_dir"
-        # Use manual cp to user dir (systemd --user)
-        if [ -w "$user_systemd_dir" ]; then
-            cp "$src_dir/kbd-backlight-follow-idle.service" "$user_systemd_dir/" 2> /dev/null || sudo cp "$src_dir/kbd-backlight-follow-idle.service" "$user_systemd_dir/"
-        else
-            sudo -u "$real_user" cp "$src_dir/kbd-backlight-follow-idle.service" "$user_systemd_dir/" 2> /dev/null || true
+    # Track the user unit and its pre-existing service state BEFORE
+    # overwriting anything (#47): the file record is user-scoped (#48
+    # schema, first backup wins) and the service record captures
+    # was_enabled/was_active via the owner's bus (first record wins),
+    # so uninstall restores both instead of clobbering them. An
+    # unreachable bus records state_unknown rather than guessing.
+    if [ -f "$src_dir/$unit_name" ]; then
+        if ! backup_file_manifest_aware "$unit_dst" "ec" 0 "$real_user"; then
+            log_error "Failed to back up/record $unit_dst; refusing to overwrite it."
+            return 1
         fi
-        sudo -u "$real_user" systemctl --user daemon-reload 2> /dev/null || true
-        sudo -u "$real_user" systemctl --user enable --now kbd-backlight-follow-idle.service 2> /dev/null || log_warn "Enable user service requires re-login: systemctl --user enable --now kbd-backlight-follow-idle.service"
+        if ! manifest_add_service_user "$unit_name" "ec" "$real_user"; then
+            log_error "Failed to record pre-existing state of $unit_name for '$real_user'; refusing to overwrite it."
+            return 1
+        fi
+    fi
+    if ! sudo -u "$real_user" mkdir -p "$user_systemd_dir" 2> /dev/null && ! mkdir -p "$user_systemd_dir" 2> /dev/null; then
+        log_error "Failed to create $user_systemd_dir for '$real_user'."
+        return 1
+    fi
+    # Install script (track backup/manifest, as before)
+    if ! backup_file_manifest_aware "$script_dst" "ec"; then
+        log_error "Failed to back up/record $script_dst; refusing to overwrite it."
+        return 1
+    fi
+    if ! sudo install -D -m 0755 "$script_src" "$script_dst"; then
+        log_error "Failed to install $script_dst."
+        return 1
+    fi
+    # Install user service if present
+    if [ -f "$src_dir/$unit_name" ]; then
+        # Manual cp to the user dir (direct as root, else as the user)
+        local copied=0
+        if cp "$src_dir/$unit_name" "$unit_dst" 2> /dev/null; then
+            copied=1
+        elif sudo -u "$real_user" cp "$src_dir/$unit_name" "$unit_dst" 2> /dev/null; then
+            copied=1
+        fi
+        if [ "$copied" != "1" ]; then
+            log_error "Failed to install $unit_dst."
+            return 1
+        fi
+        # Address the owner's bus explicitly: sudo strips
+        # XDG_RUNTIME_DIR, so set it for the target user's manager.
+        local real_uid
+        real_uid="$(id -u "$real_user" 2> /dev/null)" || real_uid=""
+        if ! [[ "$real_uid" =~ ^[0-9]+$ ]]; then
+            log_error "Cannot determine UID for '$real_user'; cannot enable $unit_name. Tracked files remain in place, so a rerun is clean for files/enable — but the pre-install service state stays unknown (first record wins) and a rerun will not recapture it."
+            return 1
+        fi
+        local -a user_systemctl=(sudo -u "$real_user" env "XDG_RUNTIME_DIR=/run/user/$real_uid" systemctl --user)
+        if ! "${user_systemctl[@]}" daemon-reload; then
+            log_error "Failed to reload the user systemd manager for '$real_user'. Ensure '$real_user' is logged in / the user manager is running, then rerun to enable $unit_name. Tracked files remain in place, so a rerun is clean — but note a rerun fixes the enable/files only: the pre-install service state was captured as unknown and stays unknown (first record wins), so uninstall will restore the unit file without changing its enabled/active state."
+            return 1
+        fi
+        if ! "${user_systemctl[@]}" enable --now "$unit_name"; then
+            log_error "Failed to enable+start $unit_name for '$real_user'. Ensure '$real_user' is logged in / the user manager is running (check: sudo -u $real_user env XDG_RUNTIME_DIR=/run/user/$real_uid systemctl --user status $unit_name), then rerun. Tracked files remain in place, so a rerun is clean — but note a rerun fixes the enable/files only: the pre-install service state was captured as unknown and stays unknown (first record wins), so uninstall will restore the unit file without changing its enabled/active state."
+            return 1
+        fi
         log_success "Keyboard follow-idle enabled (opt-in). Disable: systemctl --user disable --now kbd-backlight-follow-idle.service"
+    else
+        log_warn "User unit $src_dir/$unit_name not found; only the helper script was installed."
     fi
 }
 
-case "$ACTION" in
-    install)
-        install_ec_tools
-        if [ "$ENABLE_BATTERY" = "1" ]; then
-            enable_battery_service "$BATTERY_PCT"
-        fi
-        if [ "$ENABLE_KBD_FOLLOW" = "1" ]; then
-            enable_kbd_follow_idle
-        fi
-        ;;
-    uninstall)
-        uninstall_ec_tools
-        ;;
-esac
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "$ACTION" in
+        install)
+            install_ec_tools
+            if [ "$ENABLE_BATTERY" = "1" ]; then
+                enable_battery_service "$BATTERY_PCT"
+            fi
+            if [ "$ENABLE_KBD_FOLLOW" = "1" ]; then
+                enable_kbd_follow_idle
+            fi
+            ;;
+        uninstall)
+            uninstall_ec_tools
+            ;;
+    esac
+fi

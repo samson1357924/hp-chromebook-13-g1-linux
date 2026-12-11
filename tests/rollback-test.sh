@@ -2269,6 +2269,490 @@ test_user_force_refresh_preserves_user() {
 }
 
 # ---------------------------------------------------------------------------
+# 47. user service capture (#47): manifest_add_service_user records the
+#     target user, was_enabled/was_active captured via the owner bus
+#     (sudo -u <user> env XDG_RUNTIME_DIR=/run/user/<uid> systemctl
+#     --user ...), first record wins; a bus-unavailable capture records
+#     state_unknown; a malformed user argument is refused
+# ---------------------------------------------------------------------------
+write_user_service_stubs() {
+    # $1=sandbox — fake sudo (exec stub preserving PATH), systemctl
+    # (--user state machine over $STUB_STATE_DIR flag files; bus-down
+    # mode via $STUB_BUS_DOWN_FILE), and id (alice -> 1000) stubs.
+    local sandbox="$1"
+    mkdir -p "$sandbox/stub" "$sandbox/state"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+printf 'sudo %s\n' "$*" >> "${STUB_SUDO_LOG:-/dev/null}"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n | -E | -H) shift ;;
+        -u) shift 2 ;;
+        --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+EOF
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf 'systemctl XDG_RUNTIME_DIR=%s %s\n' "${XDG_RUNTIME_DIR:-}" "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+user_mode=0
+verb=""
+unit=""
+for a in "$@"; do
+    case "$a" in
+        --user) user_mode=1 ;;
+        --now | -*) ;;
+        *) if [ -z "$verb" ]; then verb="$a"; elif [ -z "$unit" ]; then unit="$a"; fi ;;
+    esac
+done
+if [ "$user_mode" = "1" ] && [ -n "${STUB_BUS_DOWN_FILE:-}" ] && [ -e "$STUB_BUS_DOWN_FILE" ]; then
+    echo "Failed to connect to user scope bus via local transport: No such file or directory" >&2
+    exit 1
+fi
+case "$verb" in
+    cat)
+        if [ "$user_mode" = "1" ]; then
+            if [ -e "${STUB_UNIT_FILE:-/nonexistent}" ]; then
+                exit 0
+            fi
+            echo "No files found for $unit." >&2
+            exit 1
+        fi
+        exit 0
+        ;;
+    is-enabled) [ -f "${STUB_STATE_DIR:-/nonexistent}/enabled" ] ;;
+    is-active) [ -f "${STUB_STATE_DIR:-/nonexistent}/active" ] ;;
+    enable)
+        mkdir -p "$STUB_STATE_DIR"
+        : > "$STUB_STATE_DIR/enabled"
+        case " $* " in *" --now "*) : > "$STUB_STATE_DIR/active" ;; esac
+        ;;
+    disable) rm -f "$STUB_STATE_DIR/enabled" ;;
+    start) mkdir -p "$STUB_STATE_DIR"; : > "$STUB_STATE_DIR/active" ;;
+    stop) rm -f "$STUB_STATE_DIR/active" ;;
+    *) exit 0 ;;
+esac
+EOF
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "-u" ] && [ "${2:-}" = "alice" ]; then
+    echo 1000
+    exit 0
+fi
+for real_id in /usr/bin/id /bin/id; do
+    if [ -x "$real_id" ]; then
+        exec "$real_id" "$@"
+    fi
+done
+exit 1
+EOF
+    chmod +x "$sandbox/stub/sudo" "$sandbox/stub/systemctl" "$sandbox/stub/id"
+}
+
+test_user_service_capture() {
+    local sandbox="/tmp/rollback-test-usersvc-capture"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+
+    local alice_uid="1000"
+    if id -u alice > /dev/null 2>&1; then
+        alice_uid="$(id -u alice)"
+    fi
+    assert_contains "XDG_RUNTIME_DIR=/run/user/$alice_uid" "$(cat "$sandbox/systemctl.log")" "user capture probes the owner bus with an explicit runtime dir"
+    assert_contains "--user show-environment" "$(cat "$sandbox/systemctl.log")" "user capture probes bus reachability via show-environment"
+    assert_contains "--user cat demo-user.service" "$(cat "$sandbox/systemctl.log")" "user capture runs systemctl --user cat"
+    assert_contains "--user is-enabled demo-user.service" "$(cat "$sandbox/systemctl.log")" "user capture runs systemctl --user is-enabled"
+    assert_contains "-u alice env XDG_RUNTIME_DIR=/run/user/$alice_uid systemctl --user" "$(cat "$sandbox/sudo.log")" "user capture goes through sudo -u <user> env"
+
+    local svc
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"user": "alice"' "$svc" "user service record carries the user field"
+    assert_contains '"was_enabled": true' "$svc" "user capture records was_enabled=true"
+    assert_contains '"was_active": true' "$svc" "user capture records was_active=true"
+    if printf '%s' "$svc" | grep -q "state_unknown"; then
+        fail "reachable-bus capture must not record state_unknown"
+    else
+        ok
+    fi
+
+    # Reinstall after the installer enabled things must not overwrite
+    # the first record (flags now cleared, capture would differ).
+    rm -f "$sandbox/state/enabled" "$sandbox/state/active"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    svc="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", []); print(len(s), s[0]["was_enabled"], s[0]["was_active"])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1 True True" "$svc" "user capture: first record wins over reinstall"
+
+    # Malformed user argument: refused before touching the manifest.
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "9bad"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest_add_service_user must refuse a malformed user (rc=$rc)"; fi
+    assert_contains "Invalid user" "$(cat "$sandbox/out.txt")" "malformed user argument is reported"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "malformed user: manifest untouched"
+
+    # Bus unavailable at capture: state_unknown record, known-false flags.
+    sandbox="/tmp/rollback-test-usersvc-unknown"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/bus-down"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/no-unit.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"state_unknown": true' "$svc" "bus-unavailable capture records state_unknown"
+    assert_contains '"was_enabled": false' "$svc" "bus-unavailable capture records was_enabled=false"
+    assert_contains '"user": "alice"' "$svc" "bus-unavailable capture still records the user (file tracking protects content)"
+
+    # Reachable bus, absent unit (fresh install): known-disabled, NOT
+    # unknown, so rollback will disable the unit the installer enables.
+    sandbox="/tmp/rollback-test-usersvc-absent"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state"
+    write_user_service_stubs "$sandbox"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/no-unit.service"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"was_enabled": false' "$svc" "absent unit on a reachable bus records was_enabled=false"
+    if printf '%s' "$svc" | grep -q "state_unknown"; then
+        fail "absent unit on a reachable bus must not record state_unknown"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 48. user service rollback (#47): a user record restores enable+start
+#     (was_enabled/was_active) or disable+stop via the owner bus, and
+#     file rollback proceeds alongside
+# ---------------------------------------------------------------------------
+run_user_service_rollback_case() {
+    # $1=slug $2=was_enabled $3=was_active $4=initial(on/off) $5=want_enable $6=want_start
+    local slug="$1" was_enabled="$2" was_active="$3" initial="$4" want_enable="$5" want_start="$6"
+    local sandbox="/tmp/rollback-test-usersvc-$slug"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    local target="$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    printf 'DEPLOYED\n' > "$target"
+    write_user_service_stubs "$sandbox"
+    if [ "$initial" = "on" ]; then
+        : > "$sandbox/state/enabled"
+        : > "$sandbox/state/active"
+    fi
+    local want_enabled_json="false" want_active_json="false"
+    [ "$was_enabled" = "1" ] && want_enabled_json="true"
+    [ "$was_active" = "1" ] && want_active_json="true"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"demo","components":["demo"],"user":"alice","was_existing":false,"backup_path":""}],"services":[{"name":"demo-user.service","component":"demo","was_enabled":%s,"was_active":%s,"user":"alice"}],"groups":[]}' \
+        "$target" "$want_enabled_json" "$want_active_json" > "$sandbox/manifest/install-manifest.json"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/home/alice/ /tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$3"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ' "$target")"
+    assert_eq "0" "$rc" "user svc rollback ($slug): succeeds"
+    if [ -e "$sandbox/state/enabled" ]; then
+        assert_eq "1" "$want_enable" "user svc rollback ($slug): enabled flag matches was_enabled"
+    else
+        assert_eq "0" "$want_enable" "user svc rollback ($slug): enabled flag matches was_enabled"
+    fi
+    if [ -e "$sandbox/state/active" ]; then
+        assert_eq "1" "$want_start" "user svc rollback ($slug): active flag matches was_active"
+    else
+        assert_eq "0" "$want_start" "user svc rollback ($slug): active flag matches was_active"
+    fi
+    if [ "$want_enable" = "1" ]; then
+        assert_contains "--user enable demo-user.service" "$(cat "$sandbox/systemctl.log")" "user svc rollback ($slug): enables via --user"
+    else
+        assert_contains "--user disable demo-user.service" "$(cat "$sandbox/systemctl.log")" "user svc rollback ($slug): disables via --user"
+    fi
+    if [ "$want_start" = "1" ]; then
+        assert_contains "--user start demo-user.service" "$(cat "$sandbox/systemctl.log")" "user svc rollback ($slug): starts via --user"
+    else
+        assert_contains "--user stop demo-user.service" "$(cat "$sandbox/systemctl.log")" "user svc rollback ($slug): stops via --user"
+    fi
+    assert_contains "XDG_RUNTIME_DIR=/run/user/" "$(cat "$sandbox/systemctl.log")" "user svc rollback ($slug): explicit runtime dir on the owner bus"
+    assert_contains "--user show-environment" "$(cat "$sandbox/systemctl.log")" "user svc rollback ($slug): probes bus reachability via show-environment"
+    if [ ! -e "$target" ]; then ok; else fail "user svc rollback ($slug): created unit file removed"; fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "user svc rollback ($slug): service record dropped"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "user svc rollback ($slug): file record dropped"
+}
+
+test_user_service_rollback() {
+    # was enabled+active before install -> re-enabled+started
+    run_user_service_rollback_case "restoreon" 1 1 off 1 1
+    # was disabled+inactive before install -> disabled+stopped
+    run_user_service_rollback_case "restoreoff" 0 0 on 0 0
+}
+
+# ---------------------------------------------------------------------------
+# 49. state_unknown service record (#47): rollback skips systemctl
+#     state actions entirely (service state untouched, record dropped)
+#     while the tracked file is still restored
+# ---------------------------------------------------------------------------
+test_user_service_state_unknown_rollback() {
+    local sandbox="/tmp/rollback-test-usersvc-skip"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups/manual" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    local target="$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    printf 'CUSTOM\n' > "$target"
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"demo","components":["demo"],"user":"alice","was_existing":true,"backup_path":"%s"}],"services":[{"name":"demo-user.service","component":"demo","was_enabled":false,"was_active":false,"user":"alice","state_unknown":true}],"groups":[]}' \
+        "$target" "$sandbox/backups/manual/demo-user.service" > "$sandbox/manifest/install-manifest.json"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/home/alice/ /tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$3"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ' "$target")"
+    assert_eq "0" "$rc" "state_unknown: rollback succeeds"
+    assert_contains "SKIPPED UNKNOWN STATE" "$(cat "$sandbox/out.txt")" "state_unknown: skip is reported"
+    assert_eq "ORIGINAL" "$(cat "$target")" "state_unknown: tracked file still restored"
+    if [ -e "$sandbox/state/enabled" ] && [ -e "$sandbox/state/active" ]; then
+        ok
+    else
+        fail "state_unknown: service state must be left untouched"
+    fi
+    if grep -qE -- "--user (enable|disable|start|stop) demo-user" "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "state_unknown: no systemctl state actions may run"
+    else
+        ok
+    fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "state_unknown: service record dropped with the file outcome"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "state_unknown: file record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 50. malformed user in a service record (#47): isolated per-record on
+#     rollback (sibling file restored, bad record kept, rc=1) and a
+#     warning from the dry-run validator (preview rc=0, no mutation)
+# ---------------------------------------------------------------------------
+test_user_service_malformed_user() {
+    local sandbox="/tmp/rollback-test-usersvc-baduser"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d.setdefault("services", []).append({"name": "bad-user.service", "component": "demo", "was_enabled": True, "was_active": False, "user": 123})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "malformed service user must fail the rollback run (rc=$rc)"; fi
+    assert_contains "user is not a valid username" "$(cat "$sandbox/out.txt")" "malformed service user is reported"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "malformed service user: good sibling file still restored"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "malformed service user: bad service record kept"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "malformed service user: good file record dropped"
+
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run malformed service user: preview succeeds"
+    assert_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "dry-run malformed service user: validator warns"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run malformed service user: manifest untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 51. rollback with the owner bus down (#47 fix-up): the show-environment
+#     probe fails, so the run fails, the user service record is KEPT
+#     (service state untouched) while the file record is still rolled
+#     back and persisted; with the bus back, a retry succeeds, disables
+#     via --user and drops the record. The stub emits the systemd 259
+#     bus-error wording, which contains none of the old phrases — the
+#     probe (rc only) must be what drives this, not error-text matching.
+# ---------------------------------------------------------------------------
+test_user_service_bus_down_rollback() {
+    local sandbox="/tmp/rollback-test-usersvc-busdown"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    local target="$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    printf 'DEPLOYED\n' > "$target"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+    : > "$sandbox/bus-down"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"demo","components":["demo"],"user":"alice","was_existing":false,"backup_path":""}],"services":[{"name":"demo-user.service","component":"demo","was_enabled":false,"was_active":false,"user":"alice"}],"groups":[]}' \
+        "$target" > "$sandbox/manifest/install-manifest.json"
+
+    local snippet='
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/home/alice/ /tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$3"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet" "$target")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "bus-down rollback must fail the run (rc=$rc)"; fi
+    assert_contains "user bus unavailable" "$(cat "$sandbox/out.txt")" "bus-down rollback is reported"
+    assert_contains "show-environment" "$(cat "$sandbox/out.txt")" "bus-down rollback failure comes from the probe"
+    assert_contains "connect to user scope bus" "$(cat "$sandbox/out.txt")" "bus-down case uses systemd 259 wording (phrase-independence)"
+    if [ ! -e "$target" ]; then ok; else fail "bus-down: file record still rolled back (created file removed)"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "bus-down: file record dropped and manifest persisted"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "bus-down: user service record kept for retry"
+    if [ -e "$sandbox/state/enabled" ] && [ -e "$sandbox/state/active" ]; then
+        ok
+    else
+        fail "bus-down: service state untouched (no disable/stop ran)"
+    fi
+    if grep -qE -- "--user (enable|disable|start|stop) demo-user" "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "bus-down: no systemctl state actions may run"
+    else
+        ok
+    fi
+
+    # Bus back up: retry applies the recorded state and drops the record.
+    # The unit file is gone by now (file rollback above), so recreate it
+    # for the retry's cat probe, as a reinstall/repair would.
+    rm -f "$sandbox/bus-down"
+    printf 'DEPLOYED\n' > "$target"
+    : > "$sandbox/systemctl.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet" "$target")"
+    assert_eq "0" "$rc" "bus-up retry: rollback succeeds"
+    assert_contains "--user show-environment" "$(cat "$sandbox/systemctl.log")" "bus-up retry: probe runs on the owner bus"
+    assert_contains "--user disable demo-user.service" "$(cat "$sandbox/systemctl.log")" "bus-up retry: recorded disabled state applied via --user"
+    if [ -e "$sandbox/state/enabled" ] || [ -e "$sandbox/state/active" ]; then
+        fail "bus-up retry: service disabled+stopped"
+    else
+        ok
+    fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "bus-up retry: service record dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 52. system vs user service records coexist (#47 fix-up): the system
+#     writer dedup ignores user-scoped records (and vice versa), so the
+#     same unit+component can hold one record per scope; each writer
+#     still dedups within its own scope (first record wins)
+# ---------------------------------------------------------------------------
+test_service_system_user_coexist() {
+    local sandbox="/tmp/rollback-test-svc-coexist"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+
+    # User record first, then system record for the same unit+component.
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo.service"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo.service" "demo" "alice"
+        manifest_add_service "demo.service" "demo"
+        manifest_add_service "demo.service" "demo"
+    '
+    local summary
+    summary="$(python3 -c '
+import json, sys
+svcs = json.load(open(sys.argv[1])).get("services", [])
+users = sorted(s.get("user", "<system>") for s in svcs)
+print("%d:%s" % (len(svcs), ",".join(users)))
+' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "2:<system>,alice" "$summary" "coexist: user-then-system records both present, system dedup within scope"
+
+    # Reverse order in a fresh sandbox: system first must not suppress
+    # the later user record either.
+    sandbox="/tmp/rollback-test-svc-coexist-rev"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo.service"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+        manifest_add_service_user "demo.service" "demo" "alice"
+    '
+    summary="$(python3 -c '
+import json, sys
+svcs = json.load(open(sys.argv[1])).get("services", [])
+users = sorted(s.get("user", "<system>") for s in svcs)
+print("%d:%s" % (len(svcs), ",".join(users)))
+' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "2:<system>,alice" "$summary" "coexist: system-then-user records both present"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -2317,6 +2801,12 @@ test_shared_empty_string_owner_malformed
 test_user_scoped_records
 test_user_malformed
 test_user_force_refresh_preserves_user
+test_user_service_capture
+test_user_service_rollback
+test_user_service_state_unknown_rollback
+test_user_service_malformed_user
+test_user_service_bus_down_rollback
+test_service_system_user_coexist
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

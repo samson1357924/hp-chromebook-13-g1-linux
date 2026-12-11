@@ -15,8 +15,10 @@ BACKUP_BASE_DIR="${CROS_ENABLEMENT_BACKUP_DIR:-/var/backups/cros-enablement}"
 MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
-# User-scoped manifest records (#48, shared contract with #47): a record
-# may carry "user": "<username>" (absent = system/root record, as before).
+# User-scoped manifest records (#48, shared contract with #47): a file
+# record or a service record may carry "user": "<username>" (absent =
+# system/root record, as before); service records captured from an
+# unreachable user bus additionally carry "state_unknown": true.
 # rollback_component scopes such a record to its owner's home only —
 # /home/<user>/ (or /root/ when user=root) — never a blanket /home, and
 # writers validate the value against ^[a-z_][a-z0-9_-]*$ (root matches);
@@ -279,7 +281,7 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
-if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp for s in data["services"]):
+if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and not s.get("user") for s in data["services"]):
     data["services"].append({
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
@@ -289,6 +291,113 @@ with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, mp)
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
+}
+
+manifest_add_service_user() {
+    # $1=unit $2=component $3=user — record the enable/active state of a
+    # per-user systemd unit (systemctl --user on the target user's bus)
+    # at install time so rollback can restore it on uninstall. The record
+    # carries the optional "user" field of the shared #48 schema (absent
+    # on system records). First record for (name, component, user) wins:
+    # a reinstall must not overwrite the state captured at the original
+    # install. Capture goes through the owner's bus with an explicit
+    # runtime dir (sudo strips XDG_RUNTIME_DIR, so relying on the
+    # caller's environment would talk to the wrong/no user manager):
+    #   sudo -u <user> env XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...
+    # Bus reachability is probed directly (systemctl --user
+    # show-environment rc) BEFORE probing the unit — never inferred
+    # from error text, whose wording varies by systemd version/locale.
+    # If the probe fails (user manager down / not logged in), the
+    # record is written with was_enabled/was_active=false plus
+    # "state_unknown": true — file tracking still protects the unit
+    # content, but rollback will not touch the service state for it
+    # (guessing would corrupt pre-existing state). First-record-wins
+    # means a rerun while logged in fixes the install/enable but does
+    # NOT heal this record: the pre-install service state remains
+    # unknown permanently. That tradeoff is accepted over guessing.
+    # A unit that is simply absent on a reachable bus (probe ok, cat
+    # fails) is known-disabled, not unknown.
+    local unit="$1" component="$2" user="$3"
+    if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_error "Invalid user '$user' for user service record of $unit; refusing to record it."
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record user service state: $unit for user $user"
+        return 0
+    fi
+    local uid=""
+    uid="$(id -u "$user" 2> /dev/null)" || uid=""
+    local enabled=0 active=0 unknown=0
+    if ! [[ "$uid" =~ ^[0-9]+$ ]]; then
+        unknown=1
+        log_warn "Cannot determine UID for user '$user'; recording service state for $unit as unknown (rollback will not touch its service state; file tracking still protects the unit)."
+    else
+        local -a user_systemctl=(sudo -u "$user" env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user)
+        # Probe bus reachability directly (rc only; stderr text is
+        # kept for the warning log, never classified on).
+        local probe_err="" probe_rc=0
+        probe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || probe_rc=$?
+        if [ "$probe_rc" -ne 0 ]; then
+            unknown=1
+            log_warn "User bus for '$user' unavailable while capturing $unit state (show-environment failed${probe_err:+: $probe_err}); recording it as unknown (rollback will not touch its service state; file tracking still protects the unit). A rerun while logged in will not recapture this state (first record wins)."
+        else
+            local cat_rc=0
+            "${user_systemctl[@]}" cat "$unit" > /dev/null 2>&1 || cat_rc=$?
+            if [ "$cat_rc" -eq 0 ]; then
+                "${user_systemctl[@]}" is-enabled "$unit" > /dev/null 2>&1 && enabled=1 || enabled=0
+                "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 && active=1 || active=0
+            else
+                # Reachable bus, absent unit: known disabled/inactive
+                # (the common fresh-install case — the installer is
+                # about to create and enable the unit).
+                enabled=0
+                active=0
+            fi
+        fi
+    fi
+    sudo mkdir -p "$MANIFEST_DIR" || return 1
+    sudo python3 -c '
+import json, re, sys, os
+mp, name, comp, enabled, active, user, unknown = sys.argv[1:8]
+if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user or ""):
+    print(f"Error: invalid user {user!r} for service record of {name}", file=sys.stderr)
+    sys.exit(1)
+data = {"version":"2.0","records":[],"services":[],"groups":[]}
+if os.path.exists(mp):
+    try:
+        with open(mp) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a JSON object")
+    except Exception as e:
+        # Corrupt manifest: abort without touching the file (preserved
+        # byte-for-byte) instead of silently replacing it with an empty
+        # one and wiping every previously recorded file/service/group.
+        print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
+        sys.exit(1)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+for key in ("records", "services", "groups"):
+    if not isinstance(data[key], list):
+        print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
+        sys.exit(1)
+if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and s.get("user") == user for s in data["services"]):
+    rec = {
+        "name": name, "component": comp,
+        "was_enabled": enabled == "1", "was_active": active == "1",
+        "user": user
+    }
+    if unknown == "1":
+        rec["state_unknown"] = True
+    data["services"].append(rec)
+tmp = mp + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+os.replace(tmp, mp)
+' "$MANIFEST_FILE" "$unit" "$component" "$enabled" "$active" "$user" "$unknown" || return 1
 }
 
 manifest_add_group() {
@@ -663,6 +772,11 @@ try:
             u = r["user"]
             if not isinstance(u, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", u or ""):
                 sys.exit(1)
+    for s in d.get("services", []):
+        if isinstance(s, dict) and "user" in s:
+            u = s["user"]
+            if not isinstance(u, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", u or ""):
+                sys.exit(1)
 except Exception:
     sys.exit(1)
 ' "$MANIFEST_FILE" 2> /dev/null; then
@@ -875,13 +989,62 @@ for svc in services:
         name = svc.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError(f"malformed service record (name is not a non-empty string): {svc!r}")
-        print(f"Restoring service state: {name}")
-        unit_exists = subprocess.run(["systemctl", "cat", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        svc_user = svc.get("user")
+        if "user" in svc and (not isinstance(svc_user, str) or not USER_RE.fullmatch(svc_user or "")):
+            raise ValueError(f"malformed service record (user is not a valid username): {svc!r}")
+        print(f"Restoring service state: {name}" + (f" (user: {svc_user})" if svc_user else ""))
+        if svc.get("state_unknown"):
+            # Pre-install state was never captured (user bus was
+            # unavailable at install time): skip state actions entirely.
+            # The record is appended to restored_services immediately,
+            # so it is dropped from the persisted manifest regardless
+            # of the outcome for the file records (they are processed
+            # and persisted independently below). Touching the service
+            # here would mean guessing at state we never observed.
+            print(f"  [SKIPPED UNKNOWN STATE] {name}: leaving service state untouched.")
+            restored_services.append(svc)
+            continue
+        if svc_user:
+            # Per-user unit (#47): address the owner bus explicitly:
+            # sudo strips XDG_RUNTIME_DIR, so set it via env for the
+            # target user manager.
+            uid = None
+            try:
+                uid = pwd.getpwnam(svc_user).pw_uid
+            except KeyError:
+                id_result = subprocess.run(["id", "-u", svc_user], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                if id_result.returncode == 0:
+                    try:
+                        uid = int(id_result.stdout.strip())
+                    except ValueError:
+                        uid = None
+            if uid is None:
+                raise ValueError(f"cannot determine UID for service record user {svc_user!r}: {svc!r}")
+            prefix = ["sudo", "-u", svc_user, "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
+            # Probe owner-bus reachability directly (rc only; error
+            # text varies by systemd version/locale and is logged,
+            # never classified on). A user record whose owner bus is
+            # unreachable at rollback time is not a vanished unit:
+            # keep the record for a retry when the user is logged in
+            # instead of dropping it as missing.
+            probe_result = subprocess.run(prefix + ["show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            bus_unavailable = probe_result.returncode != 0
+        else:
+            prefix = ["systemctl"]
+            probe_result = None
+            bus_unavailable = False
         actions = [["enable" if svc.get("was_enabled") else "disable", name],
                    ["start" if svc.get("was_active") else "stop", name]]
         failed = False
+        if bus_unavailable:
+            detail = (probe_result.stderr or "").strip()
+            print(f"  [FAILED] systemctl --user show-environment failed for {name} (user bus unavailable)" + (f": {detail}" if detail else ""), file=sys.stderr)
+            service_failures += 1
+            continue
+        cat_result = subprocess.run(prefix + ["cat", name], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        unit_exists = cat_result.returncode == 0
         for action in actions:
-            result = subprocess.run(["systemctl"] + action, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            result = subprocess.run(prefix + action, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             if result.returncode != 0:
                 failed = True
                 detail = (result.stderr or "").strip()
