@@ -28,6 +28,7 @@ class ReviewContext:
     changed_files: list[str]
     title: str = ""
     body: str = ""
+    reviewed_head_sha: str = ""
 
 
 @dataclass
@@ -107,11 +108,13 @@ class AgentOrchestrator:
             system_instruction = f"{self.soul_prompt}\n\n---\n\n{role_prompt}"
             max_diff_chars = int(self.config.get("maxDiffChars", 120000))
             max_body_chars = int(self.config.get("maxIssueBodyChars", 40000))
+            reviewed_sha_line = f"- **Reviewed Head SHA**: {context.reviewed_head_sha}\n" if getattr(context, "reviewed_head_sha", "") else ""
             user_payload = (
                 f"# Pull Request Details\n"
                 f"- **Title**: {self._sanitize_title(context.title) or 'N/A'}\n"
                 f"- **Base Ref**: {context.base_ref}\n"
                 f"- **Head Ref**: {context.head_ref}\n"
+                f"{reviewed_sha_line}"
                 f"- **Changed Files**: {', '.join(context.changed_files)}\n\n"
                 f"{self._untrusted_section('PR Description', context.body, max_body_chars)}"
                 f"{self._untrusted_section('Git Diff', context.diff_text, max_diff_chars)}"
@@ -144,10 +147,12 @@ class AgentOrchestrator:
         verdict_badge = "❌ **NEEDS CHANGES**" if overall_verdict == "NEEDS_CHANGES" else "✅ **APPROVED**"
 
         marker = self.config.get("commentMarker", "<!-- C640_LINUX_AI_REVIEW_REPORT -->")
+        reviewed_sha_line = f"**Reviewed Head SHA**: `{context.reviewed_head_sha}`\n\n" if getattr(context, "reviewed_head_sha", "") else ""
         assembled = (
             f"{marker}\n"
             f"# 💻 HP Pro c640 Linux AI Review Report\n\n"
             f"**Overall Verdict**: {verdict_badge}\n\n"
+            f"{reviewed_sha_line}"
             f"---\n\n"
             f"{scanner_markdown}\n\n"
             f"---\n\n"

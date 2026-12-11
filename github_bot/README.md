@@ -87,7 +87,7 @@ secrets or target selectors):
 | `GITHUB_REPOSITORY` | Repo slug (`owner/repo`) for API calls | in CI |
 | `GITHUB_EVENT_PATH` | JSON event payload from the Actions trigger | in CI |
 | `PR_NUMBER` / `ISSUE_NUMBER` | Target selector for slash-command dispatches | in CI |
-| `REVIEW_BASE_REF` / `REVIEW_HEAD_REF` | Local git diff range when no API token is available | local only |
+| `REVIEW_BASE_REF` / `REVIEW_HEAD_REF` | Immutable refs (`refs/chell-bot/review-base` / `refs/chell-bot/review-head`) fetched and SHA-validated by the workflow. When both are set, both refs are first resolved to SHAs (`rev-parse --verify`) and the diff and changed-file list are taken from `git diff` between those resolved SHAs — regardless of `GITHUB_TOKEN` — the resolved head SHA is recorded in the report, and a mismatch against a valid event head SHA fails closed (no review published). When absent (fork PRs / `workflow_dispatch`), the live GitHub API fallback snapshots the head SHA before and after fetching diff+files (one retry if it changed); the reviewed SHA is recorded only if both snapshots agree, otherwise it is omitted with a warning (a divergence from the event SHA is also logged). `get_pr_files` paginates up to 10 pages in this API path | in CI (same-repo PRs); optional locally |
 | `CPA_BASE_URL`, `CPA_API_KEY` | CPA LLM provider (secrets) | for CPA |
 | `OPENCODE_API_KEY` | OpenCode Zen LLM provider (secret) | for OpenCode |
 | `.env` | Any of the above; auto-loaded from the repo root or `github_bot/` | optional |
