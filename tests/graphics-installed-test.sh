@@ -1582,6 +1582,55 @@ else
     fail "9i sibling audio record/service must survive unchanged with all graphics entries consumed"
 fi
 
+# 9j Post-apply disable-then-enable reconciliation: captured svc
+#    record was_enabled=true was_active=false, unit record
+#    was_existing=true. The post-apply must disable BEFORE enabling
+#    the restored unit (so installer-era WantedBy links are removed
+#    and the exact original enablement set is restored, not merely
+#    added to), must end enabled-but-inactive, and must stop rather
+#    than start the unit (desired_active=0).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9j post-apply disable-then-enable uninstall"
+assert_run_contains "Graphics fix uninstalled" "9j post-apply disable-then-enable uninstall"
+assert_run_contains "disable then enable" "9j post-apply disable-then-enable wording"
+disable_line_j="$(grep -n '^systemctl disable chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | tail -1 | cut -d: -f1)"
+enable_line_j="$(grep -n '^systemctl enable chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | tail -1 | cut -d: -f1)"
+if [ -n "$disable_line_j" ] && [ -n "$enable_line_j" ] && [ "$disable_line_j" -lt "$enable_line_j" ]; then
+    ok
+else
+    fail "9j post-apply must disable before enable (last disable line='$disable_line_j' last enable line='$enable_line_j' in stub log)"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9j unit must end enabled (enabled flag missing)"
+fi
+if [ ! -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9j unit must end inactive (active flag present)"
+fi
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "9j must not start when desired_active=0"
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "9j post-apply stop attempted when desired_active=0"
+assert_manifest_svc_absent "9j consumed service record not reinserted on success"
+
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
