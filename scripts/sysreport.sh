@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: MIT
 # scripts/sysreport.sh - Unified System Diagnostic & Hardware Report Generator for HP Chromebook 13 G1
 set -e
+# Neutralize ambient failglob (startup options can enable it): an unmatched
+# glob (e.g. /dev/cros_* on a host without EC devices) would then abort the
+# whole run despite the call-site "|| true".
+shopt -u failglob
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -305,14 +309,20 @@ dmesg -T -l err,warn 2> /dev/null > "$REPORT_DIR/system/dmesg_warnings.txt" || t
 
 # 6. Uniform privacy redaction across every collected file. Fail closed: a
 # redaction (or rename) failure aborts with no archive, and the EXIT trap
-# removes the unredacted staging dir.
+# removes the unredacted staging dir. Every find record is validated (and an
+# independent full-tree scan compared as a set) BEFORE anything is mutated,
+# so a bad record can never cause an out-of-staging write.
 log_info "Redacting personal information (MAC/IP/email/hostname/home/serial)..."
+if ! CANON="$(cd -- "$REPORT_DIR" && pwd -P)"; then
+    log_error "Failed to resolve the staging dir; aborting without creating a diagnostic bundle."
+    exit 1
+fi
 # Materialize the file list to a checked temp file outside $REPORT_DIR and
 # validate it before trusting it: a find failure (even exit 0 with empty,
 # partial, or newline-separated output) must abort, not silently skip files
 # that then ship unredacted. The EXIT trap also removes $LIST_TMP.
 LIST_TMP="$(mktemp -t chell-sysreport-files-XXXXXX)"
-if ! find "$REPORT_DIR" -type f -print0 > "$LIST_TMP"; then
+if ! find "$CANON" -type f -print0 > "$LIST_TMP"; then
     log_error "Failed to enumerate collected files for redaction; aborting without creating a diagnostic bundle."
     exit 1
 fi
@@ -325,70 +335,265 @@ if [ "$LAST_BYTE" != "00" ]; then
     log_error "Redaction file list is not NUL-terminated; aborting without creating a diagnostic bundle."
     exit 1
 fi
-# Independent enumeration via bash globstar (not find) for the cross-check.
-shopt -s globstar
-staging_files=("$REPORT_DIR"/**/*)
-shopt -u globstar
-staging_count=0
-declare -A seen_files=()
-for g in "${staging_files[@]}"; do
-    if [ -f "$g" ] && [ ! -L "$g" ]; then
-        staging_count=$((staging_count + 1))
+
+# Validate one staging-relative path without following symlinks: reject
+# empty/absolute paths and empty, "." or ".." components, require every
+# ancestor to be a real directory and the leaf a real regular file (the
+# -L checks run before any stat), and require the canonical parent to be
+# exactly the literal parent under the canonical staging root.
+validate_record() {
+    local canon="$1" rel="$2"
+    local cur part parent_abs parent_rel canon_parent _r
+    local i last
+    local -a parts=()
+    [ -n "$rel" ] || return 1
+    case "$rel" in
+        /*) return 1 ;;
+    esac
+    # Split on "/" by parameter expansion, not read -ra: read stops at an
+    # embedded newline and would hide later components (e.g. a dotfile
+    # after a newline-bearing directory name). This preserves newlines in
+    # components and yields a trailing empty field for a trailing "/",
+    # which the empty-component check below then rejects.
+    parts=()
+    _r="$rel"
+    while [[ $_r == */* ]]; do
+        parts+=("${_r%%/*}")
+        _r="${_r#*/}"
+    done
+    parts+=("$_r")
+    [ "${#parts[@]}" -gt 0 ] || return 1
+    last=$((${#parts[@]} - 1))
+    cur="$canon"
+    for ((i = 0; i < ${#parts[@]}; i++)); do
+        part="${parts[i]}"
+        if [ -z "$part" ] || [ "$part" = "." ] || [ "$part" = ".." ]; then
+            return 1
+        fi
+        cur="$cur/$part"
+        if [ "$i" -lt "$last" ]; then
+            { [ -d "$cur" ] && [ ! -L "$cur" ]; } || return 1
+        else
+            { [ -f "$cur" ] && [ ! -L "$cur" ]; } || return 1
+        fi
+    done
+    case "$rel" in
+        */*) parent_rel="${rel%/*}" ;;
+        *) parent_rel="" ;;
+    esac
+    if [ -n "$parent_rel" ]; then
+        parent_abs="$canon/$parent_rel"
+    else
+        parent_abs="$canon"
     fi
-done
-file_count=0
-while IFS= read -r -d '' f; do
-    case "$f" in
-        *"/../"* | *"/..")
-            log_error "Redaction file list contains a traversal path: $f"
-            exit 1
+    canon_parent="$(cd -- "$parent_abs" 2> /dev/null && pwd -P)" || return 1
+    [ "$canon_parent" = "$parent_abs" ] || return 1
+    return 0
+}
+
+# Read ALL records first, then validate every one before any mutation.
+records=()
+while IFS= read -r -d '' rec; do
+    records+=("$rec")
+done < "$LIST_TMP"
+if [ "${#records[@]}" -eq 0 ]; then
+    log_error "Redaction file list is empty; aborting without creating a diagnostic bundle."
+    exit 1
+fi
+validated_rels=()
+declare -A manifest_set=()
+declare -A inode_set=()
+for rec in "${records[@]}"; do
+    case "$rec" in
+        "$CANON"/*)
+            rel="${rec#"$CANON"/}"
             ;;
-        "$REPORT_DIR"/*) ;;
         *)
-            log_error "Redaction file list contains a path outside the staging dir: $f"
+            log_error "Redaction file list contains a path outside the staging dir: $rec"
             exit 1
             ;;
     esac
-    if [ -L "$f" ] || [ ! -f "$f" ]; then
-        log_error "Redaction file list entry is not a regular file: $f"
+    if ! validate_record "$CANON" "$rel"; then
+        log_error "Redaction file list contains an invalid path: $rec"
         exit 1
     fi
-    seen_files["$f"]=1
-    file_count=$((file_count + 1))
-    tmp="${f}.redact.$$"
+    f="$CANON/$rel"
+    # validate_record already checked the leaf is not a symlink; re-check
+    # immediately before the stat calls below.
+    if [ -L "$f" ] || [ ! -f "$f" ]; then
+        log_error "Redaction file list contains an invalid path: $rec"
+        exit 1
+    fi
+    if [ -n "${manifest_set["$rel"]+x}" ]; then
+        log_error "Redaction file list contains a duplicate entry: $rec"
+        exit 1
+    fi
+    if ! stat_info="$(stat -c '%h %d:%i' -- "$f")"; then
+        log_error "Redaction file list contains an invalid path: $rec"
+        exit 1
+    fi
+    link_count="${stat_info%% *}"
+    inode_key="${stat_info#* }"
+    if [ "$link_count" != "1" ]; then
+        log_error "Redaction file list entry has hard links: $rec"
+        exit 1
+    fi
+    if [ -n "${inode_set["$inode_key"]+x}" ]; then
+        log_error "Redaction file list contains a duplicate entry: $rec"
+        exit 1
+    fi
+    manifest_set["$rel"]=1
+    inode_set["$inode_key"]=1
+    validated_rels+=("$rel")
+done
+
+# Independent full-tree scan with builtins only (ambient shopt state can
+# leak in via the environment, so set every relevant flag explicitly).
+# "**" (not "**/*") enumerates entries without descending into symlinked
+# dirs. The scanned regular-file set must equal the validated manifest
+# exactly (as sets), and dot-components are rejected outright: no
+# collector creates dotfiles, so a hidden file must never ship.
+shopt -s globstar dotglob nullglob
+shopt -u failglob nocaseglob
+staging_entries=("$CANON"/**)
+shopt -u globstar dotglob nullglob
+declare -A scanned_set=()
+for entry in "${staging_entries[@]}"; do
+    if [ "$entry" = "$CANON" ] || [ "$entry" = "$CANON/" ]; then
+        continue
+    fi
+    case "$entry" in
+        "$CANON"/*)
+            rel="${entry#"$CANON"/}"
+            ;;
+        *)
+            log_error "Staging contents do not match the validated file list: $entry"
+            exit 1
+            ;;
+    esac
+    if [ -z "$rel" ]; then
+        continue
+    fi
+    # Same parameter-expansion split as validate_record (read -ra would
+    # truncate at an embedded newline and miss a later dot-component).
+    scan_parts=()
+    scan_r="$rel"
+    while [[ $scan_r == */* ]]; do
+        scan_parts+=("${scan_r%%/*}")
+        scan_r="${scan_r#*/}"
+    done
+    scan_parts+=("$scan_r")
+    for part in "${scan_parts[@]}"; do
+        case "$part" in
+            .*)
+                log_error "Staging contents do not match the validated file list: $entry"
+                exit 1
+                ;;
+        esac
+    done
+    if [ -L "$entry" ]; then
+        log_error "Staging contents do not match the validated file list: $entry"
+        exit 1
+    fi
+    if [ -f "$entry" ]; then
+        if [ -z "${manifest_set["$rel"]+x}" ]; then
+            log_error "Staging contents do not match the validated file list: $entry"
+            exit 1
+        fi
+        scanned_set["$rel"]=1
+    elif [ -d "$entry" ]; then
+        :
+    else
+        log_error "Staging contents do not match the validated file list: $entry"
+        exit 1
+    fi
+done
+for rel in "${validated_rels[@]}"; do
+    if [ -z "${scanned_set["$rel"]+x}" ]; then
+        log_error "Staging contents do not match the validated file list"
+        exit 1
+    fi
+done
+
+# Redact phase: only now mutate. Each file is redacted into an mktemp file
+# in its own directory (mode 0600, tightening the shipped modes) and
+# renamed over the original with mv -T so a symlink planted at the
+# destination cannot redirect the write.
+for rel in "${validated_rels[@]}"; do
+    f="$CANON/$rel"
+    tmp=""
+    if ! tmp="$(mktemp -- "$(dirname -- "$f")/.redact.XXXXXX")"; then
+        log_error "Redaction failed; aborting without creating a diagnostic bundle."
+        exit 1
+    fi
     if ! redact < "$f" > "$tmp"; then
         rm -f "$tmp"
         log_error "Redaction failed; aborting without creating a diagnostic bundle."
         exit 1
     fi
-    if ! mv -f "$tmp" "$f"; then
+    if ! mv -fT -- "$tmp" "$f"; then
         rm -f "$tmp"
         log_error "Redaction failed; aborting without creating a diagnostic bundle."
         exit 1
     fi
-done < "$LIST_TMP"
-if [ "$file_count" -ne "$staging_count" ]; then
-    log_error "Redacted file count mismatch (redacted $file_count, staging $staging_count); aborting without creating a diagnostic bundle."
+done
+
+# Rewrite the list as the validated relative manifest for tar. It stays in
+# $LIST_TMP (trap-registered) until the archive is created; an empty tar
+# would exit 0, so reject an empty manifest explicitly before tarring.
+if [ "${#validated_rels[@]}" -eq 0 ]; then
+    log_error "Redaction file list is empty; aborting without creating a diagnostic bundle."
     exit 1
 fi
-for g in "${staging_files[@]}"; do
-    if [ -f "$g" ] && [ ! -L "$g" ] && [ -z "${seen_files["$g"]+x}" ]; then
-        log_error "Staging file was not redacted: $g"
-        exit 1
-    fi
+: > "$LIST_TMP"
+for rel in "${validated_rels[@]}"; do
+    printf '%s\0' "$rel" >> "$LIST_TMP"
 done
+
+# Compress exactly the validated manifest (nothing planted in the staging
+# tree after validation can ship) into an mktemp-created archive via a
+# temporary path, so a failed tar leaves no partial archive behind and a
+# pre-existing destination is preserved. Owner/group are stored
+# numerically as 0/0 so the tarball metadata does not leak the collecting
+# username. A directory (or symlink-to-directory) destination is rejected
+# before mktemp/tar; mv -T then replaces any other non-regular
+# destination itself instead of writing through or into it.
+if ! mkdir -p "$SYSREPORT_OUTPUT_DIR"; then
+    log_error "Failed to create the output dir; aborting without creating a diagnostic bundle."
+    exit 1
+fi
+if [ -d "$ARCHIVE_PATH" ]; then
+    log_error "Archive destination is a directory: $ARCHIVE_PATH; aborting without creating a diagnostic bundle."
+    exit 1
+fi
+if ! ARCHIVE_TMP="$(mktemp "$SYSREPORT_OUTPUT_DIR/.chell-diagnostic.XXXXXX")"; then
+    log_error "Failed to create archive; aborting without creating a diagnostic bundle."
+    exit 1
+fi
+if ! tar --owner=0 --group=0 --numeric-owner --no-recursion -czf "$ARCHIVE_TMP" -C "$CANON" --null -T "$LIST_TMP"; then
+    log_error "Failed to create archive; aborting without creating a diagnostic bundle."
+    exit 1
+fi
 rm -f "$LIST_TMP"
 LIST_TMP=""
-
-# Compress into an mktemp-created archive (no predictable $$ name to
-# pre-plant a symlink on) via a temporary path, so a failed tar leaves no
-# partial archive behind. Owner/group are stored numerically as 0/0 so the
-# tarball metadata does not leak the collecting username.
-mkdir -p "$SYSREPORT_OUTPUT_DIR"
-ARCHIVE_TMP="$(mktemp "$SYSREPORT_OUTPUT_DIR/.chell-diagnostic.XXXXXX")"
-tar --owner=0 --group=0 --numeric-owner -czf "$ARCHIVE_TMP" -C "$REPORT_DIR" .
-mv -f "$ARCHIVE_TMP" "$ARCHIVE_PATH"
+if ! inode="$(stat -c '%d:%i' -- "$ARCHIVE_TMP")"; then
+    log_error "Failed to publish archive; aborting without creating a diagnostic bundle."
+    exit 1
+fi
+if ! mv -fT -- "$ARCHIVE_TMP" "$ARCHIVE_PATH"; then
+    log_error "Failed to publish archive; aborting without creating a diagnostic bundle."
+    exit 1
+fi
 ARCHIVE_TMP=""
+# On verification failure, remove the just-published file iff it is still
+# the inode captured before publishing (never some other file).
+if ! { [ -f "$ARCHIVE_PATH" ] && [ ! -L "$ARCHIVE_PATH" ] && [ -s "$ARCHIVE_PATH" ] && [ "$(stat -c '%d:%i' -- "$ARCHIVE_PATH")" = "$inode" ] && [ "$(stat -c '%a' -- "$ARCHIVE_PATH")" = "600" ] && tar -tzf "$ARCHIVE_PATH" > /dev/null 2>&1; }; then
+    if [ "$(stat -c '%d:%i' -- "$ARCHIVE_PATH" 2> /dev/null)" = "$inode" ]; then
+        rm -f -- "$ARCHIVE_PATH"
+    fi
+    log_error "Published archive verification failed; aborting without creating a diagnostic bundle."
+    exit 1
+fi
 rm -rf "$REPORT_DIR"
 
 log_success "Diagnostic report generated successfully: $ARCHIVE_NAME"
