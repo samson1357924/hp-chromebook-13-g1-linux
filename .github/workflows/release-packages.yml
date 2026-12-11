@@ -21,7 +21,10 @@
 # target_commitish=${{ github.sha }} to softprops/action-gh-release, so
 # a newly created tag points at the dispatched commit the tarball was
 # built from -- not at default-branch HEAD. (On a tag push this is a
-# no-op: the tag already exists.) Caveat: a tag/release created with
+# no-op: the tag already exists.) The publish job now verifies before
+# uploading that the tag resolves to the archived commit (creating it
+# no-force at github.sha only if absent), since target_commitish is
+# ignored for existing tags. Caveat: a tag/release created with
 # the default GITHUB_TOKEN does not trigger downstream workflows, so
 # dispatch-publishing an older commit creates the tag/release without
 # firing workflows that trigger on tag pushes.
@@ -54,14 +57,11 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
   build-source:
     name: Build Source Tarball
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -170,13 +170,24 @@ jobs:
     permissions:
       contents: write
     if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    # Serializes by effective release tag (tag ref wins, else the
+    # workflow_dispatch tag input when publish=true), mirroring the
+    # Determine Release Tag precedence. The running publish is never
+    # cancelled (cancel-in-progress: false); only the latest pending
+    # same-group run is retained (a queued run may be superseded by a
+    # newer arrival). The `release-packages-` prefix namespaces this
+    # group to this workflow, preventing collision with other
+    # workflows' concurrency groups (e.g. pages). Drift risk: update
+    # this group if that precedence changes.
+    concurrency:
+      group: release-packages-${{ (github.ref_type == 'tag' && github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.tag) || format('build-{0}', github.ref) }}
+      cancel-in-progress: false
+    timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Download source tarball artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: source-tarball
           path: release-assets
           merge-multiple: true
 
@@ -227,22 +238,151 @@ jobs:
 
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
-      - name: Generate SHA256SUMS
+      # Authoritative tag resolution before any upload: an existing tag
+      # must peel to the archived commit; a missing tag is created
+      # no-force at github.sha and then re-read. The API ignores
+      # target_commitish for existing tags, so this is the provenance
+      # boundary before any upload.
+      - name: Verify release tag and artifact provenance
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_tag.outputs.tag }}
+          EXPECTED_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          cd release-assets
 
-          # Guard the empty-directory case: with no assets, `sha256sum -- *`
-          # would hash a literal '*' (or fail cryptically under nullglob),
-          # and publishing an empty asset set is never intended.
-          shopt -s nullglob
-          assets=( * )
-          if [ "${#assets[@]}" -eq 0 ]; then
-            echo "::error::No release assets downloaded; refusing to generate an empty SHA256SUMS." >&2
+          if ! [[ "${EXPECTED_COMMIT:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::EXPECTED_COMMIT $(printf '%q' "${EXPECTED_COMMIT:-}") is not a full commit SHA; refusing to publish" >&2
             exit 1
           fi
 
-          sha256sum -- "${assets[@]}" > SHA256SUMS.txt
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::TAG is required to validate the release tag; refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "::error::GITHUB_REPOSITORY is required to validate the release tag; refusing to publish" >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+          command -v jq >/dev/null 2>&1 || { echo "::error::jq is required to validate the release tag; refusing to publish" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${TAG:-}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref); refusing to publish" >&2
+            exit 1
+          fi
+
+          err_file="$(mktemp)"
+          embedded_tmp="$(mktemp)"
+          trap 'rm -f -- "${err_file}" "${embedded_tmp}"' EXIT
+
+          resolve_tag_commit() {
+            local object_sha=""
+            local object_type=""
+            local response=""
+            local depth=0
+
+            if ! response="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>"${err_file}")"; then
+              if grep -qF '(HTTP 404)' "${err_file}"; then
+                return 10
+              fi
+              cat "${err_file}" >&2
+              return 1
+            fi
+
+            object_sha="$(printf '%s' "${response}" | jq -er '.object.sha')" || return 1
+            object_type="$(printf '%s' "${response}" | jq -er '.object.type')" || return 1
+
+            while [ "${object_type}" = "tag" ]; do
+              depth=$((depth + 1))
+              if [ "${depth}" -gt 5 ]; then
+                echo "::error::Release tag ${TAG} exceeds the maximum annotated-tag peel depth of 5; refusing to publish" >&2
+                return 1
+              fi
+              if ! response="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${object_sha}" 2>"${err_file}")"; then
+                cat "${err_file}" >&2
+                return 1
+              fi
+              object_sha="$(printf '%s' "${response}" | jq -er '.object.sha')" || return 1
+              object_type="$(printf '%s' "${response}" | jq -er '.object.type')" || return 1
+            done
+
+            if [ "${object_type}" != "commit" ]; then
+              echo "::error::Release tag ${TAG} points to $(printf '%q' "${object_type}") ($(printf '%q' "${object_sha}")), not a commit; refusing to publish" >&2
+              return 1
+            fi
+
+            printf '%s' "${object_sha}"
+          }
+
+          remote_commit=""
+          missing=0
+          if remote_commit="$(resolve_tag_commit)"; then
+            :
+          else
+            rc=$?
+            if [ "${rc}" -eq 10 ]; then
+              missing=1
+            else
+              exit 1
+            fi
+          fi
+
+          if [ "${missing}" -eq 1 ]; then
+            if ! create_output="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${EXPECTED_COMMIT}" 2>&1)"; then
+              echo "::warning::creating missing tag failed: $(printf '%q' "${create_output}")" >&2
+            fi
+            if ! remote_commit="$(resolve_tag_commit)"; then
+              echo "::error::tag ${TAG} still missing after create attempt; refusing to publish" >&2
+              exit 1
+            fi
+          fi
+
+          if ! [[ "${remote_commit}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::Release tag ${TAG} resolved to invalid commit $(printf '%q' "${remote_commit}"); refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ "${remote_commit}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::Release tag ${TAG} points at ${remote_commit} but this run archives ${EXPECTED_COMMIT}; refusing to publish" >&2
+            exit 1
+          fi
+
+          expected_asset="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          shopt -s nullglob dotglob
+          entries=(release-assets/*)
+          if [ "${#entries[@]}" -ne 1 ] || [ "${entries[0]}" != "release-assets/${expected_asset}" ] || [ ! -f "release-assets/${expected_asset}" ]; then
+            echo "::error::expected exactly release-assets/${expected_asset} in release-assets/, found: $(printf '%q' "${entries[*]:-none}")" >&2
+            exit 1
+          fi
+
+          if ! gzip -dc -- "release-assets/${expected_asset}" > "${embedded_tmp}"; then
+            echo "::error::Failed to decompress ${expected_asset} (possible truncated/corrupt tarball); refusing to publish" >&2
+            exit 1
+          fi
+          if ! embedded_commit="$(git get-tar-commit-id < "${embedded_tmp}")"; then
+            echo "::error::${expected_asset} does not embed a git commit id; refusing to publish" >&2
+            exit 1
+          fi
+          if [ "${embedded_commit}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::Release asset ${expected_asset} embeds commit ${embedded_commit}, not ${EXPECTED_COMMIT}; refusing to publish" >&2
+            exit 1
+          fi
+
+          echo "Verified ${TAG} -> ${remote_commit} and ${expected_asset} embeds it"
+
+      - name: Generate SHA256SUMS
+        env:
+          TAG: ${{ steps.get_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Hashes only the verified expected tarball.
+          expected="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          cd release-assets
+          test -f "${expected}" || { echo "::error::Expected release asset ${expected} not found in release-assets/; refusing to generate SHA256SUMS" >&2; exit 1; }
+          sha256sum -- "${expected}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Publish to GitHub Release
@@ -251,7 +391,10 @@ jobs:
           tag_name: ${{ steps.get_tag.outputs.tag }}
           target_commitish: ${{ github.sha }}
           files: |
-            release-assets/*
+            release-assets/hp-chromebook-13-g1-linux-${{ steps.get_tag.outputs.tag }}.tar.gz
+            release-assets/SHA256SUMS.txt
           generate_release_notes: true
+          overwrite_files: false
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
