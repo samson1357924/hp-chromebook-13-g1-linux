@@ -83,9 +83,9 @@ class AgentOrchestrator:
         if changed_files_complete:
             changed_files_suffix = ""
         elif expected_changed_files is not None:
-            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} of {expected_changed_files} files)"
+            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} of {expected_changed_files} {'file' if expected_changed_files == 1 else 'files'})"
         else:
-            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} files)"
+            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} {'file' if len(context.changed_files) == 1 else 'files'})"
         # 1. Deterministic Pre-Scanner
         all_findings: list[ScanFinding] = []
         for line in context.diff_text.split("\ndiff --git "):
@@ -172,13 +172,13 @@ class AgentOrchestrator:
             incomplete_header_line = ""
         elif expected_changed_files is not None:
             incomplete_header_line = (
-                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} of {expected_changed_files} files "
-                f"— pagination cap, repeated page, or API omission; the changed-files list may be truncated.\n\n"
+                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} of {expected_changed_files} {'file' if expected_changed_files == 1 else 'files'} "
+                f"— pagination cap, repeated page, dropped invalid/duplicate entries, or API omission; the changed-files list may be truncated.\n\n"
             )
         else:
             incomplete_header_line = (
-                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} files "
-                f"— pagination cap, repeated page, or API omission; the changed-files list may be truncated.\n\n"
+                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} {'file' if len(context.changed_files) == 1 else 'files'} "
+                f"— pagination cap, repeated page, dropped invalid/duplicate entries, or API omission; the changed-files list may be truncated.\n\n"
             )
         assembled = (
             f"{marker}\n"

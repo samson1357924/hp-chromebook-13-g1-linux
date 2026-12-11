@@ -1514,9 +1514,9 @@ class TestGithubRunnerFlows(unittest.TestCase):
         report = orchestrator.run_pr_review(ctx)
         self.assertIn("⚠️ **INCOMPLETE**", report)
         self.assertIn("Changed Files Listing Incomplete", report)
-        self.assertIn("showing 1 files —", report)
+        self.assertIn("showing 1 file —", report)
         payload = llm.call_model.call_args.args[1][1]["content"]
-        self.assertIn("(listing incomplete — showing 1 files)", payload)
+        self.assertIn("(listing incomplete — showing 1 file)", payload)
 
     def test_review_report_complete_listing_approves_without_warning(self) -> None:
         from agent_orchestrator import ReviewContext
@@ -1671,6 +1671,7 @@ class TestGitRefPeelingAndNameOnly(unittest.TestCase):
         )
         self.assertFalse(any(cmd[1] == "diff" for cmd in calls))
 
+    @unittest.skipIf(os.name == "nt", "real-git test not supported on Windows")
     @unittest.skipUnless(shutil.which("git"), "git not available")
     def test_real_git_peels_annotated_tag_rejects_tree_and_preserves_weird_names(self) -> None:
         import github_runner
@@ -1681,7 +1682,7 @@ class TestGitRefPeelingAndNameOnly(unittest.TestCase):
 
             def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(
-                    ["git", *args], cwd=repo_dir, check=check, capture_output=True, text=True
+                    ["git", *args], cwd=repo_dir, check=check, capture_output=True, text=True, encoding="utf-8", errors="replace"
                 )
 
             init_result = _git("init", "-b", "main", check=False)

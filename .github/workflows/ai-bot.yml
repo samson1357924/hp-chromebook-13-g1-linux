@@ -72,6 +72,10 @@ jobs:
         run: |
           base_sha='${{ github.event.pull_request.base.sha }}'
           head_sha='${{ github.event.pull_request.head.sha }}'
+          if ! printf '%s' "$base_sha" | grep -Eq '^[0-9a-f]{40}$|^[0-9a-f]{64}$' || ! printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$|^[0-9a-f]{64}$'; then
+            echo "Event SHA failed format validation; refusing to fetch pinned refs." >&2
+            exit 1
+          fi
           git fetch --no-tags origin "+${base_sha}:refs/chell-bot/review-base" "+${head_sha}:refs/chell-bot/review-head"
           test "$(git rev-parse refs/chell-bot/review-base)" = "$base_sha"
           test "$(git rev-parse refs/chell-bot/review-head)" = "$head_sha"
@@ -89,8 +93,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
-          echo "SAFE_PR_REVIEW=false" >> "$GITHUB_ENV"
-          echo "safe_pr_review=false" >> "$GITHUB_OUTPUT"
           if ! pr_metadata="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq '[.base.sha, .head.sha, .head.repo.full_name] | @tsv')"; then
             echo "Unable to read PR metadata; API diff fallback will be used."
             exit 0
@@ -98,6 +100,10 @@ jobs:
           IFS=$'\t' read -r base_sha head_sha head_repo <<< "$pr_metadata"
           if [ -z "$base_sha" ] || [ -z "$head_sha" ] || [ "$head_repo" != "$GITHUB_REPOSITORY" ]; then
             echo "Fork PR detected; API diff fallback will be used."
+            exit 0
+          fi
+          if ! printf '%s' "$base_sha" | grep -Eq '^[0-9a-f]{40}$|^[0-9a-f]{64}$' || ! printf '%s' "$head_sha" | grep -Eq '^[0-9a-f]{40}$|^[0-9a-f]{64}$'; then
+            echo "PR metadata SHA failed format validation; API diff fallback will be used."
             exit 0
           fi
           if ! git fetch --no-tags origin "+${base_sha}:refs/chell-bot/review-base" "+${head_sha}:refs/chell-bot/review-head"; then
@@ -113,9 +119,7 @@ jobs:
             echo "REVIEW_HEAD_REF=refs/chell-bot/review-head"
             echo "REVIEW_BASE_SHA=${base_sha}"
             echo "REVIEW_HEAD_SHA=${head_sha}"
-            echo "SAFE_PR_REVIEW=true"
           } >> "$GITHUB_ENV"
-          echo "safe_pr_review=true" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
