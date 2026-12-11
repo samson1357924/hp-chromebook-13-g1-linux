@@ -13,7 +13,8 @@
 # even if a guard regresses. Real installs -- sentinel backup/restore,
 # hiding the checkout inside a container, GRUB regen stubs, corrupt
 # manifest -- are covered by the graphics job in
-# .github/workflows/install-smoke.yml.
+# .github/workflows/install-smoke.yml. Post-#40 manifest_has_target
+# rc=2 semantics are simulated with a stub lib/backup.sh (section 6).
 #
 # CDCLK fixtures use the CROS_CDCLK_INFO_FILE seam: fixture lines are
 # shaped like i915 debugfs ("Current CD clock frequency: N kHz"), with
@@ -397,6 +398,127 @@ RUN_RC=$?
 assert_run_rc 0 "checkout default --dry-run"
 assert_run_contains "Would install /etc/systemd/system/chell-cdclk-fix.service" "checkout default --dry-run refreshes service"
 assert_stub_absent "checkout default --dry-run invoked stubbed sudo"
+
+# ---------------------------------------------------------------------------
+# 6. Post-#40 manifest_has_target rc semantics in uninstall (#41 audit):
+#    rc 2 (corrupt/malformed record -- possibly another component's,
+#    which rollback_component "graphics" would isolate and still
+#    succeed) must abort BEFORE rollback/rm/regen, not be treated as
+#    untracked. Simulated with a stub lib/backup.sh whose
+#    manifest_has_target returns $MANIFEST_HAS_TARGET_RC and whose
+#    rollback_component succeeds while logging any call, so the
+#    "rollback would have succeeded" hazard is exercised directly.
+#    rc 0/1 cases pin the tracked/untracked derivations either side.
+# ---------------------------------------------------------------------------
+
+RC2_ROOT="$SANDBOX/rc2-backup"
+RC2_BIN="$RC2_ROOT/scripts/fix-graphics.sh"
+ROLLBACK_STUB_LOG_FILE="$SANDBOX/rollback-stub.log"
+mkdir -p "$RC2_ROOT/scripts" "$RC2_ROOT/lib"
+cp "$GRAPHICS_SCRIPT" "$RC2_BIN"
+cp "$REPO_ROOT/lib/logger.sh" "$REPO_ROOT/lib/syscheck.sh" "$RC2_ROOT/lib/"
+cat > "$RC2_ROOT/lib/backup.sh" << 'EOF'
+manifest_has_target() {
+    return "${MANIFEST_HAS_TARGET_RC:-1}"
+}
+rollback_component() {
+    printf 'rollback_component %s\n' "$*" >> "${ROLLBACK_STUB_LOG:?ROLLBACK_STUB_LOG unset}"
+    return 0
+}
+backup_file_manifest_aware() {
+    return 0
+}
+manifest_add_entry() {
+    return 0
+}
+manifest_add_service() {
+    return 0
+}
+EOF
+
+reset_rollback_log() {
+    rm -f "$ROLLBACK_STUB_LOG_FILE"
+}
+
+assert_rollback_absent() {
+    # $1=label: stubbed rollback_component must never have been invoked.
+    if [ -s "$ROLLBACK_STUB_LOG_FILE" ]; then
+        fail "$1 (rollback stub log: $(cat "$ROLLBACK_STUB_LOG_FILE"))"
+    else
+        ok
+    fi
+}
+
+assert_rollback_called() {
+    # $1=label
+    if [ -f "$ROLLBACK_STUB_LOG_FILE" ] && grep -qF "rollback_component graphics" "$ROLLBACK_STUB_LOG_FILE"; then
+        ok
+    else
+        fail "$1: rollback stub log missing 'rollback_component graphics'"
+    fi
+}
+
+assert_stub_not_contains() {
+    # $1=needle $2=label (passes when the stub log is absent, too)
+    if [ -f "$STUB_LOG_FILE" ] && grep -qF -- "$1" "$STUB_LOG_FILE"; then
+        fail "$2: stub log unexpectedly contains '$1'"
+    else
+        ok
+    fi
+}
+
+# rc=2 real uninstall: abort before rollback/rm/regen despite the
+# stubbed rollback_component being willing to succeed.
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=2 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "rc2 simulated --uninstall"
+assert_run_contains "manifest corrupt/unreadable" "rc2 simulated --uninstall"
+assert_run_contains "cannot determine ownership" "rc2 simulated --uninstall"
+assert_run_not_contains "command not found" "rc2 simulated --uninstall"
+assert_run_not_contains "Graphics fix uninstalled" "rc2 simulated --uninstall"
+assert_stub_absent "rc2 simulated --uninstall invoked stubbed sudo (rm/regen/daemon-reload must not run)"
+assert_rollback_absent "rc2 simulated --uninstall invoked stubbed rollback_component"
+
+# rc=2 dry-run preview: warn tracked-status-unknown, make no
+# untracked-removal claim, preview rc stays 0, nothing is invoked.
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=2 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "rc2 simulated --uninstall --dry-run"
+assert_run_contains "tracked status unknown" "rc2 simulated --uninstall --dry-run"
+assert_run_contains "manifest corrupt/unreadable" "rc2 simulated --uninstall --dry-run"
+assert_run_not_contains "only if NOT manifest-tracked" "rc2 simulated --uninstall --dry-run must not claim untracked removal"
+assert_stub_absent "rc2 simulated --uninstall --dry-run invoked stubbed sudo"
+assert_rollback_absent "rc2 simulated --uninstall --dry-run invoked stubbed rollback_component"
+
+# rc=1 untracked (ba4d059 semantics): rollback runs, the untracked
+# rm fallback fires through stubbed sudo, success is reported.
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "rc1 untracked simulated --uninstall"
+assert_run_not_contains "manifest corrupt/unreadable" "rc1 untracked simulated --uninstall"
+assert_run_contains "Graphics fix uninstalled" "rc1 untracked simulated --uninstall"
+assert_rollback_called "rc1 untracked simulated --uninstall"
+assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "rc1 untracked simulated --uninstall rm fallback"
+assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "rc1 untracked simulated --uninstall rm fallback"
+
+# rc=0 tracked: rollback runs, NO rm fallback (restored originals
+# are preserved), daemon-reload runs, success is reported.
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "rc0 tracked simulated --uninstall"
+assert_run_not_contains "manifest corrupt/unreadable" "rc0 tracked simulated --uninstall"
+assert_run_contains "Graphics fix uninstalled" "rc0 tracked simulated --uninstall"
+assert_rollback_called "rc0 tracked simulated --uninstall"
+assert_stub_not_contains "rm -f" "rc0 tracked simulated --uninstall must not rm restored originals"
+assert_stub_contains "daemon-reload" "rc0 tracked simulated --uninstall"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
