@@ -16,8 +16,9 @@ source "$SCRIPT_DIR_SYSCHECK/logger.sh"
 #   product chell -> exact, related -> related, other -> unrelated;
 #   product none (empty/generic) -> board chell/related/other map the
 #   same way, board none -> unknown. sys_vendor is used only for the
-#   HP "chromebook 13 g1" product fallback (the full
-#   "hp chromebook 13 g1" sequence is vendor-gated the same way, and
+#   HP "chromebook 13 g1" product fallback (HP-family means the
+#   anchored leading-token vendor, see _syscheck_dmi_vendor_is_hp_family;
+#   the full "hp chromebook 13 g1" sequence is vendor-gated the same way, and
 #   board_name gets no vendor fallback); product_family is display
 #   only and never affects classification. Matching is whole-token on
 #   a normalised (lowercase, non-alphanumeric runs collapsed to one
@@ -62,6 +63,19 @@ _syscheck_dmi_has_token() {
     return 1
 }
 
+_syscheck_dmi_vendor_is_hp_family() {
+    # $1 = normalised vendor. True iff HP-family by leading token(s):
+    # first token "hp", or first two tokens "hewlett packard"
+    # (mirrors the hwdb svn prefix anchoring). Any-token matches such
+    # as "Not HP" do not count.
+    local vendor_norm="$1"
+    if [ "$vendor_norm" = "hp" ] || [ "${vendor_norm#hp }" != "$vendor_norm" ] \
+        || [ "$vendor_norm" = "hewlett packard" ] || [ "${vendor_norm#hewlett packard }" != "$vendor_norm" ]; then
+        return 0
+    fi
+    return 1
+}
+
 _syscheck_dmi_identity_class() {
     # $1 = field ("board" or "product"), $2 = raw value,
     # $3 = normalised vendor (product HP-sequence fallback only).
@@ -85,7 +99,7 @@ _syscheck_dmi_identity_class() {
         is_chell=1
     fi
     if [ "$field" = "product" ] && [ "$is_chell" -eq 0 ] && _syscheck_dmi_has_token "$norm" "chromebook 13 g1"; then
-        if _syscheck_dmi_has_token "$vendor_norm" "hp" || _syscheck_dmi_has_token "$vendor_norm" "hewlett packard"; then
+        if _syscheck_dmi_vendor_is_hp_family "$vendor_norm"; then
             is_chell=1
         fi
     fi
@@ -200,8 +214,7 @@ syscheck_keyboard_hwdb_applies() {
             return 0
         fi
     fi
-    if [ "$vendor_norm" = "hp" ] || [ "${vendor_norm#hp }" != "$vendor_norm" ] \
-        || [ "$vendor_norm" = "hewlett packard" ] || [ "${vendor_norm#hewlett packard }" != "$vendor_norm" ]; then
+    if _syscheck_dmi_vendor_is_hp_family "$vendor_norm"; then
         if _syscheck_dmi_has_token "$product_norm" "chell" \
             || _syscheck_dmi_has_token "$product_norm" "c640" \
             || _syscheck_dmi_has_token "$product_norm" "hp chromebook 13 g1"; then

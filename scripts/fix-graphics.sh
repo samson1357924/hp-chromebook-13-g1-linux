@@ -12,14 +12,17 @@ source "$ROOT_DIR/lib/backup.sh" 2> /dev/null || true
 
 # Resolve syscheck with the same fallback as scripts/c640-ec-control.sh:
 # repo checkout ($ROOT_DIR/lib) first, then the installed layout
-# (/usr/local/lib/c640-ec). Unlike c640-ec-control this does not abort when
-# no lib dir is found: runtime --cycle-dpms* paths are exempt from (must not
-# be gated by) the #42 mutation gate — although they still need lib/logger.sh
-# at runtime, which a self-contained installed worker (#39) will address.
+# (/usr/local/lib/c640-ec). Each candidate is considered on syscheck.sh
+# alone, regardless of a logger.sh pairing (logger above is sourced
+# tolerantly and independently). Unlike c640-ec-control this does not
+# abort when no lib dir is found: runtime --cycle-dpms* paths are exempt
+# from (must not be gated by) the #42 mutation gate — although they still
+# need lib/logger.sh at runtime, which a self-contained installed worker
+# (#39) will address.
 # Mutating paths fail closed in graphics_require_mutation_allowed below.
 SYSCHECK_LIB_DIR=""
 for cand in "$ROOT_DIR/lib" "/usr/local/lib/c640-ec"; do
-    if [ -f "$cand/logger.sh" ] && [ -f "$cand/syscheck.sh" ]; then
+    if [ -f "$cand/syscheck.sh" ]; then
         SYSCHECK_LIB_DIR="$cand"
         break
     fi
@@ -282,6 +285,11 @@ case "$ACTION" in
         exit 0
         ;;
     install-service)
+        # Plain call on purpose: set -e stays active inside
+        # install_autofix_service. Wrapping it in || exit, if, or a
+        # pipeline would put it in a tested context and swallow
+        # interior failures. set -e at top level already aborts when
+        # the mutation gate inside returns 1.
         install_autofix_service
         exit 0
         ;;

@@ -7,11 +7,14 @@
 # Safety: installer coverage is --help, --check, --uninstall --dry-run,
 # install --dry-run (gate warns and bypasses by design), the exempt
 # graphics --cycle-dpms* --dry-run paths, and the section 6 blocked-install
-# probes. Those two probes run graphics/audio WITHOUT --dry-run, but only
+# probes. Those probes run graphics/audio/ec WITHOUT --dry-run, but only
 # with a stubbed sudo first in PATH (logs every invocation, exits 99), so
-# no real mutation can occur even if the gate regresses; the gate must
-# refuse before any privileged command runs. Successful real installs are
-# covered by the container steps in .github/workflows/install-smoke.yml.
+# no real mutation can occur even if the gate regresses: blocked-install
+# probes must refuse before any privileged command runs, and the section
+# 6d post-gate probes (gate passed via ALLOW=1) must abort on the stubbed
+# sudo failure without printing the success banner. Successful real
+# installs are covered by the container steps in
+# .github/workflows/install-smoke.yml.
 #
 #   bash tests/syscheck-gating-test.sh
 
@@ -313,6 +316,18 @@ assert_tier "exact" "$DMI_FIXTURE" "Chromebook 13 G1 product + HP vendor is exac
 
 make_dmi unrelated-chromebook13-google "Base Board" "Chromebook 13 G1" "Google" "Unrelated Family"
 assert_tier "unrelated" "$DMI_FIXTURE" "Chromebook 13 G1 product + Google vendor is unrelated"
+
+# HP-family vendor anchoring for the product fallback: the leading
+# token(s) decide ("Not HP" is unrelated; "HP Inc" / "Hewlett-Packard
+# Inc" are exact, as is bare "HP" above).
+make_dmi unrelated-chromebook13-not-hp "Base Board" "Chromebook 13 G1" "Not HP" "Unrelated Family"
+assert_tier "unrelated" "$DMI_FIXTURE" "Chromebook 13 G1 product + Not HP vendor is unrelated (hp is not the leading token)"
+
+make_dmi exact-chromebook13-hp-inc "Base Board" "Chromebook 13 G1" "HP Inc" "Unrelated Family"
+assert_tier "exact" "$DMI_FIXTURE" "Chromebook 13 G1 product + HP Inc vendor is exact (leading hp token)"
+
+make_dmi exact-chromebook13-hewlett-inc "Base Board" "Chromebook 13 G1" "Hewlett-Packard Inc" "Unrelated Family"
+assert_tier "exact" "$DMI_FIXTURE" "Chromebook 13 G1 product + Hewlett-Packard Inc vendor is exact (leading hewlett packard tokens)"
 
 make_dmi exact-chell-board-empty-product "Chell" "" "Google" "Google_Glados"
 assert_tier "exact" "$DMI_FIXTURE" "Chell board + empty product is exact"
@@ -809,6 +824,84 @@ if [ ! -e "$SANDBOX/audio-copy-sudo.log" ]; then
     ok
 else
     fail "audio blocked install invoked stubbed sudo: $(cat "$SANDBOX/audio-copy-sudo.log")"
+fi
+
+# 6c. Missing-syscheck probes (same copy-without-syscheck tree as 6b, other
+# libs present): --help/--uninstall --dry-run must keep working for the
+# tolerant-source scripts. detect-hardware.sh has no --help switch (it
+# ignores args and runs diagnostics), so its probe asserts the diagnostic
+# report still runs to completion despite the missing helper.
+mkdir -p "$NOSYSCHECK_COPY/power" "$NOSYSCHECK_COPY/ec" "$NOSYSCHECK_COPY/keyboard" "$NOSYSCHECK_COPY/scripts"
+cp "$REPO_ROOT/power/install-power.sh" "$NOSYSCHECK_COPY/power/"
+cp "$REPO_ROOT/ec/install-ec.sh" "$NOSYSCHECK_COPY/ec/"
+cp "$REPO_ROOT/keyboard/install-keyboard.sh" "$NOSYSCHECK_COPY/keyboard/"
+cp "$REPO_ROOT/setup.sh" "$NOSYSCHECK_COPY/"
+cp "$REPO_ROOT/scripts/detect-hardware.sh" "$NOSYSCHECK_COPY/scripts/"
+if [ -e "$NOSYSCHECK_COPY/lib/syscheck.sh" ]; then
+    fail "missing-syscheck probes: copy unexpectedly contains lib/syscheck.sh"
+fi
+
+for probe in \
+    power/install-power.sh \
+    ec/install-ec.sh \
+    keyboard/install-keyboard.sh \
+    setup.sh; do
+    RUN_OUT="$(bash "$NOSYSCHECK_COPY/$probe" --help 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "copy without syscheck $probe --help"
+    assert_run_contains "--allow-unverified" "copy without syscheck $probe --help"
+done
+
+RUN_OUT="$(bash "$NOSYSCHECK_COPY/scripts/detect-hardware.sh" --help 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "copy without syscheck detect-hardware.sh --help (runs diagnostics)"
+assert_run_contains "Full Diagnostic Report" "copy without syscheck detect-hardware.sh --help (runs diagnostics)"
+assert_run_not_contains "refusing to mutate" "copy without syscheck detect-hardware.sh --help (runs diagnostics)"
+
+# EC uninstall has no gate call: it must work (dry-run) with syscheck missing.
+RUN_OUT="$(bash "$NOSYSCHECK_COPY/ec/install-ec.sh" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "copy without syscheck ec --uninstall --dry-run"
+assert_run_contains "EC utilities removed" "copy without syscheck ec --uninstall --dry-run"
+assert_run_not_contains "refusing to mutate" "copy without syscheck ec --uninstall --dry-run"
+assert_run_not_contains "syscheck_require_mutation_allowed helper missing" "copy without syscheck ec --uninstall --dry-run"
+
+# 6d. Post-gate interior-failure probes: with the gate passed via explicit
+# opt-in (ALLOW=1, DRY_RUN=0 so the install bodies really run past the
+# gate), a failing sudo step inside install_ec_tools /
+# install_autofix_service must abort the script (rc != 0) and must not
+# print the success banner. The dispatches are plain calls (not
+# `|| exit`, `if`, or a pipeline) precisely so set -e stays active
+# inside those functions; a tested-context dispatch would swallow the
+# stub's exit 99, print the banner, and exit 0. DRY_RUN=0 is set
+# explicitly so an inherited DRY_RUN=1 cannot turn these into dry-run
+# previews, which would never reach sudo.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/ec-postgate-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --install 2>&1)"
+RUN_RC=$?
+if [ "$RUN_RC" -ne 0 ]; then
+    ok
+else
+    fail "ec post-gate sudo failure should abort non-zero, got rc 0 (output: $RUN_OUT)"
+fi
+assert_run_not_contains "installed successfully" "ec post-gate sudo failure must not print success banner"
+if [ -e "$SANDBOX/ec-postgate-sudo.log" ]; then
+    ok
+else
+    fail "ec post-gate probe did not reach stubbed sudo (gate bypass or probe setup broken)"
+fi
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/graphics-postgate-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service 2>&1)"
+RUN_RC=$?
+if [ "$RUN_RC" -ne 0 ]; then
+    ok
+else
+    fail "graphics post-gate sudo failure should abort non-zero, got rc 0 (output: $RUN_OUT)"
+fi
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "graphics post-gate sudo failure must not print success banner"
+if [ -e "$SANDBOX/graphics-postgate-sudo.log" ]; then
+    ok
+else
+    fail "graphics post-gate probe did not reach stubbed sudo (gate bypass or probe setup broken)"
 fi
 
 echo ""

@@ -13,7 +13,12 @@ source "$ROOT_DIR/lib/distro.sh"
 # shellcheck source=lib/backup.sh
 source "$ROOT_DIR/lib/backup.sh"
 # shellcheck source=lib/syscheck.sh
-source "$ROOT_DIR/lib/syscheck.sh"
+# Tolerant source: --help/--check must keep working in incomplete checkouts
+# missing lib/syscheck.sh. The install path still fails closed via the
+# type -t guard in install_power (#42); diagnostic calls are guarded by
+# || true, so diagnostics continue (may print command-not-found noise in
+# incomplete checkouts).
+source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 show_help() {
     echo "Usage: $0 [OPTIONS]"
