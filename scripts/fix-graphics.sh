@@ -10,6 +10,42 @@ source "$ROOT_DIR/lib/logger.sh" 2> /dev/null || true
 # shellcheck source=../lib/backup.sh
 source "$ROOT_DIR/lib/backup.sh" 2> /dev/null || true
 
+# Resolve syscheck with the same fallback as scripts/c640-ec-control.sh:
+# repo checkout ($ROOT_DIR/lib) first, then the installed layout
+# (/usr/local/lib/c640-ec). Unlike c640-ec-control this does not abort when
+# no lib dir is found: runtime --cycle-dpms* paths are exempt from (must not
+# be gated by) the #42 mutation gate — although they still need lib/logger.sh
+# at runtime, which a self-contained installed worker (#39) will address.
+# Mutating paths fail closed in graphics_require_mutation_allowed below.
+SYSCHECK_LIB_DIR=""
+for cand in "$ROOT_DIR/lib" "/usr/local/lib/c640-ec"; do
+    if [ -f "$cand/logger.sh" ] && [ -f "$cand/syscheck.sh" ]; then
+        SYSCHECK_LIB_DIR="$cand"
+        break
+    fi
+done
+if [ -n "$SYSCHECK_LIB_DIR" ]; then
+    # shellcheck source=lib/syscheck.sh
+    source "$SYSCHECK_LIB_DIR/syscheck.sh" 2> /dev/null || true
+fi
+
+# Fail-closed mutation gate (#42) for the install paths of this script.
+# --cycle-dpms* runtime paths never call this. When lib/syscheck.sh could
+# not be loaded at all, mutating paths are blocked instead of silently
+# proceeding — even under --dry-run, because the tier cannot be evaluated
+# (unlike the normal DRY_RUN warn-and-bypass when syscheck is loaded).
+graphics_require_mutation_allowed() {
+    if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+        if command -v log_error > /dev/null 2>&1; then
+            log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+        else
+            echo "ERROR: syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system." >&2
+        fi
+        return 1
+    fi
+    syscheck_require_mutation_allowed graphics
+}
+
 get_cdclk_khz() {
     local f val
     for f in /sys/kernel/debug/dri/0/i915_cdclk_info /sys/kernel/debug/dri/1/i915_cdclk_info /sys/kernel/debug/dri/*/i915_cdclk_info; do
@@ -78,6 +114,10 @@ cycle_dpms() {
 }
 
 install_autofix_service() {
+    # Mutation gate (#42) for --install-service (and the default install
+    # path, which also calls this): exact Chell only, unless
+    # --allow-unverified or DRY_RUN. Missing helper fails closed.
+    graphics_require_mutation_allowed || return 1
     log_section "Installing Chell CDCLK Auto-Fix Service"
     local service_file="/etc/systemd/system/chell-cdclk-fix.service"
     local installed_script="/usr/local/bin/chell-cdclk-fix.sh"
@@ -168,6 +208,8 @@ show_help() {
     echo "  --install-service          Install persistent CDCLK auto-fix service"
     echo "  --uninstall, -u            Uninstall graphics fix and rollback configs"
     echo "  --dry-run, -n              Preview without modifying system"
+    echo "  --allow-unverified         Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1; install paths only)"
+    echo "                             Note: if lib/syscheck.sh is missing, install paths fail closed even with --dry-run"
     echo "  --help, -h                 Show help"
 }
 
@@ -193,6 +235,10 @@ while [ $# -gt 0 ]; do
             ;;
         --dry-run | -n)
             export DRY_RUN=1
+            shift
+            ;;
+        --allow-unverified)
+            export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
             shift
             ;;
         -h | --help)
@@ -244,6 +290,13 @@ case "$ACTION" in
         exit 0
         ;;
 esac
+
+# Mutation gate (#42) for the default install path: this fall-through edits
+# GRUB, installs the i915 modprobe config and (below) the CDCLK service, so
+# it must pass the same gate as --install-service before ANY mutation. The
+# --cycle-dpms* runtime paths above exit before reaching this point and are
+# intentionally exempt.
+graphics_require_mutation_allowed || exit 1
 
 log_section "Graphics & Display Pipeline Diagnosis for Chell (HD515 i915)"
 echo "Current cmdline: $(cat /proc/cmdline 2> /dev/null | tr ' ' '\n' | grep -E 'nomodeset|quiet|i915' || true)"

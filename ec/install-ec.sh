@@ -25,12 +25,21 @@ show_help() {
     echo "  --enable-kbd-follow-idle     Enable optional keyboard backlight follow-screen-dim (user service, opt-in)"
     echo "  --uninstall, -u              Uninstall EC tools and services"
     echo "  --dry-run, -n                Preview steps without execution"
+    echo "  --allow-unverified           Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
     echo "  --help, -h                   Show this help message"
 }
 
 install_ec_tools() {
     log_section "Installing ChromeOS EC Utilities for HP Chromebook 13 G1 ($DISTRO_NAME)"
-    check_dmi_board || true
+    # Mutation gate (#42): exact Chell only, unless --allow-unverified or
+    # DRY_RUN. A missing syscheck helper fails closed. This gate also covers
+    # the battery-limit / kbd-follow steps, which only run after a
+    # successful install_ec_tools call in the dispatch below.
+    if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+        log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+        return 1
+    fi
+    syscheck_require_mutation_allowed ec || return 1
 
     local bin_dst="/usr/local/bin/c640-ec-control"
     local bin_src="$ROOT_DIR/scripts/c640-ec-control.sh"
@@ -257,6 +266,10 @@ while [ $# -gt 0 ]; do
             ;;
         --dry-run | -n)
             export DRY_RUN=1
+            shift
+            ;;
+        --allow-unverified)
+            export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
             shift
             ;;
         --help | -h)

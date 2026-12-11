@@ -26,6 +26,7 @@ chmod +x setup.sh
 | **Graphics fix (remove nomodeset)** | `./setup.sh --graphics` or `./scripts/fix-graphics.sh` |
 | **Hardware diagnostics** | `./setup.sh --check` |
 | **Dry-run preview** | `./setup.sh --all --dry-run` |
+| **Unverified hardware (gate #42)** | Mutating installs require exact Chell DMI and refuse otherwise (`--check`/`--uninstall` stay available); override deliberately with `./setup.sh --all --allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1` (keyboard-only on Lars/Glados needs no opt-in) |
 | **Uninstall & rollback** | `./setup.sh --uninstall` |
 
 ## 📝 After Install
