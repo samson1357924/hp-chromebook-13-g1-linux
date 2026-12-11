@@ -13,7 +13,10 @@ source "$SCRIPT_DIR/lib/distro.sh"
 # shellcheck source=lib/backup.sh
 source "$ROOT_DIR/lib/backup.sh"
 # shellcheck source=lib/syscheck.sh
-source "$SCRIPT_DIR/lib/syscheck.sh"
+# Tolerant source: --help/--check must keep working in incomplete checkouts
+# missing lib/syscheck.sh. Mutating modes still fail closed via the type -t
+# guard in the preflight below; diagnostic paths call syscheck with || true.
+source "$SCRIPT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 show_banner() {
     echo -e "${CLR_CYAN}${CLR_BOLD}"

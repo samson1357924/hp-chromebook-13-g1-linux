@@ -11,7 +11,11 @@ source "$ROOT_DIR/lib/logger.sh"
 # shellcheck source=lib/distro.sh
 source "$ROOT_DIR/lib/distro.sh"
 # shellcheck source=lib/syscheck.sh
-source "$ROOT_DIR/lib/syscheck.sh"
+# Tolerant source: diagnostics must keep working in incomplete checkouts
+# missing lib/syscheck.sh. Every syscheck call below is diagnostic-only
+# and guarded with || true, so diagnostics continue rather than abort
+# (may print command-not-found noise in incomplete checkouts).
+source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 run_diagnostic() {
     log_section "HP Chromebook 13 G1 (Google Chell) Full Diagnostic Report"
