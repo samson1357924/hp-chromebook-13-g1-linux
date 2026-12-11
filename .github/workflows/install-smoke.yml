@@ -45,11 +45,12 @@ jobs:
     steps:
       - name: Prepare Minimal Container Environment
         run: |
-          # Retry apt-get update: transient mirror errors (e.g. noble-updates
-          # Packages.gz size mismatch, exit 100) should not fail the job.
+          # Retry apt-get update: transient mirror errors (Packages.gz size
+          # mismatch, exit 100; or warning-only index failures that exit 0)
+          # should not fail the job. Error-Mode=any makes the latter fail too.
           apt_ok=0
           for _ in 1 2 3; do
-            if apt-get update -y; then
+            if apt-get -o APT::Update::Error-Mode=any update -y; then
               apt_ok=1
               break
             fi
@@ -166,11 +167,12 @@ jobs:
     steps:
       - name: Prepare Minimal Container Environment
         run: |
-          # Retry apt-get update: transient mirror errors (e.g. noble-updates
-          # Packages.gz size mismatch, exit 100) should not fail the job.
+          # Retry apt-get update: transient mirror errors (Packages.gz size
+          # mismatch, exit 100; or warning-only index failures that exit 0)
+          # should not fail the job. Error-Mode=any makes the latter fail too.
           apt_ok=0
           for _ in 1 2 3; do
-            if apt-get update -y; then
+            if apt-get -o APT::Update::Error-Mode=any update -y; then
               apt_ok=1
               break
             fi
@@ -202,7 +204,18 @@ jobs:
     steps:
       - name: Prepare Minimal Container Environment
         run: |
-          apt-get update -y
+          # Same guarded apt retry as the other Prepare blocks in this file
+          # (keep in sync): strict Error-Mode makes warning-only index
+          # failures (exit 0 otherwise) retryable.
+          apt_ok=0
+          for _ in 1 2 3; do
+            if apt-get -o APT::Update::Error-Mode=any update -y; then
+              apt_ok=1
+              break
+            fi
+            sleep 5
+          done
+          test "$apt_ok" -eq 1 || exit 1
           apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo
           python3 --version
           python3.11 --version

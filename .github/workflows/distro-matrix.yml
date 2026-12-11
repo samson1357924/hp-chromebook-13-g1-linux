@@ -103,8 +103,9 @@ jobs:
             image: "ubuntu:24.04@sha256:d78ab76437b1afc5f01e223d6bf0172763f404bb166441328845adbef44518cb"
             family: "debian"
             # Retry apt-get update (transient mirror errors, e.g. Packages.gz
-            # size mismatch exit 100); final test fails the step if all fail.
-            init_cmd: "apt_ok=0; for _ in 1 2 3; do apt-get update -y && apt_ok=1 && break || sleep 5; done; test \"$apt_ok\" -eq 1 && apt-get install -y --no-install-recommends bash coreutils sudo ca-certificates git"
+            # size mismatch exit 100; or warning-only index failures exit 0).
+            # Error-Mode=any makes the latter fail too; final test fails step.
+            init_cmd: "apt_ok=0; for _ in 1 2 3; do apt-get -o APT::Update::Error-Mode=any update -y && apt_ok=1 && break || sleep 5; done; test \"$apt_ok\" -eq 1 || exit 1; apt-get install -y --no-install-recommends bash coreutils sudo ca-certificates git"
             check_pkgs_cmd: "apt-get install --dry-run -y"
 
           - name: "Fedora 42"
