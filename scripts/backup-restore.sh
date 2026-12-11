@@ -126,8 +126,16 @@ except OSError as e:
                 return 1
             fi
         else
-            cat "$MANIFEST_FILE"
+            # Fail closed without python3: a raw cat would dump corrupt/binary
+            # manifests with rc 0, bypassing validation. lib/backup.sh rollback
+            # machinery already requires python3 throughout (its no-python
+            # paths return 1), so align --list with that.
+            log_error "python3 not found; cannot list manifest records: $MANIFEST_FILE"
+            return 1
         fi
+    elif [ -e "$MANIFEST_FILE" ] || [ -L "$MANIFEST_FILE" ]; then
+        log_error "Manifest path exists but is not a regular file: $MANIFEST_FILE"
+        return 1
     else
         log_info "No install manifest found at $MANIFEST_FILE."
     fi
@@ -135,7 +143,12 @@ except OSError as e:
     # shellcheck disable=SC2154 # BACKUP_BASE_DIR is defined by lib/backup.sh
     if [ -d "$BACKUP_BASE_DIR" ]; then
         log_info "Backup storage: $BACKUP_BASE_DIR"
-        ls -la "$BACKUP_BASE_DIR"
+        # Guard ls: an unguarded failure under set -e (standalone dispatch
+        # below) would abort with raw ls rc/message, skipping diagnostics.
+        ls -la -- "$BACKUP_BASE_DIR" || {
+            log_error "Failed to list backup directory: $BACKUP_BASE_DIR"
+            return 1
+        }
     else
         log_info "No backup directory found at $BACKUP_BASE_DIR."
     fi
@@ -143,6 +156,9 @@ except OSError as e:
 
 case "${1:-list}" in
     --list | -l | list)
+        # list_backups is the final statement, so its return status becomes
+        # the script's. Do not call it in a condition: that would suppress
+        # errexit inside the function.
         list_backups
         ;;
     --rollback | -r | rollback)

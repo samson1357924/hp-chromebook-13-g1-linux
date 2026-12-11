@@ -6,6 +6,7 @@ on:
     paths:
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
+      - 'scripts/backup-restore.sh'
       - 'lib/**'
       - 'setup.sh'
       - 'tests/**'
@@ -15,6 +16,7 @@ on:
     paths:
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
+      - 'scripts/backup-restore.sh'
       - 'lib/**'
       - 'setup.sh'
       - 'tests/**'
