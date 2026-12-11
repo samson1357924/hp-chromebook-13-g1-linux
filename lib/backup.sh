@@ -16,16 +16,47 @@ MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
 manifest_has_target() {
-    # $1=target; returns 0 if already tracked in the manifest, 1 otherwise
+    # $1=target; returns 0 if already tracked in the manifest, 1 if absent
+    # or untracked, and 2 if the manifest exists but is corrupt/unreadable.
+    # Callers that only distinguish tracked-vs-untracked (if
+    # manifest_has_target) treat both 1 and 2 as "not tracked";
+    # backup_file_manifest_aware checks for 2 explicitly and aborts before
+    # backing up or recording anything.
     [ -f "$MANIFEST_FILE" ] || return 1
+    local rc=0
     python3 -c '
 import json, sys, os
 mp, t = sys.argv[1], sys.argv[2]
 if not os.path.exists(mp):
     sys.exit(1)
-d = json.load(open(mp))
-sys.exit(0 if any(r.get("target") == t for r in d.get("records", [])) else 1)
-' "$MANIFEST_FILE" "$1" 2> /dev/null || return 1
+try:
+    with open(mp) as f:
+        d = json.load(f)
+    records = d.get("records", [])
+    if not isinstance(records, list):
+        raise ValueError("\"records\" is not a list")
+except Exception as e:
+    print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if any(isinstance(r, dict) and r.get("target") == t for r in records) else 1)
+' "$MANIFEST_FILE" "$1" || rc=$?
+    if [ "$rc" -eq 1 ]; then
+        return 1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        # rc=2 from python (corrupt), or an unexpected python failure:
+        # either way the manifest cannot be trusted, so abort loudly
+        # instead of reporting the target as untracked. Dry-run policy is
+        # applied by callers (warn + preview, never abort a preview), so
+        # here dry-run only downgrades the log level.
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "Corrupt install manifest at $MANIFEST_FILE; dry-run preview only, a real install/uninstall would abort here. Fix or remove it manually."
+        else
+            log_error "Refusing to trust corrupt install manifest at $MANIFEST_FILE; fix or remove it manually before installing/uninstalling."
+        fi
+        return 2
+    fi
+    return 0
 }
 
 backup_file_manifest_aware() {
@@ -41,14 +72,36 @@ backup_file_manifest_aware() {
         existed=1
     fi
 
-    if [ "$force" != "1" ] && manifest_has_target "$target"; then
+    # Distinguish absent (1) from corrupt (2): a corrupt manifest must
+    # abort BEFORE backup_file runs, otherwise the (possibly already
+    # customized) file gets backed up and manifest_add_entry then fails,
+    # leaving an orphan backup that looks like a pre-install original.
+    # Dry-run exception (consistent with every other primitive's DRY_RUN
+    # short-circuit): warn loudly but preview as untracked instead of
+    # aborting the install preview; nothing is mutated in dry-run anyway.
+    local has_rc=0
+    manifest_has_target "$target" || has_rc=$?
+    if [ "$has_rc" -gt 1 ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "Dry-run: treating $target as untracked for preview despite the corrupt manifest; a real install would abort here."
+            has_rc=1
+        else
+            log_error "Aborting backup of $target: install manifest is corrupt (see above)."
+            return 1
+        fi
+    fi
+
+    if [ "$force" != "1" ] && [ "$has_rc" -eq 0 ]; then
         log_info "Reinstall: keeping original backup for $target"
         return 0
     fi
 
     BACKUP_LAST_PATH=""
     backup_file "$target" || return 1
-    manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}"
+    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}"; then
+        log_error "Failed to record backup for $target in install manifest; aborting."
+        return 1
+    fi
 }
 
 backup_meson_install_plan() {
@@ -60,32 +113,63 @@ backup_meson_install_plan() {
     local builddir="$1" component="$2"
     local plan="$builddir/meson-info/intro-installed.json"
     if [ ! -f "$plan" ]; then
-        if command -v meson > /dev/null 2>&1; then
-            meson introspect --installed "$builddir" > "$plan" 2> /dev/null \
-                || log_warn "meson introspect failed; install plan unavailable"
-        else
-            log_warn "No install plan and meson unavailable; rollback coverage for $component will be partial."
-            return 0
+        if ! command -v meson > /dev/null 2>&1; then
+            log_error "No install plan and meson unavailable; cannot record rollback coverage for $component."
+            return 1
+        fi
+        if ! mkdir -p "$(dirname "$plan")"; then
+            log_error "Cannot create install plan directory for $builddir; cannot record rollback coverage for $component."
+            return 1
+        fi
+        # NOTE: the redirection creates/truncates $plan even when meson
+        # fails, so a failed introspect must be checked explicitly here
+        # and validated below; falling through with a 0-byte plan would
+        # silently record nothing and report success.
+        if ! meson introspect --installed "$builddir" > "$plan" 2> /dev/null; then
+            log_error "meson introspect failed for $builddir; install plan unavailable for $component."
+            return 1
         fi
     fi
-    if [ ! -f "$plan" ]; then
-        log_warn "No install plan for $builddir; rollback coverage for $component will be partial."
-        return 0
+    if [ ! -s "$plan" ]; then
+        log_error "Install plan $plan is missing or empty; cannot record rollback coverage for $component."
+        return 1
     fi
-    local dest
     local skip_prefixes
     skip_prefixes="${CROS_ENABLEMENT_INSTALLED_TESTS_PREFIXES:-/usr/libexec/installed-tests/ /usr/share/installed-tests/}"
-    while IFS= read -r dest; do
-        [ -z "$dest" ] && continue
-        backup_file_manifest_aware "$dest" "$component"
-    done < <(python3 -c '
+    # Capture the parsed destinations (instead of a process substitution,
+    # whose exit status is lost) so invalid JSON fails loudly.
+    local dests=""
+    local parse_rc=0
+    dests="$(python3 -c '
 import json, sys
-plan = json.load(open(sys.argv[1]))
+try:
+    with open(sys.argv[1]) as f:
+        plan = json.load(f)
+    if not isinstance(plan, dict):
+        raise ValueError("top level is not a JSON object")
+except Exception as e:
+    print(f"Error: invalid meson install plan {sys.argv[1]}: {e}", file=sys.stderr)
+    sys.exit(1)
 skip = tuple(sys.argv[2].split())
 for dest in plan.values():
     if isinstance(dest, str) and not dest.startswith(skip):
         print(dest)
-' "$plan" "$skip_prefixes")
+' "$plan" "$skip_prefixes")" || parse_rc=$?
+    if [ "$parse_rc" -ne 0 ]; then
+        log_error "Install plan $plan is not valid JSON; cannot record rollback coverage for $component."
+        return 1
+    fi
+    if [ -z "$dests" ]; then
+        log_error "Install plan $plan contains no destinations to record; cannot record rollback coverage for $component."
+        return 1
+    fi
+    local backup_rc=0
+    local dest
+    while IFS= read -r dest; do
+        [ -z "$dest" ] && continue
+        backup_file_manifest_aware "$dest" "$component" || backup_rc=1
+    done <<< "$dests"
+    return "$backup_rc"
 }
 
 manifest_add_service() {
@@ -110,13 +194,23 @@ if os.path.exists(mp):
     try:
         with open(mp) as f:
             data = json.load(f)
-    except Exception:
-        pass
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a JSON object")
+    except Exception as e:
+        # Corrupt manifest: abort without touching the file (preserved
+        # byte-for-byte) instead of silently replacing it with an empty
+        # one and wiping every previously recorded file/service/group.
+        print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
+        sys.exit(1)
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-if not any(s.get("name") == name and s.get("component") == comp for s in data["services"]):
+for key in ("records", "services", "groups"):
+    if not isinstance(data[key], list):
+        print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
+        sys.exit(1)
+if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp for s in data["services"]):
     data["services"].append({
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
@@ -125,7 +219,7 @@ tmp = mp + ".tmp"
 with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, mp)
-' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active"
+' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
 }
 
 manifest_add_group() {
@@ -152,13 +246,23 @@ if os.path.exists(mp):
     try:
         with open(mp) as f:
             data = json.load(f)
-    except Exception:
-        pass
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a JSON object")
+    except Exception as e:
+        # Corrupt manifest: abort without touching the file (preserved
+        # byte-for-byte) instead of silently replacing it with an empty
+        # one and wiping every previously recorded file/service/group.
+        print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
+        sys.exit(1)
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-if not any(g.get("group") == group and g.get("user") == user and g.get("component") == comp for g in data["groups"]):
+for key in ("records", "services", "groups"):
+    if not isinstance(data[key], list):
+        print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
+        sys.exit(1)
+if not any(isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp for g in data["groups"]):
     data["groups"].append({
         "group": group, "user": user, "component": comp,
         "was_member": member == "1"
@@ -167,7 +271,7 @@ tmp = mp + ".tmp"
 with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, mp)
-' "$MANIFEST_FILE" "$1" "$2" "$3" "$was_member"
+' "$MANIFEST_FILE" "$1" "$2" "$3" "$was_member" || return 1
 }
 
 remove_group_membership() {
@@ -181,21 +285,36 @@ remove_group_membership() {
     [ -f "$MANIFEST_FILE" ] || return 0
     # Only remove membership if WE recorded adding it (user was not already
     # a member before our install).
-    local ours
-    ours=$(python3 -c '
+    # Reader exit codes: 0 = we added the membership, 1 = not ours/absent,
+    # 2 = corrupt manifest (abort loudly instead of treating a corrupt
+    # manifest as "was already a member" and silently keeping state).
+    local ours_rc=0
+    python3 -c '
 import json, sys, os
 mp, group, user, comp = sys.argv[1:5]
 if not os.path.exists(mp):
     sys.exit(1)
-d = json.load(open(mp))
-for g in d.get("groups", []):
-    if g.get("group") == group and g.get("user") == user and g.get("component") == comp:
+try:
+    with open(mp) as f:
+        d = json.load(f)
+    groups = d.get("groups", [])
+    if not isinstance(groups, list):
+        raise ValueError("\"groups\" is not a list")
+except Exception as e:
+    print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
+    sys.exit(2)
+for g in groups:
+    if isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp:
         sys.exit(0 if not g.get("was_member") else 1)
 sys.exit(1)
-' "$MANIFEST_FILE" "$1" "$2" "$3" 2> /dev/null) && ours="1" || ours="0"
-    if [ "$ours" != "1" ]; then
+' "$MANIFEST_FILE" "$1" "$2" "$3" || ours_rc=$?
+    if [ "$ours_rc" -eq 1 ]; then
         log_info "User '$2' was already in group '$1' before install; keeping membership."
         return 0
+    fi
+    if [ "$ours_rc" -ne 0 ]; then
+        log_error "Refusing to change group membership based on corrupt install manifest at $MANIFEST_FILE; fix or remove it manually."
+        return 1
     fi
     # Keep membership if another udev rule (e.g. from another component
     # still installed) references the group.
@@ -206,7 +325,9 @@ sys.exit(1)
     if sudo gpasswd -d "$2" "$1" 2> /dev/null; then
         log_info "Removed '$2' from group '$1'."
     else
-        log_warn "Could not remove '$2' from group '$1'; keeping manifest record for retry."
+        # Return 0 deliberately (best-effort cleanup): the manifest record
+        # is left untouched, so rerunning uninstall can retry the removal.
+        log_warn "Could not remove '$2' from group '$1'; manifest record kept so a later uninstall rerun can retry."
         return 0
     fi
     sudo python3 -c '
@@ -214,9 +335,20 @@ import json, sys, os
 mp, group, user, comp = sys.argv[1:5]
 if not os.path.exists(mp):
     sys.exit(0)
-d = json.load(open(mp))
+try:
+    with open(mp) as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        raise ValueError("top level is not a JSON object")
+    if not isinstance(d.get("groups", []), list):
+        raise ValueError("\"groups\" is not a list")
+except Exception as e:
+    # Corrupt manifest: abort without touching the file (preserved
+    # byte-for-byte); the group record is kept for a later retry.
+    print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
+    sys.exit(1)
 d.setdefault("groups", [])
-d["groups"] = [g for g in d["groups"] if not (g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
+d["groups"] = [g for g in d["groups"] if not (isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
 tmp = mp + ".tmp"
 with open(tmp, "w") as f:
     json.dump(d, f, indent=2)
@@ -241,8 +373,21 @@ backup_file() {
         local timestamp
         timestamp="$(date '+%Y%m%d_%H%M%S%N')"
         local backup_path="$BACKUP_BASE_DIR/$timestamp$target"
-        sudo mkdir -p "$(dirname "$backup_path")"
-        sudo cp -a "$target" "$backup_path"
+        # Check mkdir/cp explicitly: callers invoke backup_file in an
+        # OR-list (backup_file ... || return 1), which suppresses errexit
+        # for the whole function body, so an unchecked failure here would
+        # be logged as success and the installer would overwrite the
+        # original with no backup to roll back to.
+        if ! sudo mkdir -p "$(dirname "$backup_path")"; then
+            log_error "Failed to create backup directory for $target (expected $backup_path); refusing to continue without a backup."
+            BACKUP_LAST_PATH=""
+            return 1
+        fi
+        if ! sudo cp -a "$target" "$backup_path"; then
+            log_error "Failed to back up $target to $backup_path; refusing to overwrite the original without a backup."
+            BACKUP_LAST_PATH=""
+            return 1
+        fi
         log_info "Backed up existing file: $target -> $backup_path"
         BACKUP_LAST_PATH="$backup_path"
     fi
@@ -265,7 +410,7 @@ manifest_add_entry() {
 
     # Create empty json if not exists
     if [ ! -f "$MANIFEST_FILE" ]; then
-        echo '{"version":"2.0","records":[],"services":[],"groups":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null
+        echo '{"version":"2.0","records":[],"services":[],"groups":[]}' | sudo tee "$MANIFEST_FILE" > /dev/null || return 1
     fi
 
     # Append entry using python with atomic file write
@@ -287,14 +432,25 @@ if os.path.exists(manifest_path):
     try:
         with open(manifest_path, "r") as f:
             data = json.load(f)
-    except Exception:
-        data = {"version":"2.0","records":[],"services":[],"groups":[]}
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a JSON object")
+    except Exception as e:
+        # Corrupt manifest: abort without touching the file (preserved
+        # byte-for-byte) instead of silently replacing it with an empty
+        # one, which would wipe every previously recorded backup and
+        # re-record the current (already customized) file as "original".
+        print(f"Error: corrupt install manifest {manifest_path}: {e}", file=sys.stderr)
+        sys.exit(1)
 
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-data["records"] = [r for r in data["records"] if r.get("target") != target]
+for key in ("records", "services", "groups"):
+    if not isinstance(data[key], list):
+        print(f"Error: corrupt install manifest {manifest_path}: \"{key}\" is not a list", file=sys.stderr)
+        sys.exit(1)
+data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and r.get("target") == target)]
 data["records"].append({
     "target": target,
     "component": comp,
@@ -307,7 +463,7 @@ tmp_manifest = manifest_path + ".tmp"
 with open(tmp_manifest, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp_manifest, manifest_path)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}"
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" || return 1
 }
 
 rollback_component() {
@@ -321,6 +477,31 @@ rollback_component() {
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
+        # Dry-run policy (mirrors backup_file_manifest_aware): a corrupt
+        # manifest warns loudly but neither aborts the preview nor mutates
+        # anything; a real rollback would fail before touching any file.
+        # Validation mirrors the real rollback exactly (dict top level;
+        # records/services/groups must be lists when present, missing
+        # keys default to empty) and reads via sudo -n like the real
+        # rollback, so a root-owned 0600 manifest does not warn spuriously
+        # for an unprivileged caller.
+        if ! command -v python3 > /dev/null 2>&1; then
+            log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
+        elif ! sudo -n python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        sys.exit(1)
+    for key in ("records", "services", "groups"):
+        if not isinstance(d.get(key, []), list):
+            sys.exit(1)
+except Exception:
+    sys.exit(1)
+' "$MANIFEST_FILE" 2> /dev/null; then
+            log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
+        fi
         return 0
     fi
 
@@ -329,7 +510,7 @@ rollback_component() {
         allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
         local py_rc=0
         sudo python3 -c '
-import json, os, sys, shutil, glob, fnmatch
+import json, os, sys, shutil, glob, fnmatch, tempfile
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -340,107 +521,272 @@ def in_scope(path):
     # Literal prefix (system defaults like /etc/) or glob pattern (tests)
     return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
 
+def find_backup(rec, target):
+    # Prefer the backup recorded at install time. This is the
+    # package-upgrade-safe path: after an alsa-ucm-conf upgrade the
+    # installer refreshes the record, and rollback restores the upgraded
+    # file instead of the first-install original.
+    #
+    # A record with a non-empty backup_path whose file is GONE from disk
+    # is stale (e.g. the refreshed V2 backup was deleted): return None so
+    # the caller fails loudly and keeps the record — never guess an older
+    # backup by globbing, which would silently restore the wrong version.
+    # The glob fallback applies ONLY to records with no recorded path
+    # (legacy manifests without the key, or "" recorded by fallback
+    # writers such as fix-graphics), and picks the oldest match.
+    if "backup_path" in rec and rec.get("backup_path"):
+        recorded_backup = rec["backup_path"]
+        return recorded_backup if os.path.lexists(recorded_backup) else None
+    pattern = os.path.join(backup_base, "*", target.lstrip("/"))
+    matches = sorted(glob.glob(pattern))
+    return matches[0] if matches else None
+
+def restore_backup(original_backup, target):
+    # Atomic restore: build the restored content at a unique temp sibling
+    # in the target parent directory, then rename it into place. Any
+    # validation/copy failure removes only the temp and leaves the
+    # current target untouched; the caller keeps the record for retry.
+    # Validate the backup type (and, for dirs, every entry) BEFORE
+    # building/swapping anything, so a bogus backup (e.g. a socket, or a
+    # fifo/socket inside a directory backup that copytree would choke
+    # or block on) fails this record without destroying the target.
+    if not (os.path.islink(original_backup) or os.path.isdir(original_backup) or os.path.isfile(original_backup)):
+        raise RuntimeError(f"backup {original_backup} is not a file, directory, or symlink")
+    if os.path.isdir(original_backup) and not os.path.islink(original_backup):
+        for root, dirs, files in os.walk(original_backup):
+            for entry in dirs + files:
+                entry_path = os.path.join(root, entry)
+                if not (os.path.islink(entry_path) or os.path.isdir(entry_path) or os.path.isfile(entry_path)):
+                    raise RuntimeError(f"backup entry {entry_path} is not a file, directory, or symlink")
+    parent = os.path.dirname(target)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    parent_dir = parent or "."
+    backup_stat = os.lstat(original_backup)
+    tmp = None
+    trash = None
+    try:
+        # Build the restored content beside the target.
+        if os.path.islink(original_backup):
+            # lexists/readlink (not exists) also recreates dangling symlinks.
+            fd, tmp = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-")
+            os.close(fd)
+            os.remove(tmp)
+            os.symlink(os.readlink(original_backup), tmp)
+        elif os.path.isdir(original_backup):
+            tmp = tempfile.mkdtemp(dir=parent_dir, prefix=".rollback-")
+            # symlinks=True: inner links (even broken ones) are recreated
+            # as links instead of failing or being dereferenced.
+            shutil.copytree(original_backup, tmp, symlinks=True, dirs_exist_ok=True)
+        else:
+            fd, tmp = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-")
+            os.close(fd)
+            shutil.copy2(original_backup, tmp)
+        # Preserve mode/times of the backup itself; best-effort for
+        # symlinks on filesystems without lchmod.
+        try:
+            shutil.copystat(original_backup, tmp, follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            pass
+        # Swap into place. Files/symlinks replace atomically. For a
+        # directory target, rename the old dir aside first (rename
+        # cannot replace a non-empty dir), swap the new dir in, then
+        # delete the old copy; if the swap fails, put the old dir back.
+        if os.path.lexists(target) and os.path.isdir(target) and not os.path.islink(target):
+            fd, trash = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-old-")
+            os.close(fd)
+            os.remove(trash)
+            os.rename(target, trash)
+            try:
+                os.rename(tmp, target)
+            except Exception:
+                os.rename(trash, target)
+                trash = None
+                raise
+            tmp = None
+            shutil.rmtree(trash, ignore_errors=True)
+            trash = None
+        elif os.path.lexists(target):
+            os.replace(tmp, target)
+            tmp = None
+        else:
+            os.rename(tmp, target)
+            tmp = None
+    finally:
+        if tmp is not None and os.path.lexists(tmp):
+            if os.path.isdir(tmp) and not os.path.islink(tmp):
+                shutil.rmtree(tmp, ignore_errors=True)
+            else:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+    # Best-effort ownership: when running as root, restored paths are
+    # newly created root-owned files; chown them back to the backup
+    # owner. Failures (e.g. PermissionError) never fail the restore.
+    if os.geteuid() == 0:
+        try:
+            os.lchown(target, backup_stat.st_uid, backup_stat.st_gid)
+        except OSError:
+            pass
+
 if not os.path.exists(manifest_path):
     sys.exit(0)
 
+# Corrupt manifest: abort loudly and preserve the file byte-for-byte
+# (no tmp write / os.replace happens on this path).
 try:
     with open(manifest_path, "r") as f:
         data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("top level is not a JSON object")
+    if not isinstance(data.get("records", []), list):
+        raise ValueError("\"records\" is not a list")
+    if not isinstance(data.get("services", []), list):
+        raise ValueError("\"services\" is not a list")
+    if not isinstance(data.get("groups", []), list):
+        raise ValueError("\"groups\" is not a list")
 except Exception as e:
     print(f"Error reading manifest: {e}", file=sys.stderr)
     sys.exit(1)
 
 # Restore systemd service states BEFORE touching files, so units are still
-# present when systemctl disable/start is called.
+# present when systemctl disable/start is called. Per-entry isolation: a
+# malformed record or a failed systemctl call for a unit that still exists
+# keeps that service record and counts a failure (overall rc=1 below),
+# while file records are still processed. A unit that no longer exists
+# (systemctl cat fails) is dropped as before, failures logged.
 data.setdefault("services", [])
 services = data["services"]
 restored_services = []
+service_failures = 0
+import subprocess
 for svc in services:
-    if target_comp != "all" and svc.get("component") != target_comp:
-        continue
-    name = svc.get("name")
-    if not name:
-        continue
-    print(f"Restoring service state: {name}")
-    import subprocess
-    if svc.get("was_enabled"):
-        subprocess.run(["systemctl", "enable", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run(["systemctl", "disable", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if svc.get("was_active"):
-        subprocess.run(["systemctl", "start", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    else:
-        subprocess.run(["systemctl", "stop", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    restored_services.append(svc)
+    try:
+        if not isinstance(svc, dict):
+            raise ValueError(f"malformed service record (not an object): {svc!r}")
+        if target_comp != "all" and svc.get("component") != target_comp:
+            continue
+        name = svc.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError(f"malformed service record (name is not a non-empty string): {svc!r}")
+        print(f"Restoring service state: {name}")
+        unit_exists = subprocess.run(["systemctl", "cat", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        actions = [["enable" if svc.get("was_enabled") else "disable", name],
+                   ["start" if svc.get("was_active") else "stop", name]]
+        failed = False
+        for action in actions:
+            result = subprocess.run(["systemctl"] + action, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if result.returncode != 0:
+                failed = True
+                detail = (result.stderr or "").strip()
+                print(f"  [FAILED] systemctl {action[0]} {name} failed (rc={result.returncode})" + (f": {detail}" if detail else ""), file=sys.stderr)
+        if failed and unit_exists:
+            service_failures += 1
+            continue
+        restored_services.append(svc)
+    except Exception as e:
+        print(f"  [FAILED] restoring service state failed: {e}", file=sys.stderr)
+        service_failures += 1
 data["services"] = [s for s in services if s not in restored_services]
 
 records = data.get("records", [])
 remaining_records = []
+failures = 0
+matched = 0
 PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
 
 for rec in records:
+    if not isinstance(rec, dict):
+        print(f"  [FAILED] malformed record (not an object): {rec!r}", file=sys.stderr)
+        remaining_records.append(rec)
+        failures += 1
+        continue
     comp = rec.get("component", "")
     target = rec.get("target", "")
     was_existing = rec.get("was_existing", False)
-    
+
     if target_comp != "all" and comp != target_comp:
         remaining_records.append(rec)
         continue
-    
-    real = os.path.realpath(target) if target else ""
-    if not target or real in PROTECTED_DIRS or not in_scope(real):
-        print(f"  [SKIPPED OUT-OF-SCOPE TARGET] {target}", file=sys.stderr)
-        remaining_records.append(rec)
-        continue
+    matched += 1
 
-    print(f"Processing rollback for: {target} (component: {comp})")
-    if os.path.lexists(target):
+    # Per-record isolation: type/scope validation and the restore itself
+    # all run inside this try, so one malformed or failing record cannot
+    # abort rollback of its siblings. Successes are persisted (dropped
+    # from the manifest below); failures keep their record and fail the
+    # run overall.
+    try:
+        if not isinstance(target, str) or not target:
+            raise ValueError(f"malformed record (target is not a non-empty string): {rec!r}")
+        recorded_backup = rec.get("backup_path")
+        if recorded_backup is not None and not isinstance(recorded_backup, str):
+            raise ValueError(f"malformed record (backup_path is not a string): {rec!r}")
+        real = os.path.realpath(target)
+        if real in PROTECTED_DIRS or not in_scope(real):
+            print(f"  [SKIPPED OUT-OF-SCOPE TARGET] {target}", file=sys.stderr)
+            remaining_records.append(rec)
+            continue
+        print(f"Processing rollback for: {target} (component: {comp})")
+        if not os.path.lexists(target):
+            if not was_existing:
+                print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
+                continue
+            # Missing originally-existing target: restore it from the
+            # recorded backup instead of silently dropping the record.
+            # This intentionally resurrects files deleted after install
+            # (package upgrade / admin removal) and the legacy power
+            # migration files the installer itself deletes (D3): rollback
+            # must return the system to its pre-install state.
+            original_backup = find_backup(rec, target)
+            if not original_backup:
+                print(f"  [FAILED] {target} existed before install but is now missing and no backup was found; keeping record.", file=sys.stderr)
+                remaining_records.append(rec)
+                failures += 1
+                continue
+            print(f"  [RESTORING MISSING FILE] {original_backup} -> {target}")
+            restore_backup(original_backup, target)
+            continue
         if not was_existing:
             if os.path.isdir(target) and not os.path.islink(target):
-                shutil.rmtree(target, ignore_errors=True)
+                shutil.rmtree(target)
+                if os.path.lexists(target):
+                    raise RuntimeError(f"directory {target} still exists after removal")
                 print(f"  [REMOVED DIR] {target}")
             else:
                 os.remove(target)
-                print(f"  [REMOVED FILE] {target}")
-        else:
-            # Prefer the backup recorded at install time. This is the
-            # package-upgrade-safe path: after an alsa-ucm-conf upgrade the
-            # installer refreshes the record, and rollback restores the
-            # upgraded file instead of the first-install original. Fall back to
-            # the oldest glob match for legacy manifests without backup_path.
-            original_backup = None
-            recorded_backup = rec.get("backup_path")
-            if recorded_backup and os.path.lexists(recorded_backup):
-                original_backup = recorded_backup
-            else:
-                pattern = os.path.join(backup_base, "*", target.lstrip("/"))
-                matches = sorted(glob.glob(pattern))
-                if matches:
-                    original_backup = matches[0]
-            if original_backup:
-                print(f"  [RESTORING PREVIOUS BACKUP] {original_backup} -> {target}")
                 if os.path.lexists(target):
-                    if os.path.islink(target) or os.path.isfile(target):
-                        os.remove(target)
-                    else:
-                        shutil.rmtree(target, ignore_errors=True)
-                if os.path.islink(original_backup):
-                    os.symlink(os.readlink(original_backup), target)
-                elif os.path.isdir(original_backup):
-                    shutil.copytree(original_backup, target, dirs_exist_ok=True)
-                else:
-                    shutil.copy2(original_backup, target)
-            else:
-                print(f"  [NOTE] {target} existed prior to install. Left intact.")
-                # Keep the record so a later rollback run can still restore
-                # the original once the backup becomes available.
-                remaining_records.append(rec)
+                    raise RuntimeError(f"file {target} still exists after removal")
+                print(f"  [REMOVED FILE] {target}")
+            continue
+        original_backup = find_backup(rec, target)
+        if original_backup:
+            print(f"  [RESTORING PREVIOUS BACKUP] {original_backup} -> {target}")
+            restore_backup(original_backup, target)
+        else:
+            print(f"  [FAILED] {target} existed prior to install but no backup was found; leaving intact and keeping record.", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+    except Exception as e:
+        print(f"  [FAILED] rollback of {target} failed: {e}", file=sys.stderr)
+        remaining_records.append(rec)
+        failures += 1
 
+if matched == 0:
+    print(f"Warning: no manifest records matched component {target_comp}; nothing to rollback.", file=sys.stderr)
+
+# Persist successes even when some records failed: remaining_records holds
+# only other-component, out-of-scope, and failed records.
 tmp_manifest = manifest_path + ".tmp"
 data["records"] = remaining_records
 with open(tmp_manifest, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp_manifest, manifest_path)
+
+total_failures = failures + service_failures
+if total_failures:
+    print(f"Error: rollback failed for {total_failures} record(s) ({failures} file, {service_failures} service); their manifest records were kept for retry.", file=sys.stderr)
+    sys.exit(1)
 ' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" || py_rc=$?
         if [ "$py_rc" -ne 0 ]; then
             log_error "Rollback failed for component [$target_comp] (rc=$py_rc)."

@@ -199,13 +199,21 @@ uninstall_ec_tools() {
         fi
     fi
 
-    rollback_component "ec"
-    remove_group_membership "plugdev" "$(get_real_user)" "ec"
+    # Capture the rollback result (audio-pattern) instead of aborting
+    # under set -e: group cleanup must still be attempted (it depends on
+    # rollback having removed the udev rules), then propagate the rc.
+    local rc=0
+    rollback_component "ec" || rc=1
+    remove_group_membership "plugdev" "$(get_real_user)" "ec" || rc=1
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         sudo systemctl daemon-reload
         # Reload user daemon if kbd follow was enabled
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
+    fi
+    if [ "$rc" -ne 0 ]; then
+        log_error "EC rollback failed; some files may need manual restoration."
+        return "$rc"
     fi
     log_success "EC utilities removed."
 }
