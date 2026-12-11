@@ -44,7 +44,7 @@ trap cleanup_report EXIT
 
 ARCHIVE_NAME="${SYSREPORT_ARCHIVE_NAME:-chell-diagnostic-$(date '+%Y%m%d_%H%M%S').tar.gz}"
 case "$ARCHIVE_NAME" in
-    "" | "." | ".." | */*)
+    "." | ".." | */*)
         log_error "Invalid archive name (must be a plain filename): $ARCHIVE_NAME"
         exit 1
         ;;
@@ -312,7 +312,7 @@ dmesg -T -l err,warn 2> /dev/null > "$REPORT_DIR/system/dmesg_warnings.txt" || t
 # removes the unredacted staging dir. Every find record is validated (and an
 # independent full-tree scan compared as a set) BEFORE anything is mutated,
 # so a bad record can never cause an out-of-staging write.
-log_info "Redacting personal information (MAC/IP/email/hostname/home/serial)..."
+log_info "Redacting personal information (MAC/IP/email/hostname/home/serial/UUID/device)..."
 if ! CANON="$(cd -- "$REPORT_DIR" && pwd -P)"; then
     log_error "Failed to resolve the staging dir; aborting without creating a diagnostic bundle."
     exit 1
@@ -597,5 +597,18 @@ fi
 rm -rf "$REPORT_DIR"
 
 log_success "Diagnostic report generated successfully: $ARCHIVE_NAME"
+if [ "${EUID:-}" = "0" ]; then
+    echo "NOTE: this bundle is root-owned (mode 0600); before attaching it from a non-root browser, run:"
+    # Under sudo $USER is usually "root"; prefer $SUDO_USER (cf. get_real_user
+    # in lib/distro.sh), then a non-root $USER, else a placeholder.
+    if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+        HINT_USER="$SUDO_USER"
+    elif [ -n "${USER:-}" ] && [ "$USER" != "root" ]; then
+        HINT_USER="$USER"
+    else
+        HINT_USER="<your-username>"
+    fi
+    echo "  sudo chown \"$HINT_USER\" \"$ARCHIVE_PATH\"  # or copy with: sudo install -m 0644 \"$ARCHIVE_PATH\" ~/Downloads/"
+fi
 echo "You can attach this file when opening issues or seeking community assistance."
 echo "NOTE: The bundle is redacted, but double-check it before sharing."
