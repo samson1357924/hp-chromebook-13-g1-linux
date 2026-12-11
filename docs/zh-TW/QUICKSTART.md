@@ -30,13 +30,15 @@ chmod +x setup.sh
 | 目的 | 指令 |
 | :--- | :--- |
 | **一鍵全功能安裝（鍵盤＋音訊＋電源＋EC＋圖形修正）** | `./setup.sh --all` |
-| **音訊診斷（AVS SSM4567/NAU8825）** | `./setup.sh --audio` 或 `./audio/install-audio.sh` |
+| **音訊安裝／修復（AVS SSM4567/NAU8825）** | `./setup.sh --audio` 或 `./audio/install-audio.sh --install` |
+| **僅音訊診斷** | `./audio/install-audio.sh --check` |
 | **僅安裝鍵盤頂排映射** | `./setup.sh --keyboard` 或 `./keyboard/install-keyboard.sh` |
 | **僅安裝電源管理調校** | `./setup.sh --power` |
 | **僅安裝 EC 工具** | `./setup.sh --ec` |
-| **啟用電池保護服務（預設 90%；範例 85%）** | `./ec/install-ec.sh --enable-battery-limit 85` |
-| **圖形修正（移除 nomodeset）** | `./setup.sh --graphics` 或 `./scripts/fix-graphics.sh` |
+| **啟用電池保護服務（預設 90%；範例 85%；若服務已在執行須 restart）** | `./ec/install-ec.sh --enable-battery-limit 85` |
+| **圖形修正（移除 nomodeset；僅 Debian/Arch GRUB——其他發行版見下方）** | `./setup.sh --graphics` 或 `./scripts/fix-graphics.sh` |
 | **系統硬體綜合診斷** | `./setup.sh --check` 或 `./scripts/detect-hardware.sh` |
+| **診斷封包** | `./setup.sh --sysreport` |
 | **預覽所有變更 (Dry-Run)** | `./setup.sh --all --dry-run` |
 | **一鍵解除安裝與還原** | `./setup.sh --uninstall` |
 
@@ -45,19 +47,37 @@ chmod +x setup.sh
 ## 📝 安裝後事項
 
 1. **圖形**：若經由安全圖形模式安裝，請執行 `./scripts/fix-graphics.sh` 後
-   `sudo reboot`，以啟用 `i915` 加速（驗證：`lsmod | grep i915`）。
-2. **音效**：`aplay -l` 應顯示 `AVS I2S SSM4567`／`AVS I2S NAU8825`／`AVS HDMI`
-   （PCM device `0`），`arecord -l` 應顯示 `AVS DMIC`（PCM device `0`）；
-   `wpctl status` 應列出 `* Built-in Speakers (SSM4567)` 與
-   `Internal Digital Mic (DMIC)`——只剩 `Dummy Output` 表示 UCM PCM 索引修補缺失
-   （請執行 `sudo ./audio/install-audio.sh --install`）。快速試聽：
-   `speaker-test -D plughw:SSM4567,0 -c2 -l1`。
+   `sudo reboot`，以啟用 `i915` 加速（驗證：`lsmod | grep i915`）。此腳本只會透過
+   Debian/Arch 的 GRUB 路徑重新產生開機設定（`update-grub`／
+   `grub-mkconfig -o /boot/grub/grub.cfg`，並更新 initramfs；失敗會被容忍）。
+   Fedora/openSUSE 請以 `grub2-mkconfig` 重新產生（如需重建 initramfs，再執行
+   `dracut`）；NixOS 請在 `configuration.nix` 以 `boot.kernelParams` 設定核心參數
+   並執行 `nixos-rebuild`；systemd-boot 則請更新 loader entry。確認產生的設定中
+   不再有 `nomodeset`（適用時），再重新開機。
+2. **音效**：在 kernel>=6.16（新編號）下，`aplay -l` 應顯示 `AVS I2S SSM4567`／
+   `AVS I2S NAU8825`（僅 PCM device `0`）／`AVS HDMI`（devices `0-2`），
+   `arecord -l` 應顯示 `AVS DMIC`（PCM device `0`）；快速試聽：
+   `speaker-test -D plughw:SSM4567,0 -c2 -l1`。舊編號（kernel<6.16 或
+   `obsolete_card_names=1`）下，請使用 `aplay -l` 顯示的裝置（通常為
+   `plughw:SSM4567,1`）。兩種情形下 `wpctl status` 都應列出
+   `* Built-in Speakers (SSM4567)` 與 `Internal Digital Mic (DMIC)`——只剩
+   `Dummy Output` 表示 UCM PCM 索引修補缺失（請執行
+   `sudo ./audio/install-audio.sh --install`）。
 3. **EC 與電池**：執行 `./setup.sh --all`（或 `./setup.sh --ec`）後，EC 工具會安裝為
-   `c640-ec-control`。`c640-ec-control status` 顯示電池、風扇與溫度儀表板；
-   `c640-ec-control battery-limit 85` 一次性套用 85% 充電上限（20–95，預設 90）；
-   `c640-ec-control fan-silent` 將風扇設為 0 RPM 靜音打字。若要跨重開機／休眠的
-   持久保護，請改為啟用服務：`./ec/install-ec.sh --enable-battery-limit 85`
-   （不帶參數預設 90）。
+   `c640-ec-control`。`c640-ec-control status` 一律透過 sysfs 顯示電池；風扇與溫度
+   僅在 ectool 存在時顯示（EC 安裝程式不會提供 ectool，除非您已將 ectool 放在
+   `ec/bin/ectool`）。`c640-ec-control battery-limit 85` 僅一次性評估：它檢查當下
+   的 AC 狀態與電量，僅在接著 AC 且 capacity>=85% 時抑制充電（否則為
+   auto/normal，包括未接電源時）；它不會監控後續變化，且執行中守護行程會覆寫它
+   （每30秒重新評估）。若要跨重開機／休眠的持久保護，請改為啟用服務：
+   `./ec/install-ec.sh --enable-battery-limit 85`（不帶參數預設 90；有效範圍
+   20-95）。若服務已在執行，新值必須 restart 才會生效：
+   `sudo systemctl restart c640-battery-limit.service`；請以
+   `journalctl -u c640-battery-limit -n 20` 與
+   `cat /sys/class/power_supply/BAT0/charge_behaviour` 驗證新上限。選用且具暫時性，
+   僅限輕負載：`c640-ec-control fan-silent` 經由 ectool 將風扇 duty 設為 0
+   （需要 ectool；腳本不會監控溫度，也沒有時間限制）；之後恢復，或若溫度上升，
+   請使用 `c640-ec-control fan-auto`。
 4. **鍵盤**：預設 `systemd-hwdb` 會將頂排映射為 ChromeOS/多媒體動作鍵（Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音、音量），本身不產生 F1-F10。需要 F1-F10 時，先執行 `./setup.sh --keyboard`（keyd 設定綁定 hwdb 鍵名），再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由暫存副本「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只移除 Chell 的 id 行。按住 Search 時會立即作為 Meta/Super（`overload(meta, capslock)` + `overload_tap_timeout=200`：輕觸 → CapsLock、按住 → Meta 層）；短於 200 ms 且期間未按其他鍵的輕觸也會送出 CapsLock。Search+頂排鍵無論放開順序都會送出 F1-F10；單按頂排鍵仍保留其多媒體/動作鍵。在同一 `[meta:M]` 層中，按住 Search/Meta + Backspace → `Delete`（單按 Backspace 仍為 Backspace）；左側 Alt+Backspace → `Delete` 是選用、預設註解未啟用的綁定；需取消兩行（`# [alt:A]` 與 `# backspace = delete`）的註解才會啟用 — 全新正式安裝時在 repo `cros.conf` 中取消註解，既有安裝時則在暫存的擁有者設定中取消註解（若該已安裝檔案早於註解區塊，依「更新既有安裝」小節新增／合併 `[alt:A]` 區塊；絕不直接編輯 `/etc/keyd/` 下的生效中檔案，也絕不將 repo `cros.conf` 複製覆寫既有或已客製化的設定）。它可與 Search 綁定共存（終端機刪除前一個字的取捨見 [keyboard/README.zh-TW.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.zh-TW.md)）。`k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分；USB/藍牙外接鍵盤有不同 id，會保有自己的設定（任何宣稱 `0001:0001` 的其他 AT 鍵盤，例如 PS/2 或 uinput，也會符合）。
 
 ---

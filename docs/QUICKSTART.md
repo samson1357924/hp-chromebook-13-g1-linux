@@ -20,32 +20,56 @@ chmod +x setup.sh
 | Purpose | Command |
 | :--- | :--- |
 | **Full install (keyboard + audio + power + EC + graphics fix)** | `./setup.sh --all` |
-| **Audio diagnostics (AVS SSM4567/NAU8825)** | `./setup.sh --audio` or `./audio/install-audio.sh` |
+| **Audio install/fix (AVS SSM4567/NAU8825)** | `./setup.sh --audio` or `./audio/install-audio.sh --install` |
+| **Audio diagnostics only** | `./audio/install-audio.sh --check` |
 | **Keyboard top-row mapping** | `./setup.sh --keyboard` or `./keyboard/install-keyboard.sh` |
 | **Power tuning** | `./setup.sh --power` |
 | **EC utility only** | `./setup.sh --ec` |
-| **Battery-limit service (default 90%; e.g. 85%)** | `./ec/install-ec.sh --enable-battery-limit 85` |
-| **Graphics fix (remove nomodeset)** | `./setup.sh --graphics` or `./scripts/fix-graphics.sh` |
+| **Battery-limit service (default 90%; e.g. 85%; restart service if already running)** | `./ec/install-ec.sh --enable-battery-limit 85` |
+| **Graphics fix (remove nomodeset; Debian/Arch GRUB only — other distros: see below)** | `./setup.sh --graphics` or `./scripts/fix-graphics.sh` |
 | **Hardware diagnostics** | `./setup.sh --check` or `./scripts/detect-hardware.sh` |
+| **Diagnostic bundle** | `./setup.sh --sysreport` |
 | **Dry-run preview** | `./setup.sh --all --dry-run` |
 | **Uninstall & rollback** | `./setup.sh --uninstall` |
 
 ## 📝 After Install
 
-1. **Graphics**: If you installed via safe graphics, run `./scripts/fix-graphics.sh` then `sudo reboot` to enable `i915` acceleration (verify: `lsmod | grep i915`).
-2. **Audio**: `aplay -l` should show `AVS I2S SSM4567` / `AVS I2S NAU8825` /
-   `AVS HDMI` (PCM device `0`), `arecord -l` should show `AVS DMIC` (PCM device
-   `0`); `wpctl status` should list `* Built-in Speakers (SSM4567)` +
-   `Internal Digital Mic (DMIC)` — only `Dummy Output` means the UCM PCM index
-   fix is missing (run `sudo ./audio/install-audio.sh --install`). Quick listen
-   test: `speaker-test -D plughw:SSM4567,0 -c2 -l1`.
+1. **Graphics**: If you installed via safe graphics, run `./scripts/fix-graphics.sh`
+   then `sudo reboot` to enable `i915` acceleration (verify: `lsmod | grep i915`).
+   The script regenerates boot config only via Debian/Arch GRUB paths
+   (`update-grub` / `grub-mkconfig -o /boot/grub/grub.cfg`, plus an initramfs
+   update; failures are tolerated). On Fedora/openSUSE, regenerate with
+   `grub2-mkconfig` (plus `dracut` if an initramfs rebuild is needed); on NixOS,
+   set kernel params via `boot.kernelParams` in `configuration.nix` and run
+   `nixos-rebuild`; with systemd-boot, update the loader entry. Verify the
+   generated config no longer has `nomodeset` (where applicable), then reboot.
+2. **Audio**: On kernel>=6.16 (new numbering), `aplay -l` should show
+   `AVS I2S SSM4567` / `AVS I2S NAU8825` (PCM device `0` only) / `AVS HDMI`
+   (devices `0-2`), `arecord -l` should show `AVS DMIC` (PCM device `0`), and a
+   quick listen test is `speaker-test -D plughw:SSM4567,0 -c2 -l1`. With legacy
+   numbering (kernel<6.16 or `obsolete_card_names=1`), use the device `aplay -l`
+   shows (typically `plughw:SSM4567,1`). In either case, `wpctl status` should
+   list `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)` — only
+   `Dummy Output` means the UCM PCM index fix is missing (run
+   `sudo ./audio/install-audio.sh --install`).
 3. **EC & battery**: After `./setup.sh --all` (or `./setup.sh --ec`), the EC utility is
-   installed as `c640-ec-control`. `c640-ec-control status` shows battery, fan and
-   thermals; `c640-ec-control battery-limit 85` applies an 85% charge limit once
-   (20–95, default 90); `c640-ec-control fan-silent` sets the fan to 0 RPM for quiet
-   typing. For persistent protection across reboot/suspend, enable the service
-   instead: `./ec/install-ec.sh --enable-battery-limit 85` (default 90 without an
-   argument).
+   installed as `c640-ec-control`. `c640-ec-control status` shows battery via
+   sysfs always; fan and thermals only when ectool is present (the EC installer
+   does not supply ectool unless you placed `ec/bin/ectool`).
+   `c640-ec-control battery-limit 85` is one-shot only: it checks the current AC
+   state and capacity and inhibits charging only if on AC and capacity>=85%
+   (otherwise auto/normal, including when unplugged); it does not monitor future
+   changes, and an active daemon overrides it (re-evaluates every 30s). For
+   persistent protection across reboot/suspend, enable the service instead:
+   `./ec/install-ec.sh --enable-battery-limit 85` (default 90 without an argument;
+   valid 20-95). If the service is already running, the new value does not take
+   effect until `sudo systemctl restart c640-battery-limit.service`; verify the
+   new limit in `journalctl -u c640-battery-limit -n 20` and
+   `cat /sys/class/power_supply/BAT0/charge_behaviour`. Optional and temporary,
+   for light load only: `c640-ec-control fan-silent` sets fan duty to 0 via
+   ectool (requires ectool); the script does no temperature monitoring or
+   time-limit — restore with `c640-ec-control fan-auto` afterwards, or if
+   temperatures rise use `c640-ec-control fan-auto`.
 4. **Keyboard**: The default `systemd-hwdb` maps the top row to ChromeOS/media actions (Back, Forward, Refresh, Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — not F1-F10. For F1-F10, run `./setup.sh --keyboard` first (keyd binds hwdb key names), then follow the canonical `keyd` procedure in [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md): read-only inspection, decision gate (for a new install, an existing `chell.conf` means STOP — do not overwrite it; an existing sole-owner config is updated only via the staged-copy "Updating an existing installation" subsection; a wildcard-only `default.conf` does not conflict), unique snapshot, validation before activation, current-invocation verification and full rollback. It installs the optional config as `/etc/keyd/chell.conf` and never replaces `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id line. Search is Meta/Super immediately while held (`overload(meta, capslock)` + `overload_tap_timeout=200`: tap → CapsLock, hold → Meta layer `[meta:M]`); a tap under 200 ms with no other key pressed also emits CapsLock. Search+top-row emits F1-F10 in either release order; a top-row key alone keeps its media/action key. In the same `[meta:M]` layer, hold Search/Meta + Backspace → `Delete` (plain Backspace stays Backspace); Left Alt+Backspace → `Delete` is an optional commented-out `[alt:A]` block, inactive by default and only enabled by uncommenting both lines (`# [alt:A]` and `# backspace = delete`) — in the repo `cros.conf` for a fresh canonical install, or in the staged owning config for an existing installation (if that installed file predates the commented block, add/merge the `[alt:A]` block as described in the Updating subsection; never edit a live file under `/etc/keyd/` directly, and never copy the repo `cros.conf` over an existing/customized config); it can coexist with the Search binding (see [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) for the terminal word-delete trade-off). `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the internal Chell keyboard), not a Chell DMI identity; USB/Bluetooth external keyboards keep their own config (any other AT keyboard advertising `0001:0001`, e.g. PS/2 or uinput, would also match).
 
 ## 📖 Next Steps
