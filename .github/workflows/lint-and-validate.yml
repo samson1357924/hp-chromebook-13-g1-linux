@@ -50,6 +50,9 @@ jobs:
         run: |
           find . -type f -name "*.sh" -not -path "*/.*/*" -print0 | xargs -0 shfmt -d -i 4 -ci -bn -sr
 
+      - name: Run sysreport Privacy Mock Test
+        run: bash tests/sysreport-test.sh
+
       - name: Run keyd Update Verify Mock Test
         run: bash tests/keyd-update-verify-test.sh
 

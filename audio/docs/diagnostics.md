@@ -142,3 +142,6 @@ Note: `speaker-test -D hw:SSM4567,0` needs `-c2`; mono WAV via `hw` fails, use `
 cat /tmp/audio-report.txt   # attach to issue
 ./scripts/sysreport.sh      # full bundle
 ```
+
+Review any report or bundle for personal data before sharing it: redaction
+reduces common identifiers but is not a guarantee of anonymity.

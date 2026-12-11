@@ -91,7 +91,7 @@ REPORTER_NEXT_STEPS
   - `./scripts/detect-hardware.sh`
   - `./audio/diagnose-audio.sh`
   - `./scripts/check-s0ix.sh`
-  - `./scripts/sysreport.sh` (generates full `chell-diagnostic-*.tar.gz` bundle)
+  - `./scripts/sysreport.sh` (generates full `chell-diagnostic-*.tar.gz` bundle; review it for personal data before sharing)
 
 MAINTAINER_NEXT_STEPS
 - Short actionable checklist for maintainers. No auto-close without verification.
