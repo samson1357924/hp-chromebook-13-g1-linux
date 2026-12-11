@@ -359,12 +359,35 @@ uninstall_graphics() {
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would disable chell-cdclk-fix.service and rollback graphics component"
-        if [ "$(type -t manifest_has_target 2> /dev/null)" = "function" ] && manifest_has_target "$grub_file"; then
-            log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) after restoring $grub_file"
+        # Preview-only rc semantics (see the ownership pre-checks in the
+        # real path below): rc 0 = tracked, 1 = untracked, > 1 =
+        # manifest corrupt/unreadable so tracked status is UNKNOWN.
+        # A dry run mutates nothing, so rc > 1 warns and the preview
+        # continues at rc 0, but it must NOT claim untracked-removal
+        # or regeneration for paths whose ownership is unknown. The
+        # real uninstall path aborts on rc > 1 instead.
+        if [ "$(type -t manifest_has_target 2> /dev/null)" = "function" ]; then
+            local worker_rc=0
+            local unit_rc=0
+            local grub_rc=0
+            manifest_has_target "$installed_script" || worker_rc=$?
+            manifest_has_target "$service_file" || unit_rc=$?
+            manifest_has_target "$grub_file" || grub_rc=$?
+            if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ]; then
+                log_warn "manifest tracked status unknown (manifest corrupt/unreadable; manifest_has_target rc worker=$worker_rc unit=$unit_rc grub=$grub_rc); a real uninstall would abort before rollback/removal/regeneration"
+                log_dryrun "Would remove $installed_script and $service_file only for paths proven untracked -- ownership unknown here, so no removal is claimed in this preview"
+                log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is proven tracked -- ownership unknown here, so no regeneration is claimed in this preview"
+            elif [ "$grub_rc" -eq 0 ]; then
+                log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) after restoring $grub_file"
+                log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
+            else
+                log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics (not tracked)"
+                log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
+            fi
         else
             log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics (not tracked, or manifest helpers unavailable in this copy)"
+            log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
         fi
-        log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
         return 0
     fi
 
@@ -373,21 +396,40 @@ uninstall_graphics() {
     # than rm-ing files that rollback may have just restored (#41).
     graphics_require_backup_libs "uninstall the graphics fix" || return 1
 
-    # Determine manifest ownership BEFORE rollback consumes the records.
-    # lib/backup.sh (ba4d059) semantics: manifest_has_target returns 0
-    # when tracked, 1 when untracked or the manifest is unreadable
-    # (corruption is swallowed here; rollback_component below is the
-    # authoritative check and fails loudly on a corrupt manifest).
+    # Determine manifest ownership BEFORE any disable/rollback/rm/regen
+    # and before rollback consumes the records. manifest_has_target rc
+    # semantics across backup.sh versions: 0 = tracked, 1 =
+    # absent/untracked (the ba4d059 backup.sh also folds unreadable
+    # manifests into 1), 2 = corrupt/malformed manifest record
+    # (post-#40 backup.sh; this can fire for a malformed record owned
+    # by ANOTHER component while rollback_component "graphics" would
+    # still succeed by isolating that record). rc > 1 therefore means
+    # ownership is UNKNOWN, not untracked: abort now rather than
+    # treating just-restored was_existing originals as removable
+    # fallback files (the #41 hazard) or skipping GRUB regen for a
+    # tracked grub file. Forward+backward compatible: the old
+    # backup.sh never returns 2 here, and a corrupt-JSON manifest
+    # under it still fails loudly in rollback_component below.
+    local worker_rc=0
+    local unit_rc=0
+    local grub_rc=0
+    manifest_has_target "$installed_script" || worker_rc=$?
+    manifest_has_target "$service_file" || unit_rc=$?
+    manifest_has_target "$grub_file" || grub_rc=$?
+    if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ]; then
+        log_error "manifest corrupt/unreadable (manifest_has_target rc worker=$worker_rc unit=$unit_rc grub=$grub_rc); cannot determine ownership, aborting uninstall before rollback/removal/regeneration. Fix the manifest and re-run --uninstall."
+        return 1
+    fi
     local worker_tracked=0
     local unit_tracked=0
     local grub_tracked=0
-    if manifest_has_target "$installed_script"; then
+    if [ "$worker_rc" -eq 0 ]; then
         worker_tracked=1
     fi
-    if manifest_has_target "$service_file"; then
+    if [ "$unit_rc" -eq 0 ]; then
         unit_tracked=1
     fi
-    if manifest_has_target "$grub_file"; then
+    if [ "$grub_rc" -eq 0 ]; then
         grub_tracked=1
     fi
 
