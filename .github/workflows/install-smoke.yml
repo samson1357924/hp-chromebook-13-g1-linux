@@ -76,6 +76,15 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
+          # Exact-Chell DMI fixture (#42): the mutation gate requires the
+          # exact tier for real installs; the runner DMI is unknown. Do NOT
+          # bypass with CROS_ENABLEMENT_ALLOW_UNVERIFIED here.
+          dmi_chell="$(mktemp -d)"
+          printf 'Chell\n' > "$dmi_chell/board_name"
+          printf 'HP Chromebook 13 G1\n' > "$dmi_chell/product_name"
+          printf 'Hewlett-Packard\n' > "$dmi_chell/sys_vendor"
+          printf 'Chell\n' > "$dmi_chell/product_family"
+          export CROS_DMI_DIR="$dmi_chell"
           # Non-root USER exercises the plugdev was_member snapshot path.
           useradd -m smoketest
           USER=smoketest bash ec/install-ec.sh --install
@@ -144,6 +153,35 @@ jobs:
                   print(f"::error::manifest {key} not empty after uninstall: {d[key]}")
                   sys.exit(1)
           '
+
+      - name: Negative Gate - Unrelated DMI Blocks EC Install (#42)
+        run: |
+          set -euo pipefail
+          chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
+          # Unrelated QEMU DMI fixture: the install must be refused by the
+          # mutation gate (no opt-in), its output must say why (tier:
+          # unrelated), and it must not mutate any target. A sentinel is
+          # pre-created at the install target so this is non-vacuous: a
+          # gate regression overwriting the binary would fail the cmp.
+          # (Step stays after the uninstall round-trip above.)
+          dmi_unrelated="$(mktemp -d)"
+          printf 'QEMU\n' > "$dmi_unrelated/board_name"
+          printf 'Standard PC (i440FX + PIIX, 1996)\n' > "$dmi_unrelated/product_name"
+          printf 'QEMU\n' > "$dmi_unrelated/sys_vendor"
+          printf 'Standard PC\n' > "$dmi_unrelated/product_family"
+          printf 'c640-ec-control SENTINEL #42 do-not-overwrite\n' > "$dmi_unrelated/sentinel.expected"
+          cp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
+          chmod +x /usr/local/bin/c640-ec-control
+          if ec_out="$(CROS_DMI_DIR="$dmi_unrelated" bash ec/install-ec.sh --install 2>&1)"; then
+            echo "::error::ec --install must fail on unrelated DMI without --allow-unverified"
+            exit 1
+          fi
+          printf '%s\n' "$ec_out"
+          if ! printf '%s' "$ec_out" | grep -qF "tier: unrelated"; then
+            echo "::error::blocked ec --install output must mention 'tier: unrelated'"
+            exit 1
+          fi
+          cmp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
 
   rollback-tests:
     name: Backup / Rollback Sandbox Tests

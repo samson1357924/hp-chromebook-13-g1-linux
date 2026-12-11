@@ -175,5 +175,6 @@
 
 ## 📌 Other
 
+* **Install refused: "refusing to mutate unverified hardware"**: the #42 DMI gate blocks system mutations unless the exact-tier HP Chromebook 13 G1 (Chell) DMI is detected — diagnostics (`--check`) and uninstall/rollback remain available; if you intentionally want device-specific settings on another machine (e.g. related Lars/Glados, where `--keyboard` alone needs no opt-in), re-run with `--allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 ./setup.sh --all`.
 * **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind, reload `sudo modprobe iwlwifi`
 * **More**: See `docs/pitfalls/01-safe-graphics-nomodeset.md`
