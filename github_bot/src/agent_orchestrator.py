@@ -28,6 +28,12 @@ class ReviewContext:
     changed_files: list[str]
     title: str = ""
     body: str = ""
+    reviewed_head_sha: str = ""
+    changed_files_complete: bool = True
+    expected_changed_files: int | None = None
+    reviewed_base_sha: str = ""
+    merge_base_sha: str = ""
+    snapshot_provenance: str = "unverified"
 
 
 @dataclass
@@ -75,6 +81,17 @@ class AgentOrchestrator:
 
     def run_pr_review(self, context: ReviewContext) -> str:
         """Execute the multi-agent PR review pipeline."""
+        changed_files_complete = getattr(context, "changed_files_complete", True)
+        expected_changed_files = getattr(context, "expected_changed_files", None)
+        snapshot_provenance = getattr(context, "snapshot_provenance", "unverified")
+        is_anchored = snapshot_provenance == "anchored"
+        provenance_text = "anchored" if is_anchored else "unverified (live-endpoint fallback; cannot be proven to match reviewed pair)"
+        if changed_files_complete:
+            changed_files_suffix = ""
+        elif expected_changed_files is not None:
+            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} of {expected_changed_files} {'file' if expected_changed_files == 1 else 'files'})"
+        else:
+            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} {'file' if len(context.changed_files) == 1 else 'files'})"
         # 1. Deterministic Pre-Scanner
         all_findings: list[ScanFinding] = []
         for line in context.diff_text.split("\ndiff --git "):
@@ -107,12 +124,20 @@ class AgentOrchestrator:
             system_instruction = f"{self.soul_prompt}\n\n---\n\n{role_prompt}"
             max_diff_chars = int(self.config.get("maxDiffChars", 120000))
             max_body_chars = int(self.config.get("maxIssueBodyChars", 40000))
+            reviewed_sha_line = f"- **Reviewed Head SHA**: {context.reviewed_head_sha}\n" if getattr(context, "reviewed_head_sha", "") else ""
+            reviewed_base_sha_line = f"- **Reviewed Base SHA**: {getattr(context, 'reviewed_base_sha', '')}\n" if getattr(context, "reviewed_base_sha", "") else ""
+            merge_base_sha_line = f"- **Merge Base SHA**: {getattr(context, 'merge_base_sha', '')}\n" if getattr(context, "merge_base_sha", "") else ""
+            provenance_line = f"- **Snapshot Provenance**: {provenance_text}\n"
             user_payload = (
                 f"# Pull Request Details\n"
                 f"- **Title**: {self._sanitize_title(context.title) or 'N/A'}\n"
-                f"- **Base Ref**: {context.base_ref}\n"
-                f"- **Head Ref**: {context.head_ref}\n"
-                f"- **Changed Files**: {', '.join(context.changed_files)}\n\n"
+                f"- **Base Ref**: {context.base_ref or 'unknown'}\n"
+                f"- **Head Ref**: {context.head_ref or 'unknown'}\n"
+                f"{reviewed_sha_line}"
+                f"{reviewed_base_sha_line}"
+                f"{merge_base_sha_line}"
+                f"{provenance_line}"
+                f"- **Changed Files**: {', '.join(context.changed_files)}{changed_files_suffix}\n\n"
                 f"{self._untrusted_section('PR Description', context.body, max_body_chars)}"
                 f"{self._untrusted_section('Git Diff', context.diff_text, max_diff_chars)}"
             )
@@ -140,14 +165,52 @@ class AgentOrchestrator:
                 role_reports.append(f"### Role: {role_name}\n*[Review execution failed: {exc}]*")
 
         # 3. Aggregate Verdict & Risk Score
-        overall_verdict = "NEEDS_CHANGES" if (has_blocker or "NEEDS_CHANGES" in role_verdicts) else "APPROVE"
-        verdict_badge = "❌ **NEEDS CHANGES**" if overall_verdict == "NEEDS_CHANGES" else "✅ **APPROVED**"
+        if has_blocker or "NEEDS_CHANGES" in role_verdicts:
+            overall_verdict = "NEEDS_CHANGES"
+        elif snapshot_provenance != "anchored":
+            overall_verdict = "UNVERIFIED"
+        elif not changed_files_complete:
+            overall_verdict = "INCOMPLETE"
+        else:
+            overall_verdict = "APPROVE"
+        if overall_verdict == "NEEDS_CHANGES":
+            verdict_badge = "❌ **NEEDS CHANGES**"
+        elif overall_verdict == "UNVERIFIED":
+            verdict_badge = "⚠️ **UNVERIFIED SNAPSHOT**"
+        elif overall_verdict == "INCOMPLETE":
+            verdict_badge = "⚠️ **INCOMPLETE**"
+        else:
+            verdict_badge = "✅ **APPROVED**"
 
         marker = self.config.get("commentMarker", "<!-- C640_LINUX_AI_REVIEW_REPORT -->")
+        reviewed_sha_line = f"**Reviewed Head SHA**: `{context.reviewed_head_sha}`\n\n" if getattr(context, "reviewed_head_sha", "") else ""
+        reviewed_base_sha_line = f"**Reviewed Base SHA**: `{getattr(context, 'reviewed_base_sha', '')}`\n\n" if getattr(context, "reviewed_base_sha", "") else ""
+        merge_base_sha_line = f"**Merge Base SHA**: `{getattr(context, 'merge_base_sha', '')}`\n\n" if getattr(context, "merge_base_sha", "") else ""
+        if is_anchored:
+            provenance_header_line = "**Snapshot Provenance**: `anchored`\n\n"
+        else:
+            provenance_header_line = "⚠️ **Snapshot Provenance**: `UNVERIFIED` — one or more artifacts came from the live pulls endpoint and cannot be proven to match the reviewed base/head pair; APPROVED withheld.\n\n"
+        if changed_files_complete:
+            incomplete_header_line = ""
+        elif expected_changed_files is not None:
+            incomplete_header_line = (
+                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} of {expected_changed_files} {'file' if expected_changed_files == 1 else 'files'} "
+                f"— pagination cap, repeated page, dropped invalid/duplicate entries, or API omission; the changed-files list may be truncated.\n\n"
+            )
+        else:
+            incomplete_header_line = (
+                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} {'file' if len(context.changed_files) == 1 else 'files'} "
+                f"— pagination cap, repeated page, dropped invalid/duplicate entries, or API omission; the changed-files list may be truncated.\n\n"
+            )
         assembled = (
             f"{marker}\n"
             f"# 💻 HP Pro c640 Linux AI Review Report\n\n"
             f"**Overall Verdict**: {verdict_badge}\n\n"
+            f"{reviewed_sha_line}"
+            f"{reviewed_base_sha_line}"
+            f"{merge_base_sha_line}"
+            f"{provenance_header_line}"
+            f"{incomplete_header_line}"
             f"---\n\n"
             f"{scanner_markdown}\n\n"
             f"---\n\n"
