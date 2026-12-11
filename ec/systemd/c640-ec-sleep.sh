@@ -17,7 +17,12 @@ case "$1" in
             set -a
             [ -f /etc/default/c640-battery-limit ] && . /etc/default/c640-battery-limit 2> /dev/null || true
             set +a
-            /usr/local/bin/c640-ec-control battery-eval "${BATTERY_LIMIT:-90}" > /dev/null 2>&1 || true
+            # Surface failures to the journal (stderr) instead of
+            # discarding them, but never fail the sleep hook itself:
+            # resume must not fail boot.
+            if ! /usr/local/bin/c640-ec-control battery-eval "${BATTERY_LIMIT:-90}"; then
+                echo "c640-ec-sleep: battery-eval failed (limit ${BATTERY_LIMIT:-90}%); charge state not confirmed on resume" >&2
+            fi
         fi
         ;;
 esac

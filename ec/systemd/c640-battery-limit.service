@@ -3,7 +3,8 @@
 
 [Unit]
 Description=HP Chromebook 13 G1 (Chell) Battery Charge Protection Daemon (Charge Limit)
-After=multi-user.target
+# No After=<target>: WantedBy below already pulls this unit in via the
+# target's Wants; a reciprocal After can create a boot ordering cycle.
 # Restart semantics: Restart=always covers crashes, not explicit `systemctl stop`.
 # Use `systemctl enable --now` to persist across reboots; `stop` is intentional
 # for maintenance and will not auto-restart.

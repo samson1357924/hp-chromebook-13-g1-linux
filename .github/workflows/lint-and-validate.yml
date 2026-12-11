@@ -69,6 +69,9 @@ jobs:
       - name: Run Bot Unit Tests
         run: PYTHONPATH=github_bot/src python3 -m unittest discover -s github_bot/tests -v
 
+      - name: Run EC Battery Test
+        run: bash tests/ec-battery-test.sh
+
   hardware-configs:
     name: Validate hwdb, udev & keyd
     runs-on: ubuntu-latest

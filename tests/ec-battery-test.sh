@@ -1,0 +1,948 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
+# tests/ec-battery-test.sh - Hermetic tests for EC battery charge-control
+# honesty (#43/#45/#51 + extras): success requires a backend confirmation
+# (sysfs readback or ectool rc 0), changing the limit on a running daemon
+# restarts it, and the daemon logs failures rate-limited over an
+# interruptible sleep.
+#
+# Run as a regular user (NOT root/sudo): the fake charge_behaviour file
+# is chmod 444 so writes must go through the fake sudo tee stub, which
+# is meaningless for root (root writes read-only files directly).
+#
+#   bash tests/ec-battery-test.sh
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "FAIL: ec-battery-test.sh must run as a regular user, not root (fake sysfs write-failure semantics rely on 444 permissions)" >&2
+    exit 1
+fi
+
+SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/ec-battery-test.XXXXXX")"
+if [ -z "$SANDBOX" ] || [ ! -d "$SANDBOX" ]; then
+    echo "FAIL: could not create sandbox directory (TMPDIR=${TMPDIR:-/tmp})" >&2
+    exit 1
+fi
+
+DAEMON_PID=""
+cleanup_sandbox() {
+    if [ -n "${DAEMON_PID:-}" ]; then
+        kill "$DAEMON_PID" 2> /dev/null || true
+        wait "$DAEMON_PID" 2> /dev/null || true
+    fi
+    rm -rf "$SANDBOX"
+}
+trap cleanup_sandbox EXIT
+
+export LOG_FILE="$SANDBOX/ec-control.log"
+export CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups"
+export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
+mkdir -p "$CROS_ENABLEMENT_BACKUP_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
+
+STUB_BIN="$SANDBOX/bin"
+mkdir -p "$STUB_BIN"
+export FAKE_SYSTEMCTL_STATE_DIR="$SANDBOX/systemctl-state"
+export FAKE_SYSTEMCTL_LOG="$SANDBOX/systemctl-argv.log"
+export FAKE_SYSTEMCTL_ROOT="$SANDBOX/fakeroot"
+export FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
+export FAKE_SYSTEMCTL_FAIL=""
+export FAKE_ECTOOL_LOG="$SANDBOX/ectool.log"
+export FAKE_ECTOOL_MODE=ok
+export FAKE_ECTOOL_MODE_FILE="$SANDBOX/ectool-mode"
+export FAKE_EC_CONTROL_BIN="$REPO_ROOT/scripts/c640-ec-control.sh"
+export FAKE_SUDO_TEE_FAIL=0
+export C640_ECTOOL_BIN="$STUB_BIN/ectool"
+
+PASS=0
+FAIL=0
+
+fail() {
+    echo "FAIL: $1"
+    FAIL=$((FAIL + 1))
+}
+
+ok() {
+    PASS=$((PASS + 1))
+}
+
+assert_rc_eq() {
+    # $1=expected $2=actual $3=label
+    if [ "$1" = "$2" ]; then
+        ok
+    else
+        fail "$3 (expected rc $1, got $2)"
+    fi
+}
+
+assert_rc_nonzero() {
+    # $1=actual $2=label
+    if [ "$1" != "0" ]; then
+        ok
+    else
+        fail "$2 (expected nonzero rc, got 0)"
+    fi
+}
+
+assert_contains() {
+    # $1=needle $2=haystack $3=label
+    if printf '%s' "$2" | grep -qF -- "$1"; then
+        ok
+    else
+        fail "$3 (missing: '$1')"
+    fi
+}
+
+assert_not_contains() {
+    # $1=needle $2=haystack $3=label
+    if printf '%s' "$2" | grep -qF -- "$1"; then
+        fail "$3 (unexpectedly contains: '$1')"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Fakes: ectool, stateful systemctl, sudo
+# ---------------------------------------------------------------------------
+
+cat > "$STUB_BIN/ectool" << 'EOF'
+#!/usr/bin/env bash
+printf 'ectool %s\n' "$*" >> "${FAKE_ECTOOL_LOG:-/dev/null}"
+mode="${FAKE_ECTOOL_MODE:-ok}"
+if [ -n "${FAKE_ECTOOL_MODE_FILE:-}" ] && [ -f "$FAKE_ECTOOL_MODE_FILE" ]; then
+    mode=$(cat "$FAKE_ECTOOL_MODE_FILE" 2> /dev/null || echo "$mode")
+fi
+if [ "$mode" = "fail" ]; then
+    echo "fake ectool failure: $*" >&2
+    exit 1
+fi
+exit 0
+EOF
+chmod +x "$STUB_BIN/ectool"
+
+cat > "$STUB_BIN/systemctl" << 'EOF'
+#!/usr/bin/env bash
+# Stateful fake systemctl: tracks enabled/active files, a generation
+# counter bumped whenever the unit (re)starts with a fresh snapshot of
+# BATTERY_LIMIT from the fake EnvironmentFile, and an argv log.
+# `enable --now` on an already-active unit is a NO-OP (faithful systemd).
+state="${FAKE_SYSTEMCTL_STATE_DIR:-/tmp/c640-fake-systemctl-state}"
+root="${FAKE_SYSTEMCTL_ROOT:-}"
+mkdir -p "$state"
+printf 'systemctl %s\n' "$*" >> "${FAKE_SYSTEMCTL_LOG:-$state/argv.log}"
+cmd=""
+unit=""
+now=0
+for a in "$@"; do
+    case "$a" in
+        --now) now=1 ;;
+        -*) ;;
+        *)
+            if [ -z "$cmd" ]; then
+                cmd="$a"
+            elif [ -z "$unit" ]; then
+                unit="$a"
+            fi
+            ;;
+    esac
+done
+snapshot_pct() {
+    local f="$root/etc/default/c640-battery-limit" v=""
+    if [ -n "$root" ] && [ -f "$f" ]; then
+        v=$(grep '^BATTERY_LIMIT=' "$f" 2> /dev/null | tail -n 1 | cut -d= -f2- || true)
+    fi
+    if [ -n "$v" ]; then
+        printf '%s\n' "$v" > "$state/pct"
+    fi
+}
+bump_gen() {
+    local g
+    g=$(cat "$state/gen" 2> /dev/null || echo 0)
+    case "$g" in
+        '' | *[!0-9]*) g=0 ;;
+    esac
+    printf '%s\n' "$((g + 1))" > "$state/gen"
+    snapshot_pct
+    touch "$state/active"
+}
+if [ -n "${FAKE_SYSTEMCTL_FAIL:-}" ] && [ "$FAKE_SYSTEMCTL_FAIL" = "$cmd" ]; then
+    exit 1
+fi
+case "$cmd" in
+    daemon-reload)
+        exit 0
+        ;;
+    enable)
+        touch "$state/enabled"
+        if [ "$now" -eq 1 ] && [ ! -e "$state/active" ]; then
+            bump_gen
+        fi
+        exit 0
+        ;;
+    restart)
+        bump_gen
+        exit 0
+        ;;
+    start)
+        if [ ! -e "$state/active" ]; then
+            bump_gen
+        fi
+        exit 0
+        ;;
+    stop)
+        rm -f "$state/active"
+        exit 0
+        ;;
+    disable)
+        rm -f "$state/active" "$state/enabled"
+        exit 0
+        ;;
+    is-active)
+        if [ -e "$state/active" ]; then
+            echo active
+            exit 0
+        fi
+        echo inactive
+        exit 1
+        ;;
+    is-enabled)
+        if [ -e "$state/enabled" ]; then
+            echo enabled
+            exit 0
+        fi
+        echo disabled
+        exit 1
+        ;;
+    cat)
+        u="$unit"
+        case "$u" in
+            *.service) ;;
+            *) u="$u.service" ;;
+        esac
+        if [ -n "$root" ] && [ -f "$root/etc/systemd/system/$u" ]; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    is-system-running | is-failed)
+        exit 1
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+EOF
+chmod +x "$STUB_BIN/systemctl"
+
+cat > "$STUB_BIN/sudo" << 'EOF'
+#!/usr/bin/env bash
+# Fake sudo: systemctl goes to the stateful fake; tee to a fake
+# charge_behaviour simulates kernel sysfs semantics (writing a value
+# moves the brackets, preserving the supported list) and can be made
+# to fail with FAKE_SUDO_TEE_FAIL=1; install/sed/cp/tee/mkdir targets
+# under /etc, /usr/local or /usr/lib are remapped into
+# $FAKE_SYSTEMCTL_ROOT (hermetic installer runs); account/udev/chmod
+# tools are no-ops; everything else execs for real.
+cmd="${1:-}"
+case "$cmd" in
+    /usr/local/bin/c640-ec-control)
+        # Advisory battery-eval from the installer: run the repo
+        # script (with the test's C640_* seams) instead of any real
+        # installed binary on the host.
+        shift
+        if [ -n "${FAKE_EC_CONTROL_BIN:-}" ]; then
+            exec "$FAKE_EC_CONTROL_BIN" "$@"
+        fi
+        exec /usr/local/bin/c640-ec-control "$@"
+        ;;
+    systemctl)
+        shift
+        if [ -n "${FAKE_SYSTEMCTL_BIN:-}" ]; then
+            exec "$FAKE_SYSTEMCTL_BIN" "$@"
+        fi
+        exec systemctl "$@"
+        ;;
+    groupadd | usermod | gpasswd | udevadm | chmod)
+        exit 0
+        ;;
+    tee)
+        target=""
+        for a in "$@"; do
+            target="$a"
+        done
+        if [ "${FAKE_SUDO_TEE_FAIL:-0}" = "1" ]; then
+            cat > /dev/null 2> /dev/null || true
+            exit 1
+        fi
+        case "$target" in
+            */charge_behaviour)
+                IFS= read -r want || true
+                if [ -z "${want:-}" ]; then
+                    exit 1
+                fi
+                if [ -f "$target" ]; then
+                    chmod u+w "$target" 2> /dev/null || true
+                    cur=$(cat "$target" 2> /dev/null || true)
+                    new=""
+                    sep=""
+                    for tok in $cur; do
+                        tok="${tok#[}"
+                        tok="${tok%]}"
+                        if [ "$tok" = "$want" ]; then
+                            tok="[$tok]"
+                        fi
+                        new="${new}${sep}${tok}"
+                        sep=" "
+                    done
+                    printf '%s\n' "$new" > "$target"
+                    chmod 444 "$target" 2> /dev/null || true
+                else
+                    printf '[%s]\n' "$want" > "$target"
+                fi
+                printf '%s\n' "$want"
+                exit 0
+                ;;
+        esac
+        args=("$@")
+        last_idx=$(( ${#args[@]} - 1 ))
+        last="${args[$last_idx]}"
+        case "$last" in
+            /etc/* | /usr/local/* | /usr/lib/*)
+                args[$last_idx]="${FAKE_SYSTEMCTL_ROOT:-}$last"
+                ;;
+        esac
+        exec "${args[@]}"
+        ;;
+    install | sed | cp)
+        args=("$@")
+        last_idx=$(( ${#args[@]} - 1 ))
+        last="${args[$last_idx]}"
+        case "$last" in
+            /etc/* | /usr/local/* | /usr/lib/*)
+                args[$last_idx]="${FAKE_SYSTEMCTL_ROOT:-}$last"
+                ;;
+        esac
+        exec "${args[@]}"
+        ;;
+    mkdir)
+        args=()
+        for a in "$@"; do
+            case "$a" in
+                /etc/* | /usr/local/* | /usr/lib/*)
+                    args+=("${FAKE_SYSTEMCTL_ROOT:-}$a")
+                    ;;
+                *)
+                    args+=("$a")
+                    ;;
+            esac
+        done
+        exec mkdir "${args[@]}"
+        ;;
+    *)
+        exec "$@"
+        ;;
+esac
+EOF
+chmod +x "$STUB_BIN/sudo"
+
+# ---------------------------------------------------------------------------
+# Fixture helpers
+# ---------------------------------------------------------------------------
+
+BAT_DIR="$SANDBOX/bat0"
+AC_DIR_FIX="$SANDBOX/ac"
+KBLIGHT_DIR_FIX="$SANDBOX/kblight"
+
+reset_bat() {
+    rm -rf "$BAT_DIR" "$AC_DIR_FIX" "$KBLIGHT_DIR_FIX"
+    rm -f "$FAKE_ECTOOL_MODE_FILE"
+    mkdir -p "$BAT_DIR" "$AC_DIR_FIX/AC"
+    printf '1\n' > "$AC_DIR_FIX/AC/online"
+    FAKE_ECTOOL_MODE=ok
+    FAKE_SUDO_TEE_FAIL=0
+    C640_ECTOOL_BIN="$STUB_BIN/ectool"
+}
+
+set_cap() {
+    printf '%s\n' "$1" > "$BAT_DIR/capacity"
+}
+
+set_behaviour() {
+    printf '%s\n' "$1" > "$BAT_DIR/charge_behaviour"
+    chmod 444 "$BAT_DIR/charge_behaviour"
+}
+
+set_ac() {
+    printf '%s\n' "$1" > "$AC_DIR_FIX/AC/online"
+}
+
+RUN_OUT=""
+RUN_RC=0
+
+run_control() {
+    RUN_RC=0
+    (
+        export PATH="$STUB_BIN:$PATH"
+        export C640_BAT0_DIR="$BAT_DIR"
+        export C640_AC_DIR="$AC_DIR_FIX"
+        export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        bash "$REPO_ROOT/scripts/c640-ec-control.sh" "$@"
+    ) > "$SANDBOX/run.out" 2>&1 || RUN_RC=$?
+    RUN_OUT="$(cat "$SANDBOX/run.out" 2> /dev/null || true)"
+}
+
+start_daemon() {
+    # $1=pct $2=interval_s $3=output file
+    DAEMON_PID=""
+    (
+        export PATH="$STUB_BIN:$PATH"
+        export C640_BAT0_DIR="$BAT_DIR"
+        export C640_AC_DIR="$AC_DIR_FIX"
+        export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        export C640_DAEMON_INTERVAL_S="$2"
+        exec bash "$REPO_ROOT/scripts/c640-ec-control.sh" battery-daemon "$1"
+    ) > "$3" 2>&1 &
+    DAEMON_PID=$!
+}
+
+stop_daemon() {
+    RUN_RC=0
+    if [ -n "$DAEMON_PID" ]; then
+        kill -TERM "$DAEMON_PID" 2> /dev/null || true
+        wait "$DAEMON_PID" || RUN_RC=$?
+        DAEMON_PID=""
+    fi
+}
+
+reset_systemctl() {
+    # $1=active(1/0)
+    rm -rf "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT"
+    mkdir -p "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT/etc/default"
+    printf 'BATTERY_LIMIT=90\n' > "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+    printf '90\n' > "$FAKE_SYSTEMCTL_STATE_DIR/pct"
+    : > "$FAKE_SYSTEMCTL_LOG"
+    FAKE_SYSTEMCTL_FAIL=""
+    if [ "$1" = "1" ]; then
+        printf '1\n' > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
+        touch "$FAKE_SYSTEMCTL_STATE_DIR/enabled" "$FAKE_SYSTEMCTL_STATE_DIR/active"
+    else
+        printf '0\n' > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
+    fi
+}
+
+restart_count() {
+    local c
+    c=$(grep -c '^systemctl restart ' "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)
+    printf '%s' "${c:-0}"
+}
+
+# Exact-Chell DMI fixture for installer runs (#42 gate).
+DMI_DIR="$SANDBOX/dmi-chell"
+mkdir -p "$DMI_DIR"
+printf 'Chell\n' > "$DMI_DIR/board_name"
+printf 'HP Chromebook 13 G1\n' > "$DMI_DIR/product_name"
+printf 'Hewlett-Packard\n' > "$DMI_DIR/sys_vendor"
+printf 'Chell\n' > "$DMI_DIR/product_family"
+export CROS_DMI_DIR="$DMI_DIR"
+
+run_installer_battery() {
+    # $1=pct
+    RUN_RC=0
+    RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit "$1" 2>&1)" || RUN_RC=$?
+}
+
+# ---------------------------------------------------------------------------
+# 1. Static checks: unit ordering (#51) and sleep-hook surfacing
+# ---------------------------------------------------------------------------
+
+UNIT_FILE="$REPO_ROOT/ec/systemd/c640-battery-limit.service"
+UNIT_CONTENT="$(cat "$UNIT_FILE")"
+assert_not_contains "After=multi-user.target" "$UNIT_CONTENT" "unit has no reciprocal After=multi-user.target (#51)"
+assert_contains "WantedBy=multi-user.target" "$UNIT_CONTENT" "unit keeps WantedBy=multi-user.target"
+
+HOOK_FILE="$REPO_ROOT/ec/systemd/c640-ec-sleep.sh"
+HOOK_CONTENT="$(cat "$HOOK_FILE")"
+assert_not_contains "battery-eval" "$(printf '%s' "$HOOK_CONTENT" | grep 'battery-eval' | grep -F '> /dev/null 2>&1' || true)" "sleep hook no longer discards battery-eval output"
+assert_contains ">&2" "$HOOK_CONTENT" "sleep hook surfaces battery-eval failure to stderr"
+
+# ---------------------------------------------------------------------------
+# 2. Battery backend-confirmation matrix (#45)
+# ---------------------------------------------------------------------------
+
+# absent BAT0 + failing ectool -> nonzero, no false success
+reset_bat
+rm -rf "$BAT_DIR"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "absent BAT0 + ectool fail: battery-eval"
+assert_contains "no backend confirmed" "$RUN_OUT" "absent BAT0 + ectool fail: distinct reason"
+run_control battery-limit 85
+assert_rc_nonzero "$RUN_RC" "absent BAT0 + ectool fail: battery-limit"
+assert_not_contains "Battery limit set to" "$RUN_OUT" "absent BAT0 + ectool fail: no limit success claim"
+assert_not_contains "(AC bypass active)" "$RUN_OUT" "absent BAT0 + ectool fail: no AC bypass claim"
+
+# absent BAT0 + ectool ok -> degraded success rc 0
+reset_bat
+rm -rf "$BAT_DIR"
+FAKE_ECTOOL_MODE=ok
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "absent BAT0 + ectool ok: battery-eval degraded success"
+
+# sysfs absent + ectool ok -> rc 0 (degraded)
+reset_bat
+set_cap 50
+FAKE_ECTOOL_MODE=ok
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "sysfs absent + ectool ok: battery-eval"
+assert_contains "degraded" "$RUN_OUT" "sysfs absent + ectool ok: degraded warning"
+run_control battery-limit 85
+assert_rc_eq 0 "$RUN_RC" "sysfs absent + ectool ok: battery-limit"
+assert_contains "requested auto confirmed by ectool" "$RUN_OUT" "sysfs absent + ectool ok: success names ectool"
+
+# unsupported want + failing ectool -> nonzero (inhibit not in supported list)
+reset_bat
+set_cap 95
+set_behaviour "[auto] force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "unsupported inhibit + ectool fail: battery-eval"
+assert_contains "unsupported" "$RUN_OUT" "unsupported inhibit: distinct reason"
+run_control battery-idle
+assert_rc_nonzero "$RUN_RC" "unsupported inhibit + ectool fail: battery-idle"
+assert_not_contains "(AC bypass active)" "$RUN_OUT" "unsupported inhibit: no AC bypass claim"
+assert_not_contains "Battery charging paused" "$RUN_OUT" "unsupported inhibit: no paused claim"
+
+# write failure (fake sudo tee fails) + failing ectool -> nonzero
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_SUDO_TEE_FAIL=1
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "sysfs write fail + ectool fail: battery-eval"
+assert_contains "write/readback failed" "$RUN_OUT" "sysfs write fail: distinct reason"
+
+# write failure + ectool ok -> degraded success rc 0
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_SUDO_TEE_FAIL=1
+FAKE_ECTOOL_MODE=ok
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "sysfs write fail + ectool ok: degraded success"
+assert_contains "degraded" "$RUN_OUT" "sysfs write fail + ectool ok: degraded warning"
+
+# already inhibit-charge + failing ectool + cap>=pct -> rc 0, AC bypass claim allowed
+reset_bat
+set_cap 95
+set_behaviour "[inhibit-charge] auto force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "already inhibit + ectool fail: battery-eval"
+run_control battery-limit 85
+assert_rc_eq 0 "$RUN_RC" "already inhibit + ectool fail: battery-limit"
+assert_contains "Requested inhibit-charge confirmed by sysfs" "$RUN_OUT" "already inhibit: success names sysfs"
+assert_contains "(AC bypass active)" "$RUN_OUT" "already inhibit: AC bypass claim allowed when confirmed"
+
+# already auto + failing ectool + cap<pct -> rc 0
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "already auto + ectool fail + cap<pct: battery-eval"
+
+# sysfs write success through fake sudo (kernel bracket semantics + readback)
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "sysfs write inhibit (ectool fail): battery-eval"
+assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "sysfs write inhibit: brackets moved, list preserved"
+
+reset_bat
+set_cap 50
+set_behaviour "[inhibit-charge] auto force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "sysfs write auto (ectool fail): battery-eval"
+assert_contains "inhibit-charge [auto] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "sysfs write auto: brackets moved, list preserved"
+
+# unplugged -> auto/normal even at/above pct
+reset_bat
+set_cap 95
+set_ac 0
+set_behaviour "[inhibit-charge] auto"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "unplugged at cap>=pct: battery-eval requests auto"
+assert_contains "inhibit-charge [auto]" "$(cat "$BAT_DIR/charge_behaviour")" "unplugged: auto applied"
+
+# battery-limit success below pct must not claim AC bypass
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+run_control battery-limit 85
+assert_rc_eq 0 "$RUN_RC" "battery-limit below pct: rc"
+assert_contains "requested auto confirmed by sysfs+ectool" "$RUN_OUT" "battery-limit below pct: success names both backends"
+assert_not_contains "(AC bypass active)" "$RUN_OUT" "battery-limit below pct: no AC bypass claim"
+
+# battery-full: sysfs-only success, then total failure
+reset_bat
+set_behaviour "[inhibit-charge] auto"
+FAKE_ECTOOL_MODE=fail
+run_control battery-full
+assert_rc_eq 0 "$RUN_RC" "battery-full sysfs-only: rc"
+assert_contains "requested auto confirmed by sysfs" "$RUN_OUT" "battery-full sysfs-only: success names sysfs"
+
+reset_bat
+set_behaviour "[inhibit-charge] force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-full
+assert_rc_nonzero "$RUN_RC" "battery-full unsupported+failing ectool: rc"
+assert_not_contains "restored to 100% standard mode (requested" "$RUN_OUT" "battery-full failure: no success claim"
+
+# battery-idle: ectool-only success, then missing-ectool failure
+reset_bat
+FAKE_ECTOOL_MODE=ok
+run_control battery-idle
+assert_rc_eq 0 "$RUN_RC" "battery-idle ectool-only: rc"
+assert_contains "requested inhibit-charge confirmed by ectool (AC bypass active)" "$RUN_OUT" "battery-idle ectool-only: confirmed wording"
+
+reset_bat
+C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
+run_control battery-idle
+assert_rc_nonzero "$RUN_RC" "battery-idle missing ectool + absent sysfs: rc"
+assert_not_contains "(AC bypass active)" "$RUN_OUT" "battery-idle missing ectool: no AC bypass claim"
+assert_contains "ectool missing" "$RUN_OUT" "battery-idle missing ectool: distinct reason"
+
+# invalid pct still rejected
+reset_bat
+run_control battery-limit 10
+assert_rc_nonzero "$RUN_RC" "battery-limit 10 rejected"
+
+# battery-limit CLI warns when the daemon is active with a stale limit
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+reset_systemctl 1
+run_control battery-limit 85
+assert_rc_eq 0 "$RUN_RC" "battery-limit with active daemon: rc"
+assert_contains "still enforces the previous limit" "$RUN_OUT" "battery-limit with active daemon: stale-limit warning"
+assert_contains "systemctl restart c640-battery-limit" "$RUN_OUT" "battery-limit with active daemon: restart hint"
+
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+reset_systemctl 0
+run_control battery-limit 85
+assert_rc_eq 0 "$RUN_RC" "battery-limit with inactive daemon: rc"
+assert_not_contains "still enforces the previous limit" "$RUN_OUT" "battery-limit with inactive daemon: no stale-limit warning"
+
+# ---------------------------------------------------------------------------
+# 3. Fan / keyboard-backlight honesty (E2)
+# ---------------------------------------------------------------------------
+
+reset_bat
+C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
+run_control fan-silent
+assert_rc_nonzero "$RUN_RC" "fan-silent missing ectool: rc"
+assert_not_contains "Fan set to 0% duty" "$RUN_OUT" "fan-silent missing ectool: no success claim"
+
+reset_bat
+FAKE_ECTOOL_MODE=fail
+run_control fan-silent
+assert_rc_nonzero "$RUN_RC" "fan-silent ectool fail: rc"
+assert_not_contains "Fan set to 0% duty" "$RUN_OUT" "fan-silent ectool fail: no success claim"
+
+reset_bat
+FAKE_ECTOOL_MODE=ok
+run_control fan-silent
+assert_rc_eq 0 "$RUN_RC" "fan-silent ectool ok: rc"
+assert_contains "Fan set to 0% duty" "$RUN_OUT" "fan-silent ectool ok: success claim"
+
+reset_bat
+C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
+run_control fan-auto
+assert_rc_nonzero "$RUN_RC" "fan-auto missing ectool: rc"
+assert_not_contains "Automatic EC fan control restored" "$RUN_OUT" "fan-auto missing ectool: no success claim"
+
+reset_bat
+FAKE_ECTOOL_MODE=fail
+run_control fan-speed 3000
+assert_rc_nonzero "$RUN_RC" "fan-speed ectool fail: rc"
+assert_not_contains "Fan target speed set to" "$RUN_OUT" "fan-speed ectool fail: no success claim"
+
+reset_bat
+FAKE_ECTOOL_MODE=ok
+run_control fan-speed 3000
+assert_rc_eq 0 "$RUN_RC" "fan-speed ectool ok: rc"
+
+reset_bat
+run_control fan-speed 0
+assert_rc_nonzero "$RUN_RC" "fan-speed 0 rejected"
+
+reset_bat
+C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
+run_control kblight 50
+assert_rc_nonzero "$RUN_RC" "kblight missing ectool + no sysfs: rc"
+assert_not_contains "Keyboard backlight set to" "$RUN_OUT" "kblight missing ectool: no success claim"
+
+reset_bat
+FAKE_ECTOOL_MODE=fail
+run_control kblight 50
+assert_rc_nonzero "$RUN_RC" "kblight ectool fail: rc"
+
+reset_bat
+FAKE_ECTOOL_MODE=ok
+run_control kblight 50
+assert_rc_eq 0 "$RUN_RC" "kblight ectool ok: rc"
+assert_contains "via ectool" "$RUN_OUT" "kblight ectool ok: success claim"
+
+reset_bat
+mkdir -p "$KBLIGHT_DIR_FIX"
+printf '0\n' > "$KBLIGHT_DIR_FIX/brightness"
+printf '255\n' > "$KBLIGHT_DIR_FIX/max_brightness"
+run_control kblight 50
+assert_rc_eq 0 "$RUN_RC" "kblight sysfs: rc"
+assert_contains "Keyboard backlight set to 50% (127/255)" "$RUN_OUT" "kblight sysfs: success claim with readback value"
+if [ "$(cat "$KBLIGHT_DIR_FIX/brightness")" = "127" ]; then
+    ok
+else
+    fail "kblight sysfs: brightness file expected 127, got '$(cat "$KBLIGHT_DIR_FIX/brightness")'"
+fi
+
+reset_bat
+mkdir -p "$KBLIGHT_DIR_FIX"
+printf '0\n' > "$KBLIGHT_DIR_FIX/brightness"
+printf '255\n' > "$KBLIGHT_DIR_FIX/max_brightness"
+run_control kblight 0
+assert_rc_eq 0 "$RUN_RC" "kblight 0 sysfs accepted (CI regression)"
+
+reset_bat
+mkdir -p "$KBLIGHT_DIR_FIX"
+printf '0\n' > "$KBLIGHT_DIR_FIX/brightness"
+printf '255\n' > "$KBLIGHT_DIR_FIX/max_brightness"
+chmod 444 "$KBLIGHT_DIR_FIX/brightness"
+FAKE_SUDO_TEE_FAIL=1
+run_control kblight 50
+assert_rc_nonzero "$RUN_RC" "kblight sysfs write fail: rc"
+assert_not_contains "Keyboard backlight set to" "$RUN_OUT" "kblight sysfs write fail: no success claim"
+
+reset_bat
+run_control kblight 101
+assert_rc_nonzero "$RUN_RC" "kblight 101 rejected"
+
+# ---------------------------------------------------------------------------
+# 4. Daemon behavior: immediate eval, rate-limited errors, TERM trap (E1/E5)
+# ---------------------------------------------------------------------------
+
+# daemon 85, cap 87, AC on -> inhibit-charge while running; TERM -> auto, rc 0
+reset_bat
+set_cap 87
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_ECTOOL_MODE=fail
+start_daemon 85 1 "$SANDBOX/daemon-a.out"
+sleep 3
+assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "daemon 85 cap87: inhibit-charge applied while running"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "daemon 85: TERM trap exits 0"
+assert_contains "[auto] inhibit-charge force-discharge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "daemon 85: TERM trap restored auto"
+
+# daemon 90, cap 87 -> auto (below the higher limit)
+reset_bat
+set_cap 87
+set_behaviour "[inhibit-charge] auto force-discharge"
+FAKE_ECTOOL_MODE=fail
+start_daemon 90 1 "$SANDBOX/daemon-b.out"
+sleep 3
+assert_contains "inhibit-charge [auto] force-discharge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "daemon 90 cap87: auto applied while running"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "daemon 90: TERM trap exits 0"
+
+# failing backends: daemon stays alive, failure logged rate-limited,
+# missing-ectool warning emitted once (cached probe)
+reset_bat
+rm -rf "$BAT_DIR"
+C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
+start_daemon 85 1 "$SANDBOX/daemon-c.out"
+sleep 5
+if kill -0 "$DAEMON_PID" 2> /dev/null; then
+    ok
+else
+    fail "failing daemon: process should still be alive after ~5 iterations"
+fi
+fail_lines="$(grep -c 'Battery charge control failing' "$SANDBOX/daemon-c.out" 2> /dev/null || true)"
+if [ "${fail_lines:-0}" -ge 1 ] && [ "${fail_lines:-0}" -le 2 ]; then
+    ok
+else
+    fail "failing daemon: expected 1-2 rate-limited failure lines over ~5 iterations, got '${fail_lines:-0}'"
+fi
+warn_lines="$(grep -c 'ectool binary not found' "$SANDBOX/daemon-c.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${warn_lines:-0}" "failing daemon: missing-ectool warning emitted exactly once (cached probe)"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "failing daemon: TERM trap exits 0 despite backend failure"
+
+# degraded success (sysfs confirms, ectool fails): exactly one degraded
+# line on entry; flipping ectool to ok mid-run logs exactly one recovery
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+printf 'fail\n' > "$FAKE_ECTOOL_MODE_FILE"
+start_daemon 85 1 "$SANDBOX/daemon-degraded.out"
+sleep 3
+degraded_lines="$(grep -c 'Battery charge control degraded' "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${degraded_lines:-0}" "degraded daemon: exactly 1 degraded line over >=3 iterations"
+assert_contains "ectool chargecontrol normal failed" "$(cat "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)" "degraded daemon: degraded reason names the failing backend"
+printf 'ok\n' > "$FAKE_ECTOOL_MODE_FILE"
+sleep 3
+recovery_lines="$(grep -c 'fully confirmed again' "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${recovery_lines:-0}" "degraded daemon: exactly 1 recovery line after ectool recovers"
+degraded_lines="$(grep -c 'Battery charge control degraded' "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${degraded_lines:-0}" "degraded daemon: still exactly 1 degraded line after recovery"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "degraded daemon: TERM trap exits 0"
+
+# interruptible sleep: TERM during a 30s interval exits promptly
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+start_daemon 85 30 "$SANDBOX/daemon-d.out"
+sleep 1
+t0="$(date +%s)"
+stop_daemon
+elapsed=$(($(date +%s) - t0))
+assert_rc_eq 0 "$RUN_RC" "daemon 30s interval: TERM exits 0"
+if [ "$elapsed" -le 5 ]; then
+    ok
+else
+    fail "daemon 30s interval: TERM took ${elapsed}s (trap deferred behind foreground sleep?)"
+fi
+
+# interval seam validation: invalid values fall back to 30s (checked via
+# the startup log line); the 3600 boundary itself is accepted
+for bad_interval in 0 -1 abc 999999999999999999999 3601; do
+    reset_bat
+    set_cap 50
+    set_behaviour "[auto] inhibit-charge"
+    FAKE_ECTOOL_MODE=ok
+    start_daemon 85 "$bad_interval" "$SANDBOX/daemon-interval.out"
+    sleep 1
+    stop_daemon
+    assert_contains "interval: 30s" "$(cat "$SANDBOX/daemon-interval.out" 2> /dev/null || true)" "daemon interval '$bad_interval' rejected -> default 30s"
+done
+
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+start_daemon 85 3600 "$SANDBOX/daemon-interval-ok.out"
+sleep 1
+stop_daemon
+assert_contains "interval: 3600s" "$(cat "$SANDBOX/daemon-interval-ok.out" 2> /dev/null || true)" "daemon interval 3600 accepted"
+
+# ---------------------------------------------------------------------------
+# 5. Installer: limit change on a running daemon restarts it (#43)
+# ---------------------------------------------------------------------------
+
+# The installer's advisory battery-eval must run against the fake BAT0 /
+# ectool (via exported seams + the fake-sudo intercept), never the host.
+reset_installer_bat_ok() {
+    reset_bat
+    set_cap 50
+    set_behaviour "[auto] inhibit-charge"
+    FAKE_ECTOOL_MODE=ok
+    export C640_BAT0_DIR="$BAT_DIR"
+    export C640_AC_DIR="$AC_DIR_FIX"
+    export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+}
+
+reset_installer_bat_ok
+reset_systemctl 1
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer 90->85 on active daemon: rc"
+if [ "$(restart_count)" = "1" ]; then
+    ok
+else
+    fail "installer 90->85 on active daemon: expected exactly 1 restart call, got '$(restart_count)' (argv log: $(cat "$FAKE_SYSTEMCTL_LOG"))"
+fi
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer 90->85 on active daemon: generation bumped by restart"
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer 90->85 on active daemon: state/pct expected exactly 85"
+fi
+assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer 90->85 on active daemon: success claim"
+assert_contains "BATTERY_LIMIT=85" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null || true)" "installer 90->85 on active daemon: config written"
+assert_not_contains "c640-ec-control battery-eval" "$RUN_OUT" "installer: advisory battery-eval silent on success (no masking one-shot output)"
+
+reset_installer_bat_ok
+reset_systemctl 1
+FAKE_SYSTEMCTL_FAIL=restart
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer restart-fail injection: rc"
+assert_contains "daemon not restarted with the new limit" "$RUN_OUT" "installer restart-fail injection: honest error"
+assert_contains "restart manually: systemctl restart c640-battery-limit" "$RUN_OUT" "installer restart-fail injection: manual restart hint"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer restart-fail injection: no success claim"
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer restart-fail injection: generation unchanged"
+FAKE_SYSTEMCTL_FAIL=""
+
+reset_installer_bat_ok
+reset_systemctl 0
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer on inactive daemon: rc"
+if [ "$(restart_count)" = "0" ]; then
+    ok
+else
+    fail "installer on inactive daemon: expected 0 restart calls, got '$(restart_count)'"
+fi
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer on inactive daemon: enable --now started generation 1"
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer on inactive daemon: state/pct expected exactly 85"
+fi
+assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer on inactive daemon: success claim"
+
+# Advisory battery-eval failure must warn but NOT fail the install: the
+# daemon is running with the new limit and keeps retrying.
+reset_bat
+rm -rf "$BAT_DIR"
+FAKE_ECTOOL_MODE=fail
+export C640_BAT0_DIR="$BAT_DIR"
+export C640_AC_DIR="$AC_DIR_FIX"
+export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+reset_systemctl 1
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer advisory-eval fail: rc stays 0"
+assert_contains "Charge state NOT yet confirmed" "$RUN_OUT" "installer advisory-eval fail: not-yet-confirmed warning"
+assert_contains "journalctl -u c640-battery-limit" "$RUN_OUT" "installer advisory-eval fail: journal pointer"
+assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer advisory-eval fail: success claim still printed"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer advisory-eval fail: daemon restarted with new limit (gen 2)"
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer advisory-eval fail: state/pct expected exactly 85"
+fi
+
+# enable failure on an inactive daemon must fail the install honestly
+reset_installer_bat_ok
+reset_systemctl 0
+FAKE_SYSTEMCTL_FAIL=enable
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer enable-fail injection: rc"
+assert_contains "daemon not started with the new limit" "$RUN_OUT" "installer enable-fail injection: honest error"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer enable-fail injection: no success claim"
+assert_rc_eq 0 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer enable-fail injection: generation unchanged"
+FAKE_SYSTEMCTL_FAIL=""
+
+echo ""
+echo "ec-battery tests: $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ] || exit 1

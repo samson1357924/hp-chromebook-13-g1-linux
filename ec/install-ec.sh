@@ -187,13 +187,37 @@ enable_battery_service() {
             else
                 echo "BATTERY_LIMIT=$pct" | sudo tee -a "$default_file" > /dev/null
             fi
-            # Ensure service reads the new limit
+            # Ensure service reads the new limit. The daemon captures
+            # BATTERY_LIMIT at startup (ExecStart argument), and
+            # `enable --now` does not restart an already-active unit,
+            # so restart when active; otherwise that daemon keeps
+            # enforcing the old percentage while the resume hook reads
+            # the new file. The (re)started daemon evaluates
+            # immediately at startup; the advisory battery-eval after
+            # the is-active verify below is observability only and
+            # never gates install success.
             manifest_add_service "c640-battery-limit.service" "ec"
             sudo systemctl daemon-reload
-            sudo systemctl enable --now c640-battery-limit.service
-            # One-shot eval to apply immediately without waiting 30s
-            sudo /usr/local/bin/c640-ec-control battery-eval "$pct" 2> /dev/null || true
-            log_success "${pct}% Battery protection service and resume hook enabled! (BATTERY_LIMIT=$pct in $default_file)"
+            if systemctl is-active --quiet c640-battery-limit.service; then
+                if ! sudo systemctl restart c640-battery-limit.service; then
+                    log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; restart manually: systemctl restart c640-battery-limit"
+                    return 1
+                fi
+            elif ! sudo systemctl enable --now c640-battery-limit.service; then
+                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; start manually: systemctl enable --now c640-battery-limit"
+                return 1
+            fi
+            if ! systemctl is-active --quiet c640-battery-limit.service; then
+                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon is not running with the new limit; restart manually: systemctl restart c640-battery-limit"
+                return 1
+            fi
+            # Advisory only: surface whether a backend confirms the
+            # charge state right now. The daemon keeps retrying even
+            # if this fails, so it must not fail the install.
+            if ! sudo /usr/local/bin/c640-ec-control battery-eval "$pct"; then
+                log_warn "Charge state NOT yet confirmed by any backend at install time; the daemon is running with the new limit and will keep retrying — see journalctl -u c640-battery-limit"
+            fi
+            log_success "${pct}% Battery protection service and resume hook enabled! (BATTERY_LIMIT=$pct in $default_file; daemon running with the new limit)"
             log_info "Check: cat /sys/class/power_supply/BAT0/charge_behaviour (expect [inhibit-charge] when >=${pct}%)"
             log_info "If charging past ${pct}%, discharge below ${pct}% then re-plug to test inhibit."
         fi

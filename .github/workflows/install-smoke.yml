@@ -56,11 +56,36 @@ jobs:
       - name: Stub Boot-Time Tools (systemctl / udevadm / ectool)
         run: |
           set -euo pipefail
-          # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
-          # systemctl: is-enabled/is-active must FAIL like on a fresh system
-          # (unit not yet enabled/started), so manifest service records are
-          # truthful; everything else (incl. daemon-reload) is a no-op.
-          printf '%s\n' '#!/bin/bash' 'case "$1" in' '  is-enabled|is-active|is-system-running|is-failed) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          # systemctl: stateful fake (EC job only). is-enabled/is-active
+          # must FAIL like on a fresh system (unit not yet
+          # enabled/started), so manifest service records are truthful,
+          # but enable/restart/start must flip the state so the
+          # installer's is-active verification after enable/restart
+          # (#43) can pass; a stateless always-inactive stub would make
+          # that verification fail spuriously.
+          cat > /usr/local/bin/systemctl << 'STUBEOF'
+          #!/bin/bash
+          state=/tmp/c640-fake-systemctl-state
+          mkdir -p "$state"
+          cmd=""
+          for a in "$@"; do
+            case "$a" in
+              -*) ;;
+              *) if [ -z "$cmd" ]; then cmd="$a"; fi ;;
+            esac
+          done
+          case "$cmd" in
+            daemon-reload) exit 0 ;;
+            is-active) [ -e "$state/active" ] ;;
+            is-enabled) [ -e "$state/enabled" ] ;;
+            enable) touch "$state/enabled"; case " $* " in *" --now "*) touch "$state/active" ;; esac; exit 0 ;;
+            restart|start) touch "$state/active"; exit 0 ;;
+            stop) rm -f "$state/active"; exit 0 ;;
+            disable) rm -f "$state/active" "$state/enabled"; exit 0 ;;
+            is-system-running|is-failed) exit 1 ;;
+            *) exit 0 ;;
+          esac
+          STUBEOF
           chmod +x /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
