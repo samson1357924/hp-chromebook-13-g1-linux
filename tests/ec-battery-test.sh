@@ -53,6 +53,9 @@ export FAKE_ECTOOL_MODE=ok
 export FAKE_ECTOOL_MODE_FILE="$SANDBOX/ectool-mode"
 export FAKE_EC_CONTROL_BIN="$REPO_ROOT/scripts/c640-ec-control.sh"
 export FAKE_SUDO_TEE_FAIL=0
+export FAKE_SUDO_TEE_MODE=ok
+export FAKE_SUDO_TEE_MODE_FILE="$SANDBOX/sudo-tee-mode"
+export FAKE_SUDO_TEE_LOG="$SANDBOX/sudo-tee.log"
 export C640_ECTOOL_BIN="$STUB_BIN/ectool"
 
 PASS=0
@@ -241,7 +244,12 @@ cat > "$STUB_BIN/sudo" << 'EOF'
 # Fake sudo: systemctl goes to the stateful fake; tee to a fake
 # charge_behaviour simulates kernel sysfs semantics (writing a value
 # moves the brackets, preserving the supported list) and can be made
-# to fail with FAKE_SUDO_TEE_FAIL=1; install/sed/cp/tee/mkdir targets
+# to fail with FAKE_SUDO_TEE_FAIL=1; FAKE_SUDO_TEE_MODE (or the
+# FAKE_SUDO_TEE_MODE_FILE override) selects ok (display + .truth
+# sidecar both move, exit 0), cache-fail (display moves, truth stays,
+# exit 1 -- the cros_charge-control cached-current_behaviour trap),
+# or silent-ignore (exit 0, display + truth unchanged);
+# install/sed/cp/tee/mkdir targets
 # under /etc, /usr/local or /usr/lib are remapped into
 # $FAKE_SYSTEMCTL_ROOT (hermetic installer runs); account/udev/chmod
 # tools are no-ops; everything else execs for real.
@@ -282,6 +290,12 @@ case "$cmd" in
                 if [ -z "${want:-}" ]; then
                     exit 1
                 fi
+                printf 'tee charge_behaviour %s\n' "$want" >> "${FAKE_SUDO_TEE_LOG:-/dev/null}" 2> /dev/null || true
+                tee_mode="${FAKE_SUDO_TEE_MODE:-ok}"
+                if [ -n "${FAKE_SUDO_TEE_MODE_FILE:-}" ] && [ -f "$FAKE_SUDO_TEE_MODE_FILE" ]; then
+                    tee_mode=$(cat "$FAKE_SUDO_TEE_MODE_FILE" 2> /dev/null || echo "$tee_mode")
+                fi
+                truth="${target}.truth"
                 if [ -f "$target" ]; then
                     chmod u+w "$target" 2> /dev/null || true
                     cur=$(cat "$target" 2> /dev/null || true)
@@ -296,11 +310,37 @@ case "$cmd" in
                         new="${new}${sep}${tok}"
                         sep=" "
                     done
-                    printf '%s\n' "$new" > "$target"
-                    chmod 444 "$target" 2> /dev/null || true
+                    if [ -z "$new" ]; then
+                        new="[$want]"
+                    fi
                 else
-                    printf '[%s]\n' "$want" > "$target"
+                    new="[$want]"
                 fi
+                case "$tee_mode" in
+                    cache-fail)
+                        # Display (driver cache) moves to the written
+                        # value, ground truth does not, write fails.
+                        if [ -f "$target" ]; then
+                            chmod u+w "$target" 2> /dev/null || true
+                        fi
+                        printf '%s\n' "$new" > "$target"
+                        chmod 444 "$target" 2> /dev/null || true
+                        printf '%s\n' "$want"
+                        exit 1
+                        ;;
+                    silent-ignore)
+                        chmod 444 "$target" 2> /dev/null || true
+                        printf '%s\n' "$want"
+                        exit 0
+                        ;;
+                esac
+                # ok (default): display and truth both move.
+                if [ -f "$target" ]; then
+                    chmod u+w "$target" 2> /dev/null || true
+                fi
+                printf '%s\n' "$new" > "$target"
+                chmod 444 "$target" 2> /dev/null || true
+                printf '%s\n' "$want" > "$truth"
                 printf '%s\n' "$want"
                 exit 0
                 ;;
@@ -356,12 +396,16 @@ AC_DIR_FIX="$SANDBOX/ac"
 KBLIGHT_DIR_FIX="$SANDBOX/kblight"
 
 reset_bat() {
+    chmod -R u+w "$BAT_DIR" "$AC_DIR_FIX" "$KBLIGHT_DIR_FIX" 2> /dev/null || true
     rm -rf "$BAT_DIR" "$AC_DIR_FIX" "$KBLIGHT_DIR_FIX"
     rm -f "$FAKE_ECTOOL_MODE_FILE"
+    rm -f "$FAKE_SUDO_TEE_MODE_FILE"
+    rm -f "$FAKE_SUDO_TEE_LOG"
     mkdir -p "$BAT_DIR" "$AC_DIR_FIX/AC"
     printf '1\n' > "$AC_DIR_FIX/AC/online"
     FAKE_ECTOOL_MODE=ok
     FAKE_SUDO_TEE_FAIL=0
+    FAKE_SUDO_TEE_MODE=ok
     C640_ECTOOL_BIN="$STUB_BIN/ectool"
 }
 
@@ -372,6 +416,14 @@ set_cap() {
 set_behaviour() {
     printf '%s\n' "$1" > "$BAT_DIR/charge_behaviour"
     chmod 444 "$BAT_DIR/charge_behaviour"
+    # Seed the ground-truth sidecar with the active token of the
+    # seeded display, so fixtures start display == truth.
+    local active_tok
+    active_tok=$(printf '%s\n' "$1" | sed -n 's/.*\[\(.*\)\].*/\1/p')
+    if [ -z "$active_tok" ]; then
+        active_tok=$(printf '%s\n' "$1" | awk '{print $1}')
+    fi
+    printf '%s\n' "$active_tok" > "$BAT_DIR/charge_behaviour.truth"
 }
 
 set_ac() {
@@ -562,6 +614,12 @@ FAKE_ECTOOL_MODE=fail
 run_control battery-eval 85
 assert_rc_eq 0 "$RUN_RC" "sysfs write inhibit (ectool fail): battery-eval"
 assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "sysfs write inhibit: brackets moved, list preserved"
+truth_val="$(cat "$BAT_DIR/charge_behaviour.truth" 2> /dev/null || true)"
+if [ "$truth_val" = "inhibit-charge" ]; then
+    ok
+else
+    fail "sysfs write inhibit: truth sidecar expected 'inhibit-charge', got '$truth_val'"
+fi
 
 reset_bat
 set_cap 50
@@ -644,6 +702,132 @@ reset_systemctl 0
 run_control battery-limit 85
 assert_rc_eq 0 "$RUN_RC" "battery-limit with inactive daemon: rc"
 assert_not_contains "still enforces the previous limit" "$RUN_OUT" "battery-limit with inactive daemon: no stale-limit warning"
+
+# ---------------------------------------------------------------------------
+# 2b. Cached charge_behaviour can no longer confirm (Stage 1)
+# ---------------------------------------------------------------------------
+
+# KEY: cache-fail moves the display brackets to inhibit-charge while the
+# truth sidecar stays auto and the write fails. Eval 1 must fail, and
+# eval 2 (display already reads inhibit-charge) must ALSO fail: under
+# the old already-active shortcut eval 2 returned 0 from the cached
+# readback alone without any write.
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_SUDO_TEE_MODE=cache-fail
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "cache-fail eval1: battery-eval"
+assert_contains "write-failed" "$RUN_OUT" "cache-fail eval1: reason names sysfs write-failed"
+assert_contains "[inhibit-charge]" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "cache-fail eval1: display brackets moved despite EC failure"
+truth_val="$(cat "$BAT_DIR/charge_behaviour.truth" 2> /dev/null || true)"
+if [ "$truth_val" = "auto" ]; then
+    ok
+else
+    fail "cache-fail eval1: truth sidecar expected 'auto', got '$truth_val'"
+fi
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "cache-fail eval2 (display already inhibit): battery-eval"
+assert_contains "write-failed" "$RUN_OUT" "cache-fail eval2: reason names sysfs write-failed"
+assert_not_contains "confirmed by sysfs" "$RUN_OUT" "cache-fail eval2: no sysfs success claim"
+assert_contains "[inhibit-charge]" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "cache-fail eval2: display shows [inhibit-charge]"
+truth_val="$(cat "$BAT_DIR/charge_behaviour.truth" 2> /dev/null || true)"
+if [ "$truth_val" = "auto" ]; then
+    ok
+else
+    fail "cache-fail eval2: truth sidecar expected 'auto', got '$truth_val'"
+fi
+
+# already-active + mode ok + ectool fail -> rc 0 degraded, and the
+# write is actually attempted through fake sudo tee (no shortcut).
+reset_bat
+set_cap 95
+set_behaviour "[inhibit-charge] auto force-discharge"
+FAKE_SUDO_TEE_MODE=ok
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "already inhibit + mode ok + ectool fail: battery-eval degraded rc0"
+assert_contains "degraded" "$RUN_OUT" "already inhibit + mode ok: degraded warning"
+tee_calls="$(grep -c 'tee charge_behaviour' "$FAKE_SUDO_TEE_LOG" 2> /dev/null || true)"
+assert_rc_eq 1 "${tee_calls:-0}" "already inhibit + mode ok: fake sudo tee invoked (write attempted)"
+truth_val="$(cat "$BAT_DIR/charge_behaviour.truth" 2> /dev/null || true)"
+if [ "$truth_val" = "inhibit-charge" ]; then
+    ok
+else
+    fail "already inhibit + mode ok: truth sidecar expected 'inhibit-charge', got '$truth_val'"
+fi
+
+# silent-ignore: tee exits 0 but nothing moves, so readback differs.
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_SUDO_TEE_MODE=silent-ignore
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "silent-ignore + ectool fail: battery-eval"
+assert_contains "readback-mismatch" "$RUN_OUT" "silent-ignore: reason names readback-mismatch"
+assert_contains "[auto] inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "silent-ignore: display unchanged"
+truth_val="$(cat "$BAT_DIR/charge_behaviour.truth" 2> /dev/null || true)"
+if [ "$truth_val" = "auto" ]; then
+    ok
+else
+    fail "silent-ignore: truth sidecar expected 'auto' (unchanged), got '$truth_val'"
+fi
+
+# cache-fail + ectool ok -> degraded rc 0 via ectool, reason names
+# the sysfs write failure.
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_SUDO_TEE_MODE=cache-fail
+FAKE_ECTOOL_MODE=ok
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "cache-fail + ectool ok: battery-eval degraded rc0"
+assert_contains "degraded" "$RUN_OUT" "cache-fail + ectool ok: degraded warning"
+assert_contains "write-failed" "$RUN_OUT" "cache-fail + ectool ok: reason names sysfs write-failed"
+
+# Reason distinctness (each with failing ectool): absent vs empty vs
+# unsupported vs unreadable must be distinguishable in the message.
+reset_bat
+set_cap 50
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "sysfs absent + ectool fail: battery-eval"
+assert_contains "sysfs absent" "$RUN_OUT" "sysfs absent: reason says absent"
+assert_not_contains "sysfs unsupported" "$RUN_OUT" "sysfs absent: reason is not unsupported"
+
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge"
+chmod u+w "$BAT_DIR/charge_behaviour"
+: > "$BAT_DIR/charge_behaviour"
+chmod 444 "$BAT_DIR/charge_behaviour"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "sysfs empty + ectool fail: battery-eval"
+assert_contains "sysfs empty" "$RUN_OUT" "sysfs empty: reason says empty"
+assert_not_contains "sysfs unsupported" "$RUN_OUT" "sysfs empty: reason is not unsupported"
+
+reset_bat
+set_cap 95
+set_behaviour "[auto] force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "sysfs unsupported + ectool fail: battery-eval"
+assert_contains "sysfs unsupported" "$RUN_OUT" "sysfs unsupported: reason says unsupported"
+assert_not_contains "sysfs absent" "$RUN_OUT" "sysfs unsupported: reason is not absent"
+
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+chmod 000 "$BAT_DIR/charge_behaviour"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+chmod 644 "$BAT_DIR/charge_behaviour"
+assert_rc_nonzero "$RUN_RC" "sysfs unreadable (chmod 000) + ectool fail: battery-eval"
+assert_contains "sysfs unreadable" "$RUN_OUT" "sysfs unreadable: reason says unreadable"
+assert_not_contains "sysfs unsupported" "$RUN_OUT" "sysfs unreadable: reason is not unsupported"
 
 # ---------------------------------------------------------------------------
 # 3. Fan / keyboard-backlight honesty (E2)
