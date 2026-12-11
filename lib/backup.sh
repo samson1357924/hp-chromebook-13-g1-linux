@@ -315,53 +315,205 @@ manifest_add_service_user() {
     # means a rerun while logged in fixes the install/enable but does
     # NOT heal this record: the pre-install service state remains
     # unknown permanently. That tradeoff is accepted over guessing.
-    # A unit that is simply absent on a reachable bus (probe ok, cat
-    # fails) is known-disabled, not unknown.
+    # A cat failure on a reachable bus is NOT trusted as "absent unit"
+    # on its own: the bus/unit may have raced between probe and cat
+    # (see the re-probe + cross-check below). Unit and component are
+    # validated before any systemctl call (and re-validated in the
+    # python writer) so a leading-dash unit or component, slash- or
+    # whitespace/control-containing value cannot be smuggled into
+    # systemctl/sudo argv parsing. Capture subprocesses are bounded
+    # with timeout(1) when available (timeout --kill-after=2s 5s:
+    # SIGTERM at 5s, SIGKILL 2s later for a process that ignores
+    # TERM, yielding rc 137 rather than hanging): a timeout on
+    # id/probe classifies as bus-unavailable (unknown), on cat it
+    # feeds the re-probe logic, and on a state query it records
+    # unknown rather than a guessed false. On the cat-ok path an
+    # either-nonzero (small rc) state result is only trusted as
+    # observed when a post-query show-environment re-probe still
+    # succeeds (see below).
     local unit="$1" component="$2" user="$3"
     if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         log_error "Invalid user '$user' for user service record of $unit; refusing to record it."
+        return 1
+    fi
+    if ! [[ "$unit" =~ ^[A-Za-z0-9_.@:-]+$ ]] || [[ "$unit" == -* ]]; then
+        log_error "Invalid unit '$unit' for user service record (component $component, user $user); refusing to record it."
+        return 1
+    fi
+    if ! [[ "$component" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+        log_error "Invalid component '$component' for user service record of $unit (user $user); refusing to record it."
         return 1
     fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would record user service state: $unit for user $user"
         return 0
     fi
+    local -a id_cmd=(id -u "$user")
+    if command -v timeout > /dev/null 2>&1; then
+        id_cmd=(timeout --kill-after=2s 5s "${id_cmd[@]}")
+    fi
     local uid=""
-    uid="$(id -u "$user" 2> /dev/null)" || uid=""
+    uid="$("${id_cmd[@]}" 2> /dev/null)" || uid=""
     local enabled=0 active=0 unknown=0
     if ! [[ "$uid" =~ ^[0-9]+$ ]]; then
         unknown=1
-        log_warn "Cannot determine UID for user '$user'; recording service state for $unit as unknown (rollback will not touch its service state; file tracking still protects the unit)."
+        log_warn "Cannot determine UID for user '$user'; service state for $unit will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
     else
         local -a user_systemctl=(sudo -u "$user" env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user)
+        if command -v timeout > /dev/null 2>&1; then
+            user_systemctl=(timeout --kill-after=2s 5s "${user_systemctl[@]}")
+        fi
         # Probe bus reachability directly (rc only; stderr text is
         # kept for the warning log, never classified on).
         local probe_err="" probe_rc=0
         probe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || probe_rc=$?
         if [ "$probe_rc" -ne 0 ]; then
             unknown=1
-            log_warn "User bus for '$user' unavailable while capturing $unit state (show-environment failed${probe_err:+: $probe_err}); recording it as unknown (rollback will not touch its service state; file tracking still protects the unit). A rerun while logged in will not recapture this state (first record wins)."
+            log_warn "User bus for '$user' unavailable while capturing $unit state (show-environment failed${probe_err:+: $probe_err}); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit). A rerun while logged in will not recapture this state."
         else
-            local cat_rc=0
+            local cat_rc=0 en_rc=0 ac_rc=0
+            local postprobe_err="" postprobe_rc=0
             "${user_systemctl[@]}" cat "$unit" > /dev/null 2>&1 || cat_rc=$?
             if [ "$cat_rc" -eq 0 ]; then
-                "${user_systemctl[@]}" is-enabled "$unit" > /dev/null 2>&1 && enabled=1 || enabled=0
-                "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 && active=1 || active=0
+                "${user_systemctl[@]}" is-enabled "$unit" > /dev/null 2>&1 || en_rc=$?
+                # A timeout (124/137) on the first state query already
+                # classifies the capture as unknown below, so skip the
+                # second query instead of spending another timeout on it.
+                if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
+                    "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                fi
+                if [ "$en_rc" -eq 0 ]; then
+                    enabled=1
+                fi
+                if [ "$ac_rc" -eq 0 ]; then
+                    active=1
+                fi
+                if [ "$en_rc" -eq 124 ] || [ "$en_rc" -eq 137 ] || [ "$ac_rc" -eq 124 ] || [ "$ac_rc" -eq 137 ]; then
+                    # timeout(1) killed a state query (rc 124 for TERM,
+                    # 137 when --kill-after had to SIGKILL): the unit
+                    # exists (cat succeeded) but its state was not
+                    # observed, so do not guess false.
+                    unknown=1
+                    enabled=0
+                    active=0
+                    log_warn "Timed out capturing enabled/active state of $unit for user '$user'; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
+                    # rc >= 128 not from a timeout above is death by
+                    # signal (128+signum): legitimate is-enabled/
+                    # is-active rcs are small, so the state was not
+                    # observed — unknown directly, with no post-query
+                    # re-probe.
+                    unknown=1
+                    enabled=0
+                    active=0
+                    log_warn "Capturing enabled/active state of $unit for user '$user' died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                elif [ "$en_rc" -ne 0 ] || [ "$ac_rc" -ne 0 ]; then
+                    # Either query returned a small nonzero rc
+                    # (disabled/inactive as far as it reported) — but
+                    # the bus may have died between cat and that query,
+                    # making it fail for the wrong reason. Only trust
+                    # the recorded values when a post-query
+                    # show-environment re-probe still reaches the bus;
+                    # if it fails (incl. timeout), the state was not
+                    # observed — unknown, resetting both flags false.
+                    # Uniform either-nonzero probing (rather than
+                    # exempting en-nonzero/ac-rc0, which the later rc0
+                    # corroborates) keeps this simple; both rc0 needs
+                    # no re-probe.
+                    postprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || postprobe_rc=$?
+                    if [ "$postprobe_rc" -ne 0 ]; then
+                        unknown=1
+                        enabled=0
+                        active=0
+                        log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after is-enabled/is-active returned nonzero (is-enabled rc=$en_rc, is-active rc=$ac_rc)); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    fi
+                fi
             else
-                # Reachable bus, absent unit: known disabled/inactive
-                # (the common fresh-install case — the installer is
-                # about to create and enable the unit).
-                enabled=0
-                active=0
+                # Probe ok but cat failed (including a cat timeout):
+                # an absent unit OR a transient bus/unit race between
+                # probe and cat. Re-probe the bus, then cross-check
+                # with is-enabled/is-active (rc only, never stderr
+                # text): rc 0 from either definitively reports the
+                # unit enabled/active, i.e. it exists and the cat
+                # failure was a race — record unknown. Only when both
+                # return small nonzero rcs (is-enabled 1=disabled /
+                # >1 not-found, is-active nonzero = inactive/not-found;
+                # not timeout 124/137 and not signal death >= 128) AND
+                # a post-query show-environment re-probe still succeeds
+                # is the unit treated as known-absent (the common
+                # fresh-install case — the installer is about to create
+                # and enable the unit): the bus was reachable before
+                # and after the cross-check, so the nonzero rcs are
+                # attributed to disabled/inactive/absent rather than a
+                # dead bus. That narrows the race window but cannot
+                # eliminate a bus drop-and-recovery between probes; a
+                # failed post-query re-probe records unknown instead.
+                # (The cat-ok path above post-probes on either-nonzero
+                # for the same reason; here either rc0 already routes
+                # to unknown, so only the both-nonzero known-absent
+                # conclusion needs the re-probe.)
+                local reprobe_err="" reprobe_rc=0
+                reprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || reprobe_rc=$?
+                if [ "$reprobe_rc" -ne 0 ]; then
+                    unknown=1
+                    log_warn "User bus for '$user' became unavailable while capturing $unit state (show-environment re-probe failed${reprobe_err:+: $reprobe_err} after cat failed); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                else
+                    "${user_systemctl[@]}" is-enabled "$unit" > /dev/null 2>&1 || en_rc=$?
+                    # A timeout (124/137) on the first cross-check
+                    # query already classifies the capture as unknown
+                    # below, so skip the second query instead of
+                    # spending another timeout on it (mirrors the
+                    # cat-ok path above).
+                    if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
+                        "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                    fi
+                    if [ "$en_rc" -eq 124 ] || [ "$en_rc" -eq 137 ] || [ "$ac_rc" -eq 124 ] || [ "$ac_rc" -eq 137 ]; then
+                        unknown=1
+                        log_warn "Timed out cross-checking $unit state for user '$user' after cat failed; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
+                        # Signal death (128+signum, not a timeout): the
+                        # state was not observed — unknown directly.
+                        unknown=1
+                        log_warn "Cross-checking $unit state for user '$user' after cat failed died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    elif [ "$en_rc" -eq 0 ] || [ "$ac_rc" -eq 0 ]; then
+                        unknown=1
+                        log_warn "systemctl cat failed for $unit (user '$user') but is-enabled/is-active report it enabled/active, so the capture raced a transient bus/unit change; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    else
+                        # Both nonzero small rcs: trust known-absent only
+                        # if the bus is still reachable on a post-query
+                        # re-probe; a failed re-probe (incl. timeout)
+                        # means the state was not observed — unknown.
+                        postprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || postprobe_rc=$?
+                        if [ "$postprobe_rc" -ne 0 ]; then
+                            unknown=1
+                            log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after cat failed and is-enabled/is-active reported disabled/inactive); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                        else
+                            enabled=0
+                            active=0
+                        fi
+                    fi
+                fi
             fi
         fi
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
-    sudo python3 -c '
+    # The python writer's stderr is captured (stdout discarded) so a
+    # dedup-hit note can be surfaced via log_warn below instead of
+    # leaking raw, and so the bash warnings above never assert
+    # "recorded as unknown" before the first-record-wins outcome is
+    # known. Corrupt-manifest errors are re-emitted via log_error.
+    local py_err="" py_rc=0
+    py_err="$(sudo python3 -c '
 import json, re, sys, os
 mp, name, comp, enabled, active, user, unknown = sys.argv[1:8]
 if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user or ""):
     print(f"Error: invalid user {user!r} for service record of {name}", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", name or "") or name.startswith("-"):
+    print(f"Error: invalid unit {name!r} for service record (component {comp!r}, user {user})", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", comp or ""):
+    print(f"Error: invalid component {comp!r} for service record of {name} (user {user})", file=sys.stderr)
     sys.exit(1)
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(mp):
@@ -384,7 +536,13 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
-if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and s.get("user") == user for s in data["services"]):
+if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and s.get("user") == user for s in data["services"]):
+    # Dedup hit: first record wins. Note it on stderr so bash can
+    # surface it via log_warn; a bus-down reinstall must not silently
+    # appear to have recorded its (unknown) state over a known first
+    # record (or vice versa).
+    print(f"Note: service record for {name} (component {comp}, user {user}) already exists; keeping the first record (first record wins) and ignoring the newly captured state.", file=sys.stderr)
+else:
     rec = {
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1",
@@ -393,11 +551,29 @@ if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") 
     if unknown == "1":
         rec["state_unknown"] = True
     data["services"].append(rec)
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp, mp)
-' "$MANIFEST_FILE" "$unit" "$component" "$enabled" "$active" "$user" "$unknown" || return 1
+tmp = mp + f".tmp{os.getpid()}"
+try:
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+except BaseException:
+    # Do not orphan the writer tmp on a failed write/replace;
+    # the manifest itself is untouched until os.replace succeeds.
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$MANIFEST_FILE" "$unit" "$component" "$enabled" "$active" "$user" "$unknown" 2>&1 > /dev/null)" || py_rc=$?
+    if [ "$py_rc" -ne 0 ]; then
+        if [ -n "$py_err" ]; then
+            log_error "$py_err"
+        fi
+        return 1
+    fi
+    if [ -n "$py_err" ]; then
+        log_warn "Manifest writer note for user service record of $unit: $py_err"
+    fi
 }
 
 manifest_add_group() {

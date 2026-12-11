@@ -2273,7 +2273,12 @@ test_user_force_refresh_preserves_user() {
 #     target user, was_enabled/was_active captured via the owner bus
 #     (sudo -u <user> env XDG_RUNTIME_DIR=/run/user/<uid> systemctl
 #     --user ...), first record wins; a bus-unavailable capture records
-#     state_unknown; a malformed user argument is refused
+#     state_unknown; a malformed user argument is refused.
+#     Phase 1 (#70) adds 34 checks here: cat-race cross-check,
+#     re-probe failure, post-query re-probe failures (both-
+#     nonzero cat-fail cross-check and either-nonzero cat-ok
+#     queries), invalid unit/component rejection (with a valid-
+#     run log sanity check), and dedup-hit signaling.
 # ---------------------------------------------------------------------------
 write_user_service_stubs() {
     # $1=sandbox — fake sudo (exec stub preserving PATH), systemctl
@@ -2313,6 +2318,22 @@ done
 if [ "$user_mode" = "1" ] && [ -n "${STUB_BUS_DOWN_FILE:-}" ] && [ -e "$STUB_BUS_DOWN_FILE" ]; then
     echo "Failed to connect to user scope bus via local transport: No such file or directory" >&2
     exit 1
+fi
+if [ "$verb" = "show-environment" ] && [ -n "${STUB_PROBE_COUNT_FILE:-}" ]; then
+    # Probe-budget mode (cat-race re-probe tests): the first
+    # STUB_PROBE_OK_COUNT probes succeed, later ones fail, so a test
+    # can fail ONLY a re-probe after a cat failure or after cat-ok
+    # state queries.
+    probe_count=0
+    if [ -f "$STUB_PROBE_COUNT_FILE" ]; then
+        probe_count="$(cat "$STUB_PROBE_COUNT_FILE")"
+    fi
+    probe_count=$((probe_count + 1))
+    printf '%s' "$probe_count" > "$STUB_PROBE_COUNT_FILE"
+    if [ "$probe_count" -gt "${STUB_PROBE_OK_COUNT:-0}" ]; then
+        echo "Failed to connect to user scope bus via local transport: No such file or directory" >&2
+        exit 1
+    fi
 fi
 case "$verb" in
     cat)
@@ -2474,6 +2495,198 @@ test_user_service_capture() {
     else
         ok
     fi
+
+    # Phase 1 (#70) cat race: probe ok, cat fails (unit file absent),
+    # but is-enabled rc 0 on the cross-check -> the unit exists, so
+    # the capture raced a transient bus/unit change and must record
+    # state_unknown, not known-disabled.
+    sandbox="/tmp/rollback-test-usersvc-catrace"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/no-unit.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"state_unknown": true' "$svc" "cat-fail but is-enabled ok: capture records state_unknown"
+    assert_contains '"was_enabled": false' "$svc" "cat-fail but is-enabled ok: unknown record carries was_enabled=false"
+    assert_eq "2" "$(grep -c 'show-environment' "$sandbox/systemctl.log" || true)" "cat-fail path re-probes show-environment before trusting absent"
+
+    # Phase 1 (#70): probe ok, cat fails, re-probe fails -> the bus
+    # raced, so the capture is unknown (probe budget: only the first
+    # show-environment succeeds).
+    sandbox="/tmp/rollback-test-usersvc-reprobe"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state"
+    write_user_service_stubs "$sandbox"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/no-unit.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        export STUB_PROBE_COUNT_FILE="$2/probe-count" STUB_PROBE_OK_COUNT=1
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"state_unknown": true' "$svc" "cat-fail plus re-probe-fail: capture records state_unknown"
+    assert_contains '"was_enabled": false' "$svc" "cat-fail plus re-probe-fail: unknown record carries was_enabled=false"
+    assert_eq "2" "$(cat "$sandbox/probe-count")" "cat-fail path attempted the show-environment re-probe"
+
+    # Phase 1 (#70) post-query re-probe: probe ok, cat fails,
+    # re-probe ok (probe budget 2), is-enabled/is-active both rc 1
+    # (would conclude known-absent), but the post-query
+    # show-environment re-probe (3rd) fails -> unknown, not
+    # known-false: the bus died between the cross-check and the
+    # re-probe, so the both-nonzero result was not trustworthy.
+    sandbox="/tmp/rollback-test-usersvc-postprobe"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state"
+    write_user_service_stubs "$sandbox"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/no-unit.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        export STUB_PROBE_COUNT_FILE="$2/probe-count" STUB_PROBE_OK_COUNT=2
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"state_unknown": true' "$svc" "cat-fail plus post-query re-probe-fail: capture records state_unknown"
+    assert_contains '"was_enabled": false' "$svc" "cat-fail plus post-query re-probe-fail: unknown record carries was_enabled=false"
+    assert_eq "3" "$(cat "$sandbox/probe-count")" "post-query re-probe attempted after both-nonzero cross-check"
+
+    # Phase 1 (#70) LOW-1 post-query re-probe on the cat-ok path:
+    # probe ok (budget 1), cat ok, is-enabled rc 0 but is-active
+    # rc 1 (inactive default in the stub: no active flag file), so
+    # either-nonzero fires the post-query show-environment
+    # re-probe, which fails (2nd probe, over budget) -> unknown
+    # with both flags reset false, not known enabled/inactive.
+    sandbox="/tmp/rollback-test-usersvc-catpostprobe"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        export STUB_PROBE_COUNT_FILE="$2/probe-count" STUB_PROBE_OK_COUNT=1
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"state_unknown": true' "$svc" "cat-ok plus post-query re-probe-fail on either-nonzero: capture records state_unknown"
+    assert_contains '"was_enabled": false' "$svc" "cat-ok plus post-query re-probe-fail: unknown record resets was_enabled=false"
+    assert_contains '"was_active": false' "$svc" "cat-ok plus post-query re-probe-fail: unknown record carries was_active=false"
+    assert_eq "2" "$(cat "$sandbox/probe-count")" "cat-ok either-nonzero queried the post-query show-environment re-probe"
+
+    # Phase 1 (#70): invalid unit/component arguments are rejected
+    # (rc 1) before any systemctl call, with the manifest untouched.
+    sandbox="/tmp/rollback-test-usersvc-invalid"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    if [ -s "$sandbox/systemctl.log" ]; then
+        ok
+    else
+        fail "invalid-arg setup: valid run must leave a non-empty systemctl.log (sanity for the no-systemctl-calls check below)"
+    fi
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    : > "$sandbox/systemctl.log"
+    local bad_unit bad_rc
+    for bad_unit in "" "-demo.service" "bad/unit.service"; do
+        bad_rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+            export STUB_BUS_DOWN_FILE="$2/bus-down"
+            source "$1/lib/backup.sh"
+            manifest_add_service_user "$3" "demo" "alice"
+        ' "$bad_unit")"
+        if [ "$bad_rc" -ne 0 ]; then ok; else fail "invalid unit '$bad_unit' must be rejected (rc=$bad_rc)"; fi
+        assert_contains "Invalid unit" "$(cat "$sandbox/out.txt")" "invalid unit '$bad_unit' is reported"
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "invalid unit '$bad_unit': manifest untouched"
+    done
+    bad_rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "" "alice"
+    ')"
+    if [ "$bad_rc" -ne 0 ]; then ok; else fail "empty component must be rejected (rc=$bad_rc)"; fi
+    assert_contains "Invalid component" "$(cat "$sandbox/out.txt")" "empty component is reported"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "empty component: manifest untouched"
+    bad_rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "-demo" "alice"
+    ')"
+    if [ "$bad_rc" -ne 0 ]; then ok; else fail "leading-dash component must be rejected (rc=$bad_rc)"; fi
+    assert_contains "Invalid component" "$(cat "$sandbox/out.txt")" "leading-dash component is reported"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "leading-dash component: manifest untouched"
+    if [ ! -s "$sandbox/systemctl.log" ]; then ok; else fail "invalid unit/component must be rejected before any systemctl call"; fi
+
+    # Phase 1 (#70): a dedup hit is observable. A bus-down reinstall
+    # must not silently appear to record unknown over the known
+    # first record: the writer note surfaces via log_warn and the
+    # first (known) record is kept unchanged.
+    sandbox="/tmp/rollback-test-usersvc-dedup"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    '
+    : > "$sandbox/bus-down"
+    local dedup_rc
+    dedup_rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_BUS_DOWN_FILE="$2/bus-down"
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    ')"
+    assert_eq "0" "$dedup_rc" "dedup-hit reinstall still succeeds"
+    assert_contains "already exists" "$(cat "$sandbox/out.txt")" "dedup hit surfaces the writer note"
+    assert_contains "ignoring the newly captured state" "$(cat "$sandbox/out.txt")" "dedup hit states the new capture is ignored"
+    svc="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", []); print(len(s), s[0]["was_enabled"], s[0]["was_active"], "state_unknown" in s[0])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1 True True False" "$svc" "dedup hit keeps the known first record unchanged"
 }
 
 # ---------------------------------------------------------------------------
