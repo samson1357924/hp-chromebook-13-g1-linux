@@ -168,3 +168,32 @@ jobs:
           printf '%s\n' '#!/bin/bash' 'case "$1" in' '  is-enabled|is-active|is-system-running|is-failed) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           bash tests/rollback-test.sh
+
+  rollback-tests-py311:
+    name: Backup / Rollback Sandbox Tests (Python 3.11 Required)
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.11-slim@sha256:7032841967d07aa3353905945dc186901c89b6b319c61425f4439f677a4a8a34
+      options: --user root
+    steps:
+      - name: Prepare Minimal Container Environment
+        run: |
+          apt-get update -y
+          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo
+          python3 --version
+          python3.11 --version
+          test "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "3.11"
+
+      - name: Checkout Code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run Rollback Sandbox Tests (pre-3.12 required)
+        env:
+          ROLLBACK_TEST_REQUIRE_PRE312_PYTHON: '1'
+        run: |
+          # shellcheck disable=SC2016 # $1 is literal stub content
+          # systemctl stub so rollback_component's service restore works
+          # (container has no systemd; python subprocess.run needs systemctl)
+          printf '%s\n' '#!/bin/bash' 'case "$1" in' '  is-enabled|is-active|is-system-running|is-failed) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          chmod +x /usr/local/bin/systemctl
+          bash tests/rollback-test.sh

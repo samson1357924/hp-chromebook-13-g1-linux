@@ -7,9 +7,12 @@
 #
 #   sudo bash tests/rollback-test.sh
 #
-# Note: user-local python3.11/3.12 (e.g. under ~/.local/bin) are hidden by
-# sudo's secure_path, which trips the old-interpreter exercised guard; in
-# that case run `sudo env PATH="$PATH" bash tests/rollback-test.sh`.
+# Note: alternate python3.10/3.11/3.12 interpreters are optional for
+# ordinary runs (a SKIP line is printed if no pre-3.12 interpreter is
+# exercised); set ROLLBACK_TEST_REQUIRE_PRE312_PYTHON=1 only where a
+# pre-3.12 interpreter is guaranteed (dedicated CI job). Note sudo's
+# secure_path may hide user-local interpreters, affecting which
+# optional checks run.
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -545,20 +548,32 @@ EOF
 
     # The embedded Python must also run under older supported interpreters
     # (no backslash-escaped quotes inside f-string expressions). Passing
-    # under python3.12 is weak grammar evidence only (3.12 tolerates
-    # syntax 3.11 rejects); python3.11 is the binding case.
-    local pyver pybin exercised=0
-    for pyver in python3.11 python3.12; do
+    # under 3.12 is weak grammar evidence only (PEP 701 tolerates syntax
+    # 3.11 rejects); the binding case is an actual 3.10/3.11 interpreter
+    # by version query, not binary name.
+    local pyver pybin actual default_pyver="" pre312=0
+    default_pyver="$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2> /dev/null || true)"
+    case "$default_pyver" in
+        3.10 | 3.11) pre312=1 ;;
+    esac
+    for pyver in python3.10 python3.11 python3.12; do
         pybin="$(command -v "$pyver" || true)"
         [ -n "$pybin" ] || continue
-        exercised=$((exercised + 1))
+        actual="$("$pybin" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2> /dev/null || true)"
+        case "$actual" in
+            3.10 | 3.11) pre312=1 ;;
+        esac
         rc=0
         run_list "$sandbox" "$pybin" || rc=$?
         assert_eq "0" "$rc" "--list succeeds under $pyver"
         assert_contains "Total installed entries: 2" "$(cat "$sandbox/list.out")" "--list under $pyver shows the record count"
     done
-    if [ "$exercised" -eq 0 ]; then
-        fail "--list old-interpreter matrix exercised neither python3.11 nor python3.12"
+    if [ "$pre312" -eq 0 ]; then
+        if [ "${ROLLBACK_TEST_REQUIRE_PRE312_PYTHON:-0}" = "1" ]; then
+            fail "--list pre-3.12 matrix required (ROLLBACK_TEST_REQUIRE_PRE312_PYTHON=1) but neither python3.10 nor python3.11 (named or default) was exercised"
+        else
+            echo "SKIP: --list pre-3.12 interpreter checks (python3.10/python3.11) not exercised; not required for ordinary runs"
+        fi
     fi
 }
 
