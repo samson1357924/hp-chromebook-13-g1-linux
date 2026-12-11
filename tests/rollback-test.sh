@@ -779,7 +779,9 @@ test_list_legacy_record_without_optional_fields() {
 # ---------------------------------------------------------------------------
 # 24. backup-restore.sh --list escapes surrogates and control characters
 #     in record fields instead of emitting raw bytes that could forge
-#     extra listing rows
+#     extra listing rows. Sub-fixtures also cover a literal backslash
+#     versus a newline, C1/Zl/Zp/bidi and astral-tag escapes, and
+#     printable Unicode preservation.
 # ---------------------------------------------------------------------------
 test_list_surrogate_and_controls_escaped() {
     local sandbox
@@ -827,6 +829,68 @@ test_list_surrogate_and_controls_escaped() {
     local byte_rc=0
     python3 -c 'import sys; d = open(sys.argv[1], "rb").read(); sys.exit(1 if (b"\x00" in d or b"\x1b" in d) else 0)' "$sandbox/list.out" || byte_rc=$?
     assert_eq "0" "$byte_rc" "--list must not write raw NUL or ESC bytes for escaped controls"
+
+    printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/a\\nb","component":"demo","installed_at":"2026-01-01 00:00:00"},{"target":"/etc/a\nb","component":"demo2","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+
+    rc=0
+    run_list "$sandbox" || rc=$?
+    assert_eq "0" "$rc" "--list succeeds with a literal backslash and a newline in targets"
+
+    out="$(cat "$sandbox/list.out")"
+    assert_contains "Total installed entries: 2" "$out" "--list shows both records with backslash and newline targets"
+    assert_contains '[1] Component: demo | Target: /etc/a\\nb | Installed: 2026-01-01 00:00:00' "$out" "--list escapes a literal backslash as a double backslash"
+    assert_contains '[2] Component: demo2 | Target: /etc/a\nb | Installed: 2026-01-01 00:00:00' "$out" "--list escapes a newline as a single-backslash escape"
+    if cmp -s "$sandbox/before.json" "$sandbox/manifest/install-manifest.json"; then
+        ok
+    else
+        fail "--list leaves a backslash-newline manifest untouched"
+    fi
+    assert_no_match_in_files 'Traceback|SyntaxError' "--list must not raise a Python traceback on backslash and newline targets" "$sandbox/list.out" "$sandbox/list.err"
+
+    printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/x\u0085  [99] Component: forged | Target: /etc/evil","component":"demo","installed_at":"2026-01-01 00:00:00"},{"target":"/etc/x\u009b\u2028\u2029\u202e\u200e\u2066\u2060\ufeff\u061c\udb40\udc01y","component":"demo2","installed_at":"2026-01-02 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+
+    rc=0
+    run_list "$sandbox" || rc=$?
+    assert_eq "0" "$rc" "--list succeeds with C1, Zl/Zp, and bidi escapes in targets"
+
+    out="$(cat "$sandbox/list.out")"
+    assert_contains "Total installed entries: 2" "$out" "--list shows both records with C1 and bidi targets"
+    assert_contains '[1] Component: demo | Target: /etc/x\u0085  [99] Component: forged | Target: /etc/evil | Installed: 2026-01-01 00:00:00' "$out" "--list escapes a C1 control without forging a row"
+    assert_contains '[2] Component: demo2 | Target: /etc/x\u009b\u2028\u2029\u202e\u200e\u2066\u2060\ufeff\u061c\U000e0001y | Installed: 2026-01-02 00:00:00' "$out" "--list escapes C1, Zl/Zp, bidi, and astral-tag characters"
+    if cmp -s "$sandbox/before.json" "$sandbox/manifest/install-manifest.json"; then
+        ok
+    else
+        fail "--list leaves a C1 and bidi manifest untouched"
+    fi
+    assert_no_match_in_files 'Traceback|SyntaxError' "--list must not raise a Python traceback on C1 and bidi targets" "$sandbox/list.out" "$sandbox/list.err"
+
+    byte_rc=0
+    python3 -c 'import sys; d = open(sys.argv[1], "rb").read(); bad = [b"\xc2\x85", b"\xc2\x9b", b"\xe2\x80\xa8", b"\xe2\x80\xa9", b"\xe2\x80\xae", b"\xe2\x80\x8e", b"\xe2\x81\xa6", b"\xe2\x81\xa0", b"\xef\xbb\xbf", b"\xd8\x9c", b"\xf3\xa0\x80\x81", b"\n  [99]"]; sys.exit(1 if any(s in d for s in bad) else 0)' "$sandbox/list.out" || byte_rc=$?
+    assert_eq "0" "$byte_rc" "--list must not write raw C1, Zl/Zp, bidi, or forged-row bytes"
+
+    printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/caf\u00e9-\u4e2d\u6587-\ud83d\ude00.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+
+    rc=0
+    LC_ALL=C PYTHONUTF8=1 \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        LOG_FILE="$sandbox/log.txt" \
+        bash "$REPO_ROOT/scripts/backup-restore.sh" --list \
+        > "$sandbox/list.out" 2> "$sandbox/list.err" || rc=$?
+    assert_eq "0" "$rc" "--list succeeds with printable Unicode escapes in a target"
+
+    byte_rc=0
+    python3 -c 'import sys; d = open(sys.argv[1], "rb").read(); present = [b"\xc3\xa9", b"\xe4\xb8\xad\xe6\x96\x87", b"\xf0\x9f\x98\x80"]; absent = [b"\\u00e9", b"\\u4e2d", b"\\U0001f600"]; sys.exit(0 if all(s in d for s in present) and all(s not in d for s in absent) else 1)' "$sandbox/list.out" || byte_rc=$?
+    assert_eq "0" "$byte_rc" "--list preserves printable Unicode as raw UTF-8"
+    if cmp -s "$sandbox/before.json" "$sandbox/manifest/install-manifest.json"; then
+        ok
+    else
+        fail "--list leaves a printable-Unicode manifest untouched"
+    fi
+    assert_no_match_in_files 'Traceback|SyntaxError' "--list must not raise a Python traceback on printable Unicode" "$sandbox/list.out" "$sandbox/list.err"
 }
 
 # ---------------------------------------------------------------------------
@@ -1006,6 +1070,7 @@ test_list_raw_utf8_ascii_locale() {
     assert_contains "Total installed entries: 1" "$out" "--list shows the record count for a raw UTF-8 target"
     assert_contains '/etc/caf\xe9.conf' "$out" "--list shows the raw UTF-8 target escaped under the C locale"
     assert_no_match_in_files 'Traceback|SyntaxError' "--list must not raise a Python traceback on a raw UTF-8 target" "$sandbox/list.out" "$sandbox/list.err"
+    assert_no_match_in_files '\\u00e9' "--list must not field-escape é (ASCII encode step owns the fallback)" "$sandbox/list.out"
 }
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1116,22 @@ test_list_write_failures() {
 }
 
 # ---------------------------------------------------------------------------
+# 32. backup-restore.sh --list with a BOM-prefixed valid manifest
+#     fails cleanly as corrupt (plain utf-8 matches lib/backup.sh readers)
+# ---------------------------------------------------------------------------
+test_list_bom_manifest() {
+    local sandbox
+    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    printf '\357\273\277%s\n' '{"version":"2.0","records":[{"target":"/etc/demo.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+
+    local rc=0
+    run_list "$sandbox" || rc=$?
+    assert_corrupt_list_result "$sandbox" "$rc" "$sandbox/before.json" "could not read manifest"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -1084,6 +1165,7 @@ test_list_no_python_fallback
 test_list_backup_ls_failure
 test_list_raw_utf8_ascii_locale
 test_list_write_failures
+test_list_bom_manifest
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
