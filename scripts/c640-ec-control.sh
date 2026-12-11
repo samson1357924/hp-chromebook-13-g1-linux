@@ -40,6 +40,7 @@ _DAEMON_SLEEP_PID=""
 CHARGE_WANT=""
 CHARGE_ECTOOL_STATE=""
 CHARGE_SYSFS_RC=1
+CHARGE_SYSFS_REASON=""
 CHARGE_ECTOOL_RC=1
 CHARGE_CONFIRMED_BY=""
 BATTERY_EVAL_FAIL_REASON=""
@@ -180,19 +181,31 @@ _sysfs_charge_active() {
 }
 
 set_sysfs_charge_behaviour() {
-    # Request $1 via sysfs charge_behaviour, confirmed by readback.
-    # Returns 0 when confirmed (an already-active value counts),
-    # 1 when unsupported (file absent, unreadable, or $1 is not in the
-    # supported list parsed from the bracketed values),
-    # 2 when the write failed or readback still differs from $1.
+    # Request $1 via sysfs charge_behaviour, confirmed only by a
+    # successful write followed by a readback == $1. A matching
+    # readback alone never confirms: the driver may serve a cached
+    # current_behaviour without calling the EC, so an already-active
+    # cached value must still go through a fresh write attempt.
+    # Returns 0 when the write succeeded AND readback == $1,
+    # 1 when unsupported (file absent, unreadable, or empty, or $1 is
+    # not in the supported list parsed from the bracketed values),
+    # 2 when the write failed OR readback differs from $1 (or is
+    # unreadable/empty after the write).
+    # Sets CHARGE_SYSFS_REASON at every exit: absent, unreadable,
+    # empty, unsupported, write-failed, readback-mismatch, or ok.
     local want="$1"
     local file="$BAT0_DIR/charge_behaviour"
     if [ ! -f "$file" ]; then
+        CHARGE_SYSFS_REASON="absent"
         return 1
     fi
     local cur active supported token
-    cur=$(cat "$file" 2> /dev/null || true)
-    if [ -z "$cur" ]; then
+    if ! cur=$(cat "$file" 2> /dev/null); then
+        CHARGE_SYSFS_REASON="unreadable"
+        return 1
+    fi
+    if [ -z "${cur//[[:space:]]/}" ]; then
+        CHARGE_SYSFS_REASON="empty"
         return 1
     fi
     supported=0
@@ -207,22 +220,34 @@ set_sysfs_charge_behaviour() {
         fi
     done
     if [ "$supported" -ne 1 ]; then
+        CHARGE_SYSFS_REASON="unsupported"
         return 1
     fi
-    active=$(_sysfs_charge_active "$cur")
-    if [ "$active" = "$want" ]; then
-        return 0
-    fi
     if [ -w "$file" ]; then
-        echo "$want" > "$file" 2> /dev/null || return 2
+        if ! echo "$want" 2> /dev/null > "$file"; then
+            CHARGE_SYSFS_REASON="write-failed"
+            return 2
+        fi
     else
-        echo "$want" | sudo tee "$file" > /dev/null 2>&1 || return 2
+        if ! echo "$want" | sudo tee "$file" > /dev/null 2>&1; then
+            CHARGE_SYSFS_REASON="write-failed"
+            return 2
+        fi
     fi
-    cur=$(cat "$file" 2> /dev/null || true)
+    if ! cur=$(cat "$file" 2> /dev/null); then
+        CHARGE_SYSFS_REASON="readback-mismatch"
+        return 2
+    fi
+    if [ -z "$cur" ]; then
+        CHARGE_SYSFS_REASON="readback-mismatch"
+        return 2
+    fi
     active=$(_sysfs_charge_active "$cur")
     if [ "$active" = "$want" ]; then
+        CHARGE_SYSFS_REASON="ok"
         return 0
     fi
+    CHARGE_SYSFS_REASON="readback-mismatch"
     return 2
 }
 
@@ -234,6 +259,7 @@ _apply_charge_state() {
     CHARGE_WANT="$1"
     CHARGE_ECTOOL_STATE="$2"
     CHARGE_SYSFS_RC=0
+    CHARGE_SYSFS_REASON=""
     set_sysfs_charge_behaviour "$CHARGE_WANT" || CHARGE_SYSFS_RC=$?
     CHARGE_ECTOOL_RC=0
     run_ec_chargecontrol "$CHARGE_ECTOOL_STATE" || CHARGE_ECTOOL_RC=$?
@@ -258,8 +284,22 @@ _charge_failure_reason() {
     local sysfs_reason ectool_reason
     case "$CHARGE_SYSFS_RC" in
         0) sysfs_reason="sysfs confirmed" ;;
-        1) sysfs_reason="sysfs unsupported (charge_behaviour absent or '$CHARGE_WANT' not in supported list)" ;;
-        *) sysfs_reason="sysfs write/readback failed" ;;
+        1)
+            case "$CHARGE_SYSFS_REASON" in
+                absent) sysfs_reason="sysfs absent (charge_behaviour absent)" ;;
+                unreadable) sysfs_reason="sysfs unreadable (charge_behaviour unreadable)" ;;
+                empty) sysfs_reason="sysfs empty (charge_behaviour empty)" ;;
+                unsupported) sysfs_reason="sysfs unsupported (charge_behaviour unsupported: '$CHARGE_WANT' not in supported list)" ;;
+                *) sysfs_reason="sysfs unsupported (charge_behaviour absent or '$CHARGE_WANT' not in supported list; reason=${CHARGE_SYSFS_REASON:-unknown})" ;;
+            esac
+            ;;
+        *)
+            case "$CHARGE_SYSFS_REASON" in
+                write-failed) sysfs_reason="sysfs write/readback failed (write-failed)" ;;
+                readback-mismatch) sysfs_reason="sysfs write/readback failed (readback-mismatch)" ;;
+                *) sysfs_reason="sysfs write/readback failed (${CHARGE_SYSFS_REASON:-unknown})" ;;
+            esac
+            ;;
     esac
     case "$CHARGE_ECTOOL_RC" in
         0) ectool_reason="ectool confirmed" ;;
