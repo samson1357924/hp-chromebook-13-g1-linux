@@ -471,7 +471,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         ) as mock_git:
             api_instance = mock_api_cls.return_value
             api_instance.get_compare_diff.return_value = "api diff"
-            api_instance.get_compare_files.return_value = ["x.py", "y.py"]
+            api_instance.get_compare_files.return_value = (["x.py", "y.py"], True)
             api_instance.get_pr.return_value = {
                 "number": 42,
                 "title": "Real title",
@@ -507,7 +507,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
             api_instance = mock_api_cls.return_value
             api_instance.get_compare_diff.return_value = "api diff"
-            api_instance.get_compare_files.return_value = ["x.py"]
+            api_instance.get_compare_files.return_value = (["x.py"], True)
             api_instance.get_pr.return_value = {
                 "number": 42,
                 "title": "Real title",
@@ -582,7 +582,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         ) as mock_git, contextlib.redirect_stderr(stderr):
             api_instance = mock_api_cls.return_value
             api_instance.get_compare_diff.return_value = "api diff"
-            api_instance.get_compare_files.return_value = ["x.py"]
+            api_instance.get_compare_files.return_value = (["x.py"], True)
             api_instance.get_pr.return_value = {
                 "number": 42, "title": "Real title", "body": "Real body",
                 "base": {"ref": "main", "sha": "e" * 40}, "head": {"ref": "feature", "sha": "a" * 40},
@@ -644,7 +644,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
             api_instance = mock_api_cls.return_value
             api_instance.get_compare_diff.return_value = "api diff"
-            api_instance.get_compare_files.return_value = ["x.py"]
+            api_instance.get_compare_files.return_value = (["x.py"], True)
             api_instance.get_pr.return_value = {
                 "number": 42, "title": "Live title", "body": "Live body",
                 "base": {"ref": "main", "sha": "e" * 40}, "head": {"ref": "feature", "sha": "b" * 40},
@@ -700,7 +700,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("b" * 40), self._pr_with_sha("b" * 40),
             ]
             api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            api_instance.get_compare_files.side_effect = [(["a.py"], True), (["b.py"], True)]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -728,7 +728,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("b" * 40), self._pr_with_sha("a" * 40),
             ]
             api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            api_instance.get_compare_files.side_effect = [(["a.py"], True), (["b.py"], True)]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             with self.assertRaises(RuntimeError) as cm:
@@ -751,7 +751,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.side_effect = RuntimeError("boom")
             api_instance.get_compare_diff.return_value = "api diff"
-            api_instance.get_compare_files.return_value = ["x.py"]
+            api_instance.get_compare_files.return_value = (["x.py"], True)
             api_instance.get_pr_diff.return_value = "api diff"
             api_instance.get_pr_files.return_value = (["x.py"], True)
             instance = mock_orch.return_value
@@ -782,7 +782,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("b" * 40, base_sha="2" * 40, base_ref="develop", title="Attempt2 title", body="Attempt2 body", head_ref="feature2"),
             ]
             api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            api_instance.get_compare_files.side_effect = [(["a.py"], True), (["b.py"], True)]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -819,7 +819,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("b" * 40, base_sha="1" * 40, base_ref="develop", title="T2", body="B2", head_ref="feature2"),
             ]
             api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            api_instance.get_compare_files.side_effect = [(["a.py"], True), (["b.py"], True)]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -845,7 +845,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("b" * 40, base_sha="3" * 40),
             ]
             api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            api_instance.get_compare_files.side_effect = [(["a.py"], True), (["b.py"], True)]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             with self.assertRaises(RuntimeError):
@@ -866,7 +866,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.return_value = self._pr_with_sha("b" * 40, base_sha="invalid")
             api_instance.get_compare_diff.return_value = "api diff"
-            api_instance.get_compare_files.return_value = ["x.py"]
+            api_instance.get_compare_files.return_value = (["x.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             with self.assertRaises(RuntimeError):
@@ -895,7 +895,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 "b" * 40, base_sha="1" * 40, base_ref="develop", title="Live title", body="Live body", head_ref="live-head"
             )
             api_instance.get_compare_diff.return_value = "api diff"
-            api_instance.get_compare_files.return_value = ["x.py"]
+            api_instance.get_compare_files.return_value = (["x.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -919,7 +919,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=2)
             api_instance.get_compare_diff.return_value = "compare diff"
-            api_instance.get_compare_files.return_value = ["only.py"]
+            api_instance.get_compare_files.return_value = (["only.py"], True)
             api_instance.get_pr_files.return_value = (["x.py", "y.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
@@ -949,7 +949,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=2)
             api_instance.get_compare_diff.return_value = "compare diff"
-            api_instance.get_compare_files.return_value = ["only.py"]
+            api_instance.get_compare_files.return_value = (["only.py"], True)
             api_instance.get_pr_files.return_value = (["only.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
@@ -985,7 +985,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
             api_instance.get_compare_diff.side_effect = RuntimeError("compare diff unavailable")
             api_instance.get_pr_diff.return_value = "diff-B"
-            api_instance.get_compare_files.return_value = ["a.py"]
+            api_instance.get_compare_files.return_value = (["a.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -1057,7 +1057,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
             api_instance.get_compare_diff.return_value = "diff-A"
-            api_instance.get_compare_files.return_value = ["a.py"]
+            api_instance.get_compare_files.return_value = (["a.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -1079,7 +1079,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
             api_instance.get_compare_diff.return_value = "diff-A"
-            api_instance.get_compare_files.return_value = ["a.py"]
+            api_instance.get_compare_files.return_value = (["a.py"], True)
             api_instance.get_compare_merge_base.return_value = "c" * 40
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
@@ -1100,7 +1100,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=1)
             api_instance.get_compare_diff.return_value = "diff-A"
-            api_instance.get_compare_files.return_value = ["a.py"]
+            api_instance.get_compare_files.return_value = (["a.py"], True)
             api_instance.get_compare_merge_base.return_value = ""
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
@@ -1130,7 +1130,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("b" * 40, base_sha="e" * 40, changed_files=1),
             ]
             api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_compare_files.side_effect = [["only.py"], ["b.py"]]
+            api_instance.get_compare_files.side_effect = [(["only.py"], True), (["b.py"], True)]
             api_instance.get_pr_files.return_value = (["only.py"], False)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
@@ -1145,6 +1145,273 @@ class TestGithubRunnerFlows(unittest.TestCase):
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.diff_text, "diff attempt2")
         self.assertEqual(ctx.changed_files, ["b.py"])
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 1)
+
+    def _run_api_fallback_capture(self, configure):
+        import github_runner
+
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            configure(api_instance)
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = None
+            exc = None
+            try:
+                rc = github_runner.main(["--mode=review"])
+            except Exception as caught:
+                exc = caught
+        return api_instance, instance, rc, exc
+
+    def test_review_api_unknown_count_300_anchored_incomplete_no_pulls(self) -> None:
+        files300 = [f"f{i}.py" for i in range(300)]
+
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.return_value = (files300, True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_not_called()
+        api_instance.publish_sticky_comment.assert_called_once()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertFalse(ctx.changed_files_complete)
+        self.assertIsNone(ctx.expected_changed_files)
+        self.assertEqual(ctx.changed_files, files300)
+
+    def test_review_api_unknown_pre_post_300_proves_anchored_complete(self) -> None:
+        files300 = [f"f{i}.py" for i in range(300)]
+
+        def configure(api) -> None:
+            api.get_pr.side_effect = [self._pr_with_sha("a" * 40), self._pr_with_sha("a" * 40, changed_files=300)]
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.return_value = (files300, True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_not_called()
+        instance.run_pr_review.assert_called_once()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 300)
+        self.assertEqual(ctx.changed_files, files300)
+
+    def test_review_api_unknown_count_299_anchored_complete_no_pulls(self) -> None:
+        files299 = [f"f{i}.py" for i in range(299)]
+
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.return_value = (files299, True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_not_called()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertIsNone(ctx.expected_changed_files)
+        self.assertEqual(ctx.changed_files, files299)
+
+    def test_review_api_known_300_anchored_complete_no_pulls(self) -> None:
+        files300 = [f"f{i}.py" for i in range(300)]
+
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=300)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.return_value = (files300, True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_not_called()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 300)
+        self.assertEqual(ctx.changed_files, files300)
+
+    def test_review_api_known_301_anchored_300_falls_back_to_pulls(self) -> None:
+        files300 = [f"f{i}.py" for i in range(300)]
+        files301 = [f"f{i}.py" for i in range(301)]
+
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=301)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.return_value = (files300, True)
+            api.get_pr_files.return_value = (files301, True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_called_once_with(42)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 301)
+        self.assertEqual(ctx.changed_files, files301)
+        self.assertEqual(ctx.snapshot_provenance, "unverified")
+
+    def test_review_api_duplicates_lying_flag_falls_back_to_pulls(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=2)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.return_value = (["a.py", "a.py"], True)
+            api.get_pr_files.return_value = (["x.py", "y.py"], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_called_once_with(42)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 2)
+        self.assertEqual(ctx.changed_files, ["x.py", "y.py"])
+
+    def test_review_api_duplicates_lying_flag_pulls_incomplete(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=2)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.return_value = (["a.py", "a.py"], True)
+            api.get_pr_files.return_value = (["a.py"], False)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_called_once_with(42)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertFalse(ctx.changed_files_complete)
+        self.assertEqual(ctx.changed_files, ["a.py"])
+
+    def test_review_api_malformed_compare_files_falls_back_to_pulls(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=2)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.side_effect = RuntimeError("Malformed compare response: missing files")
+            api.get_pr_files.return_value = (["x.py", "y.py"], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_called_once_with(42)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.changed_files, ["x.py", "y.py"])
+        self.assertEqual(ctx.snapshot_provenance, "unverified")
+
+    def test_review_api_malformed_compare_files_and_pulls_fail_closed(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=2)
+            api.get_compare_diff.return_value = "api diff"
+            api.get_compare_files.side_effect = RuntimeError("Malformed compare response: missing files")
+            api.get_pr_files.side_effect = RuntimeError("pulls files unavailable")
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsInstance(exc, RuntimeError)
+        self.assertIsNone(rc)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_api_empty_diff_known_retry_succeeds(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=2)
+            api.get_compare_diff.side_effect = ["", "real diff"]
+            api.get_compare_files.return_value = (["a.py", "b.py"], True)
+            api.get_pr_files.return_value = (["a.py", "b.py"], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api_instance.get_compare_diff.call_count, 2)
+        # Tier-1 continues before the post snapshot on attempt 1, so get_pr
+        # is called once there and pre/post (twice) on attempt 2: 3 total.
+        self.assertEqual(api_instance.get_pr.call_count, 3)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.diff_text, "real diff")
+        self.assertTrue(ctx.changed_files_complete)
+
+    def test_review_api_empty_diff_known_both_attempts_fails_closed(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=2)
+            api.get_compare_diff.side_effect = ["", ""]
+            api.get_compare_files.return_value = (["a.py", "b.py"], True)
+            api.get_pr_files.return_value = (["a.py", "b.py"], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsInstance(exc, RuntimeError)
+        self.assertIsNone(rc)
+        self.assertEqual(api_instance.get_compare_diff.call_count, 2)
+        self.assertEqual(api_instance.get_pr.call_count, 2)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_api_empty_diff_unknown_count_publishes_incomplete(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40)
+            api.get_compare_diff.return_value = ""
+            api.get_compare_files.return_value = ([], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        api_instance.publish_sticky_comment.assert_called_once()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertFalse(ctx.changed_files_complete)
+        self.assertIsNone(ctx.expected_changed_files)
+        self.assertEqual(ctx.diff_text, "")
+        self.assertEqual(ctx.changed_files, [])
+
+    def test_review_api_empty_diff_known_zero_complete(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=0)
+            api.get_compare_diff.return_value = ""
+            api.get_compare_files.return_value = ([], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 0)
+        self.assertEqual(ctx.diff_text, "")
+
+    def test_review_api_binary_diff_is_complete(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.return_value = self._pr_with_sha("a" * 40, changed_files=1)
+            api.get_compare_diff.return_value = "Binary files a/x and b/x differ\n"
+            api.get_compare_files.return_value = (["x"], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.diff_text, "Binary files a/x and b/x differ\n")
+
+    def test_review_api_retry_resets_provenance_to_anchored(self) -> None:
+        def configure(api) -> None:
+            api.get_pr.side_effect = [
+                self._pr_with_sha("c" * 40, base_sha="e" * 40, changed_files=2),
+                self._pr_with_sha("b" * 40, base_sha="e" * 40, changed_files=2),
+                self._pr_with_sha("b" * 40, base_sha="e" * 40, changed_files=1),
+                self._pr_with_sha("b" * 40, base_sha="e" * 40, changed_files=1),
+            ]
+            api.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
+            api.get_compare_files.side_effect = [(["only.py"], True), (["b.py"], True)]
+            api.get_pr_files.return_value = (["only.py"], True)
+
+        api_instance, instance, rc, exc = self._run_api_fallback_capture(configure)
+        self.assertIsNone(exc)
+        self.assertEqual(rc, 0)
+        self.assertEqual(api_instance.get_pr_files.call_count, 1)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.diff_text, "diff attempt2")
+        self.assertEqual(ctx.changed_files, ["b.py"])
+        self.assertEqual(ctx.snapshot_provenance, "anchored")
         self.assertTrue(ctx.changed_files_complete)
         self.assertEqual(ctx.expected_changed_files, 1)
 
@@ -1309,16 +1576,36 @@ class TestGithubRunnerFlows(unittest.TestCase):
             ]
         }
         with mock.patch.object(client, "_request", return_value=payload) as mock_request:
-            self.assertEqual(client.get_compare_files(base_sha, head_sha), ["a.py", "b.py"])
+            self.assertEqual(client.get_compare_files(base_sha, head_sha), (["a.py", "b.py"], False))
         mock_request.assert_called_once_with(f"compare/{base_sha}...{head_sha}")
 
-        # Non-dict top-level response is malformed.
+        # Clean payload is complete; empty files list is complete.
+        with mock.patch.object(client, "_request", return_value={"files": [{"filename": "a.py"}, {"filename": "b.py"}]}):
+            self.assertEqual(client.get_compare_files(base_sha, head_sha), (["a.py", "b.py"], True))
+        with mock.patch.object(client, "_request", return_value={"files": []}):
+            self.assertEqual(client.get_compare_files(base_sha, head_sha), ([], True))
+
+        # Duplicate filenames are dropped first-wins and mark incomplete.
+        with mock.patch.object(client, "_request", return_value={"files": [{"filename": "a.py"}, {"filename": "a.py"}]}):
+            self.assertEqual(client.get_compare_files(base_sha, head_sha), (["a.py"], False))
+
+        # Exactly 300 clean files is shape-complete (cap is caller's proof).
+        with mock.patch.object(client, "_request", return_value={"files": [{"filename": f"f{i}.py"} for i in range(300)]}):
+            files_300, complete_300 = client.get_compare_files(base_sha, head_sha)
+        self.assertEqual(len(files_300), 300)
+        self.assertTrue(complete_300)
+
+        # Non-dict top-level response is malformed (including empty-body None).
         with mock.patch.object(client, "_request", return_value=["unexpected"]):
             with self.assertRaises(RuntimeError):
                 client.get_compare_files(base_sha, head_sha)
         with mock.patch.object(client, "_request", return_value="unexpected"):
             with self.assertRaises(RuntimeError):
                 client.get_compare_files(base_sha, head_sha)
+        with mock.patch.object(client, "_request", return_value=None):
+            with self.assertRaises(RuntimeError) as cm:
+                client.get_compare_files(base_sha, head_sha)
+            self.assertIn("expected object", str(cm.exception))
 
         # files present but not a list (including None) is malformed.
         for bad_payload in [{"files": None}, {"files": "a.py"}, {"files": {"filename": "a.py"}}]:
@@ -1327,9 +1614,11 @@ class TestGithubRunnerFlows(unittest.TestCase):
                     client.get_compare_files(base_sha, head_sha)
                 self.assertIn("files is not a list", str(cm.exception))
 
-        # Missing files key defaults to an empty list.
+        # Missing files key is malformed.
         with mock.patch.object(client, "_request", return_value={}):
-            self.assertEqual(client.get_compare_files(base_sha, head_sha), [])
+            with self.assertRaises(RuntimeError) as cm:
+                client.get_compare_files(base_sha, head_sha)
+            self.assertIn("missing files", str(cm.exception))
 
         for bad_base, bad_head in [("not-a-sha", head_sha), (base_sha, ""), ("", ""), (base_sha, "a" * 39), ("A" * 40, head_sha)]:
             with mock.patch.object(client, "_request") as mock_request:
@@ -1835,6 +2124,31 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertNotIn("✅ **APPROVED**", report)
         self.assertIn("Changed Files Listing Incomplete", report)
         self.assertIn("showing 1 of 2 files", report)
+        self.assertIn("⚠️ **Snapshot Provenance**: `UNVERIFIED`", report)
+
+    def test_review_report_all_roles_fail_unverified_not_approve(self) -> None:
+        from agent_orchestrator import ReviewContext
+        from llm_client import LLMClientError
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        llm.call_model.side_effect = LLMClientError("all roles failed")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            reviewed_base_sha="e" * 40,
+            snapshot_provenance="unverified",
+            changed_files_complete=True,
+            expected_changed_files=1,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        self.assertIn("⚠️ **UNVERIFIED SNAPSHOT**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
         self.assertIn("⚠️ **Snapshot Provenance**: `UNVERIFIED`", report)
 
     def test_review_report_anchored_complete_with_base_and_merge_base_approves(self) -> None:

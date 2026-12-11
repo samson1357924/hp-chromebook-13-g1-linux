@@ -26,6 +26,9 @@ from llm_client import LLMClient
 
 BOT_DIR = Path(__file__).resolve().parents[1]
 
+# GitHub compare API returns at most 300 files.
+_COMPARE_FILE_LIMIT = 300
+
 
 class GitHubAPIClient:
     """Lightweight GitHub REST API client using standard library."""
@@ -159,16 +162,31 @@ class GitHubAPIClient:
             raise ValueError(f"Invalid SHA(s) for compare diff: base_sha={base_sha!r}, head_sha={head_sha!r}")
         return self._request(f"compare/{base_sha}...{head_sha}", headers={"Accept": "application/vnd.github.v3.diff"}, raw_response=True)
 
-    def get_compare_files(self, base_sha: str, head_sha: str) -> list[str]:
+    def get_compare_files(self, base_sha: str, head_sha: str) -> tuple[list[str], bool]:
         if not (_is_valid_sha(base_sha) and _is_valid_sha(head_sha)):
             raise ValueError(f"Invalid SHA(s) for compare files: base_sha={base_sha!r}, head_sha={head_sha!r}")
-        data = self._request(f"compare/{base_sha}...{head_sha}") or {}
+        data = self._request(f"compare/{base_sha}...{head_sha}")
         if not isinstance(data, dict):
-            raise RuntimeError(f"Malformed compare response for {base_sha}...{head_sha}: expected a JSON object, got {type(data).__name__}")
-        raw_files = data.get("files", [])
+            raise RuntimeError("Malformed compare response: expected object")
+        if "files" not in data:
+            raise RuntimeError("Malformed compare response: missing files")
+        raw_files = data["files"]
         if not isinstance(raw_files, list):
-            raise RuntimeError(f"Malformed compare response for {base_sha}...{head_sha}: files is not a list")
-        return [f["filename"] for f in raw_files if isinstance(f, dict) and isinstance(f.get("filename"), str) and f.get("filename")]
+            raise RuntimeError("Malformed compare response: files is not a list")
+        files: list[str] = []
+        seen: set[str] = set()
+        complete = True
+        for entry in raw_files:
+            if not (isinstance(entry, dict) and isinstance(entry.get("filename"), str) and entry["filename"]):
+                complete = False
+                continue
+            filename = entry["filename"]
+            if filename in seen:
+                complete = False
+                continue
+            seen.add(filename)
+            files.append(filename)
+        return files, complete
 
     def get_compare_merge_base(self, base_sha: str, head_sha: str) -> str:
         if not (_is_valid_sha(base_sha) and _is_valid_sha(head_sha)):
@@ -475,32 +493,62 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
                 last_exc = fallback_exc
                 continue
         anchored_files: list[str] | None = None
+        anchored_shape_complete = False
         files_provenance = "pulls"
         try:
-            anchored_files = api_client.get_compare_files(meta.base_sha, meta.head_sha)
+            anchored_files, anchored_shape_complete = api_client.get_compare_files(meta.base_sha, meta.head_sha)
+            if anchored_files is not None and len(set(anchored_files)) != len(anchored_files):
+                anchored_shape_complete = False
         except Exception as exc:
             print(f"[GitHubAPI Warning] Compare files unavailable for PR #{pr_number} (attempt {attempt}), falling back to pulls files: {exc}", file=sys.stderr)
-        if anchored_files is not None and (meta.expected_changed_files is None or len(anchored_files) == meta.expected_changed_files):
+            anchored_files = None
+            anchored_shape_complete = False
+        expected_files = meta.expected_changed_files
+        anchored_unique = len(set(anchored_files)) if anchored_files is not None else None
+        if (
+            anchored_files is not None
+            and anchored_shape_complete
+            and ((expected_files is not None and anchored_unique == expected_files) or (expected_files is None and anchored_unique < _COMPARE_FILE_LIMIT))
+        ):
             files: list[str] = anchored_files
             files_provenance = "compare"
-            # Anchored by the pre-fetch SHA pair and count-matched (or no
-            # expected count known): complete by construction here.
             page_complete = True
+        elif anchored_files is not None and expected_files is not None and anchored_unique < expected_files:
+            print(
+                f"[GitHubAPI Warning] Compare files for PR #{pr_number} (attempt {attempt}) listed {anchored_unique} files, "
+                f"expected {expected_files}; falling back to pulls files.",
+                file=sys.stderr,
+            )
+            try:
+                files, page_complete = api_client.get_pr_files(pr_number)
+                files_provenance = "pulls"
+            except Exception as fallback_exc:
+                print(f"[GitHubAPI Warning] Pulls files fallback failed for PR #{pr_number} (attempt {attempt}): {fallback_exc}", file=sys.stderr)
+                files = anchored_files
+                files_provenance = "compare"
+                page_complete = False
+        elif anchored_files is not None:
+            files = anchored_files
+            files_provenance = "compare"
+            page_complete = False
         else:
             files_provenance = "pulls"
-            if anchored_files is not None:
-                print(
-                    f"[GitHubAPI Warning] Compare files for PR #{pr_number} (attempt {attempt}) listed {len(anchored_files)} files, "
-                    f"expected {meta.expected_changed_files}; falling back to pulls files.",
-                    file=sys.stderr,
-                )
             try:
                 files, page_complete = api_client.get_pr_files(pr_number)
             except Exception as fallback_exc:
                 print(f"[GitHubAPI Warning] Pulls files fallback failed for PR #{pr_number} (attempt {attempt}): {fallback_exc}", file=sys.stderr)
                 last_exc = fallback_exc
                 continue
+        if len(files) != len(set(files)):
+            files = list(dict.fromkeys(files))
+            page_complete = False
+            if files_provenance == "compare":
+                anchored_shape_complete = False
+        unique_count = len(files)
         files = _flatten_file_names(files)
+        if expected_files not in (None, 0) and not (diff_text or "").strip():
+            last_exc = RuntimeError(f"empty diff for PR #{pr_number} with {expected_files} expected changed files")
+            continue
         try:
             post_meta = _pr_metadata(api_client.get_pr(pr_number))
         except Exception as exc:
@@ -508,14 +556,18 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
             last_exc = exc
             continue
         post_count = post_meta.expected_changed_files
-        count_ok = (meta.expected_changed_files is None or len(files) == meta.expected_changed_files) and (
-            post_count is None or post_meta.expected_changed_files == meta.expected_changed_files
+        effective = expected_files if expected_files is not None else post_count
+        count_ok = (effective is None or unique_count == effective) and (
+            expected_files is None or post_count is None or post_count == expected_files
         )
-        completeness = page_complete and count_ok
+        if files_provenance == "compare" and anchored_shape_complete and effective is not None and unique_count == effective:
+            page_complete = True
+        diff_evidence_ok = bool((diff_text or "").strip()) or (effective == 0)
+        completeness = page_complete and count_ok and diff_evidence_ok
         if not count_ok:
             print(
                 f"[GitHubAPI Warning] PR #{pr_number} changed file count mismatch on attempt {attempt}: "
-                f"listed {len(files)} files, expected {meta.expected_changed_files} (post-snapshot expected {post_count}); "
+                f"listed {unique_count} files, expected {expected_files} (post-snapshot expected {post_count}); "
                 f"changed-files listing will be flagged incomplete.",
                 file=sys.stderr,
             )
@@ -533,7 +585,7 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
                     merge_base_sha = mb if _is_valid_sha(mb) else ""
                 except Exception:
                     merge_base_sha = ""
-            return replace(meta, diff_text=diff_text, changed_files=files, changed_files_complete=completeness, diff_provenance=diff_provenance, files_provenance=files_provenance, merge_base_sha=merge_base_sha)
+            return replace(meta, diff_text=diff_text, changed_files=files, expected_changed_files=effective if expected_files is None else expected_files, changed_files_complete=completeness, diff_provenance=diff_provenance, files_provenance=files_provenance, merge_base_sha=merge_base_sha)
         print(
             f"[GitHubAPI Warning] PR #{pr_number} snapshot unverified on attempt {attempt}: "
             f"pre=(base_sha={meta.base_sha or 'unknown'}, head_sha={meta.head_sha or 'unknown'}, base_ref={meta.base_ref}) "
