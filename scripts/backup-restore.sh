@@ -27,33 +27,101 @@ list_backups() {
     if [ -f "$MANIFEST_FILE" ]; then
         log_info "Manifest file: $MANIFEST_FILE"
         if command -v python3 > /dev/null 2>&1; then
-            if ! python3 -c '
-import json, sys
+            local py_rc=0
+            python3 -c '
+import json, os, sys
 manifest_path = sys.argv[1]
 try:
-    with open(manifest_path, "r") as f:
+    # Deterministic UTF-8 decoding, independent of locale; utf-8-sig also
+    # tolerates a BOM. The installer writes the ASCII JSON subset.
+    with open(manifest_path, "r", encoding="utf-8-sig") as f:
         data = json.load(f)
 except Exception as e:
     print(f"Error: could not read manifest {manifest_path}: {e}", file=sys.stderr)
     sys.exit(1)
+# --list is intentionally stricter than lib/backup.sh rollback/writers, which
+# repair missing keys on write (setdefault): producers always emit records,
+# services and groups, so a missing "records" key means corruption here, not
+# an empty manifest. The "version" field is intentionally unvalidated (no
+# consumer reads it; legacy 1.0 manifests stay listable), and unknown extra
+# keys are allowed because the writers round-trip them.
 if not isinstance(data, dict):
     print(f"Error: manifest {manifest_path} is corrupt: expected a JSON object", file=sys.stderr)
     sys.exit(1)
-records = data.get("records", [])
+if "records" not in data:
+    print(f"Error: manifest {manifest_path} is corrupt: records is missing", file=sys.stderr)
+    sys.exit(1)
+records = data["records"]
 if not isinstance(records, list):
     print(f"Error: manifest {manifest_path} is corrupt: records is not a list", file=sys.stderr)
     sys.exit(1)
+for key in ("services", "groups"):
+    if key in data and not isinstance(data[key], list):
+        print(f"Error: manifest {manifest_path} is corrupt: {key} is not a list", file=sys.stderr)
+        sys.exit(1)
 if any(not isinstance(rec, dict) for rec in records):
     print(f"Error: manifest {manifest_path} is corrupt: a record is not a JSON object", file=sys.stderr)
     sys.exit(1)
-total = len(records)
-print(f"Total installed entries: {total}")
-for i, rec in enumerate(records, 1):
-    component = rec.get("component")
-    target = rec.get("target")
-    installed_at = rec.get("installed_at")
-    print(f"  [{i}] Component: {component} | Target: {target} | Installed: {installed_at}")
-' "$MANIFEST_FILE"; then
+for rec in records:
+    if not isinstance(rec.get("component"), str) or not isinstance(rec.get("target"), str) or ("installed_at" in rec and not isinstance(rec.get("installed_at"), str)):
+        print(f"Error: manifest {manifest_path} is corrupt: a record is corrupt: component/target/installed_at must be strings", file=sys.stderr)
+        sys.exit(1)
+def field(value):
+    if value is None:
+        return "-"
+    escaped = []
+    for ch in value:
+        if ch == "\n":
+            escaped.append("\\n")
+        elif ch == "\r":
+            escaped.append("\\r")
+        elif ch == "\t":
+            escaped.append("\\t")
+        elif ord(ch) < 32 or ord(ch) == 127:
+            escaped.append("\\x%02x" % ord(ch))
+        elif 0xD800 <= ord(ch) <= 0xDFFF:
+            escaped.append("\\u%04x" % ord(ch))
+        else:
+            escaped.append(ch)
+    return "".join(escaped)
+try:
+    lines = ["Total installed entries: %s" % len(records)]
+    for i, rec in enumerate(records, 1):
+        lines.append("  [%d] Component: %s | Target: %s | Installed: %s" % (i, field(rec.get("component")), field(rec.get("target")), field(rec.get("installed_at"))))
+    payload = ("\n".join(lines) + "\n").encode(getattr(sys.stdout, "encoding", None) or "utf-8", errors="backslashreplace")
+except Exception as e:
+    print(f"Error: could not render manifest {manifest_path}: {e}", file=sys.stderr)
+    sys.exit(1)
+try:
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:
+        raise OSError("stdout is unavailable")
+    buffer.write(payload)
+    buffer.flush()
+except BrokenPipeError:
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, 1)
+    except OSError:
+        pass
+    sys.exit(2)
+except OSError as e:
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull_fd, 1)
+    except OSError:
+        pass
+    print(f"Error: could not write manifest listing: {e}", file=sys.stderr)
+    sys.exit(3)
+' "$MANIFEST_FILE" || py_rc=$?
+            if [ "$py_rc" -eq 2 ]; then
+                return 1
+            fi
+            if [ "$py_rc" -eq 3 ]; then
+                log_error "Failed to write manifest listing for: $MANIFEST_FILE"
+                return 1
+            fi
+            if [ "$py_rc" -ne 0 ]; then
                 log_error "Failed to list manifest records; manifest may be corrupt: $MANIFEST_FILE"
                 return 1
             fi
