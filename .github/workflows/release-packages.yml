@@ -1,3 +1,37 @@
+# Source-only releases -- issue #65.
+#
+# This repository ships shell scripts, hardware configs and docs only. It
+# has no compiled code and no in-tree binary packaging metadata (no debian/
+# directory, no RPM .spec, no PKGBUILD), so it cannot honestly produce
+# .deb / .rpm / .pkg.tar.zst release assets.
+#
+# The previous build-deb / build-rpm / build-arch jobs were copied from a
+# libfprint template: build-deb only wrote a placeholder README, build-rpm
+# downloaded a libfprint tarball and built nothing, and build-arch ran
+# `makepkg` in an empty directory. Because publish-release needed all
+# three, the first `v*` tag would have failed outright.
+#
+# Releases are therefore source-only: `git archive` produces a
+# deterministic tarball of the committed tree (no .git/, site/, dist/ or
+# local secrets), and publish-release attaches that tarball plus
+# SHA256SUMS to a GitHub Release. The workflow and file names are kept
+# unchanged to avoid churn; they now describe a source release only.
+#
+# On workflow_dispatch with publish=true, the publish step passes
+# target_commitish=${{ github.sha }} to softprops/action-gh-release, so
+# a newly created tag points at the dispatched commit the tarball was
+# built from -- not at default-branch HEAD. (On a tag push this is a
+# no-op: the tag already exists.) Caveat: a tag/release created with
+# the default GITHUB_TOKEN does not trigger downstream workflows, so
+# dispatch-publishing an older commit creates the tag/release without
+# firing workflows that trigger on tag pushes.
+#
+# To reintroduce binary packaging, first add real packaging metadata to
+# this repository (debian/ for .deb, a .spec file for RPM, a PKGBUILD for
+# Arch), build from the checkout / source tarball in that job, and make
+# the upload step fail when no package file matches. Do not resurrect
+# the template jobs described above.
+
 name: Release Packaging & Artifact Distribution
 
 on:
@@ -12,10 +46,10 @@ on:
         type: boolean
         default: false
       tag:
-        description: 'Release tag name (e.g. v1.94.10)'
+        description: 'Release tag name (e.g. v1.94.10) - required when publish is true (a new tag is created pointing at the dispatched commit); leave empty to build an artifact only'
         required: false
         type: string
-        default: 'v1.94.10'
+        default: ''
 
 permissions:
   contents: read
@@ -25,115 +59,72 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-deb:
-    name: Build Debian/Ubuntu Package (.deb)
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git meson ninja-build pkg-config \
-            libglib2.0-dev libgudev-1.0-dev libgusb-dev libpixman-1-dev \
-            libnss3-dev gobject-introspection libgirepository1.0-dev dpkg-dev
-
-      - name: Build .deb package
-        run: |
-          echo "Skipped: Chell (HP Chromebook 13 G1) has no fingerprint driver packaging (c640-only)"
-          mkdir -p dist
-          echo "placeholder for Chell – no .deb produced (see docs)" > dist/README.txt
-
-      - name: Upload .deb artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: deb-package
-          path: dist/*.deb
-
-  build-rpm:
-    name: Build Fedora/RHEL RPM Package (.rpm)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build RPM in Fedora container
-        uses: docker://fedora:42@sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
-        with:
-          args: >
-            bash -c "
-            set -euo pipefail &&
-            dnf install -y rpm-build rpmdevtools curl gcc gcc-c++ meson ninja-build git \
-              glib2-devel libgusb-devel pixman-devel libgudev-devel \
-              json-glib-devel gobject-introspection-devel nss-devel openssl-devel systemd-devel &&
-            RPM_TOPDIR=$(rpm --eval '%{_topdir}') &&
-            mkdir -p "${RPM_TOPDIR}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
-            curl -sSLo "${RPM_TOPDIR}/SOURCES/libfprint-56442591a5c302a906289f30988fb50fc3d82ed6.tar.gz" \
-              https://gitlab.freedesktop.org/3v1n0/libfprint/-/archive/56442591a5c302a906289f30988fb50fc3d82ed6/libfprint-56442591a5c302a906289f30988fb50fc3d82ed6.tar.gz &&
-            mkdir -p dist &&
-            find "${RPM_TOPDIR}/RPMS" -name '*.rpm' -exec cp {} dist/ \;
-            "
-
-      - name: Upload RPM artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rpm-package
-          path: dist/*.rpm
-
-  build-arch:
-    name: Build Arch Linux Package (.pkg.tar.zst)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build Arch package in Arch container
-        uses: docker://archlinux:base-devel@sha256:aecf5b39bd3139a951090dfb3d940f9317e4c5fca038c65fb49ac03910f7133e
-        with:
-          args: >
-            bash -c "
-            set -euo pipefail &&
-            pacman -Syu --noconfirm base-devel git meson ninja pkgconf glib2 glib2-devel libgusb pixman libgudev json-glib gobject-introspection nss systemd &&
-            useradd -m builder &&
-            mkdir -p /home/builder/packaging &&
-            chown -R builder:builder /home/builder &&
-            su builder -c '
-              cd /home/builder/packaging &&
-              makepkg --noconfirm -s
-            ' &&
-            mkdir -p dist &&
-            find /home/builder/packaging -name '*.pkg.tar.zst' -exec cp {} dist/ \;
-            "
-
-      - name: Upload Arch artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arch-package
-          path: dist/*.pkg.tar.zst
-
   build-source:
-    name: Build Standalone Source Tarball
+    name: Build Source Tarball
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Create source tarball
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          echo "Creating source tarball for Chell enablement"
+          set -euo pipefail
+
+          # Version for the tarball name and its top-level prefix:
+          # tag ref wins, then an explicit workflow_dispatch tag input,
+          # otherwise the short commit SHA.
+          if [ "${REF_TYPE:-}" = "tag" ]; then
+            version="${REF_NAME:-}"
+          elif [ -n "${INPUT_TAG:-}" ]; then
+            version="${INPUT_TAG}"
+          elif [ -n "${COMMIT_SHA:-}" ]; then
+            version="$(printf '%.7s' "${COMMIT_SHA}")"
+          else
+            version="$(git rev-parse --short=7 HEAD)"
+          fi
+
+          # Same validation rule as the Determine Release Tag step in
+          # publish-release: ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..'.
+          # This rejects empty versions, a leading '.' or '-' (e.g.
+          # '-rf'), any '..', and characters outside the set (including
+          # newline, which would otherwise corrupt downstream output).
+          if ! [[ "${version}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${version}" == *".."* ]]; then
+            echo "::error::Invalid release version $(printf '%q' "${version}"): expected a tag like v1.2.3 or a short commit SHA (must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..')." >&2
+            exit 1
+          fi
+
+          prefix="hp-chromebook-13-g1-linux-${version}"
+          tarball="${prefix}.tar.gz"
           mkdir -p dist
-          tar --exclude='.git' --exclude='site' --exclude='dist' -czf "dist/hp-chromebook-13-g1-linux-${GITHUB_SHA:-local}.tar.gz" .
+
+          # git archive ships only the committed (tracked) tree, so .git/,
+          # site/, dist/, .env secrets and other local junk can never leak
+          # into a release tarball. Entries follow tree order and mtimes
+          # default to the commit time, which keeps the output
+          # deterministic for a given commit. There is no .gitattributes
+          # export-ignore in this repository, so all tracked files ship.
+          # Fail closed: no plain-tar fallback. A working-tree tarball
+          # could ship local junk, so git archive is the only path.
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to create the source tarball" >&2; exit 1; }
+          git archive --format=tar.gz --prefix="${prefix}/" --output="dist/${tarball}" HEAD
+
+          ls -l "dist/${tarball}"
 
       - name: Upload Source Tarball artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-tarball
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish-release:
     name: Publish Release Assets
-    needs: [build-deb, build-rpm, build-arch, build-source]
+    needs: [build-source]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -142,33 +133,67 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Download all artifacts
+      - name: Download source tarball artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS
-        run: |
-          cd release-assets
-          sha256sum -- * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-
       - name: Determine Release Tag
         id: get_tag
         env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          if [ "${REF_TYPE:-}" = "tag" ]; then
+            tag="${REF_NAME:-}"
           else
-            echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            tag="${INPUT_TAG:-}"
           fi
+
+          if [ -z "${tag}" ]; then
+            echo "::error::No release tag supplied. On workflow_dispatch with publish=true, set the 'tag' input (e.g. v1.94.10); on a tag push the tag is taken from the ref." >&2
+            exit 1
+          fi
+
+          # Same validation rule as the build-source version guard:
+          # ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..'. Validating before
+          # writing GITHUB_OUTPUT also blocks duplicate-key injection:
+          # a newline (or any other out-of-charset character) in the
+          # tag can never reach the output file.
+          if ! [[ "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${tag}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${tag}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'." >&2
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+
+          # Guard the empty-directory case: with no assets, `sha256sum -- *`
+          # would hash a literal '*' (or fail cryptically under nullglob),
+          # and publishing an empty asset set is never intended.
+          shopt -s nullglob
+          assets=( * )
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::No release assets downloaded; refusing to generate an empty SHA256SUMS." >&2
+            exit 1
+          fi
+
+          sha256sum -- "${assets[@]}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.get_tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
             release-assets/*
           generate_release_notes: true
