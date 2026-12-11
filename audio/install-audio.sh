@@ -16,7 +16,10 @@ source "$ROOT_DIR/lib/backup.sh"
 # MANIFEST_FILE and BACKUP_BASE_DIR are defined by lib/backup.sh.
 # shellcheck disable=SC2154
 # shellcheck source=lib/syscheck.sh
-source "$ROOT_DIR/lib/syscheck.sh" || true
+# Tolerant source: --help/--check must keep working in incomplete checkouts
+# missing lib/syscheck.sh. The install path still fails closed via the
+# type -t guard in install_audio (#42).
+source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 UCM_DST="/usr/share/alsa/ucm2"
 WP_DST="/etc/wireplumber/wireplumber.conf.d"
@@ -196,6 +199,7 @@ show_help() {
     echo "  --check, -c        Check audio driver and hardware status"
     echo "  --uninstall, -u    Rollback audio changes via manifest"
     echo "  --dry-run, -n      Preview changes without modifying the system"
+    echo "  --allow-unverified Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
     echo "  --help, -h         Show this help message"
 }
 
@@ -710,7 +714,13 @@ deploy_wireplumber() {
 install_audio() {
     log_section "Installing AVS Audio for HP Chromebook 13 G1 (Chell)"
 
-    check_dmi_board || true
+    # Mutation gate (#42): exact Chell only, unless --allow-unverified or
+    # DRY_RUN. A missing syscheck helper fails closed.
+    if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+        log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+        return 1
+    fi
+    syscheck_require_mutation_allowed audio || return 1
     log_info "Preflight: AVS modules & firmware"
     check_avs_modules_local || log_warn "Some AVS modules not loaded - will attempt to continue"
     check_avs_firmware_local || log_warn "AVS firmware check failed - will attempt to continue"
@@ -835,6 +845,10 @@ main() {
                 ;;
             --dry-run | -n)
                 export DRY_RUN=1
+                shift
+                ;;
+            --allow-unverified)
+                export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
                 shift
                 ;;
             --help | -h)

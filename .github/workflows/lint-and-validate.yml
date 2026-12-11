@@ -53,6 +53,9 @@ jobs:
       - name: Run keyd Update Verify Mock Test
         run: bash tests/keyd-update-verify-test.sh
 
+      - name: Run Syscheck Gating Test
+        run: bash tests/syscheck-gating-test.sh
+
   hardware-configs:
     name: Validate hwdb, udev & keyd
     runs-on: ubuntu-latest

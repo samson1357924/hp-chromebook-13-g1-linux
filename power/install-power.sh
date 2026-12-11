@@ -23,6 +23,7 @@ show_help() {
     echo "  --check, -c        Check power management status, mem_sleep & ASPM"
     echo "  --uninstall, -u    Uninstall power management profiles & restore defaults"
     echo "  --dry-run, -n      Preview changes without modifying the system"
+    echo "  --allow-unverified Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
     echo "  --help, -h         Show this help message"
 }
 
@@ -75,8 +76,13 @@ uninstall_power() {
 install_power() {
     log_section "Installing Power & S0ix Optimizations for HP Chromebook 13 G1 ($DISTRO_NAME)"
 
-    # Preflight check
-    check_dmi_board || true
+    # Mutation gate (#42): exact Chell only, unless --allow-unverified or
+    # DRY_RUN. A missing syscheck helper fails closed.
+    if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+        log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+        return 1
+    fi
+    syscheck_require_mutation_allowed power || return 1
 
     # 1. Install thermald & TLP if supported
     log_step 1 4 "Checking power management packages for $DISTRO_FAMILY..."
@@ -205,6 +211,10 @@ while [ $# -gt 0 ]; do
             ;;
         --dry-run | -n)
             export DRY_RUN=1
+            shift
+            ;;
+        --allow-unverified)
+            export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
             shift
             ;;
         --help | -h)

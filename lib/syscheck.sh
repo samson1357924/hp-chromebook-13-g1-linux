@@ -11,27 +11,98 @@ SCRIPT_DIR_SYSCHECK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib/logger.sh
 source "$SCRIPT_DIR_SYSCHECK/logger.sh"
 
-check_dmi_board() {
-    local board_name="Unknown"
-    local product_name="Unknown"
-    local sys_vendor="Unknown"
-    local product_family="Unknown"
+# ---- DMI tier detection & mutation gate (#42) ----
+# Tier precedence: an exact Chell match in ANY DMI field wins over a related
+# Lars/Glados match, which wins over unrelated. DMI values are normalised
+# (trimmed, lower-cased) before matching. The DMI directory can be overridden
+# with CROS_DMI_DIR (tests/CI fixtures), mirroring the CROS_AVS_*_FILE
+# overrides in audio/install-audio.sh.
+# Only Skylake-Y Lars/Glados family is valid for Chell; Hatch/CometLake
+# (dratini/jinlon) is intentionally NOT matched to avoid cross-generation
+# AVS mis-deployment.
 
-    if [ -f /sys/class/dmi/id/board_name ]; then
-        board_name="$(cat /sys/class/dmi/id/board_name 2> /dev/null | tr -d '\r\n' | xargs)"
-        [ -z "$board_name" ] && board_name="Unknown"
+_syscheck_dmi_value() {
+    # $1 = DMI file name; print trimmed value, or nothing when missing/empty.
+    local file="${CROS_DMI_DIR:-/sys/class/dmi/id}/$1"
+    local value=""
+    if [ -f "$file" ]; then
+        value="$(cat "$file" 2> /dev/null | tr -d '\r\n' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
     fi
-    if [ -f /sys/class/dmi/id/product_name ]; then
-        product_name="$(cat /sys/class/dmi/id/product_name 2> /dev/null | tr -d '\r\n' | xargs)"
-        [ -z "$product_name" ] && product_name="Unknown"
+    printf '%s' "$value"
+}
+
+_syscheck_lower() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
+}
+
+syscheck_dmi_tier() {
+    # Print exactly one of: exact | related | unrelated | unknown
+    #   exact     - any field matches *chell* or *hp*chromebook*13*g1*
+    #   related   - any field matches *lars* or *glados* (but not exact)
+    #   unrelated - DMI present but no match above
+    #   unknown   - DMI files missing/empty (or directory absent)
+    local board_name product_name sys_vendor product_family
+    board_name="$(_syscheck_dmi_value board_name)"
+    product_name="$(_syscheck_dmi_value product_name)"
+    sys_vendor="$(_syscheck_dmi_value sys_vendor)"
+    product_family="$(_syscheck_dmi_value product_family)"
+
+    if [ -z "$board_name" ] && [ -z "$product_name" ] && [ -z "$sys_vendor" ] && [ -z "$product_family" ]; then
+        echo "unknown"
+        return 0
     fi
-    if [ -f /sys/class/dmi/id/sys_vendor ]; then
-        sys_vendor="$(cat /sys/class/dmi/id/sys_vendor 2> /dev/null | tr -d '\r\n' | xargs)"
-        [ -z "$sys_vendor" ] && sys_vendor="Unknown"
+
+    local -a fields=(
+        "$(_syscheck_lower "$board_name")"
+        "$(_syscheck_lower "$product_name")"
+        "$(_syscheck_lower "$sys_vendor")"
+        "$(_syscheck_lower "$product_family")"
+    )
+    local value
+    # Exact matches across ALL fields are checked first, so an exact Chell
+    # identity in one field wins over a related Lars/Glados value in another.
+    for value in "${fields[@]}"; do
+        case "$value" in
+            *chell* | *hp*chromebook*13*g1*)
+                echo "exact"
+                return 0
+                ;;
+        esac
+    done
+    for value in "${fields[@]}"; do
+        case "$value" in
+            *lars* | *glados*)
+                echo "related"
+                return 0
+                ;;
+        esac
+    done
+    echo "unrelated"
+}
+
+# Alias using the check_* naming convention of the other helpers below.
+check_dmi_tier() {
+    syscheck_dmi_tier "$@"
+}
+
+check_dmi_board() {
+    # Compatibility wrapper for diagnostic callers: rc 0 for exact+related.
+    local board_name product_name sys_vendor product_family
+    board_name="$(_syscheck_dmi_value board_name)"
+    product_name="$(_syscheck_dmi_value product_name)"
+    sys_vendor="$(_syscheck_dmi_value sys_vendor)"
+    product_family="$(_syscheck_dmi_value product_family)"
+    if [ -z "$board_name" ]; then
+        board_name="Unknown"
     fi
-    if [ -f /sys/class/dmi/id/product_family ]; then
-        product_family="$(cat /sys/class/dmi/id/product_family 2> /dev/null | tr -d '\r\n' | xargs)"
-        [ -z "$product_family" ] && product_family="Unknown"
+    if [ -z "$product_name" ]; then
+        product_name="Unknown"
+    fi
+    if [ -z "$sys_vendor" ]; then
+        sys_vendor="Unknown"
+    fi
+    if [ -z "$product_family" ]; then
+        product_family="Unknown"
     fi
 
     log_info "Detected Hardware:"
@@ -40,39 +111,67 @@ check_dmi_board() {
     log_info "  - Board:   $board_name"
     log_info "  - Family:  $product_family"
 
-    # Chell / Lars / Glados family detection (case-insensitive, trimmed)
-    # Only Skylake-Y Lars/Glados family is valid for Chell; Hatch/CometLake
-    # (dratini/jinlon) is intentionally NOT matched to avoid cross-generation AVS mis-deployment.
-    local board_lc product_lc family_lc
-    board_lc=$(echo "$board_name" | tr '[:upper:]' '[:lower:]')
-    product_lc=$(echo "$product_name" | tr '[:upper:]' '[:lower:]')
-    family_lc=$(echo "$product_family" | tr '[:upper:]' '[:lower:]')
-    case "$board_lc" in
-        *chell* | *lars* | *glados*)
-            log_success "Target Chromebook board ($board_name) matches HP Chromebook 13 G1 / Chell platform."
+    local tier
+    tier="$(syscheck_dmi_tier)"
+    case "$tier" in
+        exact)
+            log_success "Target Chromebook board ($board_name) matches HP Chromebook 13 G1 / Chell platform (tier: exact)."
             return 0
             ;;
+        related)
+            log_success "Target device board ($board_name) / product ($product_name) / family ($product_family) matches related Lars/Glados platform (tier: related); exact Chell verification not established."
+            return 0
+            ;;
+        unknown)
+            log_warn "DMI information unavailable (tier: unknown; CROS_DMI_DIR=${CROS_DMI_DIR:-/sys/class/dmi/id}). Generic Chromebook compatibility logic will be applied."
+            return 1
+            ;;
         *)
-            case "$product_lc" in
-                *chell* | *hp*chromebook*13*g1* | *lars* | *glados*)
-                    log_success "Target device product ($product_name) matches HP Chromebook 13 G1."
-                    return 0
-                    ;;
-                *)
-                    case "$family_lc" in
-                        *glados* | *lars*)
-                            log_success "Target device family ($product_family) matches Chell Lars/Glados platform."
-                            return 0
-                            ;;
-                        *)
-                            log_warn "Board '$board_name' / Product '$product_name' is not Chell/Lars. Generic Chromebook compatibility logic will be applied."
-                            return 1
-                            ;;
-                    esac
-                    ;;
-            esac
+            log_warn "Board '$board_name' / Product '$product_name' is not Chell/Lars (tier: unrelated). Generic Chromebook compatibility logic will be applied."
+            return 1
             ;;
     esac
+}
+
+syscheck_require_mutation_allowed() {
+    # $1 = component label (required for diagnostics)
+    # $2 = optional policy: "allow-related" permits the related tier without
+    #      opt-in (keyboard hwdb targets Lars/Glados); anything else is
+    #      treated as exact-only. Unknown policies fail closed.
+    # Returns 0 only for exact-tier hardware, the keyboard related
+    # exception, DRY_RUN previews, or explicit opt-in via
+    # CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified.
+    local component="${1:-component}"
+    local policy="${2:-exact-only}"
+    local tier
+    tier="$(syscheck_dmi_tier)"
+
+    case "$tier" in
+        exact)
+            log_success "syscheck: exact HP Chromebook 13 G1 / Chell DMI verified (tier: exact); $component mutation allowed."
+            return 0
+            ;;
+    esac
+
+    if [ "$tier" = "related" ] && [ "$policy" = "allow-related" ]; then
+        log_warn "syscheck: related Lars/Glados hardware (tier: related); $component allowed by component policy without exact Chell verification."
+        return 0
+    fi
+
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_warn "syscheck: DRY_RUN=1; $component mutation gate bypassed for preview only (tier: $tier). No changes will be made."
+        return 0
+    fi
+
+    if [ "${CROS_ENABLEMENT_ALLOW_UNVERIFIED:-0}" = "1" ]; then
+        log_warn "syscheck: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; $component allowed on unverified hardware (tier: $tier). Device-specific settings may not apply."
+        return 0
+    fi
+
+    log_error "syscheck: refusing to mutate unverified hardware for $component (tier: $tier)."
+    log_error "Remedy: run on an exact HP Chromebook 13 G1 (Chell), or re-run with --allow-unverified (or CROS_ENABLEMENT_ALLOW_UNVERIFIED=1) if you intentionally want to proceed on this machine."
+    log_error "Diagnostics (--check) and uninstall/rollback remain available without opt-in."
+    return 1
 }
 
 # ---- AVS (Chell) checks ----
