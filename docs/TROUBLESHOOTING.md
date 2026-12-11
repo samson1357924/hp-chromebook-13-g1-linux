@@ -21,9 +21,22 @@
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo reboot
   ```
 
+  The `update-grub` above is the Debian/Ubuntu example — see the distro
+  boot-config note in §9; regenerate per your distro, then reboot.
+
 ### 3. `xrandr` shows only `None-1` / `simpledrm` / no backlight
 
-* **Solution**: Same as #2 - enable `i915`, then `ls /sys/class/backlight/` should appear.
+* **Check first**: confirm the primary driver really is `i915` and a
+  backlight device exists:
+  `lsmod | grep i915`,
+  `readlink /sys/class/drm/card*/device/driver`, and
+  `ls /sys/class/backlight/`.
+* **Solution**: Same as #2 - enable `i915`, then `ls /sys/class/backlight/`
+  should appear.
+* **Caveat**: `xrandr` only reflects X11 / XWayland outputs — under a
+  Wayland session it shows XWayland only, so `None-1`-only output there is
+  an X11-scoped symptom, not proof the Wayland compositor has no display;
+  rely on the driver/backlight checks above.
 
 ### 3.1 Black screen on boot with i915 loaded (CDCLK 337.5 MHz FIFO Underrun Trap)
 
@@ -81,23 +94,42 @@
 
 ### 5. Headset mic not working
 
-* **Solution**: `arecord -l` check `NAU8825` capture; `wpctl status` sources
+* **Solution**: `arecord -l` check `NAU8825` capture; check Sources in
+  `wpctl status`.
+* **Verify**: the `wpctl status` source should be **Headset Mic** (not
+  DMIC) and unmuted. Test capture directly:
+
+  ```bash
+  arecord -D plughw:NAU8825,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav
+  ```
+
+  If the card/profile is off, rerun the §4 installer
+  (`sudo ./audio/install-audio.sh --install`).
 
 ### 5.1 Headset plugged in but speakers keep playing (no auto-switch)
 
-* **Solution**: Restart the current user's WirePlumber service:
+* **Solution**: Restart the current user's WirePlumber service (first try):
 
   ```bash
   systemctl --user restart wireplumber
   ```
+
+* **Verify**: `wpctl status` should show Headphones as the default sink.
+  Also check jack detection (`amixer -c NAU8825` — look for the Jack /
+  Headphone switch). Auto-switching is **not fully verified** on this
+  hardware, so a manual `wpctl set-default <Headphones-id>` may be needed.
 
 ### 5.2 Audio muted after suspend/resume
 
 * **Solution**:
 
   ```bash
-  systemctl --user restart wireplumber pipewire
+  systemctl --user restart pipewire wireplumber
   ```
+
+* **Verify**: check `wpctl status` / run `./audio/diagnose-audio.sh`. If
+  still muted, recheck the §4.1 mixer values (`Left/Right Master`,
+  `DSP Volume`).
 
 ---
 
@@ -184,50 +216,130 @@
 
 ### 7. `/dev/cros_ec` missing
 
-* **Check**: `ls -l /dev/cros_ec` should be `crw-------` (MrChromebox 2606.1 OK)
-* **Solution**: Ensure MrChromebox UEFI, not stock ChromeOS firmware
+* **Check**: `ls -l /dev/cros_ec`. On stock permissions it may be
+  `crw-------` root-only — use `sudo ectool` in that case. After
+  `./ec/install-ec.sh` expect `crw-rw----` root `plugdev` (mode `0660`,
+  including the `uaccess` tag — the installer installs the udev rule).
+* **Solution**: Ensure MrChromebox UEFI, not stock ChromeOS firmware.
+* **If the node is missing entirely**, check before assuming firmware:
+  `lsmod | grep cros_ec`, `dmesg | grep cros_ec`, and the
+  `/sys/class/chromeos/cros_ec` binding.
 
-### 8. Battery charges past the limit (85% local / 90% default) or `ERROR: Old EC doesn't support sustainer`
+### 8. Battery charges past the chosen limit (90% default) or `ERROR: Old EC doesn't support sustainer`
 
 * **Symptom**: `ectool chargecontrol normal 80 90` prints
-  `ERROR: Old EC doesn't support sustainer`, or the battery charges past the
-  limit (85% local, 90% default) after a reboot or suspend/resume.
-* **Root cause**: Chell EC v1 firmware only supports the basic charge states
-  (`normal`, `idle`, `discharge`) — there is no sustainer algorithm that holds
-  a charge percentage range in firmware. Without an early-boot daemon and a
-  resume hook there is a transient window at boot/resume where the default
-  `normal` charging applies.
-* **Solution**: Enable the project's battery-limit service and sleep hook:
+  `ERROR: Old EC doesn't support sustainer`, or the battery charges past
+  your chosen limit (90% by default; pass e.g. `85` if you want 85%)
+  after a reboot or suspend/resume.
+* **Root cause**: Chell EC v1 firmware (`chell_v1.9.425`) only supports the
+  basic charge states (`normal`, `idle`, `discharge`) — there is no
+  sustainer algorithm that holds a charge percentage range in firmware.
+  Without an early-boot daemon and a resume hook there is a transient
+  window at boot/resume where the default `normal` charging applies.
+  These transients occur at boot and at resume — **not** during sleep
+  itself.
+* **Solution**: Enable the project's battery-limit service and sleep hook
+  (valid range 20–95, default 90):
 
   ```bash
   ./ec/install-ec.sh --enable-battery-limit   # default 90%; pass e.g. 85 for 85%
   ```
 
-  The service runs `c640-ec-control battery-daemon` (limit from
-  `/etc/default/c640-battery-limit`), is enabled at boot, and
-  `c640-ec-sleep.sh` reapplies it on resume via the system-sleep hook. It
-  drives the 0 mA AC bypass (`idle` / `inhibit-charge`) without relying on EC
-  sustainer. Verify with `c640-ec-control status` or `ectool battery` —
-  charging current should be `0 mA` at or above the limit.
+  The service (`WantedBy=multi-user.target`) runs
+  `c640-ec-control battery-daemon` (limit read from
+  `/etc/default/c640-battery-limit` at startup) and starts at
+  `multi-user.target` — there is a brief pre-daemon window at boot before
+  it starts enforcing the limit. `c640-ec-sleep.sh` reapplies it on
+  resume via the system-sleep hook. It drives the AC bypass
+  (`idle` / `inhibit-charge`) without relying on EC sustainer.
+* **Changing the threshold later**: if the service is already running,
+  re-running `--enable-battery-limit <pct>` updates
+  `/etc/default/c640-battery-limit` and runs a one-shot `battery-eval`,
+  but `enable --now` does **not** restart the running daemon. The daemon
+  keeps the old percentage it read at start (its loop is 30 s) and can
+  re-enable charging within 30 s, while the resume hook reads the new
+  file — the two then disagree. After changing the threshold, a restart
+  is **required**:
+
+  ```bash
+  sudo systemctl restart c640-battery-limit.service
+  journalctl -u c640-battery-limit   # verify the startup limit
+  cat /sys/class/power_supply/BAT0/charge_behaviour
+  ```
+
+  `c640-ec-control status` prints no charging current, so do not look
+  for one there. With AC connected and capacity at/above the limit,
+  `charge_behaviour` should show `[inhibit-charge]` (on battery it
+  resets to `auto`/`normal`). Note `battery-limit` / `battery-eval` are
+  one-shot evaluations of the current AC/capacity only — they do not
+  monitor, and an active daemon overrides them on its next loop.
 
 ### 9. Lid closed overnight drains more than 5–8% in sleep
 
-* **Root cause**: Intel 7265 Wi-Fi wake-on-wireless-LAN (WoWLAN) or PCIe ASPM
-  power saving not fully enabled, so the SoC cannot reach the low-power
-  Package C10 (SLP_S0#) state.
-* **Solution**:
+* **Context**: Chell exposes `[s2idle] deep` (s2idle is the default, deep
+  is available) with **no hardware S0ix** Modern Standby — see
+  [power-and-suspend.md](deep-dive/power-and-suspend.md). Do not assume a
+  guaranteed Package C10 (SLP_S0#) root cause, and do not assume ASPM is
+  the fault: measure first, then change one thing at a time.
 
-  1. Disable Wi-Fi wake:
+  1. **Diagnostics first** — record a baseline drain (battery % before and
+     after a comparable lid-closed period), then check:
+
+     ```bash
+     ./scripts/check-s0ix.sh
+     ./power/install-power.sh --check
+     cat /sys/power/mem_sleep
+     cat /sys/module/pcie_aspm/parameters/policy
+     iw phy                     # find the phy name if phy0 is wrong
+     iw phy phy0 wowlan show
+     ```
+
+     `iw` may need installing from your distro's packages. Note the
+     shipped TLP profile already sets `PCIE_ASPM_ON_BAT=powersupersave`
+     (`power/tlp/99-hp-chell.conf`), so ASPM on battery is normally
+     already at its most aggressive setting.
+
+  2. **Disable Wi-Fi wake** (Intel 7265 WoWLAN):
 
      ```bash
      sudo iw phy phy0 wowlan disable
      ```
 
-  2. Add `pcie_aspm=force` to `GRUB_CMDLINE_LINUX_DEFAULT` in
-     `/etc/default/grub`, then run `sudo update-grub`.
-  3. Ensure a power daemon is active: `./setup.sh --power` already installs
-     and enables `tlp` and `thermald` (`./power/install-power.sh --check`
-     reports status); otherwise install `tlp` or `power-profiles-daemon`.
+     This is **runtime-only**: it resets on reboot and on interface
+     reset, so reapply it after rebooting, or persist it via your
+     network manager. Remeasure the drain after this change alone.
+
+  3. **Ensure a power daemon is active**: `./setup.sh --power` on
+     Debian/Fedora/Arch/openSUSE families tries to install `thermald` +
+     `tlp` and enable them with `--now` (enable failures are ignored);
+     on NixOS/unsupported distros it does not install packages (install
+     them declaratively/manually) though the config files are still
+     deployed. Verify with `systemctl is-active thermald tlp` —
+     `./power/install-power.sh --check` warns about an inactive
+     `thermald` but does not report an inactive `tlp` or
+     `power-profiles-daemon`. Use `power-profiles-daemon` **or** TLP,
+     not both.
+
+  4. **Last-resort experiment only — `pcie_aspm=force`**: forcing ASPM
+     may cause system lockups (kernel documentation), so do not persist
+     it unconditionally and do not assume it will fix the drain or
+     reach C10. Test it for **one boot** with a temporary GRUB `e` menu
+     edit (append `pcie_aspm=force` to the `linux` line for that boot
+     only); if it hangs, remove it there and boot normally. Only if a
+     one-boot / one-sleep-cycle test actually helps, persist it via the
+     distro boot-config procedure in the note below, then reboot.
+     Removal: delete the parameter from the same place, regenerate,
+     reboot. Measure before/after in every case.
+
+*Distro boot-config note: Debian/Ubuntu example `sudo update-grub` /
+`sudo update-initramfs -u`; Fedora/openSUSE
+`grub2-mkconfig -o /boot/grub2/grub.cfg` (plus
+`dracut --regenerate-all --force` if a rebuild is needed); Arch
+`grub-mkconfig -o /boot/grub/grub.cfg` (plus `mkinitcpio -P`); NixOS
+`boot.kernelParams` / `boot.extraModprobeConfig` in
+`configuration.nix` plus `sudo nixos-rebuild switch`; systemd-boot /
+other: update the loader entry. Regenerate per your distro, then
+reboot.*
 
 ### 10. Closing the lid does not suspend
 
@@ -239,15 +351,23 @@
   [Login]
   HandleLidSwitch=suspend
   HandleLidSwitchExternalPower=suspend
+  HandleLidSwitchDocked=ignore
+  LidSwitchIgnoreInhibited=yes
   ```
+
+  The shipped drop-in also sets `HandleLidSwitchDocked=ignore` and
+  `LidSwitchIgnoreInhibited=yes` (the last two lines above). On NixOS,
+  set `services.logind` `lidSwitch` in `configuration.nix` and
+  rebuild/reboot instead of editing the generated `/etc` files.
 
   > **After changing logind settings, reboot — do not run
   > `systemctl restart systemd-logind`**: restarting `systemd-logind` during
   > an active desktop session logs out every logged-in user (the session
   > leader is lost during deserialization, the GNOME session collapses and it
-  > looks like a system crash). The new setting only takes effect at the next
-  > boot/login anyway, so rebooting (or logging out and back in) is the safe
-  > way to apply it.
+  > looks like a system crash). The new setting takes effect at the next
+  > boot only, so reboot (save your work first). Logging out of the
+  > desktop and back in is **not** enough: it does not restart the
+  > system `systemd-logind`.
 
   ```bash
   # Do not do this:
@@ -277,23 +397,31 @@
      regression (drm/i915/kernel#16791, #16825) — less likely, as those would
      not recover on keypress.
 * **Project mitigation**: `power/install-power.sh` deploys the modprobe
-  tuning `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` as a candidate
-  fix for suspend/resume black screens. Installed and rebooted on this unit
-  2026-08-19, it did **not** resolve the local lid-open black screen (a
-  keypress is still needed — accepted behaviour; see
-  [verification.md](verification.md)). To try it manually:
+    tuning `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` as a candidate
+    fix for suspend/resume black screens. Installed and rebooted on this unit
+    2026-08-19, it did **not** resolve the local lid-open black screen (a
+    keypress is still needed — accepted behaviour; see
+    [verification.md](verification.md)). To try it as an isolated PSR trial,
+    install the modprobe file manually:
 
-  ```bash
-  ./power/install-power.sh   # or manually:
-   sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf \
-      /etc/modprobe.d/99-hp-chell-power.conf
-  sudo update-initramfs -u
-  sudo systemctl reboot
-  ```
+    ```bash
+     sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf \
+        /etc/modprobe.d/99-hp-chell-power.conf
+    sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    sudo systemctl reboot
+    ```
 
-  > [!NOTE]
-  > On kernel ≥ 7.0 the installer automatically removes the upstream-removed
-  > `iwlwifi d0i3_disable` parameter (see the header comment in that file).
+    Note `./power/install-power.sh` additionally installs/enables
+    `tlp` + `thermald`, deploys the TLP profile, the lid drop-in, and the
+    WirePlumber anti-pop rule — it changes many variables, so it is not an
+    isolated PSR trial.
+
+    !!! note
+        The shipped `99-hp-chell-power.conf` simply omits the
+        upstream-removed (>= 7.0) `iwlwifi d0i3_disable` option — do not
+        re-add it. The installer copies the file unchanged on all kernels;
+        there is no kernel-conditional removal (see the header comment in
+        that file).
 * **If the panel is still black with `enable_psr=0`**: try
   `MUTTER_DEBUG_FORCE_KMS_MODE=simple` in `/etc/environment` (isolates the
   atomic-KMS resume path, see drm/i915/kernel#16825), or watch for a
@@ -305,7 +433,9 @@
 
 ## 📌 Other
 
-* **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind, reload `sudo modprobe iwlwifi`
+* **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind;
+  after disconnecting, reload with
+  `sudo modprobe -r iwlwifi && sudo modprobe iwlwifi`, or reboot.
 * **Fingerprint**: HP Chromebook 13 G1 has no fingerprint sensor (see
   [COMPATIBILITY.md](COMPATIBILITY.md)); this repo ships no fingerprint
   installer, and c640-only fingerprint docs/code do not apply to chell.

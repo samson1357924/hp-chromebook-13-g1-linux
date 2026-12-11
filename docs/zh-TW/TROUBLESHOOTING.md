@@ -20,10 +20,12 @@
 
 ### 2. 安裝後仍使用 simpledrm，無 i915 硬體加速 (`lsmod` 無 i915)
 * **根本原因**：安裝程式將 `nomodeset` 殘留在 `/etc/default/grub`。
-* **解決方法**：執行 `./scripts/fix-graphics.sh` 或手動移除 `nomodeset` 後更新 GRUB 並重開機。
+* **解決方法**：執行 `./scripts/fix-graphics.sh` 或手動移除 `nomodeset` 後更新 GRUB 並重開機。上列 `update-grub` 僅為 Debian/Ubuntu 範例——請見第 9 節的發行版開機設定說明，依發行版重新產生設定後再重開機。
 
 ### 3. `xrandr` 只顯示 `None-1`／`simpledrm`／無背光
+* **先檢查**：確認主要驅動確為 `i915` 且背光裝置存在：`lsmod | grep i915`、`readlink /sys/class/drm/card*/device/driver`、`ls /sys/class/backlight/`。
 * **解決方法**：與第 2 節相同——啟用 `i915` 後，`ls /sys/class/backlight/` 應出現背光裝置。
+* **注意事項**：`xrandr` 只反映 X11／XWayland 輸出——在 Wayland session 下它只顯示 XWayland，因此該處只見 `None-1` 只是 X11 範圍的症狀，不能證明 Wayland 合成器沒有顯示；請以上方驅動／背光檢查為準。
 
 ### 3.1 開機時 i915 驅動已載入，但面板全黑屏（CDCLK 337.5MHz FIFO Underrun 陷阱）
 * **症狀**：螢幕背光已亮，`lsmod | grep i915` 正常，SSH、GDM3 登入器與 GNOME Wayland 背景皆正常，但實體面板全黑無畫面。核心日誌出現 `[drm] *ERROR* CPU pipe A FIFO underrun`。
@@ -82,23 +84,34 @@
 
 ### 5. 耳機麥克風無聲
 
-* **解決方法**：`arecord -l` 檢查 `NAU8825` 擷取裝置；用 `wpctl status` 查看 Sources。
+* **解決方法**：`arecord -l` 檢查 `NAU8825` 擷取裝置；用 `wpctl status` 查看 Sources（來源清單）。
+* **驗證**：`wpctl status` 的來源應為 **Headset Mic**（不是 DMIC）且未靜音，並直接測試擷取：
+
+  ```bash
+  arecord -D plughw:NAU8825,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav
+  ```
+
+  若聲卡／profile 處於 off，請重跑第 4 節的安裝器（`sudo ./audio/install-audio.sh --install`）。
 
 ### 5.1 耳機插入後喇叭仍出聲，或無法自動切換
 
-* **解決方法**：重新啟動當前使用者的 WirePlumber 服務：
+* **解決方法**：先重新啟動當前使用者的 WirePlumber 服務（第一步嘗試）：
 
   ```bash
   systemctl --user restart wireplumber
   ```
+
+* **驗證**：`wpctl status` 應顯示 Headphones 為預設 sink；並檢查插孔偵測（`amixer -c NAU8825`，看 Jack／Headphone 開關）。此硬體的自動切換**尚未完全驗證**，可能需要手動執行 `wpctl set-default <Headphones-id>`。
 
 ### 5.2 從休眠 (Sleep/Resume) 喚醒後音效啞音
 
 * **解決方法**：
 
   ```bash
-  systemctl --user restart wireplumber pipewire
+  systemctl --user restart pipewire wireplumber
   ```
+
+* **驗證**：查看 `wpctl status`，或執行 `./audio/diagnose-audio.sh`。若仍靜音，請重新檢查第 4.1 節的 mixer 值（`Left/Right Master`、`DSP Volume`）。
 
 ---
 
@@ -130,45 +143,68 @@
 
 ### 7. `/dev/cros_ec` 缺失
 
-* **檢查**：`ls -l /dev/cros_ec` 應為 `crw-------`（MrChromebox 2606.1 正常）。
+* **檢查**：`ls -l /dev/cros_ec`。原廠權限下它可能是 `crw-------` 僅 root 可讀寫——此時請使用 `sudo ectool`。執行 `./ec/install-ec.sh` 之後應為 `crw-rw----`、屬主 root、屬組 `plugdev`（模式 `0660`，含 `uaccess` 標籤——安裝器會安裝 udev 規則）。
 * **解決方法**：確認使用 MrChromebox UEFI，而非原廠 ChromeOS 韌體。
+* **若節點完全缺失**，先檢查再假設韌體問題：`lsmod | grep cros_ec`、`dmesg | grep cros_ec`，以及 `/sys/class/chromeos/cros_ec` 綁定。
 
-### 8. 電池充過上限（本機 85%，預設 90%），或出現 `ERROR: Old EC doesn't support sustainer`
+### 8. 電池充過所選上限（預設 90%），或出現 `ERROR: Old EC doesn't support sustainer`
 
 * **症狀**：下達 `ectool chargecontrol normal 80 90` 出現 `ERROR: Old EC doesn't support sustainer`，
-  或是系統在重開機、休眠喚醒後充超過上限（本機 85%、預設 90%）。
+  或是系統在重開機、休眠喚醒後充超過你所選的上限（預設 90%；想要 85% 請傳入 `85`）。
 * **根本原因**：
   1. HP Chromebook 13 G1 (Chell) 搭載 ChromeOS EC v1 韌體 (`chell_v1.9.425`)。EC v1 僅支援硬體狀態切換
      (`normal`, `idle`, `discharge`)，韌體內部不支援自動維持百分比區間的 Sustainer 演算法。
-  2. 在休眠期間或剛開機時，缺乏喚醒鉤子與開機提早啟動會留下暫態空窗，導致短暫以預設 normal 模式充電。
-* **解決方案**：
+  2. 暫態空窗發生在開機時（守護程式啟動前短暫空窗）與喚醒時（resume hook 重新套用前），**不是休眠期間本身**；缺乏喚醒鉤子與提早啟動的守護程式，會在這兩個時刻短暫以預設 normal 模式充電。
+* **解決方案**（有效範圍 20–95，預設 90）：
   1. 使用專案強化後的 `c640-battery-limit.service` 與 `c640-ec-sleep.sh`：
 
      ```bash
      ./ec/install-ec.sh --enable-battery-limit   # 預設 90%；想要 85% 請改為 --enable-battery-limit 85
      ```
 
-  2. 該服務隨開機啟用（`multi-user.target`），以守護程式 (`battery-daemon`，
-     上限讀自 `/etc/default/c640-battery-limit`) 運作，並由 `systemd-sleep`
-     喚醒鉤子在喚醒時重新套用，主動下達 0 mA AC 旁路
+  2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作，並由 `systemd-sleep`
+     喚醒鉤子在喚醒時重新套用，主動下達 AC 旁路
      (`idle` / `inhibit-charge`)，無需依賴 EC Sustainer 即可精準控電。
-  3. 執行 `c640-ec-control status` 或 `ectool battery` 驗證（到達上限時目前充電電流應為 `0 mA`）。
+  3. **之後更改門檻**：若服務已在執行，重跑 `--enable-battery-limit <pct>` 只會更新 `/etc/default/c640-battery-limit` 並執行一次 one-shot `battery-eval`，`enable --now` **不會**重啟執行中的守護程式。守護程式會繼續使用啟動時讀到的舊百分比（迴圈為 30 秒），可能在 30 秒內重新啟用充電，而喚醒鉤子讀的是新檔案——兩者因此不一致。更改門檻後**必須**重啟：
+
+     ```bash
+     sudo systemctl restart c640-battery-limit.service
+     journalctl -u c640-battery-limit   # 驗證啟動時的上限
+     cat /sys/class/power_supply/BAT0/charge_behaviour
+     ```
+
+     `c640-ec-control status` 不會印出充電電流，不要在那裡找。接上 AC 且電量達上限時，`charge_behaviour` 應顯示 `[inhibit-charge]`（使用電池時它會重置為 `auto`／`normal`）。另注意 `battery-limit`／`battery-eval` 只是一次性評估目前的 AC／電量狀態，不會持續監控，且執行中的守護程式會在下一輪覆寫其結果。
 
 ### 9. 蓋螢幕休眠一整夜耗電過多 (超過 5~8%)
 
-* **根本原因**：Intel 7265 Wi-Fi 背景喚醒 (WoWLAN) 或 PCIe ASPM 節能未完全
-  啟用，導致 SoC 無法進入低功耗 Package C10 (SLP_S0#) 狀態。
-* **解決方法**：
-  1. 停用 Wi-Fi 睡眠喚醒：
+* **背景**：Chell 暴露 `[s2idle] deep`（s2idle 為預設、deep 可用），但**沒有硬體 S0ix** Modern Standby——詳見 [power-and-suspend.md](deep-dive/power-and-suspend.md)。不要假設根因保證是 Package C10 (SLP_S0#)，也不要假設 ASPM 就是故障：先量測，再逐項更改。
+
+  1. **先診斷**——記錄基線耗電（以相當時長的蓋螢幕期間前後的電池 % 為準），再檢查：
+
+     ```bash
+     ./scripts/check-s0ix.sh
+     ./power/install-power.sh --check
+     cat /sys/power/mem_sleep
+     cat /sys/module/pcie_aspm/parameters/policy
+     iw phy                     # 若 phy0 不對，先由此找 phy 名稱
+     iw phy phy0 wowlan show
+     ```
+
+     `iw` 可能需要先由你的發行版套件安裝。注意隨附的 TLP 設定已設 `PCIE_ASPM_ON_BAT=powersupersave`（`power/tlp/99-hp-chell.conf`），所以電池模式下 ASPM 通常已在最積極的設定。
+
+  2. **停用 Wi-Fi 睡眠喚醒**（Intel 7265 WoWLAN）：
 
      ```bash
      sudo iw phy phy0 wowlan disable
      ```
 
-  2. 在 `/etc/default/grub` 中的 `GRUB_CMDLINE_LINUX_DEFAULT` 加上 `pcie_aspm=force`，並執行 `sudo update-grub`。
-  3. 確認省電守護程式已啟用：`./setup.sh --power` 已安裝並啟用 `tlp` 與
-     `thermald`（可用 `./power/install-power.sh --check` 查看狀態）；或自行安裝
-     `tlp` 或 `power-profiles-daemon` 管理省電狀態。
+     此為**僅執行期間有效**：重開機與介面重置後會恢復，請在重開機後重新套用，或透過網路管理程式持久設定。此項單獨變更後請重新量測耗電。
+
+  3. **確認省電守護程式已啟用**：`./setup.sh --power` 在 Debian/Fedora/Arch/openSUSE 家族會嘗試安裝 `thermald`＋`tlp` 並以 `--now` 啟用（啟用失敗會被忽略）；在 NixOS／不支援的發行版上不會安裝套件（請以宣告式或手動方式安裝），但設定檔仍會部署。請以 `systemctl is-active thermald tlp` 驗證——`./power/install-power.sh --check` 只會警告 `thermald` 未啟動，不會回報 `tlp` 或 `power-profiles-daemon` 未啟動。請使用 `power-profiles-daemon` **或** TLP，不要同時使用兩者。
+
+  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅以暫時性的 GRUB `e` 選單編輯測試**一個開機**（在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才以下方說明依發行版開機設定程序持久寫入，再重開機。移除：從同一位置刪除該參數、重新產生設定、再重開機。每種情況都請量測變更前後差異。
+
+*發行版開機設定說明：Debian/Ubuntu 範例 `sudo update-grub`／`sudo update-initramfs -u`；Fedora/openSUSE `grub2-mkconfig -o /boot/grub2/grub.cfg`（需要時另加 `dracut --regenerate-all --force`）；Arch `grub-mkconfig -o /boot/grub/grub.cfg`（另加 `mkinitcpio -P`）；NixOS 在 `configuration.nix` 設定 `boot.kernelParams`／`boot.extraModprobeConfig` 並執行 `sudo nixos-rebuild switch`；systemd-boot／其他：更新 loader 條目。依你的發行版重新產生設定後再重開機。*
 
 ### 10. 蓋上螢幕筆電不會休眠
 
@@ -179,15 +215,17 @@
   [Login]
   HandleLidSwitch=suspend
   HandleLidSwitchExternalPower=suspend
+  HandleLidSwitchDocked=ignore
+  LidSwitchIgnoreInhibited=yes
   ```
+
+  隨附的 drop-in 也另外設定了 `HandleLidSwitchDocked=ignore` 與 `LidSwitchIgnoreInhibited=yes`（即上方最後兩行）。在 NixOS 上，請在 `configuration.nix` 設定 `services.logind` 的 `lidSwitch` 並 rebuild／重開機，不要編輯產生的 `/etc` 檔案。
 
 * **⚠️ 修改 logind 設定後請「重新開機」，不要執行 `systemctl restart
   systemd-logind`**：
   在桌面 session 進行中重啟 `systemd-logind` 會**登出所有已登入使用者**
   （session leader 在 deserialization 時遺失，導致整個 GNOME session 崩潰、
-  使用者 manager 被強制結束，甚至看起來像系統當機）。而且新設定本來就要
-  下次登入/開機才生效，所以重新開機（或登出再登入）才是正確且唯一安全的
-  套用方式。
+  使用者 manager 被強制結束，甚至看起來像系統當機）。新設定只在下次開機時生效，所以請重新開機（請先存檔）。登出桌面再登入並**不足夠**：它不會重啟系統的 `systemd-logind`。
 
   ```bash
   # 不要這樣做：
@@ -213,22 +251,23 @@
      或 kernel 7.0 的 eDP 背光回歸（drm/i915/kernel#16791、#16825）。
      可能性較低——那些 bug 不會因按鍵而恢復。
 * **解決方法（本專案）**：`power/install-power.sh` 的 modprobe 調校
-  `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 是 repo 針對
-  休眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重開機，但**未解決本機的
-  黑屏問題**（仍須按鍵才亮——使用者已接受此行為；見
-  [VERIFICATION.md](verification.md)）。如想試用請套用後重開機：
+    `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 是 repo 針對
+    休眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重開機，但**未解決本機的
+    黑屏問題**（仍須按鍵才亮——使用者已接受此行為；見
+    [VERIFICATION.md](verification.md)）。如想以隔離的 PSR 試驗方式試用，請手動安裝 modprobe 檔案：
 
-  ```bash
-  ./power/install-power.sh   # 或手動：
-   sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf \
-      /etc/modprobe.d/99-hp-chell-power.conf
-  sudo update-initramfs -u
-  sudo systemctl reboot
-  ```
+    ```bash
+     sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf \
+        /etc/modprobe.d/99-hp-chell-power.conf
+    sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
+    sudo systemctl reboot
+    ```
 
-  > [!NOTE]
-  > kernel ≥ 7.0 時安裝器會自動移除已刪除的 `iwlwifi d0i3_disable`
-  > 參數（見該檔註解標頭）。
+    請注意 `./power/install-power.sh` 還會另外安裝／啟用 `tlp`＋`thermald`、部署 TLP 設定、蓋螢幕 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。
+
+    !!! note
+        隨附的 `99-hp-chell-power.conf` 只是省略了上游已移除（>= 7.0）的
+        `iwlwifi d0i3_disable` 選項——請勿重新加入。安裝器在所有 kernel 上都原封不動複製該檔，沒有依 kernel 條件移除的邏輯（見該檔註解標頭）。
 * **若 `enable_psr=0` 後面板仍黑**：在 `/etc/environment` 試
   `MUTTER_DEBUG_FORCE_KMS_MODE=simple`（隔離 atomic-KMS resume 路徑，見
   drm/i915/kernel#16825），或用 `busctl monitor` 監看
@@ -239,7 +278,7 @@
 
 ## 📌 其他
 
-* **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`，可重載 `sudo modprobe iwlwifi`。
+* **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`；斷線後以 `sudo modprobe -r iwlwifi && sudo modprobe iwlwifi` 重載，或直接重開機。
 * **指紋辨識**：HP Chromebook 13 G1 無指紋感測器（見
   [COMPATIBILITY.md](COMPATIBILITY.md)）；本 repo 未提供指紋安裝器，c640 專屬的
   指紋文件與程式碼不適用於 Chell。
