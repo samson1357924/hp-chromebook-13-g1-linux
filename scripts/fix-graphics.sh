@@ -1027,12 +1027,30 @@ uninstall_graphics() {
         fi
         if [ "$svc_file_present_for_apply" = "1" ]; then
             if [ "$desired_enabled" = "1" ]; then
-                log_info "Applying original chell-cdclk-fix.service state to the restored unit: enable (source: $desired_source)."
-                if sudo systemctl enable chell-cdclk-fix.service; then
-                    svc_enable_call_ok=1
-                else
-                    svc_apply_fail=1
-                    log_error "Failed to enable chell-cdclk-fix.service to restore its original state (desired enabled=1 source: $desired_source)."
+                # Disable-then-enable reconciles the EXACT WantedBy
+                # symlink set of the restored unit: enable alone only
+                # adds the restored unit's WantedBy links and would
+                # leave installer-era target links (e.g.
+                # graphical.target.wants created when the installer
+                # unit was enabled) in place, so the original
+                # enablement set would not be exactly restored.
+                log_info "Applying original chell-cdclk-fix.service state to the restored unit: disable then enable (source: $desired_source)."
+                if ! sudo systemctl disable chell-cdclk-fix.service; then
+                    svc_disable_probe="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null || true)"
+                    if [ "$svc_disable_probe" = "static" ]; then
+                        log_warn "chell-cdclk-fix.service is static and cannot be disabled; continuing to enable it to restore its original state."
+                    else
+                        svc_apply_fail=1
+                        log_error "Failed to disable chell-cdclk-fix.service before re-enabling it to restore its original state (desired enabled=1 source: $desired_source)."
+                    fi
+                fi
+                if [ "$svc_apply_fail" -eq 0 ]; then
+                    if sudo systemctl enable chell-cdclk-fix.service; then
+                        svc_enable_call_ok=1
+                    else
+                        svc_apply_fail=1
+                        log_error "Failed to enable chell-cdclk-fix.service to restore its original state (desired enabled=1 source: $desired_source)."
+                    fi
                 fi
             else
                 log_info "Applying original chell-cdclk-fix.service state to the restored unit: disable (source: $desired_source)."
