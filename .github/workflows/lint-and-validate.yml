@@ -53,6 +53,9 @@ jobs:
       - name: Run keyd Update Verify Mock Test
         run: bash tests/keyd-update-verify-test.sh
 
+      - name: Run Release Workflow Test
+        run: bash tests/release-workflow-test.sh
+
   python-bot-tests:
     name: GitHub AI Bot Unit Tests
     runs-on: ubuntu-latest
