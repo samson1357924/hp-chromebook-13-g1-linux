@@ -56,6 +56,9 @@ jobs:
       - name: Run Syscheck Gating Test
         run: bash tests/syscheck-gating-test.sh
 
+      - name: Run Graphics Installed-Layout Test
+        run: bash tests/graphics-installed-test.sh
+
   hardware-configs:
     name: Validate hwdb, udev & keyd
     runs-on: ubuntu-latest

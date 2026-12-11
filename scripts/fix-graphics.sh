@@ -14,9 +14,9 @@ source "$ROOT_DIR/lib/backup.sh" 2> /dev/null || true
 # repo checkout ($ROOT_DIR/lib) first, then the installed layout
 # (/usr/local/lib/c640-ec). Unlike c640-ec-control this does not abort when
 # no lib dir is found: runtime --cycle-dpms* paths are exempt from (must not
-# be gated by) the #42 mutation gate — although they still need lib/logger.sh
-# at runtime, which a self-contained installed worker (#39) will address.
-# Mutating paths fail closed in graphics_require_mutation_allowed below.
+# be gated by) the #42 mutation gate, and the fallback loggers below make
+# them work with zero libraries (#39). Mutating paths fail closed in
+# graphics_require_mutation_allowed and graphics_require_backup_libs below.
 SYSCHECK_LIB_DIR=""
 for cand in "$ROOT_DIR/lib" "/usr/local/lib/c640-ec"; do
     if [ -f "$cand/logger.sh" ] && [ -f "$cand/syscheck.sh" ]; then
@@ -27,6 +27,45 @@ done
 if [ -n "$SYSCHECK_LIB_DIR" ]; then
     # shellcheck source=lib/syscheck.sh
     source "$SYSCHECK_LIB_DIR/syscheck.sh" 2> /dev/null || true
+fi
+
+# Self-contained runtime fallback (#39): the installed worker
+# (/usr/local/bin/chell-cdclk-fix.sh) has no sibling lib/ directory, so
+# --cycle-dpms* must work with zero libraries. Define minimal log_*
+# helpers ONLY when the real ones could not be loaded; checkout runs keep
+# the real logger verbatim. Mutating paths additionally require the real
+# backup/manifest helpers (graphics_require_backup_libs below) and fail
+# closed without them -- fallback logging must never mask a missing
+# manifest layer on an install/uninstall path.
+if [ "$(type -t log_info 2> /dev/null)" != "function" ]; then
+    log_info() {
+        printf '[INFO] %s\n' "$*" >&2
+    }
+fi
+if [ "$(type -t log_success 2> /dev/null)" != "function" ]; then
+    log_success() {
+        printf '[OK] %s\n' "$*" >&2
+    }
+fi
+if [ "$(type -t log_warn 2> /dev/null)" != "function" ]; then
+    log_warn() {
+        printf '[WARN] %s\n' "$*" >&2
+    }
+fi
+if [ "$(type -t log_error 2> /dev/null)" != "function" ]; then
+    log_error() {
+        printf '[FAIL] %s\n' "$*" >&2
+    }
+fi
+if [ "$(type -t log_dryrun 2> /dev/null)" != "function" ]; then
+    log_dryrun() {
+        printf '[DRY-RUN] %s\n' "$*" >&2
+    }
+fi
+if [ "$(type -t log_section 2> /dev/null)" != "function" ]; then
+    log_section() {
+        printf '\n=== %s ===\n' "$*" >&2
+    }
 fi
 
 # Fail-closed mutation gate (#42) for the install paths of this script.
@@ -46,9 +85,98 @@ graphics_require_mutation_allowed() {
     syscheck_require_mutation_allowed graphics
 }
 
+# Fail-closed backup/manifest guard for mutating paths (#39/#41). The
+# installed worker copy has no lib/backup.sh, so installer/uninstall
+# entry points require the checkout copy of the backup/manifest helpers
+# BEFORE any mutation (file copy, rm, service enable). Runtime
+# --cycle-dpms* paths never call this. Callers invoke it only when an
+# actual (non-dry-run) mutation is about to run.
+graphics_require_backup_libs() {
+    local context="${1:-mutate the system}"
+    local missing=""
+    local fn
+    for fn in backup_file_manifest_aware manifest_has_target manifest_add_entry manifest_add_service rollback_component; do
+        if [ "$(type -t "$fn" 2> /dev/null)" != "function" ]; then
+            missing="$missing $fn"
+        fi
+    done
+    if [ -n "$missing" ]; then
+        log_error "lib/backup.sh helpers unavailable (missing:$missing); refusing to $context from this copy. Re-run from a full repo checkout so backup/manifest tracking is available."
+        return 1
+    fi
+    return 0
+}
+
+# GRUB/boot regeneration shared by the install and uninstall paths (#41).
+# Policy: a regeneration tool that exists but fails is an ERROR (rc 1) --
+# the config file was already edited/restored, so claiming success would
+# hide a stale boot configuration. No tool at all is unsupported on this
+# system: WARN (rc 0) with instructions to regenerate manually. Callers
+# must not invoke this under DRY_RUN (the boot-config wrapper also
+# re-checks DRY_RUN defensively).
+graphics_regenerate_grub() {
+    local attempted=0
+    if command -v update-grub > /dev/null 2>&1; then
+        attempted=1
+        if sudo update-grub; then
+            return 0
+        fi
+        log_error "GRUB regeneration failed: 'update-grub' exited nonzero."
+    fi
+    if command -v grub-mkconfig > /dev/null 2>&1; then
+        attempted=1
+        if sudo grub-mkconfig -o /boot/grub/grub.cfg; then
+            return 0
+        fi
+        log_error "GRUB regeneration failed: 'grub-mkconfig -o /boot/grub/grub.cfg' exited nonzero."
+    fi
+    if [ "$attempted" = "1" ]; then
+        log_error "Bootloader configuration was edited/restored but NOT regenerated. Fix the GRUB error and regenerate manually (e.g. 'sudo update-grub'), or re-run the graphics installer once fixed."
+        return 1
+    fi
+    log_warn "GRUB regeneration unsupported: neither update-grub nor grub-mkconfig found; regenerate the bootloader configuration manually if this system uses GRUB."
+    return 0
+}
+
+graphics_regenerate_initramfs() {
+    if command -v update-initramfs > /dev/null 2>&1; then
+        if sudo update-initramfs -u; then
+            return 0
+        fi
+        log_error "Initramfs regeneration failed: 'update-initramfs -u' exited nonzero. The edited/restored configuration was NOT baked into the initramfs; fix the error and re-run 'sudo update-initramfs -u' (or re-run the graphics installer once fixed)."
+        return 1
+    fi
+    log_warn "Initramfs regeneration unsupported: update-initramfs not found; regenerate the initramfs manually if this system uses one."
+    return 0
+}
+
+graphics_regenerate_boot_config() {
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u)"
+        return 0
+    fi
+    local rc=0
+    graphics_regenerate_grub || rc=1
+    graphics_regenerate_initramfs || rc=1
+    return "$rc"
+}
+
 get_cdclk_khz() {
     local f val
-    for f in /sys/kernel/debug/dri/0/i915_cdclk_info /sys/kernel/debug/dri/1/i915_cdclk_info /sys/kernel/debug/dri/*/i915_cdclk_info; do
+    # CROS_CDCLK_INFO_FILE is a test seam (mirroring CROS_DMI_DIR): when
+    # set, only that file is read, letting tests force low/optimal CDCLK
+    # fixtures without i915 debugfs. Unset in production.
+    local -a cdclk_candidates
+    if [ -n "${CROS_CDCLK_INFO_FILE:-}" ]; then
+        cdclk_candidates=("$CROS_CDCLK_INFO_FILE")
+    else
+        cdclk_candidates=(
+            /sys/kernel/debug/dri/0/i915_cdclk_info
+            /sys/kernel/debug/dri/1/i915_cdclk_info
+            /sys/kernel/debug/dri/*/i915_cdclk_info
+        )
+    fi
+    for f in "${cdclk_candidates[@]}"; do
         [ -e "$f" ] || continue
         # Try direct cat first (works when running as root via sudo/service), fallback to sudo cat
         val="$(cat "$f" 2> /dev/null | awk '/Current CD clock frequency/ {print $5}')"
@@ -132,21 +260,51 @@ install_autofix_service() {
         return 0
     fi
 
-    # Install a portable copy so the service does not depend on the git checkout path
+    # Mutating install requires the checkout backup/manifest helpers;
+    # the installed worker copy alone must fail closed before any copy,
+    # unit write, or enable is attempted (#39).
+    graphics_require_backup_libs "install the CDCLK auto-fix service" || return 1
+
+    # Install a portable copy so the service does not depend on the git checkout path.
+    # The copy is self-contained for its --cycle-dpms* runtime (fallback
+    # loggers above); it must not be run as an installer (guard above).
     local existed_script=0
-    [ -e "$installed_script" ] && existed_script=1
-    backup_file_manifest_aware "$installed_script" "graphics"
-    sudo install -Dm755 "$SCRIPT_DIR/fix-graphics.sh" "$installed_script"
+    if [ -e "$installed_script" ]; then
+        existed_script=1
+    fi
+    if ! backup_file_manifest_aware "$installed_script" "graphics"; then
+        log_error "Failed to back up/record $installed_script in the manifest; aborting before install."
+        return 1
+    fi
+    if ! sudo install -Dm755 "$SCRIPT_DIR/fix-graphics.sh" "$installed_script"; then
+        log_error "Failed to install $installed_script; aborting."
+        return 1
+    fi
     # Ensure manifest records it (backup_file_manifest_aware may have already added, but ensure idempotent)
     if ! manifest_has_target "$installed_script" 2> /dev/null; then
-        manifest_add_entry "$installed_script" "graphics" "$existed_script"
+        if ! manifest_add_entry "$installed_script" "graphics" "$existed_script"; then
+            log_error "Failed to record $installed_script in the manifest; aborting."
+            return 1
+        fi
     fi
 
-    backup_file_manifest_aware "$service_file" "graphics"
-    sudo bash -c "cat > '$service_file'" << SERVICE_EOF
+    local existed_service=0
+    if [ -e "$service_file" ]; then
+        existed_service=1
+    fi
+    if ! backup_file_manifest_aware "$service_file" "graphics"; then
+        log_error "Failed to back up/record $service_file in the manifest; aborting before writing the unit."
+        return 1
+    fi
+    # NOTE (#51): do not order After=graphical.target -- this unit is
+    # WantedBy=graphical.target, and targets implicitly order after
+    # their Wants units, so After=<own target> is a reciprocal ordering
+    # cycle. Depend only on the actual display-manager prerequisites.
+    local write_rc=0
+    sudo bash -c "cat > '$service_file'" << SERVICE_EOF || write_rc=$?
 [Unit]
 Description=HP Chromebook 13 G1 CDCLK Fastboot Fix
-After=gdm.service display-manager.service graphical.target
+After=gdm.service display-manager.service
 Wants=gdm.service display-manager.service
 ConditionPathExists=/sys/kernel/debug
 
@@ -159,25 +317,78 @@ RemainAfterExit=yes
 [Install]
 WantedBy=graphical.target
 SERVICE_EOF
-
-    sudo chmod 644 "$service_file"
-    if ! manifest_has_target "$service_file" 2> /dev/null; then
-        manifest_add_entry "$service_file" "graphics" "0"
+    if [ "$write_rc" -ne 0 ]; then
+        log_error "Failed to write $service_file; aborting."
+        return 1
     fi
-    # Record service state before enabling
-    manifest_add_service "chell-cdclk-fix.service" "graphics" 2> /dev/null || true
-    sudo systemctl daemon-reload 2> /dev/null || true
-    sudo systemctl enable chell-cdclk-fix.service 2> /dev/null || true
+
+    if ! sudo chmod 644 "$service_file"; then
+        log_error "Failed to chmod $service_file; aborting."
+        return 1
+    fi
+    if ! manifest_has_target "$service_file" 2> /dev/null; then
+        if ! manifest_add_entry "$service_file" "graphics" "$existed_service"; then
+            log_error "Failed to record $service_file in the manifest; aborting."
+            return 1
+        fi
+    fi
+    # Record service state before enabling. Failures here (and in
+    # daemon-reload/enable below) are propagated (#39 honesty): the
+    # success log is printed only after every step succeeded.
+    if ! manifest_add_service "chell-cdclk-fix.service" "graphics"; then
+        log_error "Failed to record chell-cdclk-fix.service state in the manifest; aborting before enable."
+        return 1
+    fi
+    if ! sudo systemctl daemon-reload; then
+        log_error "systemctl daemon-reload failed; chell-cdclk-fix.service was installed to $installed_script/$service_file but NOT enabled. Fix the error and re-run the installer."
+        return 1
+    fi
+    if ! sudo systemctl enable chell-cdclk-fix.service; then
+        log_error "systemctl enable chell-cdclk-fix.service failed; worker installed to $installed_script and unit written to $service_file, but the service is NOT enabled. Fix the error and re-run the installer."
+        return 1
+    fi
     log_success "Enabled chell-cdclk-fix.service to automate CDCLK elevation on boot (installed to $installed_script)."
+    return 0
 }
 
 uninstall_graphics() {
     log_section "Uninstalling Graphics Fix (graphics)"
+    local installed_script="/usr/local/bin/chell-cdclk-fix.sh"
+    local service_file="/etc/systemd/system/chell-cdclk-fix.service"
+    local grub_file="/etc/default/grub"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would disable chell-cdclk-fix.service and rollback graphics component"
-        log_dryrun "Would remove /usr/local/bin/chell-cdclk-fix.sh and /etc/systemd/system/chell-cdclk-fix.service if untracked"
+        if [ "$(type -t manifest_has_target 2> /dev/null)" = "function" ] && manifest_has_target "$grub_file"; then
+            log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) after restoring $grub_file"
+        else
+            log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics (not tracked, or manifest helpers unavailable in this copy)"
+        fi
+        log_dryrun "Would remove $installed_script and $service_file only if NOT manifest-tracked (tracked files are restored/removed by rollback and left in place)"
         return 0
+    fi
+
+    # Uninstall requires the checkout backup/manifest helpers. Without
+    # them there is no proven ownership record, so abort loudly rather
+    # than rm-ing files that rollback may have just restored (#41).
+    graphics_require_backup_libs "uninstall the graphics fix" || return 1
+
+    # Determine manifest ownership BEFORE rollback consumes the records.
+    # lib/backup.sh (ba4d059) semantics: manifest_has_target returns 0
+    # when tracked, 1 when untracked or the manifest is unreadable
+    # (corruption is swallowed here; rollback_component below is the
+    # authoritative check and fails loudly on a corrupt manifest).
+    local worker_tracked=0
+    local unit_tracked=0
+    local grub_tracked=0
+    if manifest_has_target "$installed_script"; then
+        worker_tracked=1
+    fi
+    if manifest_has_target "$service_file"; then
+        unit_tracked=1
+    fi
+    if manifest_has_target "$grub_file"; then
+        grub_tracked=1
     fi
 
     # Disable service before rollback so manifest service state can be restored
@@ -187,16 +398,58 @@ uninstall_graphics() {
         sudo systemctl stop chell-cdclk-fix.service 2> /dev/null || true
     fi
 
-    # Rollback tracked files via manifest (grub, modprobe, service, script)
-    if command -v rollback_component > /dev/null 2>&1; then
-        rollback_component "graphics" 2> /dev/null || true
+    # Rollback tracked files via manifest (grub, modprobe, service,
+    # script). Do NOT suppress stderr or swallow the rc (#41): on
+    # failure, return nonzero WITHOUT rm-ing tracked files, leaving the
+    # restored/partial state and manifest records intact for a retry.
+    # setup.sh aggregates this rc into its uninstall failure flag.
+    local rollback_rc=0
+    rollback_component "graphics" || rollback_rc=$?
+    if [ "$rollback_rc" -ne 0 ]; then
+        log_error "Rollback of the graphics component failed (rc=$rollback_rc); leaving tracked worker/unit files and manifest records untouched for retry. Fix the manifest/backup problem and re-run --uninstall."
+        return "$rollback_rc"
     fi
 
-    # Fallback cleanup for files not tracked by old manifests
-    sudo rm -f /usr/local/bin/chell-cdclk-fix.sh 2> /dev/null || true
-    sudo rm -f /etc/systemd/system/chell-cdclk-fix.service 2> /dev/null || true
-    sudo systemctl daemon-reload 2> /dev/null || true
+    # Rollback already removed tracked files that did not exist before
+    # install and restored tracked files that did. Only remove paths
+    # that are NOT manifest-tracked (legacy installs predating the
+    # manifest), and never rm a path rollback may have just restored.
+    if [ "$worker_tracked" != "1" ]; then
+        if ! sudo rm -f "$installed_script"; then
+            log_error "Failed to remove untracked $installed_script after successful rollback."
+            return 1
+        fi
+    else
+        log_info "Preserving $installed_script as restored/removed by manifest rollback (tracked for [graphics])."
+    fi
+    if [ "$unit_tracked" != "1" ]; then
+        if ! sudo rm -f "$service_file"; then
+            log_error "Failed to remove untracked $service_file after successful rollback."
+            return 1
+        fi
+    else
+        log_info "Preserving $service_file as restored/removed by manifest rollback (tracked for [graphics])."
+    fi
+
+    # Reload units (restored/removed unit files, restored enablement),
+    # then regenerate the boot configuration if rollback restored the
+    # tracked GRUB file -- the same regen sequence the install path
+    # runs. Unsupported (no GRUB tool) warns with rc 0; a tool that
+    # exists but fails is an error (see graphics_regenerate_grub).
+    # Attempt both steps even if the first fails, then report honestly.
+    local rc=0
+    if ! sudo systemctl daemon-reload; then
+        log_error "systemctl daemon-reload failed after graphics rollback; run 'sudo systemctl daemon-reload' manually."
+        rc=1
+    fi
+    if [ "$grub_tracked" = "1" ]; then
+        graphics_regenerate_boot_config || rc=1
+    fi
+    if [ "$rc" -ne 0 ]; then
+        return 1
+    fi
     log_success "Graphics fix uninstalled."
+    return 0
 }
 
 show_help() {
@@ -282,11 +535,11 @@ case "$ACTION" in
         exit 0
         ;;
     install-service)
-        install_autofix_service
+        install_autofix_service || exit 1
         exit 0
         ;;
     uninstall)
-        uninstall_graphics
+        uninstall_graphics || exit 1
         exit 0
         ;;
 esac
@@ -297,6 +550,14 @@ esac
 # --cycle-dpms* runtime paths above exit before reaching this point and are
 # intentionally exempt.
 graphics_require_mutation_allowed || exit 1
+
+# Backup/manifest guard for the default path (#39): before the first
+# mutation below (GRUB edit), a non-dry-run must have lib/backup.sh
+# available from the checkout. Dry-run previews do not call the backup
+# helpers and are allowed to proceed without them.
+if [ "${DRY_RUN:-0}" != "1" ]; then
+    graphics_require_backup_libs "install the graphics configuration" || exit 1
+fi
 
 log_section "Graphics & Display Pipeline Diagnosis for Chell (HD515 i915)"
 echo "Current cmdline: $(cat /proc/cmdline 2> /dev/null | tr ' ' '\n' | grep -E 'nomodeset|quiet|i915' || true)"
@@ -324,14 +585,18 @@ if [ "$has_nomodeset" = "1" ]; then
     log_info "nomodeset detected - removing from $GRUB_FILE"
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would backup file: $GRUB_FILE"
-        log_dryrun "Would sed -i 's/ *nomodeset//g' $GRUB_FILE && update-grub && update-initramfs -u"
+        log_dryrun "Would sed -i 's/ *nomodeset//g' $GRUB_FILE && regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u if present)"
     else
         if [ -f "$GRUB_FILE" ]; then
             backup_file_manifest_aware "$GRUB_FILE" "graphics"
             sudo sed -i 's/ *nomodeset//g' "$GRUB_FILE"
             grep GRUB_CMDLINE_LINUX_DEFAULT "$GRUB_FILE" || true
-            sudo update-grub 2> /dev/null || sudo grub-mkconfig -o /boot/grub/grub.cfg 2> /dev/null || true
-            sudo update-initramfs -u 2> /dev/null || true
+            # Regen honesty (#41 review): a present-but-failing GRUB or
+            # initramfs tool is an error and aborts nonzero here --
+            # the config file is already edited, so the message in
+            # graphics_regenerate_* says it was NOT regenerated and
+            # how to recover. No tool at all warns (unsupported, rc 0).
+            graphics_regenerate_boot_config || exit 1
             log_success "Removed nomodeset from GRUB."
         else
             log_warn "GRUB file not found; cannot remove nomodeset from $GRUB_FILE"
@@ -377,13 +642,13 @@ else
     log_success "CDCLK is optimal (${cdclk_khz} kHz)."
 fi
 
-# 4. Prompt / enable persistent service
-if [ ! -f "/etc/systemd/system/chell-cdclk-fix.service" ]; then
-    if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would install chell-cdclk-fix.service (not present)"
-    else
-        install_autofix_service
-    fi
-fi
+# 4. Install / refresh the persistent service unconditionally (#39):
+# install_autofix_service is manifest-aware (first backup wins) and
+# handles DRY_RUN itself, so re-running the default path refreshes a
+# previously installed (possibly broken) worker/unit instead of
+# skipping it merely because a unit file already exists. A failure
+# (enable/daemon-reload/manifest) aborts nonzero before the final
+# success log below.
+install_autofix_service || exit 1
 
 log_success "Graphics configuration and verification completed."
