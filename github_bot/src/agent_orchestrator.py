@@ -29,6 +29,8 @@ class ReviewContext:
     title: str = ""
     body: str = ""
     reviewed_head_sha: str = ""
+    changed_files_complete: bool = True
+    expected_changed_files: int | None = None
 
 
 @dataclass
@@ -76,6 +78,14 @@ class AgentOrchestrator:
 
     def run_pr_review(self, context: ReviewContext) -> str:
         """Execute the multi-agent PR review pipeline."""
+        changed_files_complete = getattr(context, "changed_files_complete", True)
+        expected_changed_files = getattr(context, "expected_changed_files", None)
+        if changed_files_complete:
+            changed_files_suffix = ""
+        elif expected_changed_files is not None:
+            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} of {expected_changed_files} files)"
+        else:
+            changed_files_suffix = f" (listing incomplete — showing {len(context.changed_files)} files)"
         # 1. Deterministic Pre-Scanner
         all_findings: list[ScanFinding] = []
         for line in context.diff_text.split("\ndiff --git "):
@@ -115,7 +125,7 @@ class AgentOrchestrator:
                 f"- **Base Ref**: {context.base_ref}\n"
                 f"- **Head Ref**: {context.head_ref}\n"
                 f"{reviewed_sha_line}"
-                f"- **Changed Files**: {', '.join(context.changed_files)}\n\n"
+                f"- **Changed Files**: {', '.join(context.changed_files)}{changed_files_suffix}\n\n"
                 f"{self._untrusted_section('PR Description', context.body, max_body_chars)}"
                 f"{self._untrusted_section('Git Diff', context.diff_text, max_diff_chars)}"
             )
@@ -143,16 +153,39 @@ class AgentOrchestrator:
                 role_reports.append(f"### Role: {role_name}\n*[Review execution failed: {exc}]*")
 
         # 3. Aggregate Verdict & Risk Score
-        overall_verdict = "NEEDS_CHANGES" if (has_blocker or "NEEDS_CHANGES" in role_verdicts) else "APPROVE"
-        verdict_badge = "❌ **NEEDS CHANGES**" if overall_verdict == "NEEDS_CHANGES" else "✅ **APPROVED**"
+        if has_blocker or "NEEDS_CHANGES" in role_verdicts:
+            overall_verdict = "NEEDS_CHANGES"
+        elif not changed_files_complete:
+            overall_verdict = "INCOMPLETE"
+        else:
+            overall_verdict = "APPROVE"
+        if overall_verdict == "NEEDS_CHANGES":
+            verdict_badge = "❌ **NEEDS CHANGES**"
+        elif overall_verdict == "INCOMPLETE":
+            verdict_badge = "⚠️ **INCOMPLETE**"
+        else:
+            verdict_badge = "✅ **APPROVED**"
 
         marker = self.config.get("commentMarker", "<!-- C640_LINUX_AI_REVIEW_REPORT -->")
         reviewed_sha_line = f"**Reviewed Head SHA**: `{context.reviewed_head_sha}`\n\n" if getattr(context, "reviewed_head_sha", "") else ""
+        if changed_files_complete:
+            incomplete_header_line = ""
+        elif expected_changed_files is not None:
+            incomplete_header_line = (
+                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} of {expected_changed_files} files "
+                f"— pagination cap, repeated page, or API omission; the changed-files list may be truncated.\n\n"
+            )
+        else:
+            incomplete_header_line = (
+                f"⚠️ **Changed Files Listing Incomplete**: showing {len(context.changed_files)} files "
+                f"— pagination cap, repeated page, or API omission; the changed-files list may be truncated.\n\n"
+            )
         assembled = (
             f"{marker}\n"
             f"# 💻 HP Pro c640 Linux AI Review Report\n\n"
             f"**Overall Verdict**: {verdict_badge}\n\n"
             f"{reviewed_sha_line}"
+            f"{incomplete_header_line}"
             f"---\n\n"
             f"{scanner_markdown}\n\n"
             f"---\n\n"

@@ -103,27 +103,56 @@ class GitHubAPIClient:
     def get_pr_diff(self, pr_number: int) -> str:
         return self._request(f"pulls/{pr_number}", headers={"Accept": "application/vnd.github.v3.diff"}, raw_response=True)
 
-    def get_pr_files(self, pr_number: int) -> list[str]:
+    def get_pr_files(self, pr_number: int) -> tuple[list[str], bool]:
         # Paginate: GitHub defaults to 30 files per page, which would
         # silently truncate the changed-file list for larger PRs. Bounded
         # at 10 pages (1000 files) and stops if a page repeats, so a
         # misbehaving API cannot loop forever; both stops log a warning.
+        # Returns (files, complete): complete is False when entries were
+        # dropped (invalid/duplicate), a page repeated, or the page-11
+        # probe shows the listing exceeds the 10-page cap.
+        def _fetch_page(page: int) -> list:
+            raw = self._request(f"pulls/{pr_number}/files?per_page=100&page={page}")
+            if raw is None:
+                return []
+            if not isinstance(raw, list):
+                raise RuntimeError(
+                    f"Malformed PR files response for PR #{pr_number} page {page}: expected list, got {type(raw).__name__}"
+                )
+            return raw
+
         max_pages = 10
         files: list[str] = []
+        seen: set[str] = set()
+        complete = True
         previous_page_files: list[str] | None = None
         for page in range(1, max_pages + 1):
-            data = self._request(f"pulls/{pr_number}/files?per_page=100&page={page}") or []
-            page_files = [f.get("filename", "") for f in data if isinstance(f, dict) and f.get("filename")]
+            data = _fetch_page(page)
+            page_files: list[str] = []
+            for entry in data:
+                if isinstance(entry, dict) and isinstance(entry.get("filename"), str) and entry["filename"]:
+                    page_files.append(entry["filename"])
+                else:
+                    complete = False
             if previous_page_files is not None and page_files == previous_page_files:
                 print(f"[GitHubAPI Warning] PR #{pr_number} files page {page} repeats the previous page; stopping pagination.", file=sys.stderr)
+                complete = False
                 break
-            files.extend(page_files)
+            for filename in page_files:
+                if filename in seen:
+                    complete = False
+                    continue
+                seen.add(filename)
+                files.append(filename)
             previous_page_files = page_files
             if len(data) < 100:
                 break
         else:
-            print(f"[GitHubAPI Warning] PR #{pr_number} files hit the {max_pages}-page pagination cap; listing may be truncated.", file=sys.stderr)
-        return files
+            probe = _fetch_page(max_pages + 1)
+            if probe:
+                print(f"[GitHubAPI Warning] PR #{pr_number} files hit the {max_pages}-page pagination cap; listing may be truncated.", file=sys.stderr)
+                complete = False
+        return files, complete
 
     def get_compare_diff(self, base_sha: str, head_sha: str) -> str:
         if not (_is_valid_sha(base_sha) and _is_valid_sha(head_sha)):
@@ -304,6 +333,7 @@ class _PRSnapshot:
     diff_text: str = ""
     changed_files: list[str] = field(default_factory=list)
     expected_changed_files: int | None = None
+    changed_files_complete: bool = True
 
 
 def _pr_metadata(pr_data: Any) -> _PRSnapshot:
@@ -421,6 +451,9 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
             print(f"[GitHubAPI Warning] Compare files unavailable for PR #{pr_number} (attempt {attempt}), falling back to pulls files: {exc}", file=sys.stderr)
         if anchored_files is not None and (meta.expected_changed_files is None or len(anchored_files) == meta.expected_changed_files):
             files: list[str] = anchored_files
+            # Anchored by the pre-fetch SHA pair and count-matched (or no
+            # expected count known): complete by construction here.
+            page_complete = True
         else:
             if anchored_files is not None:
                 print(
@@ -429,28 +462,30 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
                     file=sys.stderr,
                 )
             try:
-                files = api_client.get_pr_files(pr_number)
+                files, page_complete = api_client.get_pr_files(pr_number)
             except Exception as fallback_exc:
                 print(f"[GitHubAPI Warning] Pulls files fallback failed for PR #{pr_number} (attempt {attempt}): {fallback_exc}", file=sys.stderr)
                 last_exc = fallback_exc
                 continue
         files = _flatten_file_names(files)
-        if meta.expected_changed_files is not None and len(files) != meta.expected_changed_files:
-            print(
-                f"[GitHubAPI Warning] PR #{pr_number} changed file count mismatch on attempt {attempt}: "
-                f"listed {len(files)} files, expected {meta.expected_changed_files}.",
-                file=sys.stderr,
-            )
-            last_exc = RuntimeError(
-                f"PR #{pr_number} changed file count mismatch: listed {len(files)} files, expected {meta.expected_changed_files}"
-            )
-            continue
         try:
             post_meta = _pr_metadata(api_client.get_pr(pr_number))
         except Exception as exc:
             print(f"[GitHubAPI Warning] Could not snapshot head SHA after diff fetch for PR #{pr_number} (attempt {attempt}): {exc}", file=sys.stderr)
             last_exc = exc
             continue
+        post_count = post_meta.expected_changed_files
+        count_ok = (meta.expected_changed_files is None or len(files) == meta.expected_changed_files) and (
+            post_count is None or post_meta.expected_changed_files == meta.expected_changed_files
+        )
+        completeness = page_complete and count_ok
+        if not count_ok:
+            print(
+                f"[GitHubAPI Warning] PR #{pr_number} changed file count mismatch on attempt {attempt}: "
+                f"listed {len(files)} files, expected {meta.expected_changed_files} (post-snapshot expected {post_count}); "
+                f"changed-files listing will be flagged incomplete.",
+                file=sys.stderr,
+            )
         if (post_meta.base_sha, post_meta.head_sha, post_meta.base_ref) == (meta.base_sha, meta.head_sha, meta.base_ref):
             if event_head_sha and event_head_sha != meta.head_sha:
                 print(
@@ -458,7 +493,7 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
                     f"!= verified API head {meta.head_sha}; the event snapshot is stale, reviewing the verified live snapshot.",
                     file=sys.stderr,
                 )
-            return replace(meta, diff_text=diff_text, changed_files=files)
+            return replace(meta, diff_text=diff_text, changed_files=files, changed_files_complete=completeness)
         print(
             f"[GitHubAPI Warning] PR #{pr_number} snapshot unverified on attempt {attempt}: "
             f"pre=(base_sha={meta.base_sha or 'unknown'}, head_sha={meta.head_sha or 'unknown'}, base_ref={meta.base_ref}) "
@@ -550,6 +585,11 @@ def main(argv: list[str] | None = None) -> int:
         initial_meta = _pr_metadata(pr_data)
         diff_text = ""
         changed_files: list[str] = []
+        # Pinned/local branches list files via unbounded `git --name-only`,
+        # so the listing is complete and no expected count is known; the
+        # API branch overwrites both from its verified snapshot.
+        changed_files_complete = True
+        expected_changed_files: int | None = None
         reviewed_head_sha = ""
         title = initial_meta.title
         body = initial_meta.body
@@ -590,6 +630,8 @@ def main(argv: list[str] | None = None) -> int:
             snapshot = _fetch_pr_diff_via_api(api_client, pr_number, event_head_sha=event_head_sha)
             diff_text = snapshot.diff_text
             changed_files = snapshot.changed_files
+            changed_files_complete = snapshot.changed_files_complete
+            expected_changed_files = snapshot.expected_changed_files
             reviewed_head_sha = snapshot.head_sha
             title = snapshot.title
             body = snapshot.body
@@ -628,6 +670,8 @@ def main(argv: list[str] | None = None) -> int:
             title=title,
             body=body,
             reviewed_head_sha=reviewed_head_sha,
+            changed_files_complete=changed_files_complete,
+            expected_changed_files=expected_changed_files,
         )
 
         print(f"Running Multi-Agent PR Review on PR #{pr_number}...")

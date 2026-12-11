@@ -418,7 +418,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         ) as mock_git:
             api_instance = mock_api_cls.return_value
             api_instance.get_pr_diff.return_value = "API DIFF SHOULD NOT BE USED"
-            api_instance.get_pr_files.return_value = ["api.py"]
+            api_instance.get_pr_files.return_value = (["api.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -431,6 +431,9 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(ctx.diff_text, "diff --git a/a.py b/a.py\n+git diff content\n")
         self.assertEqual(ctx.changed_files, ["a.py", "b.py"])
         self.assertEqual(ctx.reviewed_head_sha, reviewed_sha)
+        # Pinned `git --name-only` listing is unbounded/complete, no expected count.
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertIsNone(ctx.expected_changed_files)
         # Both refs are resolved to SHAs first; diffs then run between SHAs.
         git_cmds = [call.args[0] for call in mock_git.call_args_list]
         self.assertEqual(
@@ -739,7 +742,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance.get_compare_diff.return_value = "api diff"
             api_instance.get_compare_files.return_value = ["x.py"]
             api_instance.get_pr_diff.return_value = "api diff"
-            api_instance.get_pr_files.return_value = ["x.py"]
+            api_instance.get_pr_files.return_value = (["x.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             with self.assertRaises(RuntimeError) as cm:
@@ -906,7 +909,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=2)
             api_instance.get_compare_diff.return_value = "compare diff"
             api_instance.get_compare_files.return_value = ["only.py"]
-            api_instance.get_pr_files.return_value = ["x.py", "y.py"]
+            api_instance.get_pr_files.return_value = (["x.py", "y.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
@@ -916,8 +919,10 @@ class TestGithubRunnerFlows(unittest.TestCase):
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.diff_text, "compare diff")
         self.assertEqual(ctx.changed_files, ["x.py", "y.py"])
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 2)
 
-    def test_review_api_fallback_pulls_files_count_mismatch_fails_closed(self) -> None:
+    def test_review_api_fallback_pulls_files_count_mismatch_publishes_incomplete(self) -> None:
         import contextlib
         import io
 
@@ -930,17 +935,63 @@ class TestGithubRunnerFlows(unittest.TestCase):
             api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=2)
             api_instance.get_compare_diff.return_value = "compare diff"
             api_instance.get_compare_files.return_value = ["only.py"]
-            api_instance.get_pr_files.return_value = ["only.py"]
+            api_instance.get_pr_files.return_value = (["only.py"], True)
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
-            with self.assertRaises(RuntimeError) as cm:
-                github_runner.main(["--mode=review"])
-        self.assertIn("changed file count mismatch", str(cm.exception))
+            rc = github_runner.main(["--mode=review"])
+        # Count mismatch alone (pre/post triple same) no longer retries or
+        # fails closed: the single verified attempt is accepted and
+        # published with the listing flagged incomplete (expected=2).
+        self.assertEqual(rc, 0)
         self.assertIn("changed file count mismatch", stderr.getvalue())
-        self.assertEqual(api_instance.get_pr_files.call_count, 2)
-        self.assertEqual(api_instance.get_compare_files.call_count, 2)
-        instance.run_pr_review.assert_not_called()
-        api_instance.publish_sticky_comment.assert_not_called()
+        self.assertEqual(api_instance.get_pr.call_count, 2)
+        self.assertEqual(api_instance.get_pr_files.call_count, 1)
+        self.assertEqual(api_instance.get_compare_files.call_count, 1)
+        self.assertEqual(api_instance.get_compare_diff.call_count, 1)
+        instance.run_pr_review.assert_called_once()
+        api_instance.publish_sticky_comment.assert_called_once()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.changed_files, ["only.py"])
+        self.assertFalse(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 2)
+
+    def test_review_api_fallback_retry_resets_changed_files_completeness(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        stderr = io.StringIO()
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
+            api_instance = mock_api_cls.return_value
+            # Attempt 1: pre sha c*40 (expected 2, falls back to pulls with
+            # 1 incomplete file), post sha differs -> retry. Attempt 2:
+            # anchored files match expected count and post agrees -> complete.
+            api_instance.get_pr.side_effect = [
+                self._pr_with_sha("c" * 40, base_sha="e" * 40, changed_files=2),
+                self._pr_with_sha("b" * 40, base_sha="e" * 40, changed_files=2),
+                self._pr_with_sha("b" * 40, base_sha="e" * 40, changed_files=1),
+                self._pr_with_sha("b" * 40, base_sha="e" * 40, changed_files=1),
+            ]
+            api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
+            api_instance.get_compare_files.side_effect = [["only.py"], ["b.py"]]
+            api_instance.get_pr_files.return_value = (["only.py"], False)
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        self.assertIn("unverified on attempt 1", stderr.getvalue())
+        self.assertEqual(api_instance.get_pr.call_count, 4)
+        self.assertEqual(api_instance.get_compare_diff.call_count, 2)
+        self.assertEqual(api_instance.get_pr_files.call_count, 1)
+        instance.run_pr_review.assert_called_once()
+        api_instance.publish_sticky_comment.assert_called_once()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.diff_text, "diff attempt2")
+        self.assertEqual(ctx.changed_files, ["b.py"])
+        self.assertTrue(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 1)
 
     def test_review_comment_pinned_live_pair_mismatch_fails_closed(self) -> None:
         import github_runner
@@ -1137,15 +1188,17 @@ class TestGithubRunnerFlows(unittest.TestCase):
         page1 = [{"filename": f"f{i}.py"} for i in range(100)]
         page2 = [{"filename": "f100.py"}, {"filename": "f101.py"}, {"no_filename": True}]
         with mock.patch.object(client, "_request", side_effect=[page1, page2]) as mock_request:
-            files = client.get_pr_files(7)
+            files, complete = client.get_pr_files(7)
+        # The entry without a filename is dropped, so the listing is incomplete.
         self.assertEqual(len(files), 102)
+        self.assertFalse(complete)
         self.assertEqual(files[0], "f0.py")
         self.assertEqual(files[-1], "f101.py")
         self.assertEqual(mock_request.call_args_list[0].args[0], "pulls/7/files?per_page=100&page=1")
         self.assertEqual(mock_request.call_args_list[1].args[0], "pulls/7/files?per_page=100&page=2")
 
         with mock.patch.object(client, "_request", return_value=[{"filename": "only.py"}]) as mock_request:
-            self.assertEqual(client.get_pr_files(7), ["only.py"])
+            self.assertEqual(client.get_pr_files(7), (["only.py"], True))
             self.assertEqual(mock_request.call_count, 1)
 
     def test_get_pr_files_exactly_100_then_empty_terminates(self) -> None:
@@ -1153,8 +1206,9 @@ class TestGithubRunnerFlows(unittest.TestCase):
         client = github_runner.GitHubAPIClient("owner/repo", "token")
         page1 = [{"filename": f"f{i}.py"} for i in range(100)]
         with mock.patch.object(client, "_request", side_effect=[page1, []]) as mock_request:
-            files = client.get_pr_files(7)
+            files, complete = client.get_pr_files(7)
         self.assertEqual(len(files), 100)
+        self.assertTrue(complete)
         self.assertEqual(mock_request.call_count, 2)
         self.assertEqual(mock_request.call_args_list[1].args[0], "pulls/7/files?per_page=100&page=2")
 
@@ -1167,8 +1221,9 @@ class TestGithubRunnerFlows(unittest.TestCase):
         page = [{"filename": f"f{i}.py"} for i in range(100)]
         stderr = io.StringIO()
         with mock.patch.object(client, "_request", return_value=page) as mock_request, contextlib.redirect_stderr(stderr):
-            files = client.get_pr_files(7)
+            files, complete = client.get_pr_files(7)
         self.assertEqual(len(files), 100)
+        self.assertFalse(complete)
         self.assertEqual(mock_request.call_count, 2)
         self.assertIn("repeats the previous page", stderr.getvalue())
 
@@ -1178,10 +1233,135 @@ class TestGithubRunnerFlows(unittest.TestCase):
 
         stderr = io.StringIO()
         with mock.patch.object(client, "_request", side_effect=unique_page) as mock_request, contextlib.redirect_stderr(stderr):
-            files = client.get_pr_files(7)
+            files, complete = client.get_pr_files(7)
+        # The any-page mock also returns a full page 11 (the probe), so the
+        # listing is truncated at the cap and incomplete.
         self.assertEqual(len(files), 1000)
-        self.assertEqual(mock_request.call_count, 10)
+        self.assertFalse(complete)
+        self.assertEqual(mock_request.call_count, 11)
+        self.assertEqual(mock_request.call_args_list[-1].args[0], "pulls/7/files?per_page=100&page=11")
         self.assertIn("pagination cap", stderr.getvalue())
+
+    def test_get_pr_files_exactly_1000_probe_empty_complete(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+
+        def page_for(endpoint: str):
+            page_no = int(endpoint.rsplit("=", 1)[-1])
+            if page_no == 11:
+                return []
+            return [{"filename": f"p{page_no}-{i}.py"} for i in range(100)]
+
+        stderr = io.StringIO()
+        with mock.patch.object(client, "_request", side_effect=page_for) as mock_request, contextlib.redirect_stderr(stderr):
+            files, complete = client.get_pr_files(7)
+        self.assertEqual(len(files), 1000)
+        self.assertTrue(complete)
+        self.assertEqual(mock_request.call_count, 11)
+        self.assertEqual(mock_request.call_args_list[-1].args[0], "pulls/7/files?per_page=100&page=11")
+        self.assertNotIn("pagination cap", stderr.getvalue())
+
+    def test_get_pr_files_over_1000_probe_nonempty_incomplete(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+
+        def page_for(endpoint: str):
+            page_no = int(endpoint.rsplit("=", 1)[-1])
+            if page_no == 11:
+                return [{"filename": "overflow.py"}]
+            return [{"filename": f"p{page_no}-{i}.py"} for i in range(100)]
+
+        stderr = io.StringIO()
+        with mock.patch.object(client, "_request", side_effect=page_for) as mock_request, contextlib.redirect_stderr(stderr):
+            files, complete = client.get_pr_files(7)
+        self.assertEqual(len(files), 1000)
+        self.assertFalse(complete)
+        self.assertEqual(mock_request.call_count, 11)
+        # Probe entries are never extended into the listing.
+        self.assertNotIn("overflow.py", files)
+        self.assertIn("pagination cap", stderr.getvalue())
+
+    def test_get_pr_files_duplicates_deduped_and_incomplete(self) -> None:
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+
+        # Within-page duplicate (single short page).
+        page = [{"filename": "a.py"}, {"filename": "a.py"}, {"filename": "b.py"}]
+        with mock.patch.object(client, "_request", side_effect=[page]):
+            files, complete = client.get_pr_files(7)
+        self.assertEqual(files, ["a.py", "b.py"])
+        self.assertFalse(complete)
+
+        # Cross-page duplicates, including a non-consecutive repeat of a
+        # page-1 file on page 3 (not a consecutive-repeat break).
+        page1 = [{"filename": f"f{i}.py"} for i in range(100)]
+        page2 = [{"filename": "f0.py"}] + [{"filename": f"f{i}.py"} for i in range(100, 199)]
+        page3 = [{"filename": "f1.py"}, {"filename": "new.py"}]
+        with mock.patch.object(client, "_request", side_effect=[page1, page2, page3]) as mock_request:
+            files, complete = client.get_pr_files(7)
+        self.assertEqual(mock_request.call_count, 3)
+        self.assertEqual(len(files), 200)
+        self.assertFalse(complete)
+        self.assertEqual(files.count("f0.py"), 1)
+        self.assertEqual(files.count("f1.py"), 1)
+        self.assertEqual(files[0], "f0.py")
+        self.assertEqual(files[-1], "new.py")
+
+    def test_get_pr_files_non_list_payload_raises(self) -> None:
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+        for bad_payload in [{"message": "nope"}, "x" * 150, 123]:
+            with self.subTest(bad_payload=repr(bad_payload)[:30]):
+                with mock.patch.object(client, "_request", return_value=bad_payload):
+                    with self.assertRaises(RuntimeError):
+                        client.get_pr_files(7)
+
+    def test_get_pr_files_invalid_entries_skipped_and_incomplete(self) -> None:
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+        page = [
+            "not-a-dict",
+            {"filename": 123},
+            {"filename": ""},
+            {"filename": None},
+            {"no_filename": True},
+            {"filename": "valid.py"},
+        ]
+        with mock.patch.object(client, "_request", return_value=page):
+            files, complete = client.get_pr_files(7)
+        self.assertEqual(files, ["valid.py"])
+        self.assertFalse(complete)
+
+    def test_get_pr_files_empty_filtered_page_is_not_repeat_break(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+        # Page 1 is full (100 entries) but every entry is invalid, so its
+        # filtered list is empty; that alone must not break as a repeat.
+        page1 = [{"no_filename": i} for i in range(100)]
+        page2 = [{"filename": "valid.py"}]
+        stderr = io.StringIO()
+        with mock.patch.object(client, "_request", side_effect=[page1, page2]) as mock_request, contextlib.redirect_stderr(stderr):
+            files, complete = client.get_pr_files(7)
+        self.assertEqual(files, ["valid.py"])
+        self.assertFalse(complete)
+        self.assertEqual(mock_request.call_count, 2)
+        self.assertNotIn("repeats the previous page", stderr.getvalue())
+
+    def test_get_pr_files_none_first_page_complete_empty(self) -> None:
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+        with mock.patch.object(client, "_request", return_value=None) as mock_request:
+            self.assertEqual(client.get_pr_files(7), ([], True))
+        self.assertEqual(mock_request.call_count, 1)
 
     def test_git_ref_and_sha_validation(self) -> None:
         import github_runner
@@ -1246,6 +1426,120 @@ class TestGithubRunnerFlows(unittest.TestCase):
         report = orchestrator.run_pr_review(ctx)
         self.assertIn("Reviewed Head SHA", report)
         self.assertIn("f" * 40, report)
+        self.assertEqual(report.count("**Reviewed Head SHA**"), 1)
+
+    @staticmethod
+    def _make_review_orchestrator(llm_return: str = "APPROVE"):
+        from agent_orchestrator import AgentOrchestrator
+
+        llm = mock.MagicMock()
+        llm.get_dynamic_fallback_chain.return_value = []
+        llm.call_model.return_value = llm_return
+        return AgentOrchestrator(Path(__file__).resolve().parents[1], llm), llm
+
+    def test_review_report_incomplete_listing_downgrades_approve_to_incomplete(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            changed_files_complete=False,
+            expected_changed_files=2,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        self.assertIn("INCOMPLETE", report)
+        self.assertIn("⚠️ **INCOMPLETE**", report)
+        self.assertIn("Changed Files Listing Incomplete", report)
+        self.assertIn("showing 1 of 2 files", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        payload = llm.call_model.call_args.args[1][1]["content"]
+        self.assertIn("listing incomplete", payload)
+        self.assertIn("(listing incomplete — showing 1 of 2 files)", payload)
+
+    def test_review_report_incomplete_listing_blocker_still_needs_changes(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        hwdb_path = "keyboard/90-chromebook-keyboard.hwdb"
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text=(
+                f"diff --git a/{hwdb_path} b/{hwdb_path}\n"
+                f"--- a/{hwdb_path}\n"
+                f"+++ b/{hwdb_path}\n"
+                "@@ -1 +1 @@\n"
+                "+KEYBOARD_KEY_ea=back\n"
+            ),
+            changed_files=[hwdb_path],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            changed_files_complete=False,
+            expected_changed_files=2,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        # Scanner BLOCKER dominates the incomplete-listing downgrade.
+        self.assertIn("❌ **NEEDS CHANGES**", report)
+        self.assertNotIn("⚠️ **INCOMPLETE**", report)
+        self.assertNotIn("✅ **APPROVED**", report)
+        self.assertIn("Changed Files Listing Incomplete", report)
+        payload = llm.call_model.call_args.args[1][1]["content"]
+        self.assertIn("listing incomplete", payload)
+
+    def test_review_report_incomplete_listing_without_expected_count(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            changed_files_complete=False,
+            expected_changed_files=None,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        self.assertIn("⚠️ **INCOMPLETE**", report)
+        self.assertIn("Changed Files Listing Incomplete", report)
+        self.assertIn("showing 1 files —", report)
+        payload = llm.call_model.call_args.args[1][1]["content"]
+        self.assertIn("(listing incomplete — showing 1 files)", payload)
+
+    def test_review_report_complete_listing_approves_without_warning(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="main",
+            head_ref="feature",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            changed_files_complete=True,
+            expected_changed_files=1,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        self.assertIn("✅ **APPROVED**", report)
+        self.assertNotIn("Changed Files Listing Incomplete", report)
+        self.assertNotIn("⚠️ **INCOMPLETE**", report)
+        payload = llm.call_model.call_args.args[1][1]["content"]
+        self.assertNotIn("listing incomplete", payload)
 
     def test_deterministic_scanner_reports_real_line_numbers(self) -> None:
         scanner = DeterministicScanner()
