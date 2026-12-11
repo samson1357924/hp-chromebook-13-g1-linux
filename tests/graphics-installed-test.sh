@@ -8,8 +8,9 @@
 # Hermetic: the worker is tested from isolated copies with no lib/
 # directory (and from copies with logger/syscheck but no backup.sh),
 # run from cwd=/ with stubbed sudo/gdbus/chvt/fgconsole/sleep first in
-# PATH. The sudo stub only logs (and, on a chvt call, rewrites the
-# CDCLK fixture to the optimal value), so no real mutation can occur
+# PATH. The sudo stub only logs (and delegates systemctl verbs to
+# the stateful systemctl stub, section 9; on a chvt call it rewrites
+# the CDCLK fixture to the optimal value), so no real mutation can occur
 # even if a guard regresses. Real installs -- sentinel backup/restore,
 # hiding the checkout inside a container, GRUB regen stubs, corrupt
 # manifest -- are covered by the graphics job in
@@ -39,6 +40,7 @@ trap 'rm -rf "$SANDBOX"' EXIT
 export LOG_FILE="$SANDBOX/graphics.log"
 export CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups"
 export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
+export STUB_SYSTEMCTL_STATE="$SANDBOX/systemctl-state"
 mkdir -p "$CROS_ENABLEMENT_BACKUP_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
 
 PASS=0
@@ -73,6 +75,22 @@ if [ -n "${STUB_SUDO_FAIL_PATTERN:-}" ]; then
             ;;
     esac
 fi
+case "$*" in
+    systemctl*)
+        # Delegate systemctl verbs to the stateful systemctl stub
+        # (section 9) so fail-<verb>/unit-exists state-file semantics
+        # apply to 'sudo systemctl ...' calls exactly as a real sudo
+        # would exec systemctl. STUB_SUDO_FAIL_PATTERN above still
+        # preempts delegation (daemon-reload failure, section 7g).
+        # All non-systemctl sudo calls stay log-only.
+        stub_systemctl="$(dirname "$0")/systemctl"
+        if [ ! -x "$stub_systemctl" ]; then
+            stub_systemctl="systemctl"
+        fi
+        shift
+        exec "$stub_systemctl" "$@"
+        ;;
+esac
 case "$*" in
     *chvt*)
         # Simulate the VT toggle raising CDCLK so cycle_dpms reaches
@@ -118,8 +136,111 @@ cat > "$SANDBOX/stubbin/sleep" << 'EOF'
 #!/bin/sh
 exit 0
 EOF
-chmod +x "$SANDBOX/stubbin/sudo" "$SANDBOX/stubbin/gdbus" "$SANDBOX/stubbin/chvt" "$SANDBOX/stubbin/fgconsole" "$SANDBOX/stubbin/sleep" "$SANDBOX/stubbin/update-grub" "$SANDBOX/stubbin/grub-mkconfig" "$SANDBOX/stubbin/update-initramfs"
-for tool in sudo gdbus chvt fgconsole sleep update-grub grub-mkconfig update-initramfs; do
+cat > "$SANDBOX/stubbin/systemctl" << 'EOF'
+#!/bin/sh
+# Stateful-lite systemctl stub (section 9): state files under
+# ${STUB_SYSTEMCTL_STATE:-/nonexistent-disabled} -- unit-exists,
+# enabled, active, static, fail-<verb> (present -> that verb exits
+# 1). Every call is logged to $STUB_LOG when set. 'sudo systemctl'
+# reaches this stub through the sudo stub's delegation;
+# STUB_SUDO_FAIL_PATTERN daemon-reload failures still preempt it.
+STATE_DIR="${STUB_SYSTEMCTL_STATE:-/nonexistent-disabled}"
+if [ -n "${STUB_LOG:-}" ]; then
+    printf 'systemctl %s\n' "$*" >> "$STUB_LOG"
+fi
+verb="${1:-}"
+unit="${2:-}"
+case "$verb" in
+    cat)
+        if [ -f "$STATE_DIR/unit-exists" ]; then
+            exit 0
+        fi
+        exit 1
+        ;;
+    is-enabled)
+        if [ -f "$STATE_DIR/static" ]; then
+            printf 'static\n'
+            exit 0
+        fi
+        if [ -f "$STATE_DIR/enabled" ]; then
+            printf 'enabled\n'
+            exit 0
+        fi
+        if [ -f "$STATE_DIR/unit-exists" ]; then
+            printf 'disabled\n'
+            exit 1
+        fi
+        printf 'could not be found\n'
+        exit 1
+        ;;
+    is-active)
+        if [ -f "$STATE_DIR/active" ]; then
+            printf 'active\n'
+            exit 0
+        fi
+        printf 'inactive\n'
+        exit 3
+        ;;
+    is-system-running)
+        exit 1
+        ;;
+    enable)
+        if [ -f "$STATE_DIR/fail-enable" ]; then
+            exit 1
+        fi
+        if [ ! -f "$STATE_DIR/unit-exists" ]; then
+            exit 1
+        fi
+        : > "$STATE_DIR/enabled"
+        exit 0
+        ;;
+    disable)
+        if [ -f "$STATE_DIR/fail-disable" ]; then
+            exit 1
+        fi
+        if [ -f "$STATE_DIR/static" ]; then
+            printf 'Failed to disable unit: %s is static\n' "$unit" >&2
+            exit 1
+        fi
+        if [ ! -f "$STATE_DIR/unit-exists" ]; then
+            exit 1
+        fi
+        rm -f "$STATE_DIR/enabled"
+        exit 0
+        ;;
+    start)
+        if [ -f "$STATE_DIR/fail-start" ]; then
+            exit 1
+        fi
+        if [ ! -f "$STATE_DIR/unit-exists" ]; then
+            exit 1
+        fi
+        : > "$STATE_DIR/active"
+        exit 0
+        ;;
+    stop)
+        if [ -f "$STATE_DIR/fail-stop" ]; then
+            exit 1
+        fi
+        if [ ! -f "$STATE_DIR/unit-exists" ]; then
+            exit 1
+        fi
+        rm -f "$STATE_DIR/active"
+        exit 0
+        ;;
+    daemon-reload)
+        if [ -f "$STATE_DIR/fail-daemon-reload" ]; then
+            exit 1
+        fi
+        exit 0
+        ;;
+    *)
+        exit 0
+        ;;
+esac
+EOF
+chmod +x "$SANDBOX/stubbin/sudo" "$SANDBOX/stubbin/gdbus" "$SANDBOX/stubbin/chvt" "$SANDBOX/stubbin/fgconsole" "$SANDBOX/stubbin/sleep" "$SANDBOX/stubbin/systemctl" "$SANDBOX/stubbin/update-grub" "$SANDBOX/stubbin/grub-mkconfig" "$SANDBOX/stubbin/update-initramfs"
+for tool in sudo gdbus chvt fgconsole sleep systemctl update-grub grub-mkconfig update-initramfs; do
     if [ ! -x "$SANDBOX/stubbin/$tool" ]; then
         echo "FAIL: stub missing or not executable: $SANDBOX/stubbin/$tool" >&2
         exit 1
@@ -141,6 +262,32 @@ printf 'Current CD clock frequency: 675000 kHz\n' > "$OPTIMAL_FIXTURE"
 reset_low_fixture
 reset_stub_log() {
     rm -f "$STUB_LOG_FILE"
+}
+
+reset_systemctl_state() {
+    rm -rf "$STUB_SYSTEMCTL_STATE"
+    mkdir -p "$STUB_SYSTEMCTL_STATE"
+    # Host adaptation: the uninstall paths hardcode the real
+    # /etc/systemd/system/chell-cdclk-fix.service, whose presence is
+    # host-dependent (present on a chell dev host, absent in a clean
+    # smoke container). When the file exists on the host, model the
+    # manager knowing the unit (unit-exists) so the delegated
+    # stop/disable calls succeed instead of failing against an
+    # absent-proven check the real file defeats; section 9 cases
+    # seed their own flags on top of this default.
+    if [ -e /etc/systemd/system/chell-cdclk-fix.service ]; then
+        : > "$STUB_SYSTEMCTL_STATE/unit-exists"
+    fi
+}
+
+seed_systemctl_state() {
+    # $* = state flag names to create under $STUB_SYSTEMCTL_STATE
+    # (unit-exists, enabled, active, static, fail-<verb>).
+    mkdir -p "$STUB_SYSTEMCTL_STATE"
+    local flag=""
+    for flag in "$@"; do
+        : > "$STUB_SYSTEMCTL_STATE/$flag"
+    done
 }
 
 # Isolated copy: fix-graphics.sh alone, no lib/ at all (the installed
@@ -477,8 +624,41 @@ manifest_has_target() {
 rollback_component() {
     printf 'rollback_component %s\n' "$*" >> "${ROLLBACK_STUB_LOG:?ROLLBACK_STUB_LOG unset}"
     local rollback_rc="${ROLLBACK_RC:-0}"
-    if [ "$rollback_rc" -eq 0 ] && [ -n "${STUB_STATE_DIR:-}" ]; then
-        touch "$STUB_STATE_DIR/consumed"
+    if [ "$rollback_rc" -eq 0 ]; then
+        if [ -n "${STUB_STATE_DIR:-}" ]; then
+            touch "$STUB_STATE_DIR/consumed"
+        fi
+        # Model the real lib's manifest consumption (section 9):
+        # a successful rollback removes the graphics services and
+        # records from the sandbox JSON, exactly as the real
+        # rollback_component rewrites the manifest without them.
+        # Other components' entries are preserved. Skipped when no
+        # manifest JSON was seeded (sections 6/7 cases).
+        if [ -n "${MANIFEST_FILE:-}" ] && [ -f "$MANIFEST_FILE" ]; then
+            python3 - "$MANIFEST_FILE" << 'PYEOF'
+import json, sys
+mp = sys.argv[1]
+try:
+    with open(mp) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(0)
+if isinstance(data, dict):
+    data["services"] = [
+        s for s in data.get("services", [])
+        if not (isinstance(s, dict) and s.get("component") == "graphics")
+    ]
+    data["records"] = [
+        r for r in data.get("records", [])
+        if not (isinstance(r, dict) and r.get("component") == "graphics")
+    ]
+    tmp = mp + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    import os
+    os.replace(tmp, mp)
+PYEOF
+        fi
     fi
     return "$rollback_rc"
 }
@@ -538,7 +718,8 @@ manifest_add_service() {
     if [ "${ADD_SERVICE_RC:-0}" -ne 0 ]; then
         return "${ADD_SERVICE_RC:-0}"
     fi
-    # Bypass systemctl entirely (Stage 3 adds a systemctl stub):
+    # Bypass systemctl entirely (the section 9 systemctl stub models
+    # uninstall queries/verbs, not the install snapshot):
     # was_enabled/was_active come from STUB_WAS_ENABLED/STUB_WAS_ACTIVE.
     python3 - "$MANIFEST_FILE" "$1" "$2" "${STUB_WAS_ENABLED:-0}" "${STUB_WAS_ACTIVE:-0}" << 'PYEOF'
 import json, os, sys
@@ -587,6 +768,7 @@ mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
 reset_rc2_state() {
     mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
     rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE"
+    reset_systemctl_state
     reset_stub_log
     reset_rollback_log
 }
@@ -884,6 +1066,10 @@ MANIFEST_JSON_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
 reset_install_state() {
     reset_rc2_state
     rm -f "$MANIFEST_JSON_FILE"
+    # The installer writes the unit file before daemon-reload/enable
+    # (the write itself is log-only via the sudo stub), so model the
+    # manager knowing the unit for the systemctl-stub enable below.
+    seed_systemctl_state unit-exists
 }
 
 # 8.1 rc=2 (corrupt) install: the preflight probe in
@@ -1024,6 +1210,377 @@ assert_stub_contains "install -Dm755" "8.8 worker install logged before ensure-h
 assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.8 no unit write after ensure-helper abort"
 assert_stub_not_contains "daemon-reload" "8.8 no daemon-reload after ensure-helper abort"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.8 no enable after ensure-helper abort"
+
+# ---------------------------------------------------------------------------
+# 9. Service-state capture, checked quiesce and authoritative
+#    post-apply on uninstall (Stage 3, #60 P1#3 / #54 follow-up):
+#    restoring unit FILE contents must also restore the ORIGINAL
+#    captured enabled/active state onto the RESTORED unit. The stub
+#    rollback consumes graphics records/services from the sandbox
+#    manifest JSON on success (modelling the real lib), so a
+#    reinserted service record after a failure is a strong signal.
+#    'sudo systemctl' verbs delegate to the stubbin systemctl stub
+#    (fail-<verb> state flags); direct queries (cat/is-*) hit it via
+#    PATH. The real /etc unit path's presence is host-dependent (see
+#    reset_systemctl_state), so cases seed unit-exists explicitly
+#    wherever the post-apply present-branch is exercised; 9b uses
+#    the host-adaptive default and asserts only branch-portable
+#    outcomes.
+# ---------------------------------------------------------------------------
+
+seed_manifest_json() {
+    mkdir -p "$(dirname "$MANIFEST_JSON_FILE")"
+    cat > "$MANIFEST_JSON_FILE"
+}
+
+assert_manifest_svc_record() {
+    # $1 expected was_enabled (true/false) $2 expected was_active $3 label
+    if python3 - "$MANIFEST_JSON_FILE" "$1" "$2" << 'PYEOF'; then
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+svcs = [
+    s for s in data.get("services", [])
+    if isinstance(s, dict)
+    and s.get("name") == "chell-cdclk-fix.service"
+    and s.get("component") == "graphics"
+]
+want_enabled = sys.argv[2] == "true"
+want_active = sys.argv[3] == "true"
+good = (
+    len(svcs) == 1
+    and svcs[0].get("was_enabled") is want_enabled
+    and svcs[0].get("was_active") is want_active
+)
+sys.exit(0 if good else 1)
+PYEOF
+        ok
+    else
+        fail "$3: manifest service record mismatch (want was_enabled=$1 was_active=$2)"
+    fi
+}
+
+assert_manifest_svc_absent() {
+    # $1 label
+    if python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'; then
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+svcs = [
+    s for s in data.get("services", [])
+    if isinstance(s, dict)
+    and s.get("name") == "chell-cdclk-fix.service"
+    and s.get("component") == "graphics"
+]
+sys.exit(0 if len(svcs) == 0 else 1)
+PYEOF
+        ok
+    else
+        fail "$1: manifest unexpectedly still has a graphics chell-cdclk-fix.service record"
+    fi
+}
+
+# 9a Quiesce stop failure aborts BEFORE rollback: unit known to the
+#    manager (cat succeeds, so absence is not proven) and the stub
+#    stop fails via fail-stop. Records stay untouched for retry.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active fail-stop
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9a quiesce stop-fail uninstall"
+assert_run_contains "could not be stopped" "9a quiesce stop-fail wording"
+assert_run_contains "records untouched" "9a quiesce stop-fail records wording"
+assert_rollback_absent "9a quiesce stop-fail must abort before rollback"
+assert_stub_not_contains "daemon-reload" "9a quiesce stop-fail must not daemon-reload"
+assert_stub_not_contains "update-grub" "9a quiesce stop-fail must not regenerate GRUB"
+assert_pending_marker_exists "9a quiesce stop-fail marker written before capture/quiesce persists"
+assert_manifest_svc_record true true "9a quiesce stop-fail service record untouched"
+
+# 9b Absent/fresh success: captured svc record was disabled/inactive
+#    and the unit record was_existing=false, seeded with no manager
+#    unit beyond the host-adaptive default (see reset_systemctl_state).
+#    The run succeeds: quiesce stop is attempted, no enable is ever
+#    called, the marker clears, and the consumed service record is
+#    NOT reinserted (success needs no durable retry state).
+reset_rc2_state
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9b captured-disabled uninstall succeeds"
+assert_run_contains "Graphics fix uninstalled" "9b captured-disabled uninstall"
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "9b quiesce stop attempted"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "9b must not enable a unit whose original state was disabled/absent"
+assert_stub_contains "daemon-reload" "9b daemon-reload runs"
+assert_rollback_called "9b captured-disabled uninstall"
+assert_pending_marker_absent "9b marker cleared on successful regen"
+assert_manifest_svc_absent "9b consumed service record not reinserted on success"
+
+# 9c Post-apply start failure reinserts durable retry state: the
+#    captured record (enabled/active) is consumed by the stub
+#    rollback, the post-apply start then fails via fail-start, and
+#    the desired values must reappear in the manifest JSON. GRUB
+#    regeneration is still attempted (and clears the marker).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active fail-start
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9c post-apply start-fail uninstall"
+assert_run_contains "Failed to restore original chell-cdclk-fix.service state" "9c post-apply failure wording"
+assert_run_not_contains "Graphics fix uninstalled" "9c post-apply start-fail must not claim success"
+assert_rollback_called "9c post-apply start-fail"
+assert_stub_contains "systemctl start chell-cdclk-fix.service" "9c post-apply start attempted"
+assert_manifest_svc_record true true "9c desired state reinserted for retry after post-apply failure"
+assert_stub_contains "update-grub" "9c regeneration still attempted after post-apply failure"
+assert_pending_marker_absent "9c marker cleared on regen success despite post-apply failure"
+
+# 9d Desired state unknown: leave enablement alone. No service
+#    record, unit record was_existing=true (cat-gate-miss shape),
+#    worker/unit tracked, GRUB untracked, no pre-existing marker.
+#    Quiesce stops the unit but must not disable/enable/start it;
+#    the honesty mechanism is the warning (the stub stop does clear
+#    the active flag, so active-state preservation is not asserted).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9d desired-unknown uninstall succeeds with warning"
+assert_run_contains "no captured original service state" "9d desired-unknown warning"
+assert_run_contains "leaving enablement/state as-is" "9d desired-unknown leave-alone wording"
+assert_run_contains "was stopped before rollback" "9d desired-unknown quiesce-stop note"
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "9d quiesce stop attempted"
+assert_stub_not_contains "systemctl disable chell-cdclk-fix.service" "9d must not disable when desired state is unknown"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "9d must not enable when desired state is unknown"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "9d must not start when desired state is unknown"
+assert_run_contains "Graphics fix uninstalled" "9d desired-unknown uninstall"
+assert_pending_marker_absent "9d desired-unknown uninstall (no marker written: GRUB untracked)"
+
+# 9e Static unit: disable fails because the unit is static; both
+#    quiesce and post-apply must tolerate it (warn) and verify the
+#    desired disabled state as satisfied for a static unit.
+reset_rc2_state
+seed_systemctl_state unit-exists static active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9e static-unit uninstall succeeds"
+assert_run_contains "static and cannot be disabled" "9e static disable tolerated wording"
+assert_run_contains "Graphics fix uninstalled" "9e static-unit uninstall"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "9e disable attempted against static unit"
+assert_manifest_svc_absent "9e consumed service record not reinserted on success"
+
+# 9f Fresh-install default (extra): no service record, but the unit
+#    record was_existing=false, so the desired end-state is
+#    disabled/inactive. The installer unit is disabled/stopped in
+#    quiesce and again by the post-apply; nothing is reinserted.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9f fresh-install-default uninstall"
+assert_run_contains "fresh-install-default" "9f fresh-install desired source reported"
+assert_run_contains "Graphics fix uninstalled" "9f fresh-install-default uninstall"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "9f installer unit disabled"
+assert_manifest_svc_absent "9f no service record synthesized on success"
+assert_pending_marker_absent "9f fresh-install-default uninstall"
+
+# 9g Malformed service record aborts capture (extra): was_enabled is
+#    a string, not a boolean (exit 4). Abort before rollback and
+#    before any systemctl/sudo call; the marker written just before
+#    capture persists.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": "yes", "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9g malformed service record aborts uninstall"
+assert_run_contains "malformed" "9g malformed record wording"
+assert_run_contains "aborting before rollback" "9g malformed record abort wording"
+assert_rollback_absent "9g malformed record must abort before rollback"
+assert_stub_absent "9g malformed record must abort before any systemctl/sudo call"
+assert_pending_marker_exists "9g marker written before capture persists on capture abort"
+
+# 9h Unparseable manifest aborts capture (extra, exit 3): the stub
+#    tracked gate cannot see the corruption, so the pre-capture
+#    parse check is what aborts before rollback.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+printf '{not valid json\n' > "$MANIFEST_JSON_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9h unparseable manifest aborts uninstall"
+assert_run_contains "cannot parse manifest to capture service state; aborting before rollback" "9h unparseable manifest abort wording"
+assert_rollback_absent "9h unparseable manifest must abort before rollback"
+assert_stub_absent "9h unparseable manifest must abort before any systemctl/sudo call"
+assert_pending_marker_exists "9h marker written before capture persists on capture abort"
+
+# 9i Sibling preservation (extra): a successful uninstall consumes
+#    only the graphics manifest entries (stub rollback, modelling the
+#    real lib) and must not disturb sibling components' records or
+#    services, nor reinsert the consumed graphics service record on
+#    success. Graphics svc record is captured-disabled and the unit
+#    record was_existing=false; unit-exists is seeded explicitly so
+#    the post-apply present-branch runs on any host.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/some-audio.conf", "component": "audio", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false},
+    {"name": "audio-comp.service", "component": "audio", "was_enabled": true, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9i sibling-preservation uninstall"
+assert_run_contains "Graphics fix uninstalled" "9i sibling-preservation uninstall"
+assert_manifest_svc_absent "9i graphics service record consumed and not reinserted on success"
+if python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'; then
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+audio_records = [
+    r for r in data.get("records", [])
+    if isinstance(r, dict)
+    and r.get("target") == "/etc/some-audio.conf"
+    and r.get("component") == "audio"
+]
+audio_services = [
+    s for s in data.get("services", [])
+    if isinstance(s, dict)
+    and s.get("name") == "audio-comp.service"
+    and s.get("component") == "audio"
+]
+graphics_records = [
+    r for r in data.get("records", [])
+    if isinstance(r, dict) and r.get("component") == "graphics"
+]
+graphics_services = [
+    s for s in data.get("services", [])
+    if isinstance(s, dict) and s.get("component") == "graphics"
+]
+good = (
+    len(audio_records) == 1
+    and audio_records[0].get("was_existing") is True
+    and audio_records[0].get("backup_path") == ""
+    and len(audio_services) == 1
+    and audio_services[0].get("was_enabled") is True
+    and audio_services[0].get("was_active") is False
+    and len(graphics_records) == 0
+    and len(graphics_services) == 0
+)
+sys.exit(0 if good else 1)
+PYEOF
+    ok
+else
+    fail "9i sibling audio record/service must survive unchanged with all graphics entries consumed"
+fi
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
