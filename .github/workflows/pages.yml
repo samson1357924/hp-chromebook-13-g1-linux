@@ -55,7 +55,8 @@ jobs:
       - name: Install MkDocs and plugins
         run: |
           # Use the pip bundled with setup-python; do not `pip install
-          # --upgrade pip` unpinned (requirements-docs.txt pins the rest).
+          # --upgrade pip` unpinned. requirements-docs.txt pins the direct
+          # deps exactly (transitive deps resolve at install time).
           pip install -r requirements-docs.txt
 
       - name: Build site (strict)
