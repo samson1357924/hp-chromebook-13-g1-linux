@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: MIT
 # scripts/sysreport.sh - Unified System Diagnostic & Hardware Report Generator for HP Chromebook 13 G1
 set -e
-# Neutralize ambient failglob (startup options can enable it): an unmatched
-# glob (e.g. /dev/cros_* on a host without EC devices) would then abort the
-# whole run despite the call-site "|| true".
-shopt -u failglob
+# Neutralize ambient failglob/nullglob (startup options can enable them):
+# an unmatched glob (e.g. /dev/cros_* on a host without EC devices) would
+# then abort the whole run despite the call-site "|| true", and nullglob
+# would make that ls list the current directory instead.
+shopt -u failglob nullglob
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -55,7 +56,10 @@ ARCHIVE_PATH="$SYSREPORT_OUTPUT_DIR/$ARCHIVE_NAME"
 # common personal identifiers (MAC/IP/email/hostname/home dirs/serial
 # numbers/UUIDs), but that is not a guarantee that no personal information
 # ships: review the bundle before sharing it. Retained ALSA node.name values
-# may still contain device identifiers beyond the masked usb- segments.
+# may still contain device identifiers beyond the masked usb- segments, and
+# wpctl sink/source descriptions are kept when they contain known-device
+# tokens (e.g. HDMI/DMIC/SSM4567), so a renamed personal device containing
+# such a token may still appear in wpctl.txt.
 REDACT_HOSTNAME="$(hostname 2> /dev/null || true)"
 if [ -z "$REDACT_HOSTNAME" ]; then
     REDACT_HOSTNAME="$(uname -n 2> /dev/null || true)"
@@ -77,6 +81,10 @@ REDACT_ARGS=(
     -e 's/\b(hostname='\'')((\\.|[^'\''\\])*)('\'')/\1<HOSTNAME>\4/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=")((\\.|[^"\\])*)(")/\1<DEVICE>\5/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)='\'')((\\.|[^'\''\\])*)('\'')/\1<DEVICE>\5/gI'
+    -e 's/\b(hostname=)[^[:space:]"]+"((\\.|[^"\\])*)"[^[:space:]]*/\1<HOSTNAME>/gI'
+    -e 's/\b(hostname=)[^[:space:]'\'' ]+'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<HOSTNAME>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]"]+"((\\.|[^"\\])*)"[^[:space:]]*/\1<DEVICE>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]'\'' ]+'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<DEVICE>/gI'
     -e 's/\b(hostname=)((\\.|[^[:space:]])+)/\1<HOSTNAME>/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^[:space:]])+)/\1<DEVICE>/gI'
     -e 's#/dev/disk/by-[A-Za-z]+/((\\.|[^[:space:],;])+)#<DEVICE>#g'
@@ -102,8 +110,11 @@ REDACT_ARGS=(
     -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/<EMAIL>/g'
     -e 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9][A-Za-z0-9-]*/<EMAIL>/g'
     -e 's|/home/[A-Za-z0-9._%+-]+|/home/<USER>|g'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"'\'' ]*[:=][[:space:]]*)\[[^]]*\]/\1[<SERIAL>]/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]"'\'']*[:=][[:space:]]*")((\\.|[^"\\])*)(")/\1<SERIAL>\7/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*'\'')((\\.|[^'\''\\])*)('\'')/\1<SERIAL>\7/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]"'\'' ]*[:=][[:space:]]*)[^[:space:]"]+"((\\.|[^"\\])*)"[^[:space:]]*/\1<SERIAL>/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'' ]*[:=][[:space:]]*)[^[:space:]'\'' ]+'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*['\''"]?)([^[:space:],;\"'\'']+)/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*(number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?[[:space:]]+)([A-Za-z0-9][A-Za-z0-9_-]{2,})/\1<SERIAL>/gI'
     -e 's/(iSerial(number)?[[:space:]]+([0-9]+[[:space:]]+)?)[^[:space:]]+/\1<SERIAL>/gI'
@@ -152,8 +163,9 @@ cat "$SYSREPORT_MEM_SLEEP" > "$REPORT_DIR/system/mem_sleep.txt" 2> /dev/null || 
 # Minimize `wpctl status` at collection time: only Audio Sinks/Sources
 # survive, so free-text stream titles, client names, endpoint names and
 # Video device names never enter the bundle (generic redaction cannot
-# recognise them). Descriptions are kept only for known Chell/system
-# devices, matched case-insensitively on allowlist tokens harvested from
+# recognise them). Descriptions are kept when they contain known
+# Chell/system device tokens (matched case-insensitively as substrings,
+# harvested from
 # audio/wireplumber/50-avs-chell.conf, audio/docs/diagnostics.md,
 # audio/diagnose-audio.sh and tests/diagnose-audio-test.sh (tokens below:
 # ssm4567, built-in speakers, nau8825, dmic, internal mic, internal
