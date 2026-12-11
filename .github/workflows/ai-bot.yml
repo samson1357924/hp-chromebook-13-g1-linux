@@ -78,6 +78,8 @@ jobs:
           {
             echo "REVIEW_BASE_REF=refs/chell-bot/review-base"
             echo "REVIEW_HEAD_REF=refs/chell-bot/review-head"
+            echo "REVIEW_BASE_SHA=${base_sha}"
+            echo "REVIEW_HEAD_SHA=${head_sha}"
           } >> "$GITHUB_ENV"
 
       - name: Validate PR comment metadata and fetch immutable refs
@@ -109,6 +111,8 @@ jobs:
           {
             echo "REVIEW_BASE_REF=refs/chell-bot/review-base"
             echo "REVIEW_HEAD_REF=refs/chell-bot/review-head"
+            echo "REVIEW_BASE_SHA=${base_sha}"
+            echo "REVIEW_HEAD_SHA=${head_sha}"
             echo "SAFE_PR_REVIEW=true"
           } >> "$GITHUB_ENV"
           echo "safe_pr_review=true" >> "$GITHUB_OUTPUT"

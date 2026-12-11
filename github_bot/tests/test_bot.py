@@ -270,6 +270,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
         os.environ.pop("ISSUE_NUMBER", None)
         os.environ.pop("REVIEW_BASE_REF", None)
         os.environ.pop("REVIEW_HEAD_REF", None)
+        os.environ.pop("REVIEW_BASE_SHA", None)
+        os.environ.pop("REVIEW_HEAD_SHA", None)
 
     def tearDown(self) -> None:
         os.environ.clear()
@@ -410,7 +412,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
 
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
-            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output()
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output(base_sha="e" * 40, head_sha="f" * 40)
         ) as mock_git:
             api_instance = mock_api_cls.return_value
             api_instance.get_pr_diff.return_value = "API DIFF SHOULD NOT BE USED"
@@ -422,6 +424,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(rc, 0)
         api_instance.get_pr_diff.assert_not_called()
         api_instance.get_pr_files.assert_not_called()
+        api_instance.get_compare_diff.assert_not_called()
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.diff_text, "diff --git a/a.py b/a.py\n+git diff content\n")
         self.assertEqual(ctx.changed_files, ["a.py", "b.py"])
@@ -433,8 +436,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
             [
                 ["git", "rev-parse", "--verify", "refs/chell-bot/review-base"],
                 ["git", "rev-parse", "--verify", "refs/chell-bot/review-head"],
-                ["git", "diff", "b" * 40 + "..." + "f" * 40],
-                ["git", "diff", "--name-only", "b" * 40 + "..." + "f" * 40],
+                ["git", "diff", "e" * 40 + "..." + "f" * 40],
+                ["git", "diff", "--name-only", "e" * 40 + "..." + "f" * 40],
             ],
         )
         for call in mock_git.call_args_list:
@@ -451,13 +454,13 @@ class TestGithubRunnerFlows(unittest.TestCase):
             "github_runner.subprocess.check_output"
         ) as mock_git:
             api_instance = mock_api_cls.return_value
-            api_instance.get_pr_diff.return_value = "api diff"
-            api_instance.get_pr_files.return_value = ["x.py", "y.py"]
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = ["x.py", "y.py"]
             api_instance.get_pr.return_value = {
                 "number": 42,
                 "title": "Real title",
                 "body": "Real body",
-                "base": {"ref": "main"},
+                "base": {"ref": "main", "sha": "e" * 40},
                 "head": {"ref": "feature", "sha": "a" * 40},
             }
             instance = mock_orch.return_value
@@ -465,8 +468,12 @@ class TestGithubRunnerFlows(unittest.TestCase):
             rc = github_runner.main(["--mode=review"])
 
         self.assertEqual(rc, 0)
-        api_instance.get_pr_diff.assert_called_once_with(42)
-        api_instance.get_pr_files.assert_called_once_with(42)
+        api_instance.get_compare_diff.assert_called_once_with("e" * 40, "a" * 40)
+        api_instance.get_compare_files.assert_called_once_with("e" * 40, "a" * 40)
+        api_instance.get_pr_diff.assert_not_called()
+        api_instance.get_pr_files.assert_not_called()
+        # API branch: snapshot pre/post only, no separate metadata pre-fetch.
+        self.assertEqual(api_instance.get_pr.call_count, 2)
         mock_git.assert_not_called()
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.diff_text, "api diff")
@@ -483,13 +490,13 @@ class TestGithubRunnerFlows(unittest.TestCase):
         stderr = io.StringIO()
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
             api_instance = mock_api_cls.return_value
-            api_instance.get_pr_diff.return_value = "api diff"
-            api_instance.get_pr_files.return_value = ["x.py"]
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = ["x.py"]
             api_instance.get_pr.return_value = {
                 "number": 42,
                 "title": "Real title",
                 "body": "Real body",
-                "base": {"ref": "main"},
+                "base": {"ref": "main", "sha": "e" * 40},
                 "head": {"ref": "feature", "sha": "b" * 40},
             }
             instance = mock_orch.return_value
@@ -530,7 +537,7 @@ class TestGithubRunnerFlows(unittest.TestCase):
         os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
         os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
-            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output()
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output(base_sha="e" * 40)
         ) as mock_git:
             api_instance = mock_api_cls.return_value
             instance = mock_orch.return_value
@@ -558,11 +565,11 @@ class TestGithubRunnerFlows(unittest.TestCase):
             "github_runner.subprocess.check_output"
         ) as mock_git, contextlib.redirect_stderr(stderr):
             api_instance = mock_api_cls.return_value
-            api_instance.get_pr_diff.return_value = "api diff"
-            api_instance.get_pr_files.return_value = ["x.py"]
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = ["x.py"]
             api_instance.get_pr.return_value = {
                 "number": 42, "title": "Real title", "body": "Real body",
-                "base": {"ref": "main"}, "head": {"ref": "feature", "sha": "a" * 40},
+                "base": {"ref": "main", "sha": "e" * 40}, "head": {"ref": "feature", "sha": "a" * 40},
             }
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
@@ -570,7 +577,8 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("Only one of REVIEW_BASE_REF/REVIEW_HEAD_REF is set", stderr.getvalue())
         mock_git.assert_not_called()
-        api_instance.get_pr_diff.assert_called_once_with(42)
+        api_instance.get_compare_diff.assert_called_once_with("e" * 40, "a" * 40)
+        api_instance.get_pr_diff.assert_not_called()
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.diff_text, "api diff")
         self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
@@ -595,25 +603,45 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(git_cmds[0], ["git", "rev-parse", "--verify", "origin/main"])
         self.assertEqual(git_cmds[1], ["git", "rev-parse", "--verify", "refs/chell-bot/review-head"])
 
+    def test_review_local_fallback_ignores_event_sha_mismatch(self) -> None:
+        import github_runner
+        # Event SHAs (base e*40 / head a*40) differ from what fake git
+        # resolves locally (f*40); local semantics treat the resolved refs
+        # as the source of truth and label the resolved SHA as reviewed.
+        self._write_pr_event(head_sha="a" * 40)
+        with mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output()
+        ):
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review", "--dry-run"])
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.pr_number, 42)
+        self.assertEqual(ctx.changed_files, ["a.py", "b.py"])
+        self.assertEqual(ctx.reviewed_head_sha, "f" * 40)
+
     def test_review_api_fallback_fetched_live_no_event_sha(self) -> None:
         import github_runner
         self._write_event({"issue": {"number": 42, "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/42"}}})
         os.environ["GITHUB_TOKEN"] = "token123"
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
             api_instance = mock_api_cls.return_value
-            api_instance.get_pr_diff.return_value = "api diff"
-            api_instance.get_pr_files.return_value = ["x.py"]
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = ["x.py"]
             api_instance.get_pr.return_value = {
                 "number": 42, "title": "Live title", "body": "Live body",
-                "base": {"ref": "main"}, "head": {"ref": "feature", "sha": "b" * 40},
+                "base": {"ref": "main", "sha": "e" * 40}, "head": {"ref": "feature", "sha": "b" * 40},
             }
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
         self.assertEqual(rc, 0)
-        # Metadata fetch + unified pre/post verification snapshots.
-        self.assertEqual(api_instance.get_pr.call_count, 3)
-        api_instance.get_pr_diff.assert_called_once_with(42)
+        # API branch: verified snapshot pre/post only (no separate pre-fetch);
+        # title/body now come from the accepted snapshot ("Live title").
+        self.assertEqual(api_instance.get_pr.call_count, 2)
+        api_instance.get_compare_diff.assert_called_once_with("e" * 40, "b" * 40)
+        api_instance.get_pr_diff.assert_not_called()
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.title, "Live title")
         self.assertEqual(ctx.reviewed_head_sha, "b" * 40)
@@ -621,8 +649,25 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertIn(f"**Reviewed Head SHA**: `{'b' * 40}`", published_body)
 
     @staticmethod
-    def _pr_with_sha(sha: str) -> dict:
-        return {"number": 42, "title": "T", "body": "B", "base": {"ref": "main"}, "head": {"ref": "feature", "sha": sha}}
+    def _pr_with_sha(
+        sha: str,
+        base_sha: str = "e" * 40,
+        base_ref: str = "main",
+        title: str = "T",
+        body: str = "B",
+        head_ref: str = "head",
+        changed_files=None,
+    ) -> dict:
+        pr = {
+            "number": 42,
+            "title": title,
+            "body": body,
+            "base": {"ref": base_ref, "sha": base_sha},
+            "head": {"ref": head_ref, "sha": sha},
+        }
+        if changed_files is not None:
+            pr["changed_files"] = changed_files
+        return pr
 
     def test_review_api_fallback_retries_once_on_sha_change(self) -> None:
         import contextlib
@@ -638,20 +683,21 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("c" * 40), self._pr_with_sha("b" * 40),
                 self._pr_with_sha("b" * 40), self._pr_with_sha("b" * 40),
             ]
-            api_instance.get_pr_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_pr_files.side_effect = [["a.py"], ["b.py"]]
+            api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
+            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
         self.assertEqual(rc, 0)
         self.assertIn("unverified on attempt 1", stderr.getvalue())
-        self.assertEqual(api_instance.get_pr_diff.call_count, 2)
+        self.assertEqual(api_instance.get_compare_diff.call_count, 2)
+        api_instance.get_pr_diff.assert_not_called()
         ctx = instance.run_pr_review.call_args.args[0]
         self.assertEqual(ctx.diff_text, "diff attempt2")
         self.assertEqual(ctx.changed_files, ["b.py"])
         self.assertEqual(ctx.reviewed_head_sha, "b" * 40)
 
-    def test_review_api_fallback_still_unverified_omits_sha(self) -> None:
+    def test_review_api_fallback_still_unverified_fails_closed(self) -> None:
         import contextlib
         import io
 
@@ -665,21 +711,19 @@ class TestGithubRunnerFlows(unittest.TestCase):
                 self._pr_with_sha("c" * 40), self._pr_with_sha("b" * 40),
                 self._pr_with_sha("b" * 40), self._pr_with_sha("a" * 40),
             ]
-            api_instance.get_pr_diff.side_effect = ["diff attempt1", "diff attempt2"]
-            api_instance.get_pr_files.side_effect = [["a.py"], ["b.py"]]
+            api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
+            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
-            rc = github_runner.main(["--mode=review"])
-        self.assertEqual(rc, 0)
-        self.assertIn("reviewed head SHA will be omitted", stderr.getvalue())
-        self.assertEqual(api_instance.get_pr_diff.call_count, 2)
-        ctx = instance.run_pr_review.call_args.args[0]
-        self.assertEqual(ctx.diff_text, "diff attempt2")
-        self.assertEqual(ctx.reviewed_head_sha, "")
-        published_body = api_instance.publish_sticky_comment.call_args.args[1]
-        self.assertNotIn("Reviewed Head SHA", published_body)
+            with self.assertRaises(RuntimeError) as cm:
+                github_runner.main(["--mode=review"])
+        self.assertIn("Unable to obtain a verified PR diff", str(cm.exception))
+        self.assertIn("unverified on attempt 1", stderr.getvalue())
+        self.assertEqual(api_instance.get_compare_diff.call_count, 2)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
 
-    def test_review_api_fallback_unverifiable_sha_omitted(self) -> None:
+    def test_review_api_fallback_unverifiable_sha_fails_closed(self) -> None:
         import contextlib
         import io
 
@@ -690,18 +734,285 @@ class TestGithubRunnerFlows(unittest.TestCase):
         with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
             api_instance = mock_api_cls.return_value
             api_instance.get_pr.side_effect = RuntimeError("boom")
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = ["x.py"]
             api_instance.get_pr_diff.return_value = "api diff"
             api_instance.get_pr_files.return_value = ["x.py"]
             instance = mock_orch.return_value
             instance.run_pr_review.return_value = "REPORT"
+            with self.assertRaises(RuntimeError) as cm:
+                github_runner.main(["--mode=review"])
+        self.assertIn("Unable to obtain a verified PR diff", str(cm.exception))
+        self.assertIn("Could not snapshot head SHA", stderr.getvalue())
+        self.assertEqual(api_instance.get_compare_diff.call_count, 0)
+        self.assertEqual(api_instance.get_compare_files.call_count, 0)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_api_fallback_retries_on_base_sha_change_only(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        self._write_pr_event(head_sha="b" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        stderr = io.StringIO()
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = [
+                self._pr_with_sha("b" * 40, base_sha="1" * 40, base_ref="main", title="Attempt1 title", body="Attempt1 body", head_ref="feature1"),
+                self._pr_with_sha("b" * 40, base_sha="2" * 40, base_ref="main", title="Attempt1 post title", body="Attempt1 post body", head_ref="feature1"),
+                self._pr_with_sha("b" * 40, base_sha="2" * 40, base_ref="develop", title="Attempt2 title", body="Attempt2 body", head_ref="feature2"),
+                self._pr_with_sha("b" * 40, base_sha="2" * 40, base_ref="develop", title="Attempt2 title", body="Attempt2 body", head_ref="feature2"),
+            ]
+            api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
+            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
             rc = github_runner.main(["--mode=review"])
         self.assertEqual(rc, 0)
-        self.assertIn("Could not snapshot head SHA", stderr.getvalue())
-        self.assertIn("reviewed head SHA will be omitted", stderr.getvalue())
+        self.assertIn("unverified on attempt 1", stderr.getvalue())
+        self.assertEqual(
+            [call.args for call in api_instance.get_compare_diff.call_args_list],
+            [("1" * 40, "b" * 40), ("2" * 40, "b" * 40)],
+        )
         ctx = instance.run_pr_review.call_args.args[0]
-        self.assertEqual(ctx.reviewed_head_sha, "")
-        published_body = api_instance.publish_sticky_comment.call_args.args[1]
-        self.assertNotIn("Reviewed Head SHA", published_body)
+        self.assertEqual(ctx.diff_text, "diff attempt2")
+        self.assertEqual(ctx.changed_files, ["b.py"])
+        self.assertEqual(ctx.reviewed_head_sha, "b" * 40)
+        # Metadata comes from the accepted (attempt 2) snapshot.
+        self.assertEqual(ctx.title, "Attempt2 title")
+        self.assertEqual(ctx.body, "Attempt2 body")
+        self.assertEqual(ctx.base_ref, "develop")
+        self.assertEqual(ctx.head_ref, "feature2")
+
+    def test_review_api_fallback_retries_on_base_ref_retarget(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        self._write_pr_event(head_sha="b" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        stderr = io.StringIO()
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = [
+                self._pr_with_sha("b" * 40, base_sha="1" * 40, base_ref="main", title="T1", body="B1", head_ref="feature1"),
+                self._pr_with_sha("b" * 40, base_sha="1" * 40, base_ref="develop", title="T1 post", body="B1 post", head_ref="feature1"),
+                self._pr_with_sha("b" * 40, base_sha="1" * 40, base_ref="develop", title="T2", body="B2", head_ref="feature2"),
+                self._pr_with_sha("b" * 40, base_sha="1" * 40, base_ref="develop", title="T2", body="B2", head_ref="feature2"),
+            ]
+            api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
+            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        self.assertIn("unverified on attempt 1", stderr.getvalue())
+        self.assertEqual(api_instance.get_compare_diff.call_count, 2)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.diff_text, "diff attempt2")
+        self.assertEqual(ctx.reviewed_head_sha, "b" * 40)
+        self.assertEqual(ctx.base_ref, "develop")
+        self.assertEqual(ctx.title, "T2")
+
+    def test_review_api_fallback_base_change_both_attempts_fails_closed(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="b" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = [
+                self._pr_with_sha("b" * 40, base_sha="1" * 40),
+                self._pr_with_sha("b" * 40, base_sha="2" * 40),
+                self._pr_with_sha("b" * 40, base_sha="2" * 40),
+                self._pr_with_sha("b" * 40, base_sha="3" * 40),
+            ]
+            api_instance.get_compare_diff.side_effect = ["diff attempt1", "diff attempt2"]
+            api_instance.get_compare_files.side_effect = [["a.py"], ["b.py"]]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review"])
+        self.assertEqual(api_instance.get_compare_diff.call_count, 2)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_api_fallback_invalid_base_sha_fails_closed(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        self._write_pr_event(head_sha="b" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        stderr = io.StringIO()
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("b" * 40, base_sha="invalid")
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = ["x.py"]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review"])
+        self.assertIn("invalid snapshot", stderr.getvalue())
+        self.assertEqual(api_instance.get_compare_diff.call_count, 0)
+        self.assertEqual(api_instance.get_compare_files.call_count, 0)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_api_fallback_metadata_from_snapshot(self) -> None:
+        import github_runner
+        self._write_event({
+            "pull_request": {
+                "number": 42,
+                "title": "Old title",
+                "body": "Old body",
+                "base": {"ref": "main", "sha": "e" * 40},
+                "head": {"ref": "old-head", "sha": "a" * 40},
+            }
+        })
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha(
+                "b" * 40, base_sha="1" * 40, base_ref="develop", title="Live title", body="Live body", head_ref="live-head"
+            )
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = ["x.py"]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.title, "Live title")
+        self.assertEqual(ctx.body, "Live body")
+        self.assertEqual(ctx.base_ref, "develop")
+        self.assertEqual(ctx.head_ref, "live-head")
+        self.assertEqual(ctx.reviewed_head_sha, "b" * 40)
+
+    def test_review_api_fallback_compare_files_incomplete_falls_back(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        stderr = io.StringIO()
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=2)
+            api_instance.get_compare_diff.return_value = "compare diff"
+            api_instance.get_compare_files.return_value = ["only.py"]
+            api_instance.get_pr_files.return_value = ["x.py", "y.py"]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        self.assertIn("expected 2", stderr.getvalue())
+        api_instance.get_pr_files.assert_called_once_with(42)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.diff_text, "compare diff")
+        self.assertEqual(ctx.changed_files, ["x.py", "y.py"])
+
+    def test_review_api_fallback_pulls_files_count_mismatch_fails_closed(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        stderr = io.StringIO()
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=2)
+            api_instance.get_compare_diff.return_value = "compare diff"
+            api_instance.get_compare_files.return_value = ["only.py"]
+            api_instance.get_pr_files.return_value = ["only.py"]
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            with self.assertRaises(RuntimeError) as cm:
+                github_runner.main(["--mode=review"])
+        self.assertIn("changed file count mismatch", str(cm.exception))
+        self.assertIn("changed file count mismatch", stderr.getvalue())
+        self.assertEqual(api_instance.get_pr_files.call_count, 2)
+        self.assertEqual(api_instance.get_compare_files.call_count, 2)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_comment_pinned_live_pair_mismatch_fails_closed(self) -> None:
+        import github_runner
+        self._write_event({"issue": {"number": 42, "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/42"}}})
+        os.environ["GITHUB_TOKEN"] = "token123"
+        os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = "1" * 40
+        os.environ["REVIEW_HEAD_SHA"] = "b" * 40
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output()
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("c" * 40, base_sha="2" * 40, title="Live title", body="Live body")
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            with self.assertRaises(RuntimeError) as cm:
+                github_runner.main(["--mode=review"])
+        self.assertIn("diverged from the workflow-validated", str(cm.exception))
+        # Raised before any git invocation, so no git diff (or resolve) ran.
+        mock_git.assert_not_called()
+        api_instance.get_compare_diff.assert_not_called()
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_comment_pinned_live_pair_match_uses_live_metadata(self) -> None:
+        import github_runner
+        self._write_event({"issue": {"number": 42, "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/42"}}})
+        os.environ["GITHUB_TOKEN"] = "token123"
+        os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = "1" * 40
+        os.environ["REVIEW_HEAD_SHA"] = "b" * 40
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output(base_sha="1" * 40, head_sha="b" * 40)
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha(
+                "b" * 40, base_sha="1" * 40, base_ref="develop", title="Live title", body="Live body", head_ref="live-head"
+            )
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(api_instance.get_pr.call_count, 1)
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.title, "Live title")
+        self.assertEqual(ctx.body, "Live body")
+        self.assertEqual(ctx.base_ref, "develop")
+        self.assertEqual(ctx.head_ref, "live-head")
+        self.assertEqual(ctx.reviewed_head_sha, "b" * 40)
+        git_cmds = [call.args[0] for call in mock_git.call_args_list]
+        self.assertEqual(git_cmds[2], ["git", "diff", "1" * 40 + "..." + "b" * 40])
+
+    def test_review_pinned_base_sha_mismatch_fails_closed(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="f" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output()
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            instance = mock_orch.return_value
+            with self.assertRaises(RuntimeError):
+                github_runner.main(["--mode=review"])
+        api_instance.get_pr_diff.assert_not_called()
+        api_instance.get_compare_diff.assert_not_called()
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+        git_cmds = [call.args[0] for call in mock_git.call_args_list]
+        self.assertEqual(len(git_cmds), 2)
+        self.assertTrue(all("--verify" in cmd for cmd in git_cmds))
 
     def test_explain_uses_pinned_diff_when_refs_set(self) -> None:
         import github_runner
@@ -725,6 +1036,98 @@ class TestGithubRunnerFlows(unittest.TestCase):
         args = instance.run_explanation.call_args.args
         self.assertEqual(args[0], "Explain title")
         self.assertEqual(args[2], "diff --git a/a.py b/a.py\n+git diff content\n")
+
+    def test_explain_falls_back_to_api_diff_on_pinned_sha_mismatch(self) -> None:
+        import github_runner
+        self._write_event({
+            "comment": {"body": "/explain"},
+            "issue": {"number": 9, "title": "Explain title", "body": "Explain body", "pull_request": {"url": "x"}},
+        })
+        os.environ["GITHUB_TOKEN"] = "token123"
+        os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
+        # Fake git resolves base b*40 / head f*40; validated head c*40 differs.
+        os.environ["REVIEW_BASE_SHA"] = "b" * 40
+        os.environ["REVIEW_HEAD_SHA"] = "c" * 40
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output()
+        ):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr_diff.return_value = "API DIFF"
+            instance = mock_orch.return_value
+            instance.run_explanation.return_value = "SUMMARY"
+            rc = github_runner.main(["--mode=explain"])
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_diff.assert_called_once_with(9)
+        args = instance.run_explanation.call_args.args
+        self.assertEqual(args[0], "Explain title")
+        self.assertEqual(args[1], "Explain body")
+        self.assertEqual(args[2], "API DIFF")
+
+    def test_get_compare_diff_calls_compare_endpoint_with_diff_header(self) -> None:
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+        base_sha = "b" * 40
+        head_sha = "a" * 40
+        with mock.patch.object(client, "_request", return_value="compare diff text") as mock_request:
+            result = client.get_compare_diff(base_sha, head_sha)
+        self.assertEqual(result, "compare diff text")
+        mock_request.assert_called_once_with(
+            f"compare/{base_sha}...{head_sha}",
+            headers={"Accept": "application/vnd.github.v3.diff"},
+            raw_response=True,
+        )
+        for bad_base, bad_head in [("not-a-sha", head_sha), (base_sha, ""), ("", ""), (base_sha, "a" * 39), ("A" * 40, head_sha)]:
+            with mock.patch.object(client, "_request") as mock_request:
+                with self.assertRaises(ValueError, msg=f"{bad_base!r}...{bad_head!r}"):
+                    client.get_compare_diff(bad_base, bad_head)
+                mock_request.assert_not_called()
+
+    def test_get_compare_files_filters_filenames_and_validates_shape_and_shas(self) -> None:
+        import github_runner
+        client = github_runner.GitHubAPIClient("owner/repo", "token")
+        base_sha = "b" * 40
+        head_sha = "a" * 40
+        payload = {
+            "files": [
+                {"filename": "a.py"},
+                "not-a-dict",
+                {"no_filename": True},
+                {"filename": ""},
+                {"filename": 123},
+                {"filename": None},
+                None,
+                {"filename": "b.py"},
+            ]
+        }
+        with mock.patch.object(client, "_request", return_value=payload) as mock_request:
+            self.assertEqual(client.get_compare_files(base_sha, head_sha), ["a.py", "b.py"])
+        mock_request.assert_called_once_with(f"compare/{base_sha}...{head_sha}")
+
+        # Non-dict top-level response is malformed.
+        with mock.patch.object(client, "_request", return_value=["unexpected"]):
+            with self.assertRaises(RuntimeError):
+                client.get_compare_files(base_sha, head_sha)
+        with mock.patch.object(client, "_request", return_value="unexpected"):
+            with self.assertRaises(RuntimeError):
+                client.get_compare_files(base_sha, head_sha)
+
+        # files present but not a list (including None) is malformed.
+        for bad_payload in [{"files": None}, {"files": "a.py"}, {"files": {"filename": "a.py"}}]:
+            with mock.patch.object(client, "_request", return_value=bad_payload):
+                with self.assertRaises(RuntimeError, msg=repr(bad_payload)) as cm:
+                    client.get_compare_files(base_sha, head_sha)
+                self.assertIn("files is not a list", str(cm.exception))
+
+        # Missing files key defaults to an empty list.
+        with mock.patch.object(client, "_request", return_value={}):
+            self.assertEqual(client.get_compare_files(base_sha, head_sha), [])
+
+        for bad_base, bad_head in [("not-a-sha", head_sha), (base_sha, ""), ("", ""), (base_sha, "a" * 39), ("A" * 40, head_sha)]:
+            with mock.patch.object(client, "_request") as mock_request:
+                with self.assertRaises(ValueError, msg=f"{bad_base!r}...{bad_head!r}"):
+                    client.get_compare_files(bad_base, bad_head)
+                mock_request.assert_not_called()
 
     def test_get_pr_files_paginates(self) -> None:
         import github_runner
@@ -792,6 +1195,14 @@ class TestGithubRunnerFlows(unittest.TestCase):
             self.assertEqual(github_runner._pr_head_sha({"head": {"sha": bad_sha}}), "", msg=repr(bad_sha))
         self.assertEqual(github_runner._pr_head_sha({"head": None}), "")
         self.assertEqual(github_runner._pr_head_sha("not-a-dict"), "")
+
+        self.assertEqual(github_runner._pr_base_sha({"base": {"sha": "e" * 40}}), "e" * 40)
+        self.assertEqual(github_runner._pr_base_sha({"base": {"sha": "e" * 64}}), "e" * 64)
+        for bad_sha in ["not-a-sha", "E" * 40, "e" * 39, "e" * 41, "", None, 123]:
+            self.assertEqual(github_runner._pr_base_sha({"base": {"sha": bad_sha}}), "", msg=repr(bad_sha))
+        self.assertEqual(github_runner._pr_base_sha({}), "")
+        self.assertEqual(github_runner._pr_base_sha({"base": None}), "")
+        self.assertEqual(github_runner._pr_base_sha("not-a-dict"), "")
 
         with mock.patch("github_runner.subprocess.check_output", return_value="bogus\n"):
             with self.assertRaises(ValueError):

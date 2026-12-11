@@ -13,6 +13,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +124,22 @@ class GitHubAPIClient:
         else:
             print(f"[GitHubAPI Warning] PR #{pr_number} files hit the {max_pages}-page pagination cap; listing may be truncated.", file=sys.stderr)
         return files
+
+    def get_compare_diff(self, base_sha: str, head_sha: str) -> str:
+        if not (_is_valid_sha(base_sha) and _is_valid_sha(head_sha)):
+            raise ValueError(f"Invalid SHA(s) for compare diff: base_sha={base_sha!r}, head_sha={head_sha!r}")
+        return self._request(f"compare/{base_sha}...{head_sha}", headers={"Accept": "application/vnd.github.v3.diff"}, raw_response=True)
+
+    def get_compare_files(self, base_sha: str, head_sha: str) -> list[str]:
+        if not (_is_valid_sha(base_sha) and _is_valid_sha(head_sha)):
+            raise ValueError(f"Invalid SHA(s) for compare files: base_sha={base_sha!r}, head_sha={head_sha!r}")
+        data = self._request(f"compare/{base_sha}...{head_sha}") or {}
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Malformed compare response for {base_sha}...{head_sha}: expected a JSON object, got {type(data).__name__}")
+        raw_files = data.get("files", [])
+        if not isinstance(raw_files, list):
+            raise RuntimeError(f"Malformed compare response for {base_sha}...{head_sha}: files is not a list")
+        return [f["filename"] for f in raw_files if isinstance(f, dict) and isinstance(f.get("filename"), str) and f.get("filename")]
 
     def get_issue_comments(self, issue_number: int) -> list[dict[str, Any]]:
         # Paginate to avoid missing marker beyond first 30 comments
@@ -244,6 +261,68 @@ def _pr_head_sha(pr_data: Any) -> str:
     return sha if _is_valid_sha(sha) else ""
 
 
+def _pr_base_sha(pr_data: Any) -> str:
+    """Base SHA from a PR object (event payload or API response), or '' if absent/invalid."""
+    if not isinstance(pr_data, dict):
+        return ""
+    base = pr_data.get("base")
+    if not isinstance(base, dict):
+        return ""
+    sha = base.get("sha")
+    return sha if _is_valid_sha(sha) else ""
+
+
+def _pr_changed_files_count(pr_data: Any) -> int | None:
+    """Expected changed-files count from a PR object, or None if absent/invalid."""
+    if not isinstance(pr_data, dict):
+        return None
+    value = pr_data.get("changed_files")
+    if type(value) is int and value >= 0:
+        return value
+    return None
+
+
+def _pr_ref_name(pr_data: Any, key: str, default: str) -> str:
+    """Ref name (e.g. base.ref / head.ref) from a PR object, or `default` if absent/invalid."""
+    if not isinstance(pr_data, dict):
+        return default
+    obj = pr_data.get(key)
+    if not isinstance(obj, dict):
+        return default
+    ref = obj.get("ref")
+    return ref if isinstance(ref, str) and ref else default
+
+
+@dataclass
+class _PRSnapshot:
+    title: str = ""
+    body: str = ""
+    base_ref: str = "main"
+    head_ref: str = "head"
+    base_sha: str = ""
+    head_sha: str = ""
+    diff_text: str = ""
+    changed_files: list[str] = field(default_factory=list)
+    expected_changed_files: int | None = None
+
+
+def _pr_metadata(pr_data: Any) -> _PRSnapshot:
+    """Metadata snapshot (no diff/files) extracted defensively from a PR object."""
+    if not isinstance(pr_data, dict):
+        return _PRSnapshot()
+    title = pr_data.get("title")
+    body = pr_data.get("body")
+    return _PRSnapshot(
+        title=title if isinstance(title, str) else "",
+        body=body if isinstance(body, str) else "",
+        base_ref=_pr_ref_name(pr_data, "base", "main"),
+        head_ref=_pr_ref_name(pr_data, "head", "head"),
+        base_sha=_pr_base_sha(pr_data),
+        head_sha=_pr_head_sha(pr_data),
+        expected_changed_files=_pr_changed_files_count(pr_data),
+    )
+
+
 def _validate_git_ref(ref: str) -> None:
     """Reject refs that could be parsed as git options or smuggle separators."""
     if not ref or ref.startswith("-") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in ref):
@@ -260,7 +339,7 @@ def _resolve_ref_to_sha(ref: str) -> str:
     return resolved
 
 
-def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str = "") -> tuple[str, list[str], str]:
+def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str = "", expected_base_sha: str = "") -> tuple[str, list[str], str]:
     """Diff text, changed files, and head SHA for one immutable comparison.
 
     Both refs are first resolved to SHAs (`rev-parse --verify`); the diff
@@ -274,8 +353,10 @@ def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str 
     _validate_git_ref(head_ref)
     base_sha = _resolve_ref_to_sha(base_ref)
     head_sha = _resolve_ref_to_sha(head_ref)
+    if expected_base_sha and base_sha != expected_base_sha:
+        raise ValueError(f"Resolved base SHA {base_sha} does not match expected base SHA {expected_base_sha}")
     if expected_head_sha and head_sha != expected_head_sha:
-        raise ValueError(f"Resolved head SHA {head_sha} does not match event head SHA {expected_head_sha}")
+        raise ValueError(f"Resolved head SHA {head_sha} does not match expected head SHA {expected_head_sha}")
     range_spec = f"{base_sha}...{head_sha}"
     diff_text = subprocess.check_output(["git", "diff", range_spec], text=True, errors="replace", timeout=_GIT_TIMEOUT_SECONDS)
     changed_files = _flatten_file_names(
@@ -284,51 +365,101 @@ def _git_diff_between_refs(base_ref: str, head_ref: str, expected_head_sha: str 
     return diff_text, changed_files, head_sha
 
 
-def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_head_sha: str = "") -> tuple[str, list[str], str]:
-    """Live-API diff+files with pre/post head-SHA verification.
+def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_head_sha: str = "") -> _PRSnapshot:
+    """Verified live-API snapshot with pre/post (base_sha, head_sha, base_ref) verification.
 
-    Unified for every API-fallback source (event snapshot, live-fetched
-    metadata, or verification failure): snapshot the live head SHA via
-    `get_pr`, fetch diff+files, then re-snapshot. The SHA is reported as
-    reviewed only if pre == post (an event-SHA divergence is logged but
-    the verified live SHA is still accurate). On mismatch the whole
-    sequence is retried once; if still unverified, '' is returned so no
-    unverified SHA is ever labelled as reviewed.
+    Diff and files are anchored by the pre-fetch SHA pair via the compare
+    endpoint when available; the pulls-endpoint fallback (`get_pr_diff` /
+    `get_pr_files`) is pair-checked best-effort only (the post-fetch
+    snapshot must still agree) and is not immutable provenance. On any
+    mismatch or failure the whole sequence is retried once; if no verified
+    snapshot can be obtained this fails closed with RuntimeError rather
+    than returning an unverified or empty-SHA snapshot.
     """
-    diff_text = ""
-    changed_files: list[str] = []
-    verified_sha = ""
+    last_exc: Exception | None = None
     for attempt in (1, 2):
-        pre_sha = ""
         try:
-            pre_sha = _pr_head_sha(api_client.get_pr(pr_number))
+            meta = _pr_metadata(api_client.get_pr(pr_number))
         except Exception as exc:
             print(f"[GitHubAPI Warning] Could not snapshot head SHA before diff fetch for PR #{pr_number} (attempt {attempt}): {exc}", file=sys.stderr)
-        diff_text = api_client.get_pr_diff(pr_number)
-        changed_files = _flatten_file_names(api_client.get_pr_files(pr_number))
-        post_sha = ""
+            last_exc = exc
+            continue
+        if not (meta.base_sha and meta.head_sha):
+            print(
+                f"[GitHubAPI Warning] PR #{pr_number} invalid snapshot on attempt {attempt}: "
+                f"base_sha={meta.base_sha or 'unknown'} head_sha={meta.head_sha or 'unknown'}; retrying once." if attempt == 1 else
+                f"[GitHubAPI Warning] PR #{pr_number} invalid snapshot on attempt {attempt}: "
+                f"base_sha={meta.base_sha or 'unknown'} head_sha={meta.head_sha or 'unknown'}.",
+                file=sys.stderr,
+            )
+            last_exc = ValueError(f"PR #{pr_number} snapshot missing a valid base/head SHA (base_sha={meta.base_sha!r}, head_sha={meta.head_sha!r})")
+            continue
         try:
-            post_sha = _pr_head_sha(api_client.get_pr(pr_number))
+            diff_text = api_client.get_compare_diff(meta.base_sha, meta.head_sha)
+        except Exception as exc:
+            print(f"[GitHubAPI Warning] Compare diff unavailable for PR #{pr_number} (attempt {attempt}), falling back to pulls diff: {exc}", file=sys.stderr)
+            try:
+                diff_text = api_client.get_pr_diff(pr_number)
+            except Exception as fallback_exc:
+                print(f"[GitHubAPI Warning] Pulls diff fallback failed for PR #{pr_number} (attempt {attempt}): {fallback_exc}", file=sys.stderr)
+                last_exc = fallback_exc
+                continue
+        anchored_files: list[str] | None = None
+        try:
+            anchored_files = api_client.get_compare_files(meta.base_sha, meta.head_sha)
+        except Exception as exc:
+            print(f"[GitHubAPI Warning] Compare files unavailable for PR #{pr_number} (attempt {attempt}), falling back to pulls files: {exc}", file=sys.stderr)
+        if anchored_files is not None and (meta.expected_changed_files is None or len(anchored_files) == meta.expected_changed_files):
+            files: list[str] = anchored_files
+        else:
+            if anchored_files is not None:
+                print(
+                    f"[GitHubAPI Warning] Compare files for PR #{pr_number} (attempt {attempt}) listed {len(anchored_files)} files, "
+                    f"expected {meta.expected_changed_files}; falling back to pulls files.",
+                    file=sys.stderr,
+                )
+            try:
+                files = api_client.get_pr_files(pr_number)
+            except Exception as fallback_exc:
+                print(f"[GitHubAPI Warning] Pulls files fallback failed for PR #{pr_number} (attempt {attempt}): {fallback_exc}", file=sys.stderr)
+                last_exc = fallback_exc
+                continue
+        files = _flatten_file_names(files)
+        if meta.expected_changed_files is not None and len(files) != meta.expected_changed_files:
+            print(
+                f"[GitHubAPI Warning] PR #{pr_number} changed file count mismatch on attempt {attempt}: "
+                f"listed {len(files)} files, expected {meta.expected_changed_files}.",
+                file=sys.stderr,
+            )
+            last_exc = RuntimeError(
+                f"PR #{pr_number} changed file count mismatch: listed {len(files)} files, expected {meta.expected_changed_files}"
+            )
+            continue
+        try:
+            post_meta = _pr_metadata(api_client.get_pr(pr_number))
         except Exception as exc:
             print(f"[GitHubAPI Warning] Could not snapshot head SHA after diff fetch for PR #{pr_number} (attempt {attempt}): {exc}", file=sys.stderr)
-        if pre_sha and pre_sha == post_sha:
-            verified_sha = pre_sha
-            break
-        verified_sha = ""
+            last_exc = exc
+            continue
+        if (post_meta.base_sha, post_meta.head_sha, post_meta.base_ref) == (meta.base_sha, meta.head_sha, meta.base_ref):
+            if event_head_sha and event_head_sha != meta.head_sha:
+                print(
+                    f"[GitHubAPI Warning] PR #{pr_number} head SHA mismatch: event head {event_head_sha} "
+                    f"!= verified API head {meta.head_sha}; the event snapshot is stale, reviewing the verified live snapshot.",
+                    file=sys.stderr,
+                )
+            return replace(meta, diff_text=diff_text, changed_files=files)
         print(
-            f"[GitHubAPI Warning] PR #{pr_number} head SHA unverified on attempt {attempt}: "
-            f"pre={pre_sha or 'unknown'} post={post_sha or 'unknown'}; retrying once." if attempt == 1 else
-            f"[GitHubAPI Warning] PR #{pr_number} head SHA unverified on attempt {attempt}: "
-            f"pre={pre_sha or 'unknown'} post={post_sha or 'unknown'}; reviewed head SHA will be omitted from the report.",
+            f"[GitHubAPI Warning] PR #{pr_number} snapshot unverified on attempt {attempt}: "
+            f"pre=(base_sha={meta.base_sha or 'unknown'}, head_sha={meta.head_sha or 'unknown'}, base_ref={meta.base_ref}) "
+            f"post=(base_sha={post_meta.base_sha or 'unknown'}, head_sha={post_meta.head_sha or 'unknown'}, base_ref={post_meta.base_ref}); retrying once." if attempt == 1 else
+            f"[GitHubAPI Warning] PR #{pr_number} snapshot unverified on attempt {attempt}: "
+            f"pre=(base_sha={meta.base_sha or 'unknown'}, head_sha={meta.head_sha or 'unknown'}, base_ref={meta.base_ref}) "
+            f"post=(base_sha={post_meta.base_sha or 'unknown'}, head_sha={post_meta.head_sha or 'unknown'}, base_ref={post_meta.base_ref}).",
             file=sys.stderr,
         )
-    if verified_sha and event_head_sha and event_head_sha != verified_sha:
-        print(
-            f"[GitHubAPI Warning] PR #{pr_number} head SHA mismatch: event head {event_head_sha} "
-            f"!= verified API head {verified_sha}; the event snapshot is stale, reviewing the verified live snapshot.",
-            file=sys.stderr,
-        )
-    return diff_text, changed_files, verified_sha
+        last_exc = RuntimeError("PR changed during snapshot")
+    raise RuntimeError(f"Unable to obtain a verified PR diff for review (PR #{pr_number}); refusing to publish a review without a verified snapshot: {last_exc}") from last_exc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -362,21 +493,13 @@ def main(argv: list[str] | None = None) -> int:
         # diverges from the resolved ref; the API fallback logs divergence
         # from its verified live SHA (see _fetch_pr_diff_via_api).
         event_head_sha = _pr_head_sha(event_payload.get("pull_request") or {})
+        event_base_sha = _pr_base_sha(event_payload.get("pull_request") or {})
 
-        # For comment-dispatched reviews, fetch full PR metadata through the API
-        if api_client and pr_number and not pr_data.get("title"):
-            try:
-                pr_data = api_client.get_pr(pr_number)
-            except Exception as exc:
-                print(f"[GitHubAPI Warning] Could not fetch PR #{pr_number} metadata: {exc}", file=sys.stderr)
-
-        diff_text = ""
-        changed_files: list[str] = []
-        reviewed_head_sha = ""
-        title = pr_data.get("title", "")
-        body = pr_data.get("body", "")
-        base_ref = pr_data.get("base", {}).get("ref", "main")
-        head_ref = pr_data.get("head", {}).get("ref", "head")
+        # Workflow-validated SHA pair exported by the workflow ('' if absent/invalid).
+        _env_base_sha_raw = os.environ.get("REVIEW_BASE_SHA", "").strip()
+        env_base_sha = _env_base_sha_raw if _is_valid_sha(_env_base_sha_raw) else ""
+        _env_head_sha_raw = os.environ.get("REVIEW_HEAD_SHA", "").strip()
+        env_head_sha = _env_head_sha_raw if _is_valid_sha(_env_head_sha_raw) else ""
 
         # Workflow-validated refs (refs/chell-bot/review-base|head) take
         # precedence over the live API whenever both are set, regardless of
@@ -397,14 +520,53 @@ def main(argv: list[str] | None = None) -> int:
             review_base_ref = ""
             review_head_ref = ""
 
-        if review_base_ref and review_head_ref:
+        # Determine the diff branch first. Live metadata is pre-fetched only
+        # for the pinned branch (comment-dispatched reviews carry a stub
+        # pr_data with no title); the API branch's verified snapshot supplies
+        # its own metadata, so no separate pre-fetch is made there.
+        is_pinned_branch = bool(review_base_ref and review_head_ref)
+        will_use_api_branch = not is_pinned_branch and bool(api_client and pr_number)
+        live_meta: _PRSnapshot | None = None
+        live_pair: tuple[str, str] | None = None
+        if is_pinned_branch and api_client and pr_number and not will_use_api_branch and not (isinstance(pr_data, dict) and pr_data.get("title")):
+            try:
+                live_meta = _pr_metadata(api_client.get_pr(pr_number))
+                live_pair = (live_meta.base_sha, live_meta.head_sha)
+            except Exception as exc:
+                print(f"[GitHubAPI Warning] Could not fetch PR #{pr_number} metadata: {exc}", file=sys.stderr)
+                live_meta = None
+                live_pair = None
+
+        initial_meta = _pr_metadata(pr_data)
+        diff_text = ""
+        changed_files: list[str] = []
+        reviewed_head_sha = ""
+        title = initial_meta.title
+        body = initial_meta.body
+        base_ref = initial_meta.base_ref
+        head_ref = initial_meta.head_ref
+
+        if is_pinned_branch:
+            expected_base_sha = env_base_sha or event_base_sha or (live_meta.base_sha if live_meta else "")
+            expected_head_sha = env_head_sha or event_head_sha or (live_meta.head_sha if live_meta else "")
+            if live_meta is not None and env_base_sha and env_head_sha and live_pair != (env_base_sha, env_head_sha):
+                raise RuntimeError(
+                    f"Live PR metadata for PR #{pr_number} diverged from the workflow-validated REVIEW_BASE_SHA/REVIEW_HEAD_SHA pair "
+                    f"(live base={live_meta.base_sha or 'unknown'} head={live_meta.head_sha or 'unknown'} vs validated base={env_base_sha} head={env_head_sha}); "
+                    f"refusing to publish a review without a verified snapshot."
+                )
+            if live_meta is not None:
+                title = live_meta.title
+                body = live_meta.body
+                base_ref = live_meta.base_ref
+                head_ref = live_meta.head_ref
             try:
                 # Fail closed (RuntimeError, no API fallback) rather than
                 # warn-only: these refs were workflow-validated against the
                 # event SHAs, so any failure/mismatch means the validated
                 # snapshot is unavailable and reviewing would mislabel it.
                 diff_text, changed_files, reviewed_head_sha = _git_diff_between_refs(
-                    review_base_ref, review_head_ref, expected_head_sha=event_head_sha
+                    review_base_ref, review_head_ref, expected_head_sha=expected_head_sha, expected_base_sha=expected_base_sha
                 )
             except Exception as exc:
                 raise RuntimeError(
@@ -412,21 +574,37 @@ def main(argv: list[str] | None = None) -> int:
                     f"Refusing to publish a review without real diff content: {exc}"
                 ) from exc
         elif api_client and pr_number:
-            # API fallback (fork PRs / workflow_dispatch): no validated refs.
-            # Verified pre/post snapshot; reviewed SHA is '' if unverifiable.
-            diff_text, changed_files, reviewed_head_sha = _fetch_pr_diff_via_api(api_client, pr_number, event_head_sha=event_head_sha)
+            # API fallback (fork PRs / workflow_dispatch): verified snapshot
+            # supplies diff, files, reviewed SHA and all metadata; it raises
+            # RuntimeError (fail-closed) if no verified snapshot is obtained.
+            snapshot = _fetch_pr_diff_via_api(api_client, pr_number, event_head_sha=event_head_sha)
+            diff_text = snapshot.diff_text
+            changed_files = snapshot.changed_files
+            reviewed_head_sha = snapshot.head_sha
+            title = snapshot.title
+            body = snapshot.body
+            base_ref = snapshot.base_ref
+            head_ref = snapshot.head_ref
         else:
             # Local fallback (dry-run / no token / no PR number): honours a
-            # single pinned ref if set, else the previous defaults.
-            base_sha = review_base_ref or "origin/main"
-            head_sha = review_head_ref or "HEAD"
+            # single pinned ref if set, else the previous defaults. The
+            # locally resolved refs are the source of truth here (no event
+            # SHA enforcement), and the resolved SHA is what gets labelled
+            # as reviewed.
+            local_base_ref = review_base_ref or "origin/main"
+            local_head_ref = review_head_ref or "HEAD"
             try:
-                diff_text, changed_files, reviewed_head_sha = _git_diff_between_refs(base_sha, head_sha)
+                diff_text, changed_files, reviewed_head_sha = _git_diff_between_refs(
+                    local_base_ref, local_head_ref
+                )
             except Exception as exc:
                 raise RuntimeError(
-                    f"Unable to obtain the PR diff for review (base={base_sha}, head={head_sha}). "
+                    f"Unable to obtain the PR diff for review (base={local_base_ref}, head={local_head_ref}). "
                     f"Refusing to publish a review without real diff content: {exc}"
                 ) from exc
+
+        if not reviewed_head_sha:
+            raise RuntimeError("No verified reviewed head SHA; refusing to publish.")
 
         if reviewed_head_sha:
             print(f"Reviewed head SHA: {reviewed_head_sha}")
@@ -510,10 +688,16 @@ def main(argv: list[str] | None = None) -> int:
             # it is a best-effort summary only, unlike review mode.
             explain_base_ref = os.environ.get("REVIEW_BASE_REF", "").strip()
             explain_head_ref = os.environ.get("REVIEW_HEAD_REF", "").strip()
+            _explain_base_sha_raw = os.environ.get("REVIEW_BASE_SHA", "").strip()
+            explain_base_sha = _explain_base_sha_raw if _is_valid_sha(_explain_base_sha_raw) else ""
+            _explain_head_sha_raw = os.environ.get("REVIEW_HEAD_SHA", "").strip()
+            explain_head_sha = _explain_head_sha_raw if _is_valid_sha(_explain_head_sha_raw) else ""
             pinned_diff_used = False
             if explain_base_ref and explain_head_ref:
                 try:
-                    diff_or_context, _changed_files, _reviewed_sha = _git_diff_between_refs(explain_base_ref, explain_head_ref)
+                    diff_or_context, _changed_files, _reviewed_sha = _git_diff_between_refs(
+                        explain_base_ref, explain_head_ref, expected_head_sha=explain_head_sha, expected_base_sha=explain_base_sha
+                    )
                     pinned_diff_used = True
                 except Exception as exc:
                     print(f"[GitHubAPI Warning] Pinned-ref diff unavailable for /explain, falling back to API: {exc}", file=sys.stderr)
