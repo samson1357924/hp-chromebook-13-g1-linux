@@ -401,6 +401,7 @@ reset_bat() {
     rm -f "$FAKE_ECTOOL_MODE_FILE"
     rm -f "$FAKE_SUDO_TEE_MODE_FILE"
     rm -f "$FAKE_SUDO_TEE_LOG"
+    : > "$FAKE_ECTOOL_LOG"
     mkdir -p "$BAT_DIR" "$AC_DIR_FIX/AC"
     printf '1\n' > "$AC_DIR_FIX/AC/online"
     FAKE_ECTOOL_MODE=ok
@@ -428,6 +429,16 @@ set_behaviour() {
 
 set_ac() {
     printf '%s\n' "$1" > "$AC_DIR_FIX/AC/online"
+}
+
+set_ac_unknown() {
+    # Remove every charger fixture so AC presence is unknown.
+    rm -rf "$AC_DIR_FIX"
+    mkdir -p "$AC_DIR_FIX"
+}
+
+unset_cap() {
+    rm -f "$BAT_DIR/capacity"
 }
 
 RUN_OUT=""
@@ -683,7 +694,10 @@ reset_bat
 run_control battery-limit 10
 assert_rc_nonzero "$RUN_RC" "battery-limit 10 rejected"
 
-# battery-limit CLI warns when the daemon is active with a stale limit
+# battery-limit is one-shot (#3): with an active daemon it warns
+# that the daemon still enforces its startup-captured limit and
+# gives the complete persistent steps; success always states the
+# one-shot evaluation was not persisted.
 reset_bat
 set_cap 50
 set_behaviour "[auto] inhibit-charge"
@@ -691,8 +705,13 @@ FAKE_ECTOOL_MODE=ok
 reset_systemctl 1
 run_control battery-limit 85
 assert_rc_eq 0 "$RUN_RC" "battery-limit with active daemon: rc"
-assert_contains "still enforces the previous limit" "$RUN_OUT" "battery-limit with active daemon: stale-limit warning"
-assert_contains "systemctl restart c640-battery-limit" "$RUN_OUT" "battery-limit with active daemon: restart hint"
+assert_contains "still enforces the startup-captured limit" "$RUN_OUT" "battery-limit with active daemon: stale-limit warning"
+assert_contains "install-ec.sh --enable-battery-limit 85" "$RUN_OUT" "battery-limit with active daemon: persistent install hint"
+assert_contains "/etc/default/c640-battery-limit" "$RUN_OUT" "battery-limit with active daemon: config file hint"
+assert_contains "sudo systemctl restart c640-battery-limit" "$RUN_OUT" "battery-limit with active daemon: restart hint"
+assert_contains "One-shot evaluation only" "$RUN_OUT" "battery-limit with active daemon: success states one-shot"
+assert_contains "was not changed" "$RUN_OUT" "battery-limit with active daemon: success states config untouched"
+assert_not_contains "will re-apply its captured limit" "$RUN_OUT" "battery-limit with active daemon: no duplicate daemon-reapply warning"
 
 reset_bat
 set_cap 50
@@ -701,7 +720,9 @@ FAKE_ECTOOL_MODE=ok
 reset_systemctl 0
 run_control battery-limit 85
 assert_rc_eq 0 "$RUN_RC" "battery-limit with inactive daemon: rc"
-assert_not_contains "still enforces the previous limit" "$RUN_OUT" "battery-limit with inactive daemon: no stale-limit warning"
+assert_not_contains "still enforces" "$RUN_OUT" "battery-limit with inactive daemon: no stale-limit warning"
+assert_contains "One-shot evaluation only" "$RUN_OUT" "battery-limit with inactive daemon: success states one-shot"
+assert_contains "was not changed" "$RUN_OUT" "battery-limit with inactive daemon: success states config untouched"
 
 # ---------------------------------------------------------------------------
 # 2b. Cached charge_behaviour can no longer confirm (Stage 1)
@@ -828,6 +849,282 @@ chmod 644 "$BAT_DIR/charge_behaviour"
 assert_rc_nonzero "$RUN_RC" "sysfs unreadable (chmod 000) + ectool fail: battery-eval"
 assert_contains "sysfs unreadable" "$RUN_OUT" "sysfs unreadable: reason says unreadable"
 assert_not_contains "sysfs unsupported" "$RUN_OUT" "sysfs unreadable: reason is not unsupported"
+
+# ---------------------------------------------------------------------------
+# 2c. Stage 2: strict percent parsing, AC tri-state, degraded
+# surfacing on full/idle, daemon-undo warning, dispatch arity
+# ---------------------------------------------------------------------------
+
+# NEW-A: huge digit strings are rejected by the length-bounded regex
+# before any arithmetic test (no rc2-in-||-chain bypass, no overflow).
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+run_control battery-limit 99999999999999999999
+assert_rc_eq 1 "$RUN_RC" "huge pct battery-limit: rc1"
+assert_contains "must be an integer between 20 and 95" "$RUN_OUT" "huge pct battery-limit: validator error"
+assert_not_contains "Battery limit set to" "$RUN_OUT" "huge pct battery-limit: no success claim"
+run_control battery-eval 99999999999999999999
+assert_rc_eq 1 "$RUN_RC" "huge pct battery-eval: rc1"
+assert_contains "must be an integer between 20 and 95" "$RUN_OUT" "huge pct battery-eval: validator error"
+run_control battery-daemon 99999999999999999999
+assert_rc_eq 1 "$RUN_RC" "huge pct battery-daemon: rc1 before loop"
+assert_not_contains "Starting Chell battery protection daemon" "$RUN_OUT" "huge pct battery-daemon: loop never starts"
+run_control kblight 99999999999999999999
+assert_rc_eq 1 "$RUN_RC" "huge pct kblight: rc1"
+assert_contains "Keyboard backlight must be an integer between 0 and 100" "$RUN_OUT" "huge pct kblight: validator error"
+
+# NEW-A: leading zeros are decimal, never octal (010 == 10, 08 == 8).
+reset_bat
+mkdir -p "$KBLIGHT_DIR_FIX"
+printf '0\n' > "$KBLIGHT_DIR_FIX/brightness"
+printf '255\n' > "$KBLIGHT_DIR_FIX/max_brightness"
+run_control kblight 010
+assert_rc_eq 0 "$RUN_RC" "kblight 010: rc0 (no octal abort)"
+assert_contains "Keyboard backlight set to 10% (25/255)" "$RUN_OUT" "kblight 010: normalized to 10 percent"
+if [ "$(cat "$KBLIGHT_DIR_FIX/brightness")" = "25" ]; then
+    ok
+else
+    fail "kblight 010: brightness file expected 25, got '$(cat "$KBLIGHT_DIR_FIX/brightness")'"
+fi
+run_control kblight 08
+assert_rc_eq 0 "$RUN_RC" "kblight 08: rc0 (no octal abort)"
+assert_contains "Keyboard backlight set to 8% (20/255)" "$RUN_OUT" "kblight 08: normalized to 8 percent"
+if [ "$(cat "$KBLIGHT_DIR_FIX/brightness")" = "20" ]; then
+    ok
+else
+    fail "kblight 08: brightness file expected 20, got '$(cat "$KBLIGHT_DIR_FIX/brightness")'"
+fi
+
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 085
+assert_rc_eq 0 "$RUN_RC" "battery-eval 085: accepted rc0 (normalized)"
+assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "battery-eval 085: inhibit-charge applied at >=85"
+
+# #4: battery-full degraded success warns like eval, naming ectool.
+reset_bat
+set_behaviour "[inhibit-charge] auto"
+FAKE_ECTOOL_MODE=fail
+run_control battery-full
+assert_rc_eq 0 "$RUN_RC" "battery-full sysfs-only degraded: rc"
+assert_contains "(degraded)" "$RUN_OUT" "battery-full sysfs-only: degraded warning"
+assert_contains "ectool chargecontrol normal failed" "$RUN_OUT" "battery-full sysfs-only: degraded reason names ectool"
+
+# #4: battery-idle degraded successes warn, naming the failing backend.
+reset_bat
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-idle
+assert_rc_eq 0 "$RUN_RC" "battery-idle sysfs-only degraded: rc"
+assert_contains "(degraded)" "$RUN_OUT" "battery-idle sysfs-only: degraded warning"
+assert_contains "ectool chargecontrol idle failed" "$RUN_OUT" "battery-idle sysfs-only: degraded reason names ectool"
+
+reset_bat
+FAKE_ECTOOL_MODE=ok
+run_control battery-idle
+assert_rc_eq 0 "$RUN_RC" "battery-idle ectool-only degraded: rc"
+assert_contains "(degraded)" "$RUN_OUT" "battery-idle ectool-only: degraded warning"
+assert_contains "sysfs absent" "$RUN_OUT" "battery-idle ectool-only: degraded reason names sysfs"
+
+# AC tri-state: battery-idle refuses when AC is KNOWN off (before apply).
+reset_bat
+set_ac 0
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+run_control battery-idle
+assert_rc_eq 1 "$RUN_RC" "battery-idle AC known-off: rc1 refused"
+assert_contains "AC not connected (known off); refusing battery-idle" "$RUN_OUT" "battery-idle AC known-off: refusal reason"
+assert_not_contains "(AC bypass active)" "$RUN_OUT" "battery-idle AC known-off: no AC bypass claim"
+assert_not_contains "Battery charging paused" "$RUN_OUT" "battery-idle AC known-off: no paused claim"
+assert_contains "[auto] inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour")" "battery-idle AC known-off: display unchanged (no apply)"
+truth_val="$(cat "$BAT_DIR/charge_behaviour.truth" 2> /dev/null || true)"
+if [ "$truth_val" = "auto" ]; then
+    ok
+else
+    fail "battery-idle AC known-off: truth sidecar expected 'auto' (unchanged), got '$truth_val'"
+fi
+
+# AC tri-state: battery-idle proceeds with caveat wording when AC unknown.
+reset_bat
+set_ac_unknown
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+run_control battery-idle
+assert_rc_eq 0 "$RUN_RC" "battery-idle AC unknown: rc0 proceeds"
+assert_contains "AC presence unconfirmed" "$RUN_OUT" "battery-idle AC unknown: caveat wording"
+assert_contains "not claiming AC bypass" "$RUN_OUT" "battery-idle AC unknown: no bypass claim wording"
+assert_not_contains "(AC bypass active)" "$RUN_OUT" "battery-idle AC unknown: no AC bypass claim"
+
+# Eval AC matrix: only CROS_USBPD_CHARGER1 online (others absent).
+reset_bat
+rm -rf "$AC_DIR_FIX/AC"
+mkdir -p "$AC_DIR_FIX/CROS_USBPD_CHARGER1"
+printf '1\n' > "$AC_DIR_FIX/CROS_USBPD_CHARGER1/online"
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "eval only USBPD1 online cap>=pct: rc"
+assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "eval only USBPD1 online: inhibit-charge applied"
+
+# Eval AC matrix: earlier charger unreadable (chmod 000), USBPD1 = 1.
+reset_bat
+set_ac 0
+chmod 000 "$AC_DIR_FIX/AC/online"
+mkdir -p "$AC_DIR_FIX/CROS_USBPD_CHARGER1"
+printf '1\n' > "$AC_DIR_FIX/CROS_USBPD_CHARGER1/online"
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+chmod 644 "$AC_DIR_FIX/AC/online"
+assert_rc_eq 0 "$RUN_RC" "eval AC unreadable + USBPD1 online cap>=pct: rc"
+assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "eval AC unreadable + USBPD1 online: inhibit-charge applied"
+
+# Eval AC matrix: all AC absent, cap known -> auto + degraded AC reason.
+reset_bat
+set_ac_unknown
+set_cap 95
+set_behaviour "[inhibit-charge] auto force-discharge"
+FAKE_ECTOOL_MODE=ok
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "eval AC absent cap>=pct: rc0 degraded success"
+assert_contains "inhibit-charge [auto] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "eval AC absent: auto applied (unknown is not online)"
+assert_contains "AC presence unknown" "$RUN_OUT" "eval AC absent: degraded reason surfaces AC unknown"
+assert_contains "(degraded)" "$RUN_OUT" "eval AC absent: one-shot degraded warning"
+
+# NEW-G: capacity missing (charge_behaviour present, ectool ok) ->
+# rc0 degraded warning naming capacity unknown, evaluating as auto.
+reset_bat
+set_behaviour "[inhibit-charge] auto force-discharge"
+unset_cap
+FAKE_ECTOOL_MODE=ok
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "eval capacity missing: rc0 degraded success"
+assert_contains "capacity unknown" "$RUN_OUT" "eval capacity missing: degraded reason surfaces capacity unknown"
+assert_contains "inhibit-charge [auto] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "eval capacity missing: auto applied"
+
+# NEW-G failure path: log line still mentions cap=unknown.
+reset_bat
+rm -rf "$BAT_DIR"
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_nonzero "$RUN_RC" "eval absent BAT0 + ectool fail: rc"
+assert_contains "cap=unknown" "$RUN_OUT" "eval failure path: mentions cap=unknown"
+
+# Mixed degraded one-shot (B1): sysfs-only success (ectool fail) +
+# capacity missing + all AC absent. The degraded warning must keep
+# the ectool failure AND both eval suffixes (pre-fix the helper
+# recomputed the failure reason and dropped the suffixes).
+reset_bat
+set_ac_unknown
+set_behaviour "[inhibit-charge] auto force-discharge"
+unset_cap
+FAKE_ECTOOL_MODE=fail
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "eval mixed sysfs-only + capacity/AC unknown: rc0 degraded success"
+assert_contains "ectool chargecontrol normal failed" "$RUN_OUT" "eval mixed sysfs-only: degraded reason names ectool failure"
+assert_contains "capacity unknown" "$RUN_OUT" "eval mixed sysfs-only: degraded reason surfaces capacity unknown"
+assert_contains "AC presence unknown" "$RUN_OUT" "eval mixed sysfs-only: degraded reason surfaces AC presence unknown"
+
+# Mixed degraded one-shot (B1): ectool-only success (sysfs absent) +
+# capacity missing + all AC absent. The degraded warning must keep
+# the sysfs-absent reason AND both eval suffixes.
+reset_bat
+set_ac_unknown
+unset_cap
+FAKE_ECTOOL_MODE=ok
+run_control battery-eval 85
+assert_rc_eq 0 "$RUN_RC" "eval mixed ectool-only + capacity/AC unknown: rc0 degraded success"
+assert_contains "sysfs absent" "$RUN_OUT" "eval mixed ectool-only: degraded reason names sysfs absent"
+assert_contains "capacity unknown" "$RUN_OUT" "eval mixed ectool-only: degraded reason surfaces capacity unknown"
+assert_contains "AC presence unknown" "$RUN_OUT" "eval mixed ectool-only: degraded reason surfaces AC presence unknown"
+
+# NEW-B: a running daemon will undo one-shot battery-full/idle.
+reset_bat
+set_behaviour "[inhibit-charge] auto"
+FAKE_ECTOOL_MODE=ok
+reset_systemctl 1
+run_control battery-full
+assert_rc_eq 0 "$RUN_RC" "battery-full with active daemon: rc"
+assert_contains "will re-apply its captured limit within one interval" "$RUN_OUT" "battery-full with active daemon: re-apply warning"
+assert_contains "stop the service" "$RUN_OUT" "battery-full with active daemon: stop-service hint"
+
+reset_bat
+set_behaviour "[inhibit-charge] auto"
+FAKE_ECTOOL_MODE=ok
+reset_systemctl 0
+run_control battery-full
+assert_rc_eq 0 "$RUN_RC" "battery-full with inactive daemon: rc"
+assert_not_contains "will re-apply its captured limit" "$RUN_OUT" "battery-full with inactive daemon: no re-apply warning"
+
+reset_bat
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+reset_systemctl 1
+run_control battery-idle
+assert_rc_eq 0 "$RUN_RC" "battery-idle with active daemon: rc"
+assert_contains "will re-apply its captured limit within one interval" "$RUN_OUT" "battery-idle with active daemon: re-apply warning"
+assert_contains "stop the service" "$RUN_OUT" "battery-idle with active daemon: stop-service hint"
+
+reset_bat
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+reset_systemctl 0
+run_control battery-idle
+assert_rc_eq 0 "$RUN_RC" "battery-idle with inactive daemon: rc"
+assert_not_contains "will re-apply its captured limit" "$RUN_OUT" "battery-idle with inactive daemon: no re-apply warning"
+
+# NEW-I: dispatch arity (no-arg commands reject $2, one-arg reject $3+).
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+run_control battery-limit 85 EXTRA
+assert_rc_eq 1 "$RUN_RC" "battery-limit extra arg: rc1"
+assert_contains "takes at most one argument" "$RUN_OUT" "battery-limit extra arg: arity error"
+assert_not_contains "Battery limit set to" "$RUN_OUT" "battery-limit extra arg: no apply/success claim"
+run_control battery-eval 85 EXTRA
+assert_rc_eq 1 "$RUN_RC" "battery-eval extra arg: rc1"
+assert_not_contains "Battery charge state" "$RUN_OUT" "battery-eval extra arg: no apply claim"
+run_control battery-full EXTRA
+assert_rc_eq 1 "$RUN_RC" "battery-full extra arg: rc1"
+assert_contains "takes no arguments" "$RUN_OUT" "battery-full extra arg: arity error"
+assert_not_contains "restored to 100% standard mode (requested" "$RUN_OUT" "battery-full extra arg: no success claim"
+assert_contains "[auto] inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour")" "battery-full extra arg: display unchanged (no apply)"
+run_control status EXTRA
+assert_rc_eq 1 "$RUN_RC" "status extra arg: rc1"
+run_control kblight 50 EXTRA
+assert_rc_eq 1 "$RUN_RC" "kblight extra arg: rc1"
+run_control help EXTRA
+assert_rc_eq 1 "$RUN_RC" "help extra arg: rc1"
+
+# NEW-I: help documents the fan-speed and kblight defaults.
+reset_bat
+run_control help
+assert_rc_eq 0 "$RUN_RC" "help: rc0"
+assert_contains "default: 3000" "$RUN_OUT" "help: fan-speed default documented"
+assert_contains "default: 50%" "$RUN_OUT" "help: kblight default documented"
+assert_contains "Pause battery charging (requires AC power connected)" "$RUN_OUT" "help: battery-idle AC requirement documented"
+
+# Ectool argv: battery-idle/full reach ectool with the right state.
+reset_bat
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+run_control battery-idle
+assert_rc_eq 0 "$RUN_RC" "battery-idle ectool argv: rc"
+assert_contains "chargecontrol idle" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "battery-idle ectool argv: chargecontrol idle invoked"
+
+reset_bat
+set_behaviour "[inhibit-charge] auto"
+FAKE_ECTOOL_MODE=ok
+run_control battery-full
+assert_rc_eq 0 "$RUN_RC" "battery-full ectool argv: rc"
+assert_contains "chargecontrol normal" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "battery-full ectool argv: chargecontrol normal invoked"
 
 # ---------------------------------------------------------------------------
 # 3. Fan / keyboard-backlight honesty (E2)
