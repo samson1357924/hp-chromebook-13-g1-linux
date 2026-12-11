@@ -354,8 +354,8 @@ def _pr_ref_name(pr_data: Any, key: str, default: str) -> str:
 class _PRSnapshot:
     title: str = ""
     body: str = ""
-    base_ref: str = "main"
-    head_ref: str = "head"
+    base_ref: str = ""
+    head_ref: str = ""
     base_sha: str = ""
     head_sha: str = ""
     diff_text: str = ""
@@ -380,8 +380,8 @@ def _pr_metadata(pr_data: Any) -> _PRSnapshot:
     return _PRSnapshot(
         title=title if isinstance(title, str) else "",
         body=body if isinstance(body, str) else "",
-        base_ref=_pr_ref_name(pr_data, "base", "main"),
-        head_ref=_pr_ref_name(pr_data, "head", "head"),
+        base_ref=_pr_ref_name(pr_data, "base", ""),
+        head_ref=_pr_ref_name(pr_data, "head", ""),
         base_sha=_pr_base_sha(pr_data),
         head_sha=_pr_head_sha(pr_data),
         expected_changed_files=_pr_changed_files_count(pr_data),
@@ -469,15 +469,22 @@ def _fetch_pr_diff_via_api(api_client: GitHubAPIClient, pr_number: int, event_he
             print(f"[GitHubAPI Warning] Could not snapshot head SHA before diff fetch for PR #{pr_number} (attempt {attempt}): {exc}", file=sys.stderr)
             last_exc = exc
             continue
-        if not (meta.base_sha and meta.head_sha):
+        if not (meta.base_sha and meta.head_sha and meta.base_ref and meta.head_ref):
             print(
                 f"[GitHubAPI Warning] PR #{pr_number} invalid snapshot on attempt {attempt}: "
-                f"base_sha={meta.base_sha or 'unknown'} head_sha={meta.head_sha or 'unknown'}; retrying once." if attempt == 1 else
+                f"base_sha={meta.base_sha or 'unknown'} head_sha={meta.head_sha or 'unknown'} "
+                f"base_ref={meta.base_ref or 'unknown'} head_ref={meta.head_ref or 'unknown'} "
+                f"(missing base/head SHA or ref name); retrying once." if attempt == 1 else
                 f"[GitHubAPI Warning] PR #{pr_number} invalid snapshot on attempt {attempt}: "
-                f"base_sha={meta.base_sha or 'unknown'} head_sha={meta.head_sha or 'unknown'}.",
+                f"base_sha={meta.base_sha or 'unknown'} head_sha={meta.head_sha or 'unknown'} "
+                f"base_ref={meta.base_ref or 'unknown'} head_ref={meta.head_ref or 'unknown'} "
+                f"(missing base/head SHA or ref name).",
                 file=sys.stderr,
             )
-            last_exc = ValueError(f"PR #{pr_number} snapshot missing a valid base/head SHA (base_sha={meta.base_sha!r}, head_sha={meta.head_sha!r})")
+            last_exc = ValueError(
+                f"PR #{pr_number} snapshot missing a valid base/head SHA or ref name "
+                f"(base_sha={meta.base_sha!r}, head_sha={meta.head_sha!r}, base_ref={meta.base_ref!r}, head_ref={meta.head_ref!r})"
+            )
             continue
         diff_provenance = "pulls"
         try:
@@ -662,17 +669,15 @@ def main(argv: list[str] | None = None) -> int:
         # pr_data with no title); the API branch's verified snapshot supplies
         # its own metadata, so no separate pre-fetch is made there.
         is_pinned_branch = bool(review_base_ref and review_head_ref)
-        will_use_api_branch = not is_pinned_branch and bool(api_client and pr_number)
         live_meta: _PRSnapshot | None = None
         live_pair: tuple[str, str] | None = None
-        if is_pinned_branch and api_client and pr_number and not will_use_api_branch and not (isinstance(pr_data, dict) and pr_data.get("title")):
+        needs_live_meta = bool(is_pinned_branch and api_client and pr_number and not (isinstance(pr_data, dict) and pr_data.get("title")))
+        if needs_live_meta:
             try:
                 live_meta = _pr_metadata(api_client.get_pr(pr_number))
                 live_pair = (live_meta.base_sha, live_meta.head_sha)
             except Exception as exc:
-                print(f"[GitHubAPI Warning] Could not fetch PR #{pr_number} metadata: {exc}", file=sys.stderr)
-                live_meta = None
-                live_pair = None
+                raise RuntimeError(f"Could not fetch PR #{pr_number} metadata for pinned review; refusing to publish without verified PR metadata: {exc}") from exc
 
         initial_meta = _pr_metadata(pr_data)
         diff_text = ""
@@ -700,6 +705,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"(live base={live_meta.base_sha or 'unknown'} head={live_meta.head_sha or 'unknown'} vs validated base={env_base_sha} head={env_head_sha}); "
                     f"refusing to publish a review without a verified snapshot."
                 )
+            if live_meta is not None and not (live_meta.base_sha and live_meta.head_sha and live_meta.base_ref and live_meta.head_ref):
+                raise RuntimeError(f"PR #{pr_number} metadata missing base/head SHA or ref names; refusing to publish without verified PR metadata.")
             if live_meta is not None:
                 title = live_meta.title
                 body = live_meta.body

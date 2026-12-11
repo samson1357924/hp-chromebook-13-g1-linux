@@ -131,8 +131,8 @@ class AgentOrchestrator:
             user_payload = (
                 f"# Pull Request Details\n"
                 f"- **Title**: {self._sanitize_title(context.title) or 'N/A'}\n"
-                f"- **Base Ref**: {context.base_ref}\n"
-                f"- **Head Ref**: {context.head_ref}\n"
+                f"- **Base Ref**: {context.base_ref or 'unknown'}\n"
+                f"- **Head Ref**: {context.head_ref or 'unknown'}\n"
                 f"{reviewed_sha_line}"
                 f"{reviewed_base_sha_line}"
                 f"{merge_base_sha_line}"

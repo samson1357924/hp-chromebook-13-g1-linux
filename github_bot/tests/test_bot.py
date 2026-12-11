@@ -877,6 +877,42 @@ class TestGithubRunnerFlows(unittest.TestCase):
         instance.run_pr_review.assert_not_called()
         api_instance.publish_sticky_comment.assert_not_called()
 
+    def test_review_api_fallback_missing_ref_name_fails_closed(self) -> None:
+        import contextlib
+        import io
+
+        import github_runner
+        self._write_pr_event(head_sha="b" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        stderr = io.StringIO()
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, contextlib.redirect_stderr(stderr):
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.return_value = self._pr_with_sha("b" * 40, base_ref="")
+            api_instance.get_compare_diff.return_value = "api diff"
+            api_instance.get_compare_files.return_value = (["x.py"], True)
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            with self.assertRaisesRegex(RuntimeError, "Unable to obtain a verified PR diff"):
+                github_runner.main(["--mode=review"])
+        self.assertIn("invalid snapshot", stderr.getvalue())
+        # Both attempts read the same incomplete snapshot and are rejected.
+        self.assertEqual(api_instance.get_pr.call_count, 2)
+        self.assertEqual(api_instance.get_compare_diff.call_count, 0)
+        self.assertEqual(api_instance.get_compare_files.call_count, 0)
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_pr_metadata_missing_refs_default_empty_not_invented(self) -> None:
+        import github_runner
+        meta = github_runner._pr_metadata({"base": {"sha": "b" * 40}, "head": {"sha": "f" * 40}})
+        self.assertEqual(meta.base_ref, "")
+        self.assertEqual(meta.head_ref, "")
+        self.assertEqual(meta.base_sha, "b" * 40)
+        self.assertEqual(meta.head_sha, "f" * 40)
+        meta_none = github_runner._pr_metadata(None)
+        self.assertEqual(meta_none.base_ref, "")
+        self.assertEqual(meta_none.head_ref, "")
+
     def test_review_api_fallback_metadata_from_snapshot(self) -> None:
         import github_runner
         self._write_event({
@@ -975,6 +1011,37 @@ class TestGithubRunnerFlows(unittest.TestCase):
         # is just "REPORT".
         self.assertEqual(ctx.snapshot_provenance, "unverified")
         self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+
+    def test_review_api_pulls_failure_keeps_anchored_incomplete(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch:
+            api_instance = mock_api_cls.return_value
+            # Expected count is 2 on both reads; the post-fetch triple still
+            # matches, so the verified attempt is accepted despite the pulls
+            # fallback failing.
+            api_instance.get_pr.return_value = self._pr_with_sha("a" * 40, base_sha="e" * 40, changed_files=2)
+            api_instance.get_compare_diff.return_value = "compare diff"
+            api_instance.get_compare_files.return_value = (["only.py"], True)
+            api_instance.get_pr_files.side_effect = RuntimeError("pulls files unavailable")
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        api_instance.get_pr_files.assert_called_once_with(42)
+        instance.run_pr_review.assert_called_once()
+        api_instance.publish_sticky_comment.assert_called_once()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.diff_text, "compare diff")
+        self.assertEqual(ctx.changed_files, ["only.py"])
+        self.assertFalse(ctx.changed_files_complete)
+        self.assertEqual(ctx.expected_changed_files, 2)
+        # Both artifacts stayed on the compare endpoint, so provenance is
+        # anchored (verified) and the listing is merely incomplete.
+        self.assertEqual(ctx.snapshot_provenance, "anchored")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
 
     def test_review_api_fallback_mixed_diff_live_unverified_provenance(self) -> None:
         import github_runner
@@ -1467,6 +1534,125 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertEqual(ctx.reviewed_head_sha, "b" * 40)
         git_cmds = [call.args[0] for call in mock_git.call_args_list]
         self.assertEqual(git_cmds[2], ["git", "diff", "1" * 40 + "..." + "b" * 40])
+
+    def test_review_comment_pinned_metadata_fetch_raises_fails_closed(self) -> None:
+        import github_runner
+        self._write_event({"issue": {"number": 42, "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/42"}}})
+        os.environ["GITHUB_TOKEN"] = "token123"
+        os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = "1" * 40
+        os.environ["REVIEW_HEAD_SHA"] = "b" * 40
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output(base_sha="1" * 40, head_sha="b" * 40)
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = RuntimeError("boom")
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            with self.assertRaisesRegex(RuntimeError, "Could not fetch PR #42 metadata"):
+                github_runner.main(["--mode=review"])
+        mock_git.assert_not_called()
+        api_instance.get_compare_diff.assert_not_called()
+        api_instance.get_pr_diff.assert_not_called()
+        instance.run_pr_review.assert_not_called()
+        api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_comment_pinned_metadata_missing_fields_fails_closed(self) -> None:
+        import github_runner
+        cases = [
+            (
+                "base ref absent",
+                {
+                    "number": 42, "title": "Live title", "body": "Live body",
+                    "base": {"sha": "1" * 40},
+                    "head": {"ref": "live-head", "sha": "b" * 40},
+                },
+                "1" * 40, "b" * 40,
+            ),
+            (
+                "head ref absent",
+                {
+                    "number": 42, "title": "Live title", "body": "Live body",
+                    "base": {"ref": "develop", "sha": "1" * 40},
+                    "head": {"sha": "b" * 40},
+                },
+                "1" * 40, "b" * 40,
+            ),
+            (
+                "base sha absent",
+                {
+                    "number": 42, "title": "Live title", "body": "Live body",
+                    "base": {"ref": "develop"},
+                    "head": {"ref": "live-head", "sha": "b" * 40},
+                },
+                None, "b" * 40,
+            ),
+        ]
+        for name, payload, env_base_sha, env_head_sha in cases:
+            with self.subTest(case=name):
+                self._write_event({"issue": {"number": 42, "pull_request": {"url": "https://api.github.com/repos/x/y/pulls/42"}}})
+                os.environ["GITHUB_TOKEN"] = "token123"
+                os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
+                os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
+                # Env pair matches the SHAs present in the payload, so the
+                # live-pair mismatch check passes and only the completeness
+                # gate fires. For the base-sha-absent case only the head SHA
+                # is present, so only REVIEW_HEAD_SHA is exported.
+                if env_base_sha is None:
+                    os.environ.pop("REVIEW_BASE_SHA", None)
+                else:
+                    os.environ["REVIEW_BASE_SHA"] = env_base_sha
+                if env_head_sha is None:
+                    os.environ.pop("REVIEW_HEAD_SHA", None)
+                else:
+                    os.environ["REVIEW_HEAD_SHA"] = env_head_sha
+                with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+                    "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output(base_sha="1" * 40, head_sha="b" * 40)
+                ) as mock_git:
+                    api_instance = mock_api_cls.return_value
+                    api_instance.get_pr.return_value = payload
+                    instance = mock_orch.return_value
+                    instance.run_pr_review.return_value = "REPORT"
+                    with self.assertRaisesRegex(RuntimeError, "missing"):
+                        github_runner.main(["--mode=review"])
+                mock_git.assert_not_called()
+                api_instance.get_compare_diff.assert_not_called()
+                api_instance.get_pr_diff.assert_not_called()
+                instance.run_pr_review.assert_not_called()
+                api_instance.publish_sticky_comment.assert_not_called()
+
+    def test_review_pinned_event_metadata_no_live_fetch_required(self) -> None:
+        import github_runner
+        self._write_pr_event(head_sha="a" * 40)
+        os.environ["GITHUB_TOKEN"] = "token123"
+        os.environ["REVIEW_BASE_REF"] = "refs/chell-bot/review-base"
+        os.environ["REVIEW_HEAD_REF"] = "refs/chell-bot/review-head"
+        os.environ["REVIEW_BASE_SHA"] = "e" * 40
+        os.environ["REVIEW_HEAD_SHA"] = "a" * 40
+        with mock.patch("github_runner.GitHubAPIClient") as mock_api_cls, mock.patch("github_runner.AgentOrchestrator") as mock_orch, mock.patch(
+            "github_runner.subprocess.check_output", side_effect=self._fake_git_check_output(base_sha="e" * 40, head_sha="a" * 40)
+        ) as mock_git:
+            api_instance = mock_api_cls.return_value
+            api_instance.get_pr.side_effect = RuntimeError("boom")
+            instance = mock_orch.return_value
+            instance.run_pr_review.return_value = "REPORT"
+            rc = github_runner.main(["--mode=review"])
+        self.assertEqual(rc, 0)
+        # Event-time pinned review carries a valid title, so no fresh live
+        # fetch is required (or attempted).
+        api_instance.get_pr.assert_not_called()
+        api_instance.get_compare_diff.assert_not_called()
+        ctx = instance.run_pr_review.call_args.args[0]
+        self.assertEqual(ctx.title, "Real title")
+        self.assertEqual(ctx.body, "Real body")
+        self.assertEqual(ctx.base_ref, "main")
+        self.assertEqual(ctx.head_ref, "feature")
+        self.assertEqual(ctx.reviewed_base_sha, "e" * 40)
+        self.assertEqual(ctx.reviewed_head_sha, "a" * 40)
+        self.assertEqual(ctx.snapshot_provenance, "anchored")
+        self.assertGreater(mock_git.call_count, 0)
+        api_instance.publish_sticky_comment.assert_called_once()
 
     def test_review_pinned_base_sha_mismatch_fails_closed(self) -> None:
         import github_runner
@@ -2181,6 +2367,32 @@ class TestGithubRunnerFlows(unittest.TestCase):
         self.assertIn("- **Snapshot Provenance**: anchored", payload)
         self.assertIn(f"- **Reviewed Base SHA**: {'e' * 40}", payload)
         self.assertIn(f"- **Merge Base SHA**: {'c' * 40}", payload)
+
+    def test_review_report_missing_ref_names_render_unknown(self) -> None:
+        from agent_orchestrator import ReviewContext
+
+        orchestrator, llm = self._make_review_orchestrator("APPROVE")
+        ctx = ReviewContext(
+            pr_number=1,
+            base_ref="",
+            head_ref="",
+            diff_text="diff --git a/a.py b/a.py\n@@ -1 +1 @@\n+hi\n",
+            changed_files=["a.py"],
+            title="t",
+            body="b",
+            reviewed_head_sha="f" * 40,
+            reviewed_base_sha="e" * 40,
+            snapshot_provenance="anchored",
+            changed_files_complete=True,
+            expected_changed_files=1,
+        )
+        report = orchestrator.run_pr_review(ctx)
+        self.assertIn("✅ **APPROVED**", report)
+        payload = llm.call_model.call_args.args[1][1]["content"]
+        self.assertIn("**Base Ref**: unknown", payload)
+        self.assertIn("**Head Ref**: unknown", payload)
+        self.assertNotIn("**Base Ref**: main", payload)
+        self.assertNotIn("**Head Ref**: head", payload)
 
     def test_deterministic_scanner_reports_real_line_numbers(self) -> None:
         scanner = DeterministicScanner()
