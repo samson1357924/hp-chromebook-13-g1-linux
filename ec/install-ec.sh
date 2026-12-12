@@ -225,8 +225,8 @@ enable_battery_service() {
         # trailing newline. Readback goes through sudo grep so this
         # also works when sudo remaps the path (test harness).
         if sudo test -f "$default_file"; then
-            if ! sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT=/d' "$default_file"; then
-                log_error "BATTERY_LIMIT=$pct not written to $default_file (existing entries could not be removed); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file"
+            if ! sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT[[:space:]]*=/d' "$default_file"; then
+                log_error "BATTERY_LIMIT=$pct not written to $default_file (existing entries could not be removed); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT[[:space:]]*=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file"
                 return 1
             fi
         fi
@@ -239,9 +239,9 @@ enable_battery_service() {
             return 1
         fi
         canonical_count="$(sudo grep -c -E "^BATTERY_LIMIT=${pct}$" "$default_file" 2> /dev/null || true)"
-        total_count="$(sudo grep -c -E '^[[:space:]]*BATTERY_LIMIT=' "$default_file" 2> /dev/null || true)"
+        total_count="$(sudo grep -c -E '^[[:space:]]*BATTERY_LIMIT[[:space:]]*=' "$default_file" 2> /dev/null || true)"
         if [ "$canonical_count" != "1" ] || [ "$total_count" != "1" ]; then
-            log_error "BATTERY_LIMIT=$pct written to $default_file but readback found canonical=$canonical_count total=$total_count (expected 1/1); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file && sudo chmod 0644 $default_file"
+            log_error "BATTERY_LIMIT=$pct written to $default_file but readback found canonical=$canonical_count total=$total_count (expected 1/1); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT[[:space:]]*=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file && sudo chmod 0644 $default_file"
             return 1
         fi
         # Record pre-install service state BEFORE enabling: the

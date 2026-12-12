@@ -500,6 +500,7 @@ case "$cmd" in
         exec "${args[@]}"
         ;;
     mkdir)
+        shift
         args=()
         for a in "$@"; do
             case "$a" in
@@ -2382,21 +2383,25 @@ assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missi
 FAKE_SYSTEMCTL_FAIL=""
 
 # EnvFile normalization: seeded file has no trailing newline, an
-# indented BATTERY_LIMIT=999 duplicate, a stale canonical line and
-# mode 0600. After install: exactly one canonical line, no 999,
-# mode 0644, and the restarted daemon snapshots 85.
+# indented BATTERY_LIMIT=999 duplicate, a space-before-= 999
+# variant (accepted by systemd and the sleep hook), a stale
+# canonical line and mode 0600. After install: exactly one
+# canonical line, no 999, mode 0644, and the restarted daemon
+# snapshots 85.
 reset_installer_bat_ok
 reset_systemctl 1
 env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
-printf '# c640 battery limit\n  BATTERY_LIMIT=999\nBATTERY_LIMIT=90' > "$env_file"
+printf '# c640 battery limit\n  BATTERY_LIMIT=999\nBATTERY_LIMIT =999\nBATTERY_LIMIT=90' > "$env_file"
 chmod 0600 "$env_file"
 run_installer_battery 85
 assert_rc_eq 0 "$RUN_RC" "installer EnvFile seed: rc"
 canonical_lines="$(grep -c '^BATTERY_LIMIT=85$' "$env_file" 2> /dev/null || true)"
 assert_rc_eq 1 "$canonical_lines" "installer EnvFile seed: exactly one canonical BATTERY_LIMIT=85 line"
-total_lines="$(grep -c -E '^[[:space:]]*BATTERY_LIMIT=' "$env_file" 2> /dev/null || true)"
+total_lines="$(grep -c -E '^[[:space:]]*BATTERY_LIMIT[[:space:]]*=' "$env_file" 2> /dev/null || true)"
 assert_rc_eq 1 "$total_lines" "installer EnvFile seed: exactly one BATTERY_LIMIT line total"
 assert_not_contains "999" "$(cat "$env_file" 2> /dev/null || true)" "installer EnvFile seed: indented 999 duplicate stripped"
+space_999_lines="$(grep -c -E 'BATTERY_LIMIT[[:space:]]*=999' "$env_file" 2> /dev/null || true)"
+assert_rc_eq 0 "$space_999_lines" "installer EnvFile seed: space-before-= 999 line stripped"
 mode_val="$(stat -c %a "$env_file" 2> /dev/null || true)"
 assert_rc_eq "644" "$mode_val" "installer EnvFile seed: mode normalized to 0644"
 assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer EnvFile seed: generation 2 after restart"
