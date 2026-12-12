@@ -75,18 +75,43 @@ if ! REDACT_HOSTNAME="$(printf '%s' "$REDACT_HOSTNAME" | sed 's/[][\.|$(){}?+*^]
     log_error "Failed to prepare hostname redaction rule; aborting without creating a diagnostic bundle."
     exit 1
 fi
+# Bare-serial heuristic: a token of at least 3 characters following a
+# serial label is masked fail-closed by the generic rule below,
+# restoring prior coverage for digit-bearing, hyphenated, uppercase
+# and lowercase/mixed alphabetic values. Only the chosen benign
+# phrases connection/console/port after a serial label are protected
+# (marker-protected below, restored verbatim); any other following
+# word (e.g. 'Serial USB device', 'serial portable') is masked.
+# Equals-form multiword values stop at a ,/; delimiter or spill to
+# the next key=; a value containing '=' is an accepted ambiguity.
 REDACT_ARGS=(
     -E
+    -e 's/("hostname=)((\\.|[^"\\])*)(")/\1<HOSTNAME>\4/gI'
+    -e 's/('\''hostname=)((\\.|[^'\''\\])*)('\'')/\1<HOSTNAME>\4/gI'
+    -e 's/("hostname=)((\\.|[^"\\])*)$/\1<HOSTNAME>/gI'
+    -e 's/('\''hostname=)((\\.|[^'\''\\])*)$/\1<HOSTNAME>/gI'
+    -e 's/("(root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^"\\])*)(")/\1<DEVICE>\5/gI'
+    -e 's/('\''(root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^'\''\\])*)('\'')/\1<DEVICE>\5/gI'
+    -e 's/("(root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^"\\])*)$/\1<DEVICE>/gI'
+    -e 's/('\''(root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^'\''\\])*)$/\1<DEVICE>/gI'
     -e 's/\b(hostname=")((\\.|[^"\\])*)(")/\1<HOSTNAME>\4/gI'
     -e 's/\b(hostname='\'')((\\.|[^'\''\\])*)('\'')/\1<HOSTNAME>\4/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=")((\\.|[^"\\])*)(")/\1<DEVICE>\5/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)='\'')((\\.|[^'\''\\])*)('\'')/\1<DEVICE>\5/gI'
-    -e 's/\b(hostname=)[^[:space:]"]+"((\\.|[^"\\])*)"[^[:space:]]*/\1<HOSTNAME>/gI'
-    -e 's/\b(hostname=)[^[:space:]'\'' ]+'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<HOSTNAME>/gI'
-    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]"]+"((\\.|[^"\\])*)"[^[:space:]]*/\1<DEVICE>/gI'
-    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]'\'' ]+'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<DEVICE>/gI'
-    -e 's/\b(hostname=)((\\.|[^[:space:]])+)/\1<HOSTNAME>/gI'
-    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^[:space:]])+)/\1<DEVICE>/gI'
+    -e 's/\b(hostname=)[^[:space:]\"<][^[:space:]"]*"((\\.|[^"\\])*)"[^[:space:]]*/\1<HOSTNAME>/gI'
+    -e 's/\b(hostname=)[^[:space:]'\''<][^[:space:]'\'' ]*'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<HOSTNAME>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]\"<][^[:space:]"]*"((\\.|[^"\\])*)"[^[:space:]]*/\1<DEVICE>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]'\''<][^[:space:]'\'' ]*'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<DEVICE>/gI'
+    -e 's/\b(hostname=")((\\.|[^"\\])*)$/\1<HOSTNAME>/gI'
+    -e 's/\b(hostname='\'')((\\.|[^'\''\\])*)$/\1<HOSTNAME>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=")((\\.|[^"\\])*)$/\1<DEVICE>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)='\'')((\\.|[^'\''\\])*)$/\1<DEVICE>/gI'
+    -e 's/\b(hostname=)[^[:space:]"<][^[:space:]"]*"((\\.|[^"\\])*)$/\1<HOSTNAME>/gI'
+    -e 's/\b(hostname=)[^[:space:]'\''<][^[:space:]'\'']*'\''((\\.|[^'\''\\])*)$/\1<HOSTNAME>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]"<][^[:space:]"]*"((\\.|[^"\\])*)$/\1<DEVICE>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]'\''<][^[:space:]'\'']*'\''((\\.|[^'\''\\])*)$/\1<DEVICE>/gI'
+    -e 's/\b(hostname=)((\\.|[^[:space:]\"'\''])+)/\1<HOSTNAME>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)((\\.|[^[:space:]\"'\''])+)/\1<DEVICE>/gI'
     -e 's#/dev/disk/by-[A-Za-z]+/((\\.|[^[:space:],;])+)#<DEVICE>#g'
     -e 's#/dev/mapper/((\\.|[^[:space:],;"])+)#<DEVICE>#g'
     -e 's#/dev/serial/by-id/((\\.|[^[:space:],;"])+)#<DEVICE>#g'
@@ -115,11 +140,16 @@ REDACT_ARGS=(
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*'\'')((\\.|[^'\''\\])*)('\'')/\1<SERIAL>\7/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]"'\'' ]*[:=][[:space:]]*)[^[:space:]"]+"((\\.|[^"\\])*)"[^[:space:]]*/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'' ]*[:=][[:space:]]*)[^[:space:]'\'' ]+'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<SERIAL>/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"\'\'' ]*[:][[:space:]]*)([^[:space:],;"'\''}][^],;"'\''}]*)/\1<SERIAL>/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"\'\'' ]*=[[:space:]]*)([^[:space:],;"'\''=][^],;"'\''=]*)$/\1<SERIAL>/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"\'\'' ]*=[[:space:]]*)([^=]*[^=[:space:]])([[:space:]][A-Za-z0-9_.-]+=)/\1<SERIAL>\6/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"'\'' ]*=[[:space:]]*)([^[:space:],;"'\''=<][^],;"'\''}]*)([,;]|$)/\1<SERIAL>\6/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*['\''"]?)([^[:space:],;\"'\'']+)/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*(number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?[[:space:]]+)([A-Za-z0-9][A-Za-z0-9_-]{2,})/\1<SERIAL>/gI'
     -e 's/(iSerial(number)?[[:space:]]+([0-9]+[[:space:]]+)?)[^[:space:]]+/\1<SERIAL>/gI'
-    -e 's/\b([A-Za-z]*[Ss][Ee][Rr][Ii][Aa][Ll])([[:space:]]+)([A-Za-z0-9_-]*[0-9][A-Za-z0-9_-]*)/\1\2<SERIAL>/gI'
-    -e 's/\b([A-Za-z]*[Ss][Ee][Rr][Ii][Aa][Ll])([[:space:]]+)([A-Za-z]{8,})/\1\2<SERIAL>/gI'
+    -e 's/\b([A-Za-z]*serial)([[:space:]]+)(connection|console|port)([^A-Za-z0-9_-]|$)/\1\2~\3\4/gI'
+    -e 's/\b([A-Za-z]*[Ss][Ee][Rr][Ii][Aa][Ll])([[:space:]]+)([A-Za-z0-9][A-Za-z0-9_-]{2,})/\1\2<SERIAL>/gI'
+    -e 's/~(connection|console|port)/\1/gI'
     -e 's/[Ss]erial[[:space:]]+[Nn]umber[[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][Nn][Uu][Mm][Bb][Ee][Rr][[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss]erial[[:space:]]+[Nn][Oo]\.?[[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
@@ -128,7 +158,8 @@ REDACT_ARGS=(
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][[:space:]]*[:=][[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
 )
 REDACT_ARGS+=(
-    -e "s/(^|[^A-Za-z0-9_])${REDACT_HOSTNAME}/\1<HOSTNAME>/gI"
+    -e "s/(^|[^A-Za-z0-9_])${REDACT_HOSTNAME}([^A-Za-z0-9_]|$)/\1<HOSTNAME>\2/gI"
+    -e "s/(^|[^A-Za-z0-9_])${REDACT_HOSTNAME}([^A-Za-z0-9_]|$)/\1<HOSTNAME>\2/gI"
 )
 
 redact() {

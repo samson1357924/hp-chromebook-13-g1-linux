@@ -181,6 +181,38 @@ SENT_EMB_SERSQ_TAIL="SENTINELEMSERSQTAIL222"
 SENT_ARR_JSON_HEAD="SENTINELARRJSONHEAD111"
 SENT_ARR_JSON_TAIL="SENTINELARRJSONTAIL222"
 SENT_ARR_JSON_SECOND="SENTINELARRJSONSEC333"
+SENT_BARE_SHORTALPHA="QZXVKP"
+SENT_BARE_HYPHALPHA="QZ-XV-KP"
+SENT_COLON_HEAD="SENTINELCOLONHEAD901"
+SENT_COLON_TAIL="SENTINELCOLONTAIL902"
+SENT_COLON2_HEAD="SENTINELCOLON2HEAD903"
+SENT_COLON2_TAIL="SENTINELCOLON2TAIL904"
+SENT_EQSPILL_HEAD="SENTINELEQSHEAD905"
+SENT_EQSPILL_TAIL="SENTINELEQSTAIL906"
+SENT_EQEOL_HEAD="SENTINELEQEOLHEAD907"
+SENT_EQEOL_TAIL="SENTINELEQEOLTAIL908"
+SENT_WHOLE_ROOT_HEAD="SENTINELWHOLEROOTHEAD909"
+SENT_WHOLE_ROOT_TAIL="SENTINELWHOLEROOTTAIL910"
+SENT_WHOLE_CRYPT_HEAD="SENTINELWHOLECRYPHEAD911"
+SENT_WHOLE_CRYPT_TAIL="SENTINELWHOLECRYPTAIL912"
+SENT_WHOLE_CRYPT_NAME="SENTINELWHOLECRYPNAME913"
+SENT_WHOLE_SQ_HEAD="SENTINELWHOLESQHEAD914"
+SENT_WHOLE_SQ_TAIL="SENTINELWHOLESQTAIL915"
+SENT_WHOLE_UNTERM_HEAD="SENTINELWHOLEUNTHEAD916"
+SENT_WHOLE_UNTERM_TAIL="SENTINELWHOLEUNTTAIL917"
+SENT_WHOLE_COMP_HEAD="SENTINELWHOLECOMPHEAD918"
+SENT_WHOLE_COMP_TAIL="SENTINELWHOLECOMPTAIL919"
+SENT_WHOLE_COMP_HOSTHEAD="SENTINELWHOCOMHOSTHEAD920"
+SENT_WHOLE_COMP_HOSTTAIL="SENTINELWHOCOMHOSTTAIL921"
+SENT_WHOLE_UNTERM_SQ_HEAD="SENTINELWHOLEUNTSQHEAD922"
+SENT_WHOLE_UNTERM_SQ_TAIL="SENTINELWHOLEUNTSQTAIL923"
+SENT_BARE_LOWER="qwzxvia"
+SENT_BARE_MIXED="AbCdEf"
+SENT_BARE_UNDER="abc_def"
+SENT_EQCOMMA_HEAD="SENTINELEQCOMMAHEAD924"
+SENT_EQCOMMA_TAIL="SENTINELEQCOMTAIL925"
+SENT_EQSEMI_HEAD="SENTINELEQSEMIHEAD926"
+SENT_EQSEMI_TAIL="SENTINELEQSEMITAIL927"
 TEST_USER="$(id -un)"
 BASH_BIN="$(command -v bash)"
 
@@ -196,14 +228,14 @@ mkdir -p "$SANDBOX/bin" "$SANDBOX/failbin" "$SANDBOX/failallbin" "$SANDBOX/dmi" 
     "$SANDBOX/finddotaliasbin" "$SANDBOX/findtraversalbin" \
     "$SANDBOX/mvredactfailbin" "$SANDBOX/mvpublishfailbin" \
     "$SANDBOX/tarfailbin" "$SANDBOX/tarplantbin" "$SANDBOX/tarverifyfailbin" \
-    "$SANDBOX/latesedbin"
+    "$SANDBOX/latesedbin" "$SANDBOX/hostishbin"
 
 # --- Fixtures ----------------------------------------------------------------
 for f in board_name product_name product_family sys_vendor board_vendor \
     bios_version bios_vendor bios_date modalias uevent; do
     printf 'fixture-%s\n' "$f" > "$SANDBOX/dmi/$f"
 done
-printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cryptdevice=UUID=%s:%s hostname=%s ro /dev/disk/by-label/%s UUID=%s %s hwaddr=%s %s console=tty0 serial console quiet rd.luks.name=%s rd.lvm.lv=%s rd.md.uuid=%s:%s root=LABEL=%s\\ %s root=PARTLABEL="%s %s" cryptdevice=PARTLABEL="%s %s":%s hostname=prefix"%s %s" serial port ttyS0\n' \
+printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cryptdevice=UUID=%s:%s hostname=%s ro /dev/disk/by-label/%s UUID=%s %s hwaddr=%s %s console=tty0 serial console quiet rd.luks.name=%s rd.lvm.lv=%s rd.md.uuid=%s:%s root=LABEL=%s\\ %s root=PARTLABEL="%s %s" cryptdevice=PARTLABEL="%s %s":%s hostname=prefix"%s %s" serial port ttyS0 "root=LABEL=%s %s" quiet "cryptdevice=UUID=%s:%s %s" ro\n' \
     "$SENT_CMD_BYID" "$SENT_HEX32" "$SENT_UUID" "$SENT_CMD_LUKS" "$SENT_CMD_HOST" \
     "$SENT_CMD_LABEL" "$SENT_VFAT_UUID" "$SENT_HEX32_BARE" "$SENT_MAC12" "$SENT_BARE12" \
     "$SENT_RD_LUKS" "$SENT_RD_LVM" "$SENT_RD_MD_HEAD" "$SENT_RD_MD_TAIL" \
@@ -211,6 +243,8 @@ printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cry
     "$SENT_EMB_ROOT_HEAD" "$SENT_EMB_ROOT_TAIL" \
     "$SENT_EMB_CRYPT_HEAD" "$SENT_EMB_CRYPT_TAIL" "$SENT_EMB_CRYPT_NAME" \
     "$SENT_EMB_HOST_HEAD" "$SENT_EMB_HOST_TAIL" \
+    "$SENT_WHOLE_ROOT_HEAD" "$SENT_WHOLE_ROOT_TAIL" \
+    "$SENT_WHOLE_CRYPT_HEAD" "$SENT_WHOLE_CRYPT_TAIL" "$SENT_WHOLE_CRYPT_NAME" \
     > "$SANDBOX/cmdline"
 printf '%s\n' "$SENT_HOST" > "$SANDBOX/kernel-hostname"
 printf 'NAME="FixtureOS"\nID=fixture\n' > "$SANDBOX/os-release"
@@ -306,6 +340,23 @@ printf '%s\n' "mapped ::ffff:$SENT_MAPPED_IP end"
 printf '%s\n' "/home/$SENT_HOME_PCT_HEAD%$SENT_HOME_PCT_TAIL"
 printf '%s\n' "wlan_mac=$SENT_WLAN_MAC"
 printf '%s\n' "organicdeadbeef0011 benign"
+printf '%s\n' "SERIAL $SENT_BARE_SHORTALPHA"
+printf '%s\n' "Serial $SENT_BARE_HYPHALPHA end"
+printf '%s\n' "serial connection established"
+printf '%s\n' "SERIAL CONNECTION established"
+printf '%s\n' "serial $SENT_BARE_LOWER"
+printf '%s\n' "Serial $SENT_BARE_MIXED"
+printf '%s\n' "serial $SENT_BARE_UNDER end"
+printf '%s\n' "serial_number=$SENT_EQCOMMA_HEAD $SENT_EQCOMMA_TAIL, plainword984"
+printf '%s\n' "serial_number=$SENT_EQSEMI_HEAD $SENT_EQSEMI_TAIL; plainword987"
+printf '%s\n' "usb 1-1: SerialNumber: $SENT_COLON_HEAD $SENT_COLON_TAIL"
+printf '%s\n' "SerialNumber: $SENT_COLON2_HEAD $SENT_COLON2_TAIL, other=keep"
+printf '%s\n' "serial_number=$SENT_EQSPILL_HEAD $SENT_EQSPILL_TAIL other=keep"
+printf '%s\n' "serial_number=$SENT_EQEOL_HEAD $SENT_EQEOL_TAIL"
+printf '%s\n' "'root=LABEL=$SENT_WHOLE_SQ_HEAD $SENT_WHOLE_SQ_TAIL' quiet"
+printf '%s\n' "\"root=LABEL=$SENT_WHOLE_UNTERM_HEAD $SENT_WHOLE_UNTERM_TAIL"
+printf '%s\n' "'hostname=$SENT_WHOLE_UNTERM_SQ_HEAD $SENT_WHOLE_UNTERM_SQ_TAIL"
+printf '%s\n' "\"root=LABEL=$SENT_WHOLE_COMP_HEAD $SENT_WHOLE_COMP_TAIL\" quiet hostname=\"$SENT_WHOLE_COMP_HOSTHEAD $SENT_WHOLE_COMP_HOSTTAIL\" end"
 EOF
 # wpctl stub: real tree-glyph layout. SENT_MAC is deliberately no longer
 # routed through a wpctl Streams line: Streams are now dropped at
@@ -322,6 +373,19 @@ cat > "$SANDBOX/plainwpctlbin/wpctl" << EOF
 printf '%s\n' "Audio" " Sinks:" "  * 64. Built-in Speakers (SSM4567) [vol: 0.50]" "  71. $SENT_WPCTL_BT [vol: 0.80]" "  42. Dummy Output [vol: 1.00]" " Sources:" "  * 61. Internal Digital Mic (DMIC) [vol: 0.55]" " Sink endpoints:" "  65. $SENT_WPCTL_ENDPOINT" " Streams:" "  90. $SENT_WPCTL_STREAM — Firefox / $SENT_WPCTL_CLIENT" "Video" " Sources:" "  70. $SENT_WPCTL_VIDEO"
 EOF
 chmod +x "$SANDBOX/plainwpctlbin/wpctl"
+# Hostname-prefix dmesg stub in an overlay bin dir (only dmesg overridden),
+# used by the section 23 mini-run: a hostname that is only a prefix of a
+# longer word must be preserved verbatim, while standalone/adjacent
+# occurrences are masked. Deliberately NOT in the main dmesg stub above,
+# whose whole-extract substring scan would false-fail on the preserved
+# prefixed word.
+cat > "$SANDBOX/hostishbin/dmesg" << EOF
+#!/bin/sh
+printf '%s\n' "prefix ${SENT_HOST}ish suffix"
+printf '%s\n' "$SENT_HOST $SENT_HOST adjacent-pair"
+printf '%s\n' "$SENT_HOST"
+EOF
+chmod +x "$SANDBOX/hostishbin/dmesg"
 cat > "$SANDBOX/bin/pw-dump" << 'EOF'
 #!/bin/sh
 cat "${PW_DUMP_FILE:-/dev/null}"
@@ -644,6 +708,7 @@ done
 
 NORMAL_PATH="$SANDBOX/bin:$PATH"
 PLAIN_PATH="$SANDBOX/plainwpctlbin:$SANDBOX/bin:$PATH"
+HOSTISH_PATH="$SANDBOX/hostishbin:$SANDBOX/bin:$PATH"
 FAIL_PATH="$SANDBOX/failbin:$SANDBOX/bin:$PATH"
 FAILALL_PATH="$SANDBOX/failallbin:$SANDBOX/bin:$PATH"
 LATESED_PATH="$SANDBOX/latesedbin:$SANDBOX/bin:$PATH"
@@ -781,7 +846,22 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_EMB_HOST_HEAD" "$SENT_EMB_HOST_TAIL" \
         "$SENT_EMB_SER_HEAD" "$SENT_EMB_SER_TAIL" \
         "$SENT_EMB_SERSQ_HEAD" "$SENT_EMB_SERSQ_TAIL" \
-        "$SENT_ARR_JSON_HEAD" "$SENT_ARR_JSON_TAIL" "$SENT_ARR_JSON_SECOND"; do
+        "$SENT_ARR_JSON_HEAD" "$SENT_ARR_JSON_TAIL" "$SENT_ARR_JSON_SECOND" \
+        "$SENT_BARE_SHORTALPHA" "$SENT_BARE_HYPHALPHA" \
+        "$SENT_COLON_HEAD" "$SENT_COLON_TAIL" \
+        "$SENT_COLON2_HEAD" "$SENT_COLON2_TAIL" \
+        "$SENT_EQSPILL_HEAD" "$SENT_EQSPILL_TAIL" \
+        "$SENT_EQEOL_HEAD" "$SENT_EQEOL_TAIL" \
+        "$SENT_WHOLE_ROOT_HEAD" "$SENT_WHOLE_ROOT_TAIL" \
+        "$SENT_WHOLE_CRYPT_HEAD" "$SENT_WHOLE_CRYPT_TAIL" "$SENT_WHOLE_CRYPT_NAME" \
+        "$SENT_WHOLE_SQ_HEAD" "$SENT_WHOLE_SQ_TAIL" \
+        "$SENT_WHOLE_UNTERM_HEAD" "$SENT_WHOLE_UNTERM_TAIL" \
+        "$SENT_WHOLE_COMP_HEAD" "$SENT_WHOLE_COMP_TAIL" \
+        "$SENT_WHOLE_COMP_HOSTHEAD" "$SENT_WHOLE_COMP_HOSTTAIL" \
+        "$SENT_WHOLE_UNTERM_SQ_HEAD" "$SENT_WHOLE_UNTERM_SQ_TAIL" \
+        "$SENT_BARE_LOWER" "$SENT_BARE_MIXED" "$SENT_BARE_UNDER" \
+        "$SENT_EQCOMMA_HEAD" "$SENT_EQCOMMA_TAIL" \
+        "$SENT_EQSEMI_HEAD" "$SENT_EQSEMI_TAIL"; do
         sentinel_grc=0
         grep -R -a -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null || sentinel_grc=$?
         if [ "$sentinel_grc" -eq 1 ]; then
@@ -831,8 +911,8 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number=\"<SERIAL>\"" "double-quoted serial should be redacted wholesale"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number='<SERIAL>'" "single-quoted serial should be redacted wholesale"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" '"serial": "<SERIAL>"' "JSON serial should be redacted wholesale"
-    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "root=<DEVICE>" "quoted root= value in dmesg should be redacted wholesale"
-    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "hostname=<HOSTNAME>" "quoted hostname= value in dmesg should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "root=\"<DEVICE>\"" "quoted root= value in dmesg should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "hostname=\"<HOSTNAME>\"" "quoted hostname= value in dmesg should be redacted wholesale"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "<HOSTNAME>,<HOSTNAME>" "comma-separated hostname pair should both be redacted"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "<HOSTNAME>;<HOSTNAME>" "semicolon-separated hostname pair should both be redacted"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "<DEVICE>" "/dev/mapper and /dev/serial/by-id values should be redacted to <DEVICE>"
@@ -843,6 +923,25 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "/home/<USER>" "/home user with % suffix should be redacted wholesale"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "wlan_mac=<MAC>" "labelled wlan_mac MAC should be redacted"
     assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "organicdeadbeef0011" "unlabelled hex-like suffix inside a word should be preserved"
+    assert_file_contains "$SANDBOX/extract/system/cmdline.txt" '"root=<DEVICE>" quiet' "whole-argument double-quoted root= in cmdline should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/cmdline.txt" '"cryptdevice=<DEVICE>" ro' "whole-argument double-quoted cryptdevice= in cmdline should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "'root=<DEVICE>' quiet" "whole-argument single-quoted root= in dmesg should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" 'hostname="<HOSTNAME>" end' "whole-argument composite hostname= in dmesg should be redacted wholesale"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "usb 1-1: SerialNumber: <SERIAL>" "unquoted multiword colon serial descriptor should be redacted to end of line"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "SerialNumber: <SERIAL>, other=keep" "colon serial descriptor should stop at comma and preserve the next field"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number=<SERIAL> other=keep" "equals serial value should spill to the next key= and preserve it"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "SERIAL <SERIAL>" "short all-caps bare serial value should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "Serial <SERIAL> end" "hyphenated alphabetic bare serial value should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial connection established" "benign 'serial connection' phrase should be preserved"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "SERIAL CONNECTION established" "uppercase benign 'SERIAL CONNECTION' phrase should be preserved"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial <SERIAL>" "lowercase alphabetic bare serial value should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial <SERIAL> end" "underscore bare serial value should be redacted"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number=<SERIAL>, plainword984" "equals serial value should stop at comma and preserve the following plainword"
+    assert_file_contains "$SANDBOX/extract/system/dmesg_warnings.txt" "serial_number=<SERIAL>; plainword987" "equals serial value should stop at semicolon and preserve the following plainword"
+    if grep -qxF -- 'Serial <SERIAL>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "mixed-case alphabetic bare serial value should be redacted"; fi
+    if grep -qxF -- '"root=<DEVICE>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "unterminated whole-argument double-quoted root= in dmesg should be redacted to end of line"; fi
+    if grep -qxF -- "'hostname=<HOSTNAME>" "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "unterminated whole-argument single-quoted hostname= in dmesg should be redacted to end of line"; fi
+    if grep -qxF -- 'serial_number=<SERIAL>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "equals serial value at end of line should be redacted to end of line"; fi
 
     # pw-dump: only ALSA node.name lines survive, in pw-dump.txt
     # (line-delimited fragments, not JSON).
@@ -1536,6 +1635,33 @@ rc=$?
 set -e
 check_failed_run "late-redaction-failure run" "$SANDBOX/latesed.log" "$SANDBOX/out-latesed" "Redaction failed"
 assert_file_not_contains "$SANDBOX/latesed.log" "generated successfully" "late-redaction-failure run must not claim success"
+
+# ---------------------------------------------------------------------------
+# 23. Hostname word-prefix fidelity: a hostname that is only a prefix of a
+#     longer word is preserved verbatim, while standalone or adjacent
+#     occurrences are masked. The hostishbin overlay overrides only dmesg,
+#     so the preserved prefixed word never reaches the main extract's
+#     whole-tree substring scan (which would false-fail on it).
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-hostish" "$SANDBOX/extract-hostish"
+set +e
+run_sysreport "$SANDBOX/out-hostish" "$HOSTISH_PATH" > "$SANDBOX/hostish.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -eq 0 ]; then ok; else fail "hostname-prefix run should exit 0 (got $rc)"; fi
+if [ -f "$SANDBOX/out-hostish/chell-diagnostic-test.tar.gz" ]; then
+    ok
+    tar -xzf "$SANDBOX/out-hostish/chell-diagnostic-test.tar.gz" -C "$SANDBOX/extract-hostish"
+    assert_file_contains "$SANDBOX/extract-hostish/system/dmesg_warnings.txt" "prefix ${SENT_HOST}ish suffix" "hostname-prefix word should be preserved verbatim"
+    assert_file_contains "$SANDBOX/extract-hostish/system/dmesg_warnings.txt" "<HOSTNAME> <HOSTNAME> adjacent-pair" "adjacent hostname pair should both be redacted"
+    if grep -qxF -- '<HOSTNAME>' "$SANDBOX/extract-hostish/system/dmesg_warnings.txt"; then ok; else fail "standalone hostname at end of line should be redacted"; fi
+    hostish_grc=0
+    grep -w -qF -- "$SENT_HOST" "$SANDBOX/extract-hostish/system/dmesg_warnings.txt" 2> /dev/null || hostish_grc=$?
+    if [ "$hostish_grc" -eq 1 ]; then ok; elif [ "$hostish_grc" -eq 0 ]; then fail "standalone hostname word leaked into hostish dmesg"; else fail "grep error during hostish word scan (rc=$hostish_grc)"; fi
+else
+    fail "hostname-prefix run should create the tarball"
+fi
+assert_no_staging_left "hostname-prefix run should remove its staging dir"
 
 echo ""
 echo "sysreport tests: $PASS passed, $FAIL failed"
