@@ -5,16 +5,22 @@
 # the source-only release workflow in .github/workflows/release-packages.yml.
 #
 # The "Create source tarball" (build-source) and "Determine Release Tag",
-# "Verify release tag and artifact provenance" and "Generate SHA256SUMS"
-# (publish-release) run blocks are extracted from the workflow by step
+# "Verify release tag and artifact provenance", "Generate SHA256SUMS" and
+# "Verify existing release assets match local files" (publish-release)
+# run blocks are extracted from the workflow by step
 # name, dedented, and executed in subshells against a throwaway git
 # fixture repository with the workflow env vars (REF_TYPE, REF_NAME,
 # INPUT_TAG, COMMIT_SHA, EVENT_NAME, INPUT_PUBLISH, TAG,
-# EXPECTED_COMMIT) exported per case. The verify step runs against a
-# fake `gh` shim on PATH driven by per-case state files (no network).
+# EXPECTED_COMMIT) exported per case. The verify and precheck steps run
+# against a fake `gh` shim on PATH driven by per-case state files; the
+# precheck fixtures exercise the releases/tags lookup, releases list,
+# release-assets list and asset-download endpoints (API asset digest
+# where present, otherwise download-and-hash, plus label/state/duplicate
+# guards). The Generate SHA256SUMS block also runs once per precheck case
+# to produce the local tarball/SHA256SUMS pair those cases verify.
 # No network, no GitHub API and no real checkout are involved:
-# jq must be on PATH (the workflow Verify step uses jq; GitHub
-# ubuntu-latest runners ship it).
+# jq must be on PATH (the workflow Verify/Generate/precheck steps use jq;
+# GitHub ubuntu-latest runners ship it).
 #
 #   bash tests/release-workflow-test.sh
 #
@@ -72,10 +78,12 @@ BUILD_BLOCK="$SANDBOX/build-block.sh"
 DET_BLOCK="$SANDBOX/determine-block.sh"
 VERIFY_BLOCK="$SANDBOX/verify-block.sh"
 GEN_BLOCK="$SANDBOX/generate-block.sh"
+PRE_BLOCK="$SANDBOX/precheck-block.sh"
 BUILD_LOG="$SANDBOX/build-block.log"
 DET_LOG="$SANDBOX/determine-block.log"
 VERIFY_LOG="$SANDBOX/verify-block.log"
 GEN_LOG="$SANDBOX/generate-block.log"
+PRE_LOG="$SANDBOX/precheck-block.log"
 DET_OUTPUT_FILE="$SANDBOX/determine-output.txt"
 FAKE_BIN="$SANDBOX/fake-bin"
 FAKE_GH="$FAKE_BIN/gh"
@@ -90,6 +98,15 @@ DET_OUT_TEXT=""
 DET_OUTPUT_TEXT=""
 VERIFY_RC=0
 GEN_RC=0
+PRE_RC=0
+PRE_OUT_TEXT=""
+PRE_LOCAL_TAR_SHA=""
+PRE_LOCAL_SUMS_SHA=""
+PRE_TAR_SIZE=""
+PRE_LOCAL_SUMS_SIZE=""
+PRE_OTHER_TAR_SHA=""
+PRE_OTHER_TAR_SIZE=""
+PRE_OTHER_SUMS_SHA=""
 CASE_DIR=""
 STATE_DIR=""
 HEAD_SHA=""
@@ -594,6 +611,124 @@ run_generate_block() {
     ) || GEN_RC=$?
 }
 
+# rel_sha <file>
+# Prints the lowercase hex SHA-256 of a file.
+rel_sha() {
+    sha256sum -- "$1" | awk '{print $1}'
+}
+
+# str_sha <string>
+# Prints the lowercase hex SHA-256 of a literal string (no newline).
+str_sha() {
+    printf '%s' "$1" | sha256sum | awk '{print $1}'
+}
+
+# file_size <file>
+# Prints the byte size of a file without surrounding whitespace.
+file_size() {
+    local n=""
+    n="$(wc -c < "$1")"
+    n="${n//[[:space:]]/}"
+    printf '%s' "$n"
+}
+
+# write_release_by_tag <json>
+# Writes the fake-gh `release-by-tag.json` returned for
+# GET releases/tags/<tag>.
+write_release_by_tag() {
+    printf '%s\n' "$1" > "$STATE_DIR/release-by-tag.json"
+}
+
+# write_releases_page <page> <json-array-string>
+# Writes the fake-gh `releases-page<page>.json` returned for
+# GET releases?per_page=100&page=<page>.
+write_releases_page() {
+    printf '%s\n' "$2" > "$STATE_DIR/releases-page$1.json"
+}
+
+# write_assets_page <page> <json>
+# Writes the fake-gh `assets-page<page>.json` returned for
+# GET releases/<id>/assets?per_page=100&page=<page>.
+write_assets_page() {
+    printf '%s\n' "$2" > "$STATE_DIR/assets-page$1.json"
+}
+
+# make_release_json <id> <tag_name> <draft:true|false> <prerelease:true|false>
+# Prints one compact release object for the fake release fixtures.
+make_release_json() {
+    jq -cn --argjson id "$1" --arg tag_name "$2" --argjson draft "$3" --argjson prerelease "$4" '{id: $id, tag_name: $tag_name, draft: $draft, prerelease: $prerelease}'
+}
+
+# make_asset_entry <id> <name> <label> <state> <size> <digest>
+# Prints one compact release-asset object. The digest argument "null"
+# becomes JSON null (forcing the download-and-hash path); any other
+# value becomes the JSON string digest verbatim (e.g. "sha256:<hex>").
+make_asset_entry() {
+    local id="$1" name="$2" label="$3" state="$4" size="$5" digest="$6"
+    if [ "$digest" = "null" ]; then
+        jq -cn --argjson id "$id" --arg name "$name" --arg label "$label" --arg state "$state" --argjson size "$size" --argjson digest null '{id: $id, name: $name, label: $label, state: $state, size: $size, digest: $digest}'
+    else
+        jq -cn --argjson id "$id" --arg name "$name" --arg label "$label" --arg state "$state" --argjson size "$size" --arg digest "$digest" '{id: $id, name: $name, label: $label, state: $state, size: $size, digest: $digest}'
+    fi
+}
+
+# write_asset_bytes <id> <source-file>
+# Stores raw bytes served by the fake-gh asset download for <id>.
+write_asset_bytes() {
+    cp -- "$2" "$STATE_DIR/asset-$1.bin"
+}
+
+# setup_precheck_case <name> [tag]
+# Creates a case dir with the verify template tarball (named for tag,
+# default VERIFY_TAG) in release-assets/, then runs the real Generate
+# block so SHA256SUMS.txt is the genuine generated file. Also computes
+# the local digests/sizes the remote fixtures are built from.
+setup_precheck_case() {
+    local name="$1"
+    local tag="${2:-$VERIFY_TAG}"
+    local asset_name="${TARBALL_PREFIX}-${tag}.tar.gz"
+    setup_case_dir "$name"
+    cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$asset_name"
+    run_generate_block "$tag"
+    if [ "$GEN_RC" -ne 0 ]; then
+        fail "precheck fixture $name: Generate block produced SHA256SUMS.txt"
+    fi
+    PRE_LOCAL_TAR_SHA="$(rel_sha "$CASE_DIR/release-assets/$asset_name")"
+    PRE_LOCAL_SUMS_SHA="$(rel_sha "$CASE_DIR/release-assets/SHA256SUMS.txt")"
+    PRE_TAR_SIZE="$(file_size "$CASE_DIR/release-assets/$asset_name")"
+    PRE_LOCAL_SUMS_SIZE="$(file_size "$CASE_DIR/release-assets/SHA256SUMS.txt")"
+    PRE_OTHER_TAR_SHA="$(rel_sha "$VERIFY_ASSET_OTHER")"
+    PRE_OTHER_TAR_SIZE="$(file_size "$VERIFY_ASSET_OTHER")"
+    PRE_OTHER_SUMS_SHA="$(str_sha "stale sums")"
+}
+
+# run_precheck_block <TAG> [unset-token]
+# Runs the extracted pre-upload verification block in the current case
+# dir with the fake-gh bin dir first on PATH and GH_TOKEN (unless the
+# optional second argument is "unset-token"), GITHUB_REPOSITORY,
+# FAKE_GH_STATE, TAG and REQUIRE_BOTH_ASSETS=false exported. Results
+# land in PRE_RC / PRE_OUT_TEXT.
+run_precheck_block() {
+    local tag="$1"
+    local token_mode="${2:-}"
+    PRE_RC=0
+    (
+        cd "$CASE_DIR" || exit 99
+        unset EXPECTED_COMMIT REF_TYPE REF_NAME INPUT_TAG COMMIT_SHA EVENT_NAME INPUT_PUBLISH
+        export PATH="$FAKE_BIN:$PATH"
+        if [ "$token_mode" = "unset-token" ]; then
+            unset GH_TOKEN
+        else
+            export GH_TOKEN="fake-token"
+        fi
+        export GITHUB_REPOSITORY="owner/repo"
+        export FAKE_GH_STATE="$STATE_DIR"
+        export TAG="$tag" REQUIRE_BOTH_ASSETS="false"
+        bash "$PRE_BLOCK" > "$PRE_LOG" 2>&1
+    ) || PRE_RC=$?
+    PRE_OUT_TEXT="$(cat "$PRE_LOG")"
+}
+
 echo "== Structural asserts on release-packages.yml =="
 
 if [ ! -f "$WORKFLOW" ]; then
@@ -605,6 +740,7 @@ fi
 build_section="$(awk '{ sub(/\r$/, "") } /^  build-source:/ {in_section = 1} /^  publish-release:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
 publish_section="$(awk '{ sub(/\r$/, "") } /^  publish-release:/ {in_section = 1} in_section {print}' "$WORKFLOW")"
 header_section="$(awk '{ sub(/\r$/, "") } /^jobs:/ {exit} {print}' "$WORKFLOW")"
+header_comment_section="$(awk '{ sub(/\r$/, "") } /^#/ {print; next} {exit}' "$WORKFLOW")"
 publish_inputs_section="$(awk '{ sub(/\r$/, "") } /^      publish:/ {in_section = 1} /^      tag:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
 tag_inputs_section="$(awk '{ sub(/\r$/, "") } /^      tag:/ {in_section = 1} /^permissions:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
 build_step_section="$(awk '{ sub(/\r$/, "") } /- name: Create source tarball/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$WORKFLOW")"
@@ -616,9 +752,11 @@ det_step_env_section="$(printf '%s\n' "$det_step_section" | awk '{ sub(/\r$/, ""
 download_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Download source tarball artifact/ {in_step = 1} in_step && !/- name: Download source tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}')"
 verify_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Verify release tag and artifact provenance/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
 gen_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Generate SHA256SUMS/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
+pre_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Verify existing release assets match local files/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
 publish_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Publish to GitHub Release/ {in_step = 1} in_step {print}')"
 verify_step_env_section="$(printf '%s\n' "$verify_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 gen_step_env_section="$(printf '%s\n' "$gen_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+pre_step_env_section="$(printf '%s\n' "$pre_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 publish_step_stripped_section="$(printf '%s\n' "$publish_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 
 # Publish gate: extract the job-level `if:` line from the
@@ -683,10 +821,14 @@ assert_matches '^    timeout-minutes:[[:space:]]*30[[:space:]]*$' "$publish_sect
 assert_matches '^    runs-on: ubuntu-24.04$' "$build_section" "build-source runs-on is ubuntu-24.04 (anchored)"
 assert_matches '^    runs-on: ubuntu-latest$' "$publish_section" "publish-release runs-on is ubuntu-latest (anchored)"
 
-# Phase 3 header caveat: the 403 dispatch tag-creation failure mode
-# is documented in the workflow (whole-file check; no exact prose
-# sentence is asserted).
-assert_file_contains 'Resource not accessible by integration' "$WORKFLOW" "workflow documents the 403 dispatch tag-creation caveat"
+# Phase 3 header caveats: the 403 dispatch tag-creation failure mode and
+# the delete-BOTH-assets recovery are documented in the leading comment
+# block. Scope these to that header (comment lines before the first
+# non-comment line) so matching words elsewhere in the workflow cannot
+# satisfy the header contract.
+assert_matches '^#[[:space:]]' "$header_comment_section" "workflow header comment block is present and non-empty"
+assert_contains 'Resource not accessible by integration' "$header_comment_section" "workflow header documents the 403 dispatch tag-creation caveat"
+assert_contains 'BOTH assets' "$header_comment_section" "workflow header documents deleting BOTH assets recovery"
 
 # The publish job needs no checkout (verification is via the API);
 # only the build job checks out (asserted in Phase 1 above).
@@ -697,15 +839,19 @@ assert_not_contains '- name: Checkout repository' "$publish_section" "publish jo
 assert_matches '^[[:space:]]*name:[[:space:]]*source-tarball[[:space:]]*$' "$download_step_section" "download step name is source-tarball (anchored)"
 assert_matches '^[[:space:]]*merge-multiple:[[:space:]]*true[[:space:]]*$' "$download_step_section" "download step keeps merge-multiple: true"
 
-# Verify step sits between Determine and Generate in publish-release.
-verify_step_order="$(printf '%s\n' "$publish_section" | awk '/- name: Determine Release Tag/ {det = NR} /- name: Verify release tag and artifact provenance/ {ver = NR} /- name: Generate SHA256SUMS/ {gen = NR} END {print (det > 0 && ver > det && gen > ver) ? 1 : 0}')"
-assert_eq "1" "$verify_step_order" "verify step sits after Determine Release Tag and before Generate SHA256SUMS"
+# Verify step sits between Determine and Generate in publish-release,
+# the pre-upload asset check between Generate and Publish.
+verify_step_order="$(printf '%s\n' "$publish_section" | awk '/- name: Determine Release Tag/ {det = NR} /- name: Verify release tag and artifact provenance/ {ver = NR} /- name: Generate SHA256SUMS/ {gen = NR} /- name: Verify existing release assets match local files/ {pre = NR} /- name: Publish to GitHub Release/ {pub = NR} END {print (det > 0 && ver > det && gen > ver && pre > gen && pub > pre) ? 1 : 0}')"
+assert_eq "1" "$verify_step_order" "step order is Determine < Verify < Generate < PreCheck < Publish"
 
 # Verify/Generate step env contracts, checked on stripped sections.
 assert_contains_line 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$verify_step_env_section" "verify step env GH_TOKEN exactly secrets.GITHUB_TOKEN"
 assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$verify_step_env_section" "verify step env TAG exactly steps.get_tag.outputs.tag"
 assert_contains_line 'EXPECTED_COMMIT: ${{ github.sha }}' "$verify_step_env_section" "verify step env EXPECTED_COMMIT exactly github.sha"
 assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$gen_step_env_section" "generate step env TAG exactly steps.get_tag.outputs.tag"
+assert_contains_line 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$pre_step_env_section" "precheck step env GH_TOKEN exactly secrets.GITHUB_TOKEN"
+assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$pre_step_env_section" "precheck step env TAG exactly steps.get_tag.outputs.tag"
+assert_contains_line "REQUIRE_BOTH_ASSETS: 'false'" "$pre_step_env_section" "precheck step env REQUIRE_BOTH_ASSETS is exactly 'false'"
 
 # Publish step payload: exact files, no overwrites, fail on unmatched.
 assert_contains_line 'overwrite_files: false' "$publish_step_stripped_section" "publish step overwrite_files is false exactly"
@@ -730,6 +876,7 @@ extract_run_block "Create source tarball" "$BUILD_BLOCK"
 extract_run_block "Determine Release Tag" "$DET_BLOCK"
 extract_run_block "Verify release tag and artifact provenance" "$VERIFY_BLOCK"
 extract_run_block "Generate SHA256SUMS" "$GEN_BLOCK"
+extract_run_block "Verify existing release assets match local files" "$PRE_BLOCK"
 
 if [ ! -s "$BUILD_BLOCK" ]; then
     fail "extraction produced a usable Create source tarball block"
@@ -743,15 +890,20 @@ fi
 if [ ! -s "$GEN_BLOCK" ]; then
     fail "extraction produced a usable Generate SHA256SUMS block"
 fi
+if [ ! -s "$PRE_BLOCK" ]; then
+    fail "extraction produced a usable Verify existing release assets block"
+fi
 
 assert_file_matches '^set -euo pipefail' "$BUILD_BLOCK" "build block starts with set -euo pipefail"
 assert_file_matches '^set -euo pipefail' "$DET_BLOCK" "determine block starts with set -euo pipefail"
 assert_file_matches '^set -euo pipefail' "$VERIFY_BLOCK" "verify block starts with set -euo pipefail"
 assert_file_matches '^set -euo pipefail' "$GEN_BLOCK" "generate block starts with set -euo pipefail"
+assert_file_matches '^set -euo pipefail' "$PRE_BLOCK" "precheck block starts with set -euo pipefail"
 assert_file_not_contains '${{' "$BUILD_BLOCK" "build block contains no GitHub expressions"
 assert_file_not_contains '${{' "$DET_BLOCK" "determine block contains no GitHub expressions"
 assert_file_not_contains '${{' "$VERIFY_BLOCK" "verify block contains no GitHub expressions"
 assert_file_not_contains '${{' "$GEN_BLOCK" "generate block contains no GitHub expressions"
+assert_file_not_contains '${{' "$PRE_BLOCK" "precheck block contains no GitHub expressions"
 assert_file_contains 'git archive --format=tar.gz' "$BUILD_BLOCK" "build block sentinel: git archive --format=tar.gz"
 assert_contains_line 'sha256sum -- "dist/${tarball}"' "$(cat "$BUILD_BLOCK")" "build block sentinel: sha256sum provenance line"
 assert_file_not_contains 'ls -l' "$BUILD_BLOCK" "build block has no ls -l provenance line"
@@ -771,8 +923,13 @@ assert_file_contains 'hp-chromebook-13-g1-linux-${TAG}' "$GEN_BLOCK" "generate b
 assert_file_contains '> SHA256SUMS.txt' "$GEN_BLOCK" "generate block sentinel: redirects to SHA256SUMS.txt"
 assert_file_not_contains 'assets=(' "$GEN_BLOCK" "generate block has no generic assets=( array"
 assert_file_not_contains 'nullglob' "$GEN_BLOCK" "generate block has no nullglob"
+assert_file_contains 'releases/tags/' "$PRE_BLOCK" "precheck block sentinel: releases/tags/"
+assert_file_contains 'releases/assets/' "$PRE_BLOCK" "precheck block sentinel: releases/assets/"
+assert_file_contains 'application/octet-stream' "$PRE_BLOCK" "precheck block sentinel: application/octet-stream"
+assert_file_contains '::error::' "$PRE_BLOCK" "precheck block sentinel: ::error::"
+assert_file_not_contains '-X' "$PRE_BLOCK" "precheck block has no -X"
 
-if [ ! -s "$BUILD_BLOCK" ] || [ ! -s "$DET_BLOCK" ] || [ ! -s "$VERIFY_BLOCK" ] || [ ! -s "$GEN_BLOCK" ]; then
+if [ ! -s "$BUILD_BLOCK" ] || [ ! -s "$DET_BLOCK" ] || [ ! -s "$VERIFY_BLOCK" ] || [ ! -s "$GEN_BLOCK" ] || [ ! -s "$PRE_BLOCK" ]; then
     echo "FAIL: extraction failed; skipping executed cases" >&2
     echo "FAIL: $FAIL check(s) failed ($PASS passed)" >&2
     exit 1
@@ -1028,6 +1185,14 @@ echo "== Verify provenance and Generate SHA256SUMS cases =="
 #   getfail500       if present, GET ref fails with HTTP 500
 #   create_mode      ok|fail403|race|lie for POST git/refs (default ok)
 #   race_sha         sha written by the race mode (default 111...40)
+#   release-by-tag.json  stdout for GET releases/tags/<tag> (absent -> 404)
+#   releases-page<N>.json  stdout for GET releases (absent -> [])
+#   assets-page<N>.json    stdout for GET releases/<id>/assets (absent -> [])
+#   asset-<id>.bin         raw bytes for GET releases/assets/<id>
+#                          (absent -> HTTP 404; requires the
+#                          -H "Accept: application/octet-stream" pair)
+#   relfail500     if present, any release-kind GET fails HTTP 500
+#   listfail500    if present, only the releases list GET fails HTTP 500
 # Every call is appended to calls.log as "<METHOD> <endpoint> <args>".
 # Unknown arguments/endpoints/modes exit 99 so drift fails loudly.
 mkdir -p "$FAKE_BIN"
@@ -1039,6 +1204,7 @@ method="GET"
 endpoint=""
 field_sha=""
 field_ref=""
+has_accept=""
 # Only the argument forms the workflow actually uses are supported:
 # `api <endpoint>` (implicit GET), `api -X POST <endpoint>`, and
 # separate-arg `-f k=v`. Anything else exits 99 so drift fails loudly.
@@ -1068,6 +1234,16 @@ while [ "$#" -gt 0 ]; do
                     exit 99
                     ;;
             esac
+            shift 2
+            ;;
+        -H)
+            if [ "$#" -lt 2 ]; then
+                echo "gh fake: $1 requires an argument" >&2
+                exit 99
+            fi
+            if [ "$2" = "Accept: application/octet-stream" ]; then
+                has_accept=1
+            fi
             shift 2
             ;;
         -*)
@@ -1100,21 +1276,39 @@ case "$method" in
         ;;
 esac
 kind=""
-case "$endpoint" in
-    */git/ref/tags/*) kind="get_ref" ;;
-    */git/tags/*) kind="get_tag" ;;
-    */git/refs) kind="post_refs" ;;
-    *)
-        echo "gh fake: unknown endpoint: $endpoint" >&2
-        exit 99
-        ;;
-esac
+if [[ "$endpoint" =~ /releases/[0-9]+/assets(\?.*)?$ ]]; then
+    kind="list_assets"
+else
+    case "$endpoint" in
+        */git/ref/tags/*) kind="get_ref" ;;
+        */git/tags/*) kind="get_tag" ;;
+        */git/refs) kind="post_refs" ;;
+        */releases/assets/*) kind="asset_bytes" ;;
+        */releases/tags/*) kind="by_tag" ;;
+        */releases?*) kind="list_releases" ;;
+        */releases) kind="list_releases" ;;
+        *)
+            echo "gh fake: unknown endpoint: $endpoint" >&2
+            exit 99
+            ;;
+    esac
+fi
 if [ "$kind" = "post_refs" ] && [ "$method" != "POST" ]; then
     echo "gh fake: git/refs requires POST, got $method" >&2
     exit 99
 fi
 if [ "$kind" != "post_refs" ] && [ "$method" != "GET" ]; then
     echo "gh fake: $endpoint requires GET, got $method" >&2
+    exit 99
+fi
+page="1"
+# [?&] anchor (via a variable: bare & breaks the [[ =~ ]] parse): a bare
+# page= would first match inside per_page=100.
+page_re='[?&]page=([0-9]+)(&|$)'
+if [[ "$endpoint" =~ $page_re ]]; then
+    page=$((10#${BASH_REMATCH[1]}))
+elif [[ "$endpoint" == *"?page="* || "$endpoint" == *"&page="* ]]; then
+    echo "gh fake: bad page parameter: $endpoint" >&2
     exit 99
 fi
 json=""
@@ -1175,6 +1369,62 @@ case "$kind" in
                 exit 99
                 ;;
         esac
+        ;;
+    by_tag)
+        if [ -f "$state/relfail500" ]; then
+            echo "gh: Server Error (HTTP 500)" >&2
+            exit 1
+        fi
+        if [ -f "$state/release-by-tag.json" ]; then
+            json="$(cat "$state/release-by-tag.json")"
+        else
+            echo "gh: Not Found (HTTP 404)" >&2
+            exit 1
+        fi
+        ;;
+    list_releases)
+        if [ -f "$state/relfail500" ]; then
+            echo "gh: Server Error (HTTP 500)" >&2
+            exit 1
+        fi
+        if [ -f "$state/listfail500" ]; then
+            echo "gh: Server Error (HTTP 500)" >&2
+            exit 1
+        fi
+        if [ -f "$state/releases-page$page.json" ]; then
+            json="$(cat "$state/releases-page$page.json")"
+        else
+            json='[]'
+        fi
+        ;;
+    list_assets)
+        if [ -f "$state/relfail500" ]; then
+            echo "gh: Server Error (HTTP 500)" >&2
+            exit 1
+        fi
+        if [ -f "$state/assets-page$page.json" ]; then
+            json="$(cat "$state/assets-page$page.json")"
+        else
+            json='[]'
+        fi
+        ;;
+    asset_bytes)
+        if [ "$has_accept" != "1" ]; then
+            echo "gh fake: asset download requires -H Accept: application/octet-stream" >&2
+            exit 99
+        fi
+        if [ -f "$state/relfail500" ]; then
+            echo "gh: Server Error (HTTP 500)" >&2
+            exit 1
+        fi
+        asset_id="${endpoint##*/releases/assets/}"
+        asset_id="${asset_id%%\?*}"
+        if [ -f "$state/asset-$asset_id.bin" ]; then
+            cat "$state/asset-$asset_id.bin"
+            exit 0
+        fi
+        echo "gh: Not Found (HTTP 404)" >&2
+        exit 1
         ;;
 esac
 printf '%s\n' "$json"
@@ -1531,6 +1781,380 @@ if [ -e "$gen_sums" ]; then
 else
     ok
 fi
+
+echo "== Pre-upload existing release asset cases =="
+
+# A1: no existing release (by-tag 404, list empty) -> publish will create it.
+setup_precheck_case "a1"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A1 no existing release exits 0"
+assert_contains "No existing release for ${VERIFY_TAG}; publish will create it" "$PRE_OUT_TEXT" "A1 reports publish will create the release"
+assert_file_contains "releases/tags/${VERIFY_TAG}" "$STATE_DIR/calls.log" "A1 resolves the release by tag first"
+assert_file_contains 'releases?per_page=100&page=1' "$STATE_DIR/calls.log" "A1 falls back to the releases list on 404"
+
+# A2: release exists, neither expected asset present -> both will upload.
+setup_precheck_case "a2"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+write_assets_page 1 '[]'
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A2 release with neither asset exits 0"
+assert_contains "existing asset ${VERIFY_ASSET_NAME} absent; publish will upload it" "$PRE_OUT_TEXT" "A2 reports tarball absent"
+assert_contains "existing asset SHA256SUMS.txt absent; publish will upload it" "$PRE_OUT_TEXT" "A2 reports sums absent"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A2 reports success line"
+
+# A3: tarball only, digest matches -> ok, no download.
+setup_precheck_case "a3"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A3 tarball-only digest match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A3 reports success line"
+assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A3 makes no asset download on the digest path"
+
+# A4: tarball only, digest mismatches -> abort, no download.
+setup_precheck_case "a4"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_OTHER_TAR_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A4 tarball-only digest mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A4 reports the digest mismatch"
+assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A4 makes no asset download on the digest path"
+
+# A5: SHA256SUMS only, digest matches -> ok, no download.
+setup_precheck_case "a5"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A5 sums-only digest match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A5 reports success line"
+assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A5 makes no asset download on the digest path"
+
+# A6: SHA256SUMS only, digest mismatches -> abort.
+setup_precheck_case "a6"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_OTHER_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A6 sums-only digest mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A6 reports the digest mismatch"
+
+# A7: both assets, digests match -> ok.
+setup_precheck_case "a7"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A7 both digest match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A7 reports success line"
+
+# A8: both assets, tarball digest mismatches -> abort.
+setup_precheck_case "a8"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_OTHER_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A8 both present tarball mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A8 reports the digest mismatch"
+
+# A9: both assets, sums digest mismatches -> abort.
+setup_precheck_case "a9"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_OTHER_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A9 both present sums mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A9 reports the digest mismatch"
+
+# A10: both assets, both digests mismatch -> abort.
+setup_precheck_case "a10"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_OTHER_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_OTHER_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A10 both mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A10 reports the digest mismatch"
+
+# A11: tarball only, null digest, downloaded bytes match -> ok.
+setup_precheck_case "a11"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "null")"
+write_assets_page 1 "[${pre_entry_a}]"
+write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A11 tarball-only null digest bytes match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A11 reports success line"
+assert_file_contains 'releases/assets/101' "$STATE_DIR/calls.log" "A11 downloads the tarball asset"
+
+# A12: tarball only, null digest, downloaded bytes mismatch -> abort.
+setup_precheck_case "a12"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_OTHER_TAR_SIZE" "null")"
+write_assets_page 1 "[${pre_entry_a}]"
+write_asset_bytes 101 "$VERIFY_ASSET_OTHER"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A12 tarball-only null digest bytes mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A12 reports the digest mismatch"
+assert_file_contains 'releases/assets/101' "$STATE_DIR/calls.log" "A12 downloads the tarball asset"
+
+# A13: sums only, null digest, downloaded bytes match -> ok.
+setup_precheck_case "a13"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "null")"
+write_assets_page 1 "[${pre_entry_a}]"
+write_asset_bytes 102 "$CASE_DIR/release-assets/SHA256SUMS.txt"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A13 sums-only null digest bytes match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A13 reports success line"
+assert_file_contains 'releases/assets/102' "$STATE_DIR/calls.log" "A13 downloads the sums asset"
+
+# A14: both null digest, downloaded bytes match -> ok, two downloads.
+setup_precheck_case "a14"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "null")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "null")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_asset_bytes 102 "$CASE_DIR/release-assets/SHA256SUMS.txt"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A14 both null digest bytes match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A14 reports success line"
+assert_call_count "2" "releases/assets/" "A14 downloads both assets"
+
+# A15: both null digest, sums bytes mismatch -> abort after two downloads.
+setup_precheck_case "a15"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+printf '%s\n' "stale sums" > "$CASE_DIR/stale-sums.txt"
+pre_stale_size="$(file_size "$CASE_DIR/stale-sums.txt")"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "null")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$pre_stale_size" "null")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_asset_bytes 102 "$CASE_DIR/stale-sums.txt"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A15 both null digest sums bytes mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A15 reports the digest mismatch"
+assert_call_count "2" "releases/assets/" "A15 downloads both assets before aborting"
+
+# A16: null digest, asset bytes absent (download 404) -> unverifiable abort.
+setup_precheck_case "a16"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "null")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A16 missing asset bytes exits 1"
+assert_contains "could not verify" "$PRE_OUT_TEXT" "A16 reports it could not verify"
+
+# A17: null digest, truncated download (size field larger than bytes) -> abort.
+setup_precheck_case "a17"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$((PRE_TAR_SIZE + 10))" "null")"
+write_assets_page 1 "[${pre_entry_a}]"
+write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A17 truncated download exits 1"
+assert_contains "could not verify" "$PRE_OUT_TEXT" "A17 reports it could not verify"
+
+# A18: malformed digest falls back to download; bytes match -> ok.
+setup_precheck_case "a18"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "md5:abc")"
+write_assets_page 1 "[${pre_entry_a}]"
+write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A18 malformed digest with matching bytes exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A18 reports success line"
+assert_file_contains 'releases/assets/101' "$STATE_DIR/calls.log" "A18 downloads the tarball asset"
+
+# A19: uppercase hex digest matches case-insensitively -> ok, no download.
+setup_precheck_case "a19"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_upper="$(printf '%s' "$PRE_LOCAL_TAR_SHA" | tr '[:lower:]' '[:upper:]')"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$pre_upper")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A19 uppercase digest match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A19 reports success line"
+assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A19 makes no asset download on the digest path"
+
+# A20: by-tag 404, list finds a draft release, tarball digest mismatches.
+setup_precheck_case "a20"
+write_releases_page 1 "[$(make_release_json 55 "$VERIFY_TAG" true false)]"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_OTHER_TAR_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A20 draft via list with tarball mismatch exits 1"
+assert_contains "does not match" "$PRE_OUT_TEXT" "A20 reports the digest mismatch"
+assert_file_contains 'releases?per_page=100&page=1' "$STATE_DIR/calls.log" "A20 falls back to the releases list"
+
+# A21: by-tag 404, list finds a draft release, both digests match -> ok.
+setup_precheck_case "a21"
+write_releases_page 1 "[$(make_release_json 55 "$VERIFY_TAG" true false)]"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A21 draft via list with both match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A21 reports success line"
+
+# A22: by-tag hit with both digests matching -> ok, list never called.
+setup_precheck_case "a22"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A22 by-tag hit both match exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A22 reports success line"
+assert_file_not_contains 'releases?per_page' "$STATE_DIR/calls.log" "A22 never calls the releases list"
+
+# A23: by-tag HTTP 500 -> abort without list fallback.
+setup_precheck_case "a23"
+: > "$STATE_DIR/relfail500"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A23 by-tag HTTP 500 exits 1"
+assert_contains '(HTTP 500)' "$PRE_OUT_TEXT" "A23 surfaces the HTTP 500"
+assert_file_not_contains 'releases?per_page' "$STATE_DIR/calls.log" "A23 never calls the releases list"
+
+# A24: by-tag 404, then list HTTP 500 -> abort.
+setup_precheck_case "a24"
+: > "$STATE_DIR/listfail500"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A24 list HTTP 500 exits 1"
+assert_contains '(HTTP 500)' "$PRE_OUT_TEXT" "A24 surfaces the HTTP 500"
+assert_file_contains 'releases?per_page=100&page=1' "$STATE_DIR/calls.log" "A24 attempts the releases list"
+
+# A25: target release only on list page 2 (page 1 is a full page) -> ok.
+setup_precheck_case "a25"
+pre_dummy="$(jq -cn '[range(100) | {id: (1000 + .), tag_name: ("v0.0.\(.)"), draft: false, prerelease: false}]')"
+write_releases_page 1 "$pre_dummy"
+write_releases_page 2 "[$(make_release_json 77 "$VERIFY_TAG" false false)]"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A25 page-2 target release exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A25 reports success line"
+assert_file_contains 'releases?per_page=100&page=2' "$STATE_DIR/calls.log" "A25 scans list page 2"
+
+# A26: list page has draft id 9 then draft id 3 -> lowest id (3) is picked.
+setup_precheck_case "a26"
+write_releases_page 1 "[$(make_release_json 9 "$VERIFY_TAG" true false),$(make_release_json 3 "$VERIFY_TAG" true false)]"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A26 canonical lowest-id draft exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A26 reports success line"
+assert_file_contains 'releases/3/assets' "$STATE_DIR/calls.log" "A26 fetches assets from the lowest-id release"
+assert_file_not_contains 'releases/9/assets' "$STATE_DIR/calls.log" "A26 does not fetch assets from release 9"
+
+# A27: asset state is not uploaded (open) -> abort even on digest match.
+setup_precheck_case "a27"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "open" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A27 non-uploaded state exits 1"
+assert_contains "not uploaded" "$PRE_OUT_TEXT" "A27 reports the non-uploaded state"
+assert_contains "::error::" "$PRE_OUT_TEXT" "A27 emits an ::error:: for the bad state"
+
+# A28: duplicate exact-name assets -> abort.
+setup_precheck_case "a28"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 103 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A28 duplicate assets exit 1"
+assert_contains "duplicate" "$PRE_OUT_TEXT" "A28 reports the duplicate assets"
+
+# A29: label-shadow (other name, label == expected tarball) -> abort.
+setup_precheck_case "a29"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "evil.tar.gz" "$VERIFY_ASSET_NAME" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A29 label-shadow exits 1"
+assert_contains "label-shadow" "$PRE_OUT_TEXT" "A29 reports the label-shadow"
+assert_contains "delete BOTH assets" "$PRE_OUT_TEXT" "A29 generic precheck error includes the delete-both-assets recovery"
+
+# A30: tag failing the allowlist is rejected before any API call.
+setup_precheck_case "a30"
+run_precheck_block 'v1/2'
+assert_eq "1" "$PRE_RC" "A30 invalid TAG exits 1"
+assert_contains 'Invalid release tag' "$PRE_OUT_TEXT" "A30 error reports invalid release tag"
+assert_file_empty "$STATE_DIR/calls.log" "A30 makes no gh calls for invalid TAG"
+
+# A31: empty TAG is rejected before any API call.
+setup_precheck_case "a31"
+run_precheck_block ""
+assert_eq "1" "$PRE_RC" "A31 empty TAG exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "A31 makes no gh calls for empty TAG"
+
+# A32: GH_TOKEN unset is rejected before any API call.
+setup_precheck_case "a32"
+run_precheck_block "$VERIFY_TAG" "unset-token"
+assert_eq "1" "$PRE_RC" "A32 unset GH_TOKEN exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "A32 makes no gh calls without GH_TOKEN"
+
+# A33: missing local SHA256SUMS.txt is rejected before any API call.
+setup_precheck_case "a33"
+rm -- "$CASE_DIR/release-assets/SHA256SUMS.txt"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A33 missing local sums exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "A33 makes no gh calls without local sums"
+
+# A34: tampered local SHA256SUMS.txt is rejected before any API call.
+setup_precheck_case "a34"
+printf '%s\n' "0000000000000000000000000000000000000000000000000000000000000000  ${VERIFY_ASSET_NAME}" > "$CASE_DIR/release-assets/SHA256SUMS.txt"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A34 tampered local sums exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "A34 makes no gh calls with tampered sums"
+
+# A35: by-tag returns non-JSON -> abort, no list fallback.
+setup_precheck_case "a35"
+write_release_by_tag 'not json'
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A35 non-JSON by-tag response exits 1"
+assert_contains "::error::" "$PRE_OUT_TEXT" "A35 emits an ::error:: for the bad response"
+assert_file_not_contains 'releases?per_page' "$STATE_DIR/calls.log" "A35 never calls the releases list"
+
+# A36: assets response is not an array -> abort.
+setup_precheck_case "a36"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+write_assets_page 1 '{"id":101}'
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A36 non-array assets response exits 1"
+assert_contains "not a JSON array" "$PRE_OUT_TEXT" "A36 reports the non-array assets response"
+
+# A37: missing local tarball is rejected before any API call.
+setup_precheck_case "a37"
+rm -- "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "1" "$PRE_RC" "A37 missing local tarball exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "A37 makes no gh calls without local tarball"
+
+# A38: a tag literally named "assets" resolves by-tag (the fake gh must
+# not dispatch releases/tags/assets as a list-assets call); both match.
+setup_precheck_case "a38" "assets"
+pre_asset_assets="${TARBALL_PREFIX}-assets.tar.gz"
+write_release_by_tag "$(make_release_json 43 "assets" false false)"
+pre_entry_a="$(make_asset_entry 101 "$pre_asset_assets" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "assets"
+assert_eq "0" "$PRE_RC" "A38 tag named assets exits 0"
+assert_contains "Existing release asset ${pre_asset_assets} matches local file" "$PRE_OUT_TEXT" "A38 reports tarball matches"
+assert_contains "Existing release assets for assets match local files" "$PRE_OUT_TEXT" "A38 reports success line"
+assert_file_contains 'releases/tags/assets' "$STATE_DIR/calls.log" "A38 resolves the release by tag"
+assert_file_contains 'releases/43/assets' "$STATE_DIR/calls.log" "A38 fetches assets from the by-tag release"
 
 if [ "$FAIL" -ne 0 ]; then
     echo "FAIL: $FAIL check(s) failed ($PASS passed)" >&2
