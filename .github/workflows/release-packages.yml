@@ -1,3 +1,72 @@
+# Source-only releases -- issue #65.
+#
+# This repository ships shell scripts, Python (github_bot), hardware configs,
+# tests and docs. It has no compiled code and no in-tree binary packaging
+# metadata (no debian/ directory, no RPM .spec, no PKGBUILD), so it cannot
+# honestly produce .deb / .rpm / .pkg.tar.zst release assets.
+#
+# The previous build-deb / build-rpm / build-arch jobs were copied from a
+# libfprint template: build-deb only wrote a placeholder README, build-rpm
+# downloaded a libfprint tarball and built nothing, and build-arch ran
+# `makepkg` in an empty directory. Because publish-release needed all three,
+# the first `v*` tag would have failed outright.
+#
+# Releases are therefore source-only: `git archive` produces a tarball of the
+# COMMITTED (tracked) tree only. Untracked/ignored files (.git/, site/, dist/,
+# a local .env, other junk) can never enter it, but tracked files ship verbatim
+# -- so secrets/generated files must never be committed. The tracked tree
+# currently has .env.example but no .env, site/ or dist/ content. Re-runs
+# are byte-identical for a given commit and version/prefix with the same
+# git/zlib tooling (tar timestamps come from the archived commit's committer
+# date; the ubuntu-24.04 label reduces, but does not freeze, image drift).
+# publish-release (when its gate passes) attaches the tarball plus SHA256SUMS
+# to a GitHub Release.
+#
+# The workflow and file names are kept unchanged to avoid churn; they now
+# describe a source release only.
+#
+# Publish semantics: a `v*` tag push always publishes (no input needed).
+# workflow_dispatch publishes only with publish=true (dispatching a tag ref
+# with publish=false/the default builds only). Effective tag: the tag ref
+# wins; on a branch dispatch with publish=true the tag input is used (and is
+# required); a non-empty tag input conflicting with a tag ref fails closed.
+#
+# Provenance: before uploading, the publish job verifies via the GitHub API
+# (peeling annotated tags) that the release tag points at the archived commit.
+# A missing tag is created no-force at the dispatched commit and re-verified;
+# an existing tag at a different commit fails -- tags are never retargeted.
+# target_commitish to softprops is now only a fallback hint (Verify
+# unconditionally pre-creates/verifies the tag before this step, so in-flow
+# it is ignored for the existing tag). Verification is not atomic against
+# external tag/release mutation between Verify and upload (trusted-actor
+# residual).
+#
+# Caveats: (i) a tag/release created with the default GITHUB_TOKEN
+# does not trigger downstream tag-push workflows. (ii) Creating a NEW
+# tag from workflow_dispatch with the default token may fail with 403
+# "Resource not accessible by integration" for some commits (notably
+# non-default-branch dispatches); in this workflow Verify's POST git/refs
+# is the first ref-creation attempt, and if it fails and the tag is still
+# missing, Verify's re-read fails and it exits before release upload.
+# Separately, GitHub's Create/Update Release may return 404/403 when the
+# resolved target adds/modifies .github/workflows/ relative to the default
+# branch, because GITHUB_TOKEN cannot be authorized for workflows
+# permission; that is softprops' release-creation/update path and may
+# surface after Verify passes. Primary flow: push a v* tag yourself
+# (normally from default-branch HEAD); do not add a broad PAT to work
+# around this (a tag push avoids the Verify POST issue; the softprops
+# workflows-permission check can still fail for a tag whose commit
+# diverges from the default branch with workflow changes). (iii) Re-running
+# a publish whose assets exist
+# succeeds without replacing them (overwrite_files: false skips existing
+# assets); delete the asset/release manually and re-run to re-upload.
+#
+# To reintroduce binary packaging, first add real packaging metadata to this
+# repository (debian/ for .deb, a .spec file for RPM, a PKGBUILD for Arch),
+# build from the checkout / source tarball in that job, and make the upload
+# step fail when no package file matches. Do not resurrect the template jobs
+# described above.
+
 name: Release Packaging & Artifact Distribution
 
 on:
@@ -7,170 +76,367 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish assets to GitHub Release'
+        description: 'Publish assets to a GitHub Release. On workflow_dispatch, true is required to publish; false (the default) only builds the source tarball artifact. A v* tag push always publishes (no input needed).'
         required: false
         type: boolean
         default: false
       tag:
-        description: 'Release tag name (e.g. v1.94.10)'
+        description: 'Release tag used when publishing via workflow_dispatch (e.g. v1.94.10). Required on a branch dispatch when publish=true. On a tag-ref dispatch the ref wins: leave empty or repeat it exactly -- a conflicting value fails the run. On a branch dispatch with publish=false, the tag input is ignored for artifact naming (short-SHA artifact).'
         required: false
         type: string
-        default: 'v1.94.10'
+        default: ''
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build-deb:
-    name: Build Debian/Ubuntu Package (.deb)
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git meson ninja-build pkg-config \
-            libglib2.0-dev libgudev-1.0-dev libgusb-dev libpixman-1-dev \
-            libnss3-dev gobject-introspection libgirepository1.0-dev dpkg-dev
-
-      - name: Build .deb package
-        run: |
-          echo "Skipped: Chell (HP Chromebook 13 G1) has no fingerprint driver packaging (c640-only)"
-          mkdir -p dist
-          echo "placeholder for Chell – no .deb produced (see docs)" > dist/README.txt
-
-      - name: Upload .deb artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: deb-package
-          path: dist/*.deb
-
-  build-rpm:
-    name: Build Fedora/RHEL RPM Package (.rpm)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build RPM in Fedora container
-        uses: docker://fedora:42@sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
-        with:
-          args: >
-            bash -c "
-            set -euo pipefail &&
-            dnf install -y rpm-build rpmdevtools curl gcc gcc-c++ meson ninja-build git \
-              glib2-devel libgusb-devel pixman-devel libgudev-devel \
-              json-glib-devel gobject-introspection-devel nss-devel openssl-devel systemd-devel &&
-            RPM_TOPDIR=$(rpm --eval '%{_topdir}') &&
-            mkdir -p "${RPM_TOPDIR}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
-            curl -sSLo "${RPM_TOPDIR}/SOURCES/libfprint-56442591a5c302a906289f30988fb50fc3d82ed6.tar.gz" \
-              https://gitlab.freedesktop.org/3v1n0/libfprint/-/archive/56442591a5c302a906289f30988fb50fc3d82ed6/libfprint-56442591a5c302a906289f30988fb50fc3d82ed6.tar.gz &&
-            mkdir -p dist &&
-            find "${RPM_TOPDIR}/RPMS" -name '*.rpm' -exec cp {} dist/ \;
-            "
-
-      - name: Upload RPM artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rpm-package
-          path: dist/*.rpm
-
-  build-arch:
-    name: Build Arch Linux Package (.pkg.tar.zst)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build Arch package in Arch container
-        uses: docker://archlinux:base-devel@sha256:aecf5b39bd3139a951090dfb3d940f9317e4c5fca038c65fb49ac03910f7133e
-        with:
-          args: >
-            bash -c "
-            set -euo pipefail &&
-            pacman -Syu --noconfirm base-devel git meson ninja pkgconf glib2 glib2-devel libgusb pixman libgudev json-glib gobject-introspection nss systemd &&
-            useradd -m builder &&
-            mkdir -p /home/builder/packaging &&
-            chown -R builder:builder /home/builder &&
-            su builder -c '
-              cd /home/builder/packaging &&
-              makepkg --noconfirm -s
-            ' &&
-            mkdir -p dist &&
-            find /home/builder/packaging -name '*.pkg.tar.zst' -exec cp {} dist/ \;
-            "
-
-      - name: Upload Arch artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arch-package
-          path: dist/*.pkg.tar.zst
-
   build-source:
-    name: Build Standalone Source Tarball
-    runs-on: ubuntu-latest
+    name: Build Source Tarball
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Create source tarball
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          echo "Creating source tarball for Chell enablement"
+          set -euo pipefail
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to create the source tarball" >&2; exit 1; }
+
+          # Version for the tarball name and its top-level prefix:
+          # tag ref wins; otherwise an explicit workflow_dispatch tag
+          # input is used only when publish=true; otherwise the short
+          # commit SHA (a build-only artifact named after the commit).
+          if [ "${REF_TYPE:-}" = "tag" ]; then
+            if [ -n "${INPUT_TAG:-}" ] && [ "${INPUT_TAG}" != "${REF_NAME:-}" ]; then
+              echo "::error::conflicting tag input: the 'tag' input $(printf '%q' "${INPUT_TAG}") does not match the tag ref $(printf '%q' "${REF_NAME:-}"); refusing to build from a conflicting tag input." >&2
+              exit 1
+            fi
+            version="${REF_NAME:-}"
+          elif [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${INPUT_PUBLISH:-}" = "true" ]; then
+            if [ -z "${INPUT_TAG:-}" ]; then
+              echo "::error::No release tag supplied. On workflow_dispatch with publish=true, set the 'tag' input (e.g. v1.94.10); on a tag push the tag is taken from the ref." >&2
+              exit 1
+            fi
+            version="${INPUT_TAG}"
+          else
+            if [ -n "${INPUT_TAG:-}" ]; then
+              echo "::warning::Ignoring the 'tag' input $(printf '%q' "${INPUT_TAG}"): the tag input is ignored because publish is not true (publish=true on workflow_dispatch is required to name the tarball from the tag input); naming the tarball from the short commit SHA instead." >&2
+            fi
+            if [ -n "${COMMIT_SHA:-}" ]; then
+              version="$(printf '%.7s' "${COMMIT_SHA}")"
+            else
+              version="$(git rev-parse --short=7 HEAD)"
+            fi
+          fi
+
+          # Same validation rule as the Determine Release Tag step in
+          # publish-release: ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..',
+          # followed by `git check-ref-format refs/tags/<version>`.
+          # This rejects empty versions, a leading '.' or '-' (e.g.
+          # '-rf'), any '..', and characters outside the set (including
+          # newline, which would otherwise corrupt downstream output);
+          # check-ref-format additionally rejects names that pass the
+          # allowlist but are invalid git refs (e.g. 'v1.2.3.lock',
+          # 'v1.2.3.').
+          if ! [[ "${version}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${version}" == *".."* ]]; then
+            echo "::error::Invalid release version $(printf '%q' "${version}"): expected a tag like v1.2.3 or a short commit SHA (must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..')." >&2
+            exit 1
+          fi
+
+          if ! git check-ref-format "refs/tags/${version}"; then
+            echo "::error::Invalid release version $(printf '%q' "${version}"): invalid release version, failed 'git check-ref-format refs/tags/<version>' (not a valid git ref)." >&2
+            exit 1
+          fi
+
+          prefix="hp-chromebook-13-g1-linux-${version}"
+          tarball="${prefix}.tar.gz"
           mkdir -p dist
-          tar --exclude='.git' --exclude='site' --exclude='dist' -czf "dist/hp-chromebook-13-g1-linux-${GITHUB_SHA:-local}.tar.gz" .
+
+          # Archive integrity: when COMMIT_SHA is set, the checked-out
+          # HEAD must match it exactly, and the archive target is that
+          # explicit commit (never an implicit HEAD that could differ).
+          resolved_head="$(git rev-parse HEAD)"
+          if [ -n "${COMMIT_SHA:-}" ] && [ "${COMMIT_SHA}" != "${resolved_head}" ]; then
+            echo "::error::Checked-out HEAD $(printf '%q' "${resolved_head}") does not match expected commit $(printf '%q' "${COMMIT_SHA}"); refusing to archive a different commit than $(printf '%q' "${COMMIT_SHA}")." >&2
+            exit 1
+          fi
+          if [ -n "${COMMIT_SHA:-}" ]; then
+            archive_target="${COMMIT_SHA}"
+          else
+            archive_target="${resolved_head}"
+          fi
+
+          # git archive ships only the committed (tracked) tree: untracked/
+          # ignored junk (.git/, site/, dist/, a local .env) can never leak in,
+          # but tracked files ship verbatim, so secrets must never be committed.
+          # Entries follow tree order and mtimes default to the commit time;
+          # re-runs are byte-identical for a given commit and version/prefix
+          # with the same git/zlib tooling. There is no .gitattributes
+          # export-ignore, so all tracked files ship. Fail closed: no plain-tar
+          # fallback -- a working-tree tarball could ship local junk, so git
+          # archive is the only path.
+          git archive --format=tar.gz --prefix="${prefix}/" --output="dist/${tarball}" "${archive_target}"
+
+          sha256sum -- "dist/${tarball}"
 
       - name: Upload Source Tarball artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-tarball
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish-release:
     name: Publish Release Assets
-    needs: [build-deb, build-rpm, build-arch, build-source]
+    needs: [build-source]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    # Serializes by effective release tag (tag ref wins, else the
+    # workflow_dispatch tag input when publish=true), mirroring the
+    # Determine Release Tag precedence. The running publish is never
+    # cancelled (cancel-in-progress: false); only the latest pending
+    # same-group run is retained (a queued run may be superseded by a
+    # newer arrival). The `release-packages-` prefix namespaces this
+    # group to this workflow, preventing collision with other
+    # workflows' concurrency groups (e.g. pages). Drift risk: update
+    # this group if that precedence changes.
+    concurrency:
+      group: release-packages-${{ (github.ref_type == 'tag' && github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.tag) || format('build-{0}', github.ref) }}
+      cancel-in-progress: false
+    timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Download all artifacts
+      - name: Download source tarball artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: source-tarball
           path: release-assets
           merge-multiple: true
-
-      - name: Generate SHA256SUMS
-        run: |
-          cd release-assets
-          sha256sum -- * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
       - name: Determine Release Tag
         id: get_tag
         env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          if [ "${REF_TYPE:-}" = "tag" ]; then
+            tag="${REF_NAME:-}"
           else
-            echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            tag="${INPUT_TAG:-}"
           fi
+
+          if [ "${REF_TYPE:-}" = "tag" ] && [ -n "${INPUT_TAG:-}" ] && [ "${INPUT_TAG}" != "${REF_NAME:-}" ]; then
+            echo "::error::conflicting tag input: the 'tag' input $(printf '%q' "${INPUT_TAG}") does not match the tag ref $(printf '%q' "${REF_NAME:-}"); refusing to publish from a conflicting tag input." >&2
+            exit 1
+          fi
+
+          if [ -z "${tag}" ]; then
+            echo "::error::No release tag supplied. On workflow_dispatch with publish=true, set the 'tag' input (e.g. v1.94.10); on a tag push the tag is taken from the ref." >&2
+            exit 1
+          fi
+
+          # Same validation rule as the build-source version guard:
+          # ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..', followed by
+          # `git check-ref-format refs/tags/<tag>`. Validating before
+          # writing GITHUB_OUTPUT also blocks duplicate-key injection:
+          # a newline (or any other out-of-charset character) in the
+          # tag can never reach the output file; check-ref-format
+          # additionally rejects names that pass the allowlist but are
+          # invalid git refs (e.g. 'v1.2.3.lock', 'v1.2.3.').
+          if ! [[ "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${tag}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${tag}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'." >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${tag}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${tag}"): invalid release tag, failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref)." >&2
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      # Authoritative tag resolution before any release upload: an existing
+      # tag must peel to the archived commit; a missing tag is created
+      # no-force at github.sha and then re-read. The API ignores
+      # target_commitish for existing tags, so this is the provenance
+      # boundary before any release upload.
+      - name: Verify release tag and artifact provenance
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_tag.outputs.tag }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${EXPECTED_COMMIT:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::EXPECTED_COMMIT $(printf '%q' "${EXPECTED_COMMIT:-}") is not a full commit SHA; refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::TAG is required to validate the release tag; refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "::error::GITHUB_REPOSITORY is required to validate the release tag; refusing to publish" >&2
+            exit 1
+          fi
+
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'; refusing to publish" >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+          command -v jq >/dev/null 2>&1 || { echo "::error::jq is required to validate the release tag; refusing to publish" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${TAG:-}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref); refusing to publish" >&2
+            exit 1
+          fi
+
+          err_file="$(mktemp)"
+          embedded_tmp="$(mktemp)"
+          trap 'rm -f -- "${err_file}" "${embedded_tmp}"' EXIT
+
+          resolve_tag_commit() {
+            local object_sha=""
+            local object_type=""
+            local response=""
+            local depth=0
+
+            if ! response="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>"${err_file}")"; then
+              if grep -qF '(HTTP 404)' "${err_file}"; then
+                return 10
+              fi
+              cat "${err_file}" >&2
+              return 1
+            fi
+
+            object_sha="$(printf '%s' "${response}" | jq -er '.object.sha')" || return 1
+            object_type="$(printf '%s' "${response}" | jq -er '.object.type')" || return 1
+
+            while [ "${object_type}" = "tag" ]; do
+              depth=$((depth + 1))
+              if [ "${depth}" -gt 5 ]; then
+                echo "::error::Release tag ${TAG} exceeds the maximum annotated-tag peel depth of 5; refusing to publish" >&2
+                return 1
+              fi
+              if ! response="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${object_sha}" 2>"${err_file}")"; then
+                cat "${err_file}" >&2
+                return 1
+              fi
+              object_sha="$(printf '%s' "${response}" | jq -er '.object.sha')" || return 1
+              object_type="$(printf '%s' "${response}" | jq -er '.object.type')" || return 1
+            done
+
+            if [ "${object_type}" != "commit" ]; then
+              echo "::error::Release tag ${TAG} points to $(printf '%q' "${object_type}") ($(printf '%q' "${object_sha}")), not a commit; refusing to publish" >&2
+              return 1
+            fi
+
+            printf '%s' "${object_sha}"
+          }
+
+          expected_asset="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          shopt -s nullglob dotglob
+          entries=(release-assets/*)
+          if [ "${#entries[@]}" -ne 1 ] || [ "${entries[0]}" != "release-assets/${expected_asset}" ] || [ ! -f "release-assets/${expected_asset}" ]; then
+            echo "::error::expected exactly release-assets/${expected_asset} in release-assets/, found: $(printf '%q' "${entries[*]:-none}")" >&2
+            exit 1
+          fi
+
+          if ! gzip -dc -- "release-assets/${expected_asset}" > "${embedded_tmp}"; then
+            echo "::error::Failed to decompress ${expected_asset} (possible truncated/corrupt tarball); refusing to publish" >&2
+            exit 1
+          fi
+          if ! embedded_commit="$(git get-tar-commit-id < "${embedded_tmp}")"; then
+            echo "::error::${expected_asset} does not embed a git commit id; refusing to publish" >&2
+            exit 1
+          fi
+          if ! [[ "${embedded_commit}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::Release asset ${expected_asset} embeds commit $(printf '%q' "${embedded_commit}"), which is not a valid commit id; refusing to publish" >&2
+            exit 1
+          fi
+          if [ "${embedded_commit}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::Release asset ${expected_asset} embeds commit $(printf '%q' "${embedded_commit}"), not ${EXPECTED_COMMIT}; refusing to publish" >&2
+            exit 1
+          fi
+
+          remote_commit=""
+          missing=0
+          if remote_commit="$(resolve_tag_commit)"; then
+            :
+          else
+            rc=$?
+            if [ "${rc}" -eq 10 ]; then
+              missing=1
+            else
+              exit 1
+            fi
+          fi
+
+          if [ "${missing}" -eq 1 ]; then
+            if ! create_output="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${EXPECTED_COMMIT}" 2>&1)"; then
+              echo "::warning::creating missing tag failed: $(printf '%q' "${create_output}")" >&2
+            fi
+            if ! remote_commit="$(resolve_tag_commit)"; then
+              echo "::error::tag ${TAG} still missing after create attempt; refusing to publish" >&2
+              exit 1
+            fi
+          fi
+
+          if ! [[ "${remote_commit}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::Release tag ${TAG} resolved to invalid commit $(printf '%q' "${remote_commit}"); refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ "${remote_commit}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::Release tag ${TAG} points at ${remote_commit} but this run archives ${EXPECTED_COMMIT}; refusing to publish" >&2
+            exit 1
+          fi
+
+          echo "Verified ${TAG} -> ${remote_commit} and ${expected_asset} embeds it"
+
+      - name: Generate SHA256SUMS
+        env:
+          TAG: ${{ steps.get_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Hashes only the verified expected tarball.
+          expected="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          cd release-assets
+          test -f "${expected}" || { echo "::error::Expected release asset ${expected} not found in release-assets/; refusing to generate SHA256SUMS" >&2; exit 1; }
+          sha256sum -- "${expected}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.get_tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
-            release-assets/*
+            release-assets/hp-chromebook-13-g1-linux-${{ steps.get_tag.outputs.tag }}.tar.gz
+            release-assets/SHA256SUMS.txt
           generate_release_notes: true
+          overwrite_files: false
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

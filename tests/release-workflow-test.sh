@@ -1,0 +1,1539 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+# SPDX-FileCopyrightText: 2026 Samson <https://github.com/samson1357924>
+# tests/release-workflow-test.sh - Structural and executed-block tests for
+# the source-only release workflow in .github/workflows/release-packages.yml.
+#
+# The "Create source tarball" (build-source) and "Determine Release Tag",
+# "Verify release tag and artifact provenance" and "Generate SHA256SUMS"
+# (publish-release) run blocks are extracted from the workflow by step
+# name, dedented, and executed in subshells against a throwaway git
+# fixture repository with the workflow env vars (REF_TYPE, REF_NAME,
+# INPUT_TAG, COMMIT_SHA, EVENT_NAME, INPUT_PUBLISH, TAG,
+# EXPECTED_COMMIT) exported per case. The verify step runs against a
+# fake `gh` shim on PATH driven by per-case state files (no network).
+# No network, no GitHub API and no real checkout are involved:
+# jq must be on PATH (the workflow Verify step uses jq; GitHub
+# ubuntu-latest runners ship it).
+#
+#   bash tests/release-workflow-test.sh
+#
+# Covered contract: the publish-job gate, tag-input conflict rejection,
+# dispatch+publish tag naming short-SHA fallback and ignored-tag
+# warnings, the allowlist + `git check-ref-format` validation in both
+# jobs (including newline injection into GITHUB_OUTPUT), the explicit
+# COMMIT_SHA archive provenance check, tarball exclusions, archive
+# determinism for a fixed commit, publish-job concurrency/timeouts, the
+# release tag/artifact provenance verification step (existing, annotated
+# and newly created tags, sole-asset and embedded-commit checks), and
+# exact-payload SHA256SUMS generation / publish file list.
+
+set -euo pipefail
+
+# Arrays/mapfile-style constructs need bash 4 (same guard as
+# tests/keyd-update-verify-test.sh).
+if ((BASH_VERSINFO[0] < 4)); then
+    echo "FAIL: bash >= 4 required" >&2
+    exit 1
+fi
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+WORKFLOW="$REPO_ROOT/.github/workflows/release-packages.yml"
+TARBALL_PREFIX="hp-chromebook-13-g1-linux"
+
+if ! SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/release-workflow-test.XXXXXX")"; then
+    echo "FAIL: mktemp -d failed" >&2
+    exit 1
+fi
+trap 'rm -rf -- "${SANDBOX}"' EXIT
+
+# Hermeticity: drop any caller git environment before the first git
+# use so fixtures and executed blocks cannot be redirected (e.g. by a
+# GIT_DIR exported by CI or a developer shell) outside the sandbox.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+    GIT_COMMON_DIR GIT_ALTERNATE_OBJECT_DIRECTORIES \
+    GIT_CEILING_DIRECTORIES GIT_DISCOVERY_ACROSS_FILESYSTEM \
+    GIT_NAMESPACE GIT_PREFIX
+
+# Absolute bash path, captured before any test restricts PATH (the
+# git-absent cases run the extracted blocks with an empty PATH farm).
+BASH_BIN="$(command -v bash)"
+
+if ! command -v jq > /dev/null 2>&1; then
+    echo "FAIL: jq is required to run tests/release-workflow-test.sh (the workflow Verify step uses jq; GitHub ubuntu-latest runners ship it)" >&2
+    exit 1
+fi
+
+FARM_DIR="$SANDBOX/empty-path-bin"
+mkdir -p "$FARM_DIR"
+
+BUILD_BLOCK="$SANDBOX/build-block.sh"
+DET_BLOCK="$SANDBOX/determine-block.sh"
+VERIFY_BLOCK="$SANDBOX/verify-block.sh"
+GEN_BLOCK="$SANDBOX/generate-block.sh"
+BUILD_LOG="$SANDBOX/build-block.log"
+DET_LOG="$SANDBOX/determine-block.log"
+VERIFY_LOG="$SANDBOX/verify-block.log"
+GEN_LOG="$SANDBOX/generate-block.log"
+DET_OUTPUT_FILE="$SANDBOX/determine-output.txt"
+FAKE_BIN="$SANDBOX/fake-bin"
+FAKE_GH="$FAKE_BIN/gh"
+FIXTURE="$SANDBOX/fixture"
+FIXTURE_DET="$SANDBOX/fixture-determinism"
+FIXTURE_HEAD="$SANDBOX/fixture-head-mismatch"
+
+BUILD_RC=0
+BUILD_OUT_TEXT=""
+DET_RC=0
+DET_OUT_TEXT=""
+DET_OUTPUT_TEXT=""
+VERIFY_RC=0
+GEN_RC=0
+CASE_DIR=""
+STATE_DIR=""
+HEAD_SHA=""
+SHORT_SHA=""
+
+PASS=0
+FAIL=0
+
+ok() {
+    PASS=$((PASS + 1))
+}
+
+fail() {
+    echo "FAIL: $1" >&2
+    FAIL=$((FAIL + 1))
+}
+
+assert_eq() {
+    # $1=expected $2=actual $3=message
+    if [ "$1" = "$2" ]; then
+        ok
+    else
+        fail "$3 (expected: '$1', got: '$2')"
+    fi
+}
+
+# String-haystack helpers use a herestring (`<<<"$haystack"`), not a
+# `printf ... | grep -q` pipe: under `set -o pipefail` grep's early exit
+# on a match would SIGPIPE the writer (rc 141) and flake the verdict.
+# The herestring has no writer process. It adds a trailing newline as
+# the line terminator, which does not affect line matching: a needle
+# is absent from an empty haystack (rc 1) and an anchored pattern
+# requiring content does not match an empty haystack. Positive helpers
+# pass iff grep rc == 0; negative helpers pass iff grep rc == 1 (rc 2,
+# e.g. a bad pattern, is a failure for both).
+assert_contains() {
+    # $1=needle $2=haystack $3=message
+    local grep_rc=0
+    grep -qF -- "$1" <<< "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 0 ]; then
+        ok
+    elif [ "$grep_rc" -eq 1 ]; then
+        fail "$3 (missing: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc)"
+    fi
+}
+
+assert_not_contains() {
+    # $1=needle $2=haystack $3=message
+    local grep_rc=0
+    grep -qF -- "$1" <<< "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 1 ]; then
+        ok
+    elif [ "$grep_rc" -eq 0 ]; then
+        fail "$3 (unexpected: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc)"
+    fi
+}
+
+assert_contains_re() {
+    # $1=pattern (ERE, case-insensitive) $2=haystack $3=message
+    local grep_rc=0
+    grep -qiE -- "$1" <<< "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 0 ]; then
+        ok
+    elif [ "$grep_rc" -eq 1 ]; then
+        fail "$3 (missing pattern: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc)"
+    fi
+}
+
+assert_matches() {
+    # $1=pattern (ERE, case-sensitive) $2=haystack $3=message
+    local grep_rc=0
+    grep -qE -- "$1" <<< "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 0 ]; then
+        ok
+    elif [ "$grep_rc" -eq 1 ]; then
+        fail "$3 (no match for pattern: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc)"
+    fi
+}
+
+assert_not_matches() {
+    # $1=pattern (ERE, case-sensitive) $2=haystack $3=message
+    local grep_rc=0
+    grep -qE -- "$1" <<< "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 1 ]; then
+        ok
+    elif [ "$grep_rc" -eq 0 ]; then
+        fail "$3 (unexpected match for pattern: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc)"
+    fi
+}
+
+assert_contains_line() {
+    # $1=exact line (fixed string) $2=haystack $3=message
+    local grep_rc=0
+    grep -Fxq -- "$1" <<< "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 0 ]; then
+        ok
+    elif [ "$grep_rc" -eq 1 ]; then
+        fail "$3 (missing exact line: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc)"
+    fi
+}
+
+# File grep helpers distinguish grep rc=1 (no match) from rc>=2
+# (error, e.g. a missing file): an error is a failure, never a pass
+# (same pattern as tests/rollback-test.sh assert_no_match_in_files).
+assert_file_contains() {
+    # $1=needle $2=file $3=message
+    local grep_rc=0
+    grep -qF -- "$1" "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 0 ]; then
+        ok
+    elif [ "$grep_rc" -eq 1 ]; then
+        fail "$3 (missing in $2: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc on $2)"
+    fi
+}
+
+assert_file_not_contains() {
+    # $1=needle $2=file $3=message
+    local grep_rc=0
+    grep -qF -- "$1" "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 1 ]; then
+        ok
+    elif [ "$grep_rc" -eq 0 ]; then
+        fail "$3 (unexpected in $2: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc on $2)"
+    fi
+}
+
+assert_file_matches() {
+    # $1=pattern (ERE) $2=file $3=message
+    local grep_rc=0
+    grep -qE -- "$1" "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 0 ]; then
+        ok
+    elif [ "$grep_rc" -eq 1 ]; then
+        fail "$3 (no match in $2: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc on $2)"
+    fi
+}
+
+assert_file_not_matches() {
+    # $1=pattern (ERE) $2=file $3=message
+    local grep_rc=0
+    grep -qE -- "$1" "$2" 2> /dev/null || grep_rc=$?
+    if [ "$grep_rc" -eq 1 ]; then
+        ok
+    elif [ "$grep_rc" -eq 0 ]; then
+        fail "$3 (unexpected match in $2: '$1')"
+    else
+        fail "$3 (grep failed rc=$grep_rc on $2)"
+    fi
+}
+
+assert_file_empty() {
+    # $1=file $2=message
+    if [ ! -f "$1" ]; then
+        fail "$2 (missing file: $1)"
+    elif [ ! -s "$1" ]; then
+        ok
+    else
+        fail "$2 (file not empty: $1)"
+    fi
+}
+
+assert_tarball_exists() {
+    # $1=fixture dir $2=tarball file name $3=message
+    if [ -f "$1/dist/$2" ]; then
+        ok
+    else
+        fail "$3 (missing tarball: dist/$2)"
+    fi
+}
+
+assert_tarball_absent() {
+    # $1=fixture dir $2=tarball file name $3=message
+    if [ -e "$1/dist/$2" ]; then
+        fail "$3 (unexpected tarball: dist/$2)"
+    else
+        ok
+    fi
+}
+
+assert_no_tarball() {
+    # $1=fixture dir $2=message
+    local found=""
+    if [ -d "$1/dist" ]; then
+        found="$(find "$1/dist" -maxdepth 1 -type f -name '*.tar.gz' -print -quit)"
+    fi
+    if [ -z "$found" ]; then
+        ok
+    else
+        fail "$2 (unexpected tarball: $found)"
+    fi
+}
+
+# extract_run_block <step-name> <out-file>
+# Extracts the `run: |` block of the step named <step-name> from the
+# workflow with awk: find `- name: <step>`, then the following
+# `run: |` line, capture lines until dedent to (or past) the run
+# line's indent, and strip the block indent computed from the first
+# non-blank captured line.
+extract_run_block() {
+    local step_name="$1" out_file="$2"
+    awk -v step="$step_name" '
+        function leading_spaces(s,    c) {
+            c = 0
+            while (substr(s, c + 1, 1) == " ") {
+                c++
+            }
+            return c
+        }
+        function flush_block(    i, line, strip) {
+            for (i = 1; i <= n; i++) {
+                line = buffered[i]
+                if (line ~ /^[[:space:]]*$/) {
+                    print ""
+                    continue
+                }
+                strip = leading_spaces(line)
+                if (block_indent >= 0 && strip > block_indent) {
+                    strip = block_indent
+                }
+                print substr(line, strip + 1)
+            }
+        }
+        BEGIN {
+            found = 0
+            in_block = 0
+            run_indent = -1
+            block_indent = -1
+            n = 0
+        }
+        { sub(/\r$/, "") }
+        !found {
+            if (index($0, "- name: " step)) {
+                found = 1
+            }
+            next
+        }
+        !in_block {
+            if ($0 ~ /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/) {
+                in_block = 1
+                run_indent = leading_spaces($0)
+            }
+            next
+        }
+        {
+            if ($0 ~ /[^[:space:]]/) {
+                indent = leading_spaces($0)
+                if (indent <= run_indent) {
+                    flush_block()
+                    in_block = 0
+                    exit
+                }
+                if (block_indent < 0) {
+                    block_indent = indent
+                }
+            }
+            n++
+            buffered[n] = $0
+        }
+        END {
+            if (in_block) {
+                flush_block()
+            }
+        }
+    ' "$WORKFLOW" > "$out_file"
+}
+
+# make_fixture <dir>
+# Creates a fresh git repository in <dir> with two tracked files
+# (README.md, hello.sh) committed with fixed author/committer dates,
+# plus untracked junk (.env, site/x, untracked.txt) that must never
+# leak into a release tarball.
+make_fixture() {
+    local dir="$1"
+    mkdir -p "$dir/site"
+    git -C "$dir" init -q
+    git -C "$dir" config user.name "Release Workflow Test"
+    git -C "$dir" config user.email "release-workflow-test@example.invalid"
+    printf '%s\n' "# Fixture" "" "Deterministic fixture content." > "$dir/README.md"
+    printf '%s\n' '#!/bin/sh' 'echo fixture' > "$dir/hello.sh"
+    chmod +x "$dir/hello.sh"
+    git -C "$dir" add README.md hello.sh
+    GIT_AUTHOR_DATE="2020-01-01T00:00:00+00:00" \
+        GIT_COMMITTER_DATE="2020-01-01T00:00:00+00:00" \
+        git -C "$dir" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "fixture commit"
+    printf '%s\n' "SECRET=do-not-ship" > "$dir/.env"
+    printf '%s\n' "site content" > "$dir/site/x"
+    printf '%s\n' "untracked" > "$dir/untracked.txt"
+}
+
+# run_build_block <fixture> <REF_TYPE> <REF_NAME> <INPUT_TAG>
+#                 <COMMIT_SHA> <EVENT_NAME> <INPUT_PUBLISH>
+# Runs the extracted build block in the fixture dir with every env
+# var exported explicitly (empty where a case does not set it), so
+# `set -u` inside the block cannot leak host values. Results land in
+# BUILD_RC / BUILD_OUT_TEXT.
+run_build_block() {
+    local fixture="$1" ref_type="$2" ref_name="$3" input_tag="$4"
+    local commit_sha="$5" event_name="$6" input_publish="$7"
+    rm -rf -- "$fixture/dist"
+    BUILD_RC=0
+    (
+        cd "$fixture" || exit 99
+        export REF_TYPE="$ref_type" REF_NAME="$ref_name" INPUT_TAG="$input_tag"
+        export COMMIT_SHA="$commit_sha" EVENT_NAME="$event_name" INPUT_PUBLISH="$input_publish"
+        bash "$BUILD_BLOCK" > "$BUILD_LOG" 2>&1
+    ) || BUILD_RC=$?
+    BUILD_OUT_TEXT="$(cat "$BUILD_LOG")"
+}
+
+# run_determine_block <REF_TYPE> <REF_NAME> <INPUT_TAG>
+# Runs the extracted determine block in the fixture dir with a fresh
+# empty GITHUB_OUTPUT file. Only the three env vars the real
+# "Determine Release Tag" step declares are exported (plus
+# GITHUB_OUTPUT); EVENT_NAME/INPUT_PUBLISH/COMMIT_SHA are explicitly
+# unset so a stray host value cannot leak in. Results land in
+# DET_RC / DET_OUT_TEXT / DET_OUTPUT_TEXT.
+run_determine_block() {
+    local ref_type="$1" ref_name="$2" input_tag="$3"
+    : > "$DET_OUTPUT_FILE"
+    DET_RC=0
+    (
+        cd "$FIXTURE" || exit 99
+        unset EVENT_NAME INPUT_PUBLISH COMMIT_SHA
+        export REF_TYPE="$ref_type" REF_NAME="$ref_name" INPUT_TAG="$input_tag"
+        export GITHUB_OUTPUT="$DET_OUTPUT_FILE"
+        bash "$DET_BLOCK" > "$DET_LOG" 2>&1
+    ) || DET_RC=$?
+    DET_OUT_TEXT="$(cat "$DET_LOG")"
+    DET_OUTPUT_TEXT="$(cat "$DET_OUTPUT_FILE")"
+}
+
+# run_build_block_unset <fixture>
+# Runs the build block with all six workflow env vars unset (not
+# merely empty), exercising the `${VAR:-}` fallbacks under `set -u`.
+run_build_block_unset() {
+    local fixture="$1"
+    rm -rf -- "$fixture/dist"
+    BUILD_RC=0
+    (
+        cd "$fixture" || exit 99
+        unset REF_TYPE REF_NAME INPUT_TAG COMMIT_SHA EVENT_NAME INPUT_PUBLISH
+        bash "$BUILD_BLOCK" > "$BUILD_LOG" 2>&1
+    ) || BUILD_RC=$?
+    BUILD_OUT_TEXT="$(cat "$BUILD_LOG")"
+}
+
+# run_determine_block_unset
+# Runs the determine block with REF_TYPE/REF_NAME/INPUT_TAG unset.
+run_determine_block_unset() {
+    : > "$DET_OUTPUT_FILE"
+    DET_RC=0
+    (
+        cd "$FIXTURE" || exit 99
+        unset REF_TYPE REF_NAME INPUT_TAG EVENT_NAME INPUT_PUBLISH COMMIT_SHA
+        export GITHUB_OUTPUT="$DET_OUTPUT_FILE"
+        bash "$DET_BLOCK" > "$DET_LOG" 2>&1
+    ) || DET_RC=$?
+    DET_OUT_TEXT="$(cat "$DET_LOG")"
+    DET_OUTPUT_TEXT="$(cat "$DET_OUTPUT_FILE")"
+}
+
+# run_build_block_no_git <fixture>
+# Runs the build block with PATH pointing at an empty farm dir (no
+# git executable) via the absolute bash path captured at startup.
+run_build_block_no_git() {
+    local fixture="$1"
+    rm -rf -- "$fixture/dist"
+    BUILD_RC=0
+    (
+        cd "$fixture" || exit 99
+        export REF_TYPE="tag" REF_NAME="v1.2.3" INPUT_TAG=""
+        export COMMIT_SHA="$HEAD_SHA" EVENT_NAME="push" INPUT_PUBLISH=""
+        export PATH="$FARM_DIR"
+        "$BASH_BIN" "$BUILD_BLOCK" > "$BUILD_LOG" 2>&1
+    ) || BUILD_RC=$?
+    BUILD_OUT_TEXT="$(cat "$BUILD_LOG")"
+}
+
+# run_determine_block_no_git
+# Runs the determine block on a valid tag with no git on PATH.
+run_determine_block_no_git() {
+    : > "$DET_OUTPUT_FILE"
+    DET_RC=0
+    (
+        cd "$FIXTURE" || exit 99
+        unset EVENT_NAME INPUT_PUBLISH COMMIT_SHA
+        export REF_TYPE="tag" REF_NAME="v1.2.3" INPUT_TAG=""
+        export GITHUB_OUTPUT="$DET_OUTPUT_FILE"
+        export PATH="$FARM_DIR"
+        "$BASH_BIN" "$DET_BLOCK" > "$DET_LOG" 2>&1
+    ) || DET_RC=$?
+    DET_OUT_TEXT="$(cat "$DET_LOG")"
+    DET_OUTPUT_TEXT="$(cat "$DET_OUTPUT_FILE")"
+}
+
+# setup_case_dir <name>
+# Creates a fresh per-case directory (with an empty release-assets/
+# and a fake-gh state dir holding an empty calls.log) for the verify
+# and generate cases. Results are picked up via CASE_DIR / STATE_DIR.
+setup_case_dir() {
+    local name="$1"
+    CASE_DIR="$SANDBOX/cases/$name"
+    STATE_DIR="$CASE_DIR/state"
+    mkdir -p "$CASE_DIR/release-assets" "$STATE_DIR"
+    : > "$STATE_DIR/calls.log"
+}
+
+# write_ref_state <sha> <type>
+# Writes the fake-gh `ref.json` returned for GET git/ref/tags/<tag>.
+write_ref_state() {
+    local sha="$1" type="$2"
+    printf '{"ref":"refs/tags/%s","object":{"sha":"%s","type":"%s"}}\n' "${VERIFY_TAG:-}" "$sha" "$type" > "$STATE_DIR/ref.json"
+}
+
+# write_tag_state <tag-object-sha> <target-sha> <target-type>
+# Writes the fake-gh `tag-<sha>.json` returned for GET git/tags/<sha>
+# when peeling an annotated tag object.
+write_tag_state() {
+    local tag_sha="$1" target_sha="$2" target_type="$3"
+    printf '{"sha":"%s","ref":"refs/tags/%s","object":{"sha":"%s","type":"%s"}}\n' "$tag_sha" "${VERIFY_TAG:-}" "$target_sha" "$target_type" > "$STATE_DIR/tag-$tag_sha.json"
+}
+
+# count_calls <fixed-needle>
+# Prints the number of calls.log lines containing the needle (0 when
+# the log is missing, which setup_case_dir normally prevents).
+count_calls() {
+    local needle="$1" actual=0
+    if [ -f "$STATE_DIR/calls.log" ]; then
+        actual="$(grep -cF -- "$needle" "$STATE_DIR/calls.log" || true)"
+    fi
+    printf '%s' "${actual:-0}"
+}
+
+assert_call_count() {
+    # $1=expected count $2=fixed needle $3=message
+    local expected="$1" needle="$2" message="$3" actual=0
+    actual="$(count_calls "$needle")"
+    assert_eq "$expected" "$actual" "$message"
+}
+
+assert_call_count_at_least() {
+    # $1=minimum count $2=fixed needle $3=message
+    local minimum="$1" needle="$2" message="$3" actual=0
+    actual="$(count_calls "$needle")"
+    if [ "$actual" -ge "$minimum" ]; then
+        ok
+    else
+        fail "$message (expected at least $minimum, got $actual)"
+    fi
+}
+
+# run_verify_block <TAG> <EXPECTED_COMMIT>
+# Runs the extracted verify block in the current case dir with the
+# fake-gh bin dir first on PATH and GH_TOKEN/GITHUB_REPOSITORY/
+# FAKE_GH_STATE/TAG/EXPECTED_COMMIT exported. Result lands in
+# VERIFY_RC.
+run_verify_block() {
+    local tag="$1" expected_commit="$2"
+    VERIFY_RC=0
+    (
+        cd "$CASE_DIR" || exit 99
+        unset REF_TYPE REF_NAME INPUT_TAG COMMIT_SHA EVENT_NAME INPUT_PUBLISH
+        export PATH="$FAKE_BIN:$PATH"
+        export GH_TOKEN="fake-token"
+        export GITHUB_REPOSITORY="owner/repo"
+        export FAKE_GH_STATE="$STATE_DIR"
+        export TAG="$tag" EXPECTED_COMMIT="$expected_commit"
+        bash "$VERIFY_BLOCK" > "$VERIFY_LOG" 2>&1
+    ) || VERIFY_RC=$?
+}
+
+# run_generate_block <TAG>
+# Runs the extracted generate block in the current case dir with only
+# TAG exported (per the step contract). Result lands in GEN_RC.
+run_generate_block() {
+    local tag="$1"
+    GEN_RC=0
+    (
+        cd "$CASE_DIR" || exit 99
+        unset EXPECTED_COMMIT GH_TOKEN GITHUB_REPOSITORY FAKE_GH_STATE
+        unset REF_TYPE REF_NAME INPUT_TAG COMMIT_SHA EVENT_NAME INPUT_PUBLISH
+        export TAG="$tag"
+        bash "$GEN_BLOCK" > "$GEN_LOG" 2>&1
+    ) || GEN_RC=$?
+}
+
+echo "== Structural asserts on release-packages.yml =="
+
+if [ ! -f "$WORKFLOW" ]; then
+    fail "workflow file exists: $WORKFLOW"
+    echo "FAIL: $FAIL check(s) failed ($PASS passed)" >&2
+    exit 1
+fi
+
+build_section="$(awk '{ sub(/\r$/, "") } /^  build-source:/ {in_section = 1} /^  publish-release:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
+publish_section="$(awk '{ sub(/\r$/, "") } /^  publish-release:/ {in_section = 1} in_section {print}' "$WORKFLOW")"
+header_section="$(awk '{ sub(/\r$/, "") } /^jobs:/ {exit} {print}' "$WORKFLOW")"
+publish_inputs_section="$(awk '{ sub(/\r$/, "") } /^      publish:/ {in_section = 1} /^      tag:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
+tag_inputs_section="$(awk '{ sub(/\r$/, "") } /^      tag:/ {in_section = 1} /^permissions:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
+build_step_section="$(awk '{ sub(/\r$/, "") } /- name: Create source tarball/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$WORKFLOW")"
+det_step_section="$(awk '{ sub(/\r$/, "") } /- name: Determine Release Tag/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$WORKFLOW")"
+build_checkout_section="$(printf '%s\n' "$build_section" | awk '{ sub(/\r$/, "") } /- name: Checkout repository/ {in_step = 1} in_step && !/- name: Checkout repository/ && /^[[:space:]]*- name:/ {exit} in_step {print}')"
+build_upload_step_section="$(printf '%s\n' "$build_section" | awk '{ sub(/\r$/, "") } /- name: Upload Source Tarball artifact/ {in_step = 1} in_step && !/- name: Upload Source Tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}')"
+build_step_env_section="$(printf '%s\n' "$build_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+det_step_env_section="$(printf '%s\n' "$det_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+download_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Download source tarball artifact/ {in_step = 1} in_step && !/- name: Download source tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}')"
+verify_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Verify release tag and artifact provenance/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
+gen_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Generate SHA256SUMS/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
+publish_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Publish to GitHub Release/ {in_step = 1} in_step {print}')"
+verify_step_env_section="$(printf '%s\n' "$verify_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+gen_step_env_section="$(printf '%s\n' "$gen_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+publish_step_stripped_section="$(printf '%s\n' "$publish_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+
+# Publish gate: extract the job-level `if:` line from the
+# publish-release section, squeeze internal whitespace, and compare
+# against the exact required expression. Any regrouping of the
+# &&/|| clauses changes the string and fails this assert.
+# The line is anchored to exactly 4 spaces (`    if:`, the
+# jobs.<job> key level in this file); step-level `if:` keys are
+# indented further, so the exact expression on a step cannot pass.
+# This fail-closes if the workflow is ever reindented.
+publish_if_raw="$(printf '%s\n' "$publish_section" | awk '/^    if:/ {sub(/^    if:[[:space:]]*/, ""); print; exit}')"
+publish_if_line="$(printf '%s' "$publish_if_raw" | awk '{ sub(/\r$/, ""); gsub(/[ \t]+/, " "); print }' | sed -e 's/^ //' -e 's/ $//')"
+expected_gate="(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)"
+
+assert_file_matches '^  build-source:' "$WORKFLOW" "job key build-source exists"
+assert_file_matches '^  publish-release:' "$WORKFLOW" "job key publish-release exists"
+assert_file_not_matches '^  build-deb:' "$WORKFLOW" "no build-deb job key"
+assert_file_not_matches '^  build-rpm:' "$WORKFLOW" "no build-rpm job key"
+assert_file_not_matches '^  build-arch:' "$WORKFLOW" "no build-arch job key"
+
+assert_eq "$expected_gate" "$publish_if_line" "publish if exactly matches required gate expression"
+
+assert_matches '^    needs:[[:space:]]*\[build-source\]' "$publish_section" "publish-release needs build-source (anchored)"
+assert_matches '^[[:space:]]*contents:[[:space:]]*read[[:space:]]*$' "$header_section" "top-level contents: read permission"
+assert_matches '^      contents:[[:space:]]*write[[:space:]]*$' "$publish_section" "publish job has contents: write permission (anchored)"
+assert_not_matches '^[[:space:]]*contents:[[:space:]]*write[[:space:]]*$' "$build_section" "build job does not grant contents: write"
+assert_not_contains 'write-all' "$build_section" "build job does not grant write-all permission"
+
+assert_matches '^[[:space:]]*type:[[:space:]]*boolean[[:space:]]*$' "$publish_inputs_section" "publish input is boolean"
+assert_matches '^[[:space:]]*default:[[:space:]]*false[[:space:]]*$' "$publish_inputs_section" "publish input defaults to false"
+assert_matches "^[[:space:]]*default:[[:space:]]*''[[:space:]]*\$" "$tag_inputs_section" "tag input default is empty"
+assert_not_matches "^[[:space:]]*default:[[:space:]]*'v1[.]94[.]10'[[:space:]]*\$" "$tag_inputs_section" "tag input has no hardcoded default tag"
+
+assert_matches '^[[:space:]]*persist-credentials:[[:space:]]*false[[:space:]]*$' "$build_checkout_section" "build checkout step disables persisted credentials (anchored)"
+
+assert_matches '^[[:space:]]*if-no-files-found:[[:space:]]*error[[:space:]]*$' "$build_upload_step_section" "upload fails when no files found"
+assert_contains_line 'target_commitish: ${{ github.sha }}' "$publish_step_stripped_section" "publish pins target_commitish to github.sha"
+assert_contains_line 'tag_name: ${{ steps.get_tag.outputs.tag }}' "$publish_step_stripped_section" "publish tag_name comes from get_tag output"
+
+# Phase 2 concurrency/timeouts: no workflow-level concurrency (the
+# header section ends at `jobs:`); publish-release carries job-level
+# concurrency keyed by the effective tag, namespaced with the
+# `release-packages-` prefix, never cancelling the running publish
+# (only the latest pending same-group run is retained), and fixed
+# job timeouts. The group/cancel lines are
+# anchored to exactly 6 spaces (the concurrency subkey level,
+# jobs.<job>.concurrency.<key>) inside the publish section and
+# whitespace-normalized like the gate assert above.
+assert_not_matches '^concurrency:' "$header_section" "no workflow-level concurrency before jobs:"
+publish_group_raw="$(printf '%s\n' "$publish_section" | awk '/^      group:/ {sub(/^      group:[[:space:]]*/, ""); print; exit}')"
+publish_group_line="$(printf '%s' "$publish_group_raw" | awk '{ sub(/\r$/, ""); gsub(/[ \t]+/, " "); print }' | sed -e 's/^ //' -e 's/ $//')"
+expected_concurrency_group='release-packages-${{ (github.ref_type == '\''tag'\'' && github.ref_name) || (github.event_name == '\''workflow_dispatch'\'' && inputs.publish == true && inputs.tag) || format('\''build-{0}'\'', github.ref) }}'
+assert_eq "$expected_concurrency_group" "$publish_group_line" "publish concurrency group exactly matches required expression"
+assert_matches '^      cancel-in-progress:[[:space:]]*false[[:space:]]*$' "$publish_section" "publish concurrency cancel-in-progress is false (anchored)"
+assert_matches '^    timeout-minutes:[[:space:]]*15[[:space:]]*$' "$build_section" "build-source timeout-minutes is 15 (anchored)"
+assert_matches '^    timeout-minutes:[[:space:]]*30[[:space:]]*$' "$publish_section" "publish-release timeout-minutes is 30 (anchored)"
+
+# Phase 3 determinism pin: the build job (the one running
+# `git archive`) is pinned to ubuntu-24.04 to reduce tooling drift;
+# publish-release stays on ubuntu-latest. Anchored to exactly 4
+# spaces (the jobs.<job> key level) within each section.
+assert_matches '^    runs-on: ubuntu-24.04$' "$build_section" "build-source runs-on is ubuntu-24.04 (anchored)"
+assert_matches '^    runs-on: ubuntu-latest$' "$publish_section" "publish-release runs-on is ubuntu-latest (anchored)"
+
+# Phase 3 header caveat: the 403 dispatch tag-creation failure mode
+# is documented in the workflow (whole-file check; no exact prose
+# sentence is asserted).
+assert_file_contains 'Resource not accessible by integration' "$WORKFLOW" "workflow documents the 403 dispatch tag-creation caveat"
+
+# The publish job needs no checkout (verification is via the API);
+# only the build job checks out (asserted in Phase 1 above).
+assert_not_contains 'actions/checkout@' "$publish_section" "publish job has no actions/checkout step"
+assert_not_contains '- name: Checkout repository' "$publish_section" "publish job has no Checkout repository step"
+
+# Download step: named artifact only, still merging.
+assert_matches '^[[:space:]]*name:[[:space:]]*source-tarball[[:space:]]*$' "$download_step_section" "download step name is source-tarball (anchored)"
+assert_matches '^[[:space:]]*merge-multiple:[[:space:]]*true[[:space:]]*$' "$download_step_section" "download step keeps merge-multiple: true"
+
+# Verify step sits between Determine and Generate in publish-release.
+verify_step_order="$(printf '%s\n' "$publish_section" | awk '/- name: Determine Release Tag/ {det = NR} /- name: Verify release tag and artifact provenance/ {ver = NR} /- name: Generate SHA256SUMS/ {gen = NR} END {print (det > 0 && ver > det && gen > ver) ? 1 : 0}')"
+assert_eq "1" "$verify_step_order" "verify step sits after Determine Release Tag and before Generate SHA256SUMS"
+
+# Verify/Generate step env contracts, checked on stripped sections.
+assert_contains_line 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$verify_step_env_section" "verify step env GH_TOKEN exactly secrets.GITHUB_TOKEN"
+assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$verify_step_env_section" "verify step env TAG exactly steps.get_tag.outputs.tag"
+assert_contains_line 'EXPECTED_COMMIT: ${{ github.sha }}' "$verify_step_env_section" "verify step env EXPECTED_COMMIT exactly github.sha"
+assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$gen_step_env_section" "generate step env TAG exactly steps.get_tag.outputs.tag"
+
+# Publish step payload: exact files, no overwrites, fail on unmatched.
+assert_contains_line 'overwrite_files: false' "$publish_step_stripped_section" "publish step overwrite_files is false exactly"
+assert_contains_line 'fail_on_unmatched_files: true' "$publish_step_stripped_section" "publish step fail_on_unmatched_files is true exactly"
+assert_contains_line 'release-assets/hp-chromebook-13-g1-linux-${{ steps.get_tag.outputs.tag }}.tar.gz' "$publish_step_stripped_section" "publish step files list exact tarball path"
+assert_contains_line 'release-assets/SHA256SUMS.txt' "$publish_step_stripped_section" "publish step files list exact SHA256SUMS.txt path"
+assert_not_contains 'release-assets/*' "$publish_step_section" "publish step has no release-assets/* wildcard"
+
+assert_contains_line 'REF_TYPE: ${{ github.ref_type }}' "$build_step_env_section" "build step env REF_TYPE exactly github.ref_type"
+assert_contains_line 'REF_NAME: ${{ github.ref_name }}' "$build_step_env_section" "build step env REF_NAME exactly github.ref_name"
+assert_contains_line 'EVENT_NAME: ${{ github.event_name }}' "$build_step_env_section" "build step env EVENT_NAME exactly github.event_name"
+assert_contains_line 'INPUT_TAG: ${{ inputs.tag }}' "$build_step_env_section" "build step env INPUT_TAG exactly inputs.tag"
+assert_contains_line 'INPUT_PUBLISH: ${{ inputs.publish }}' "$build_step_env_section" "build step env INPUT_PUBLISH exactly inputs.publish"
+assert_contains_line 'COMMIT_SHA: ${{ github.sha }}' "$build_step_env_section" "build step env COMMIT_SHA exactly github.sha"
+assert_contains_line 'REF_TYPE: ${{ github.ref_type }}' "$det_step_env_section" "determine step env REF_TYPE exactly github.ref_type"
+assert_contains_line 'REF_NAME: ${{ github.ref_name }}' "$det_step_env_section" "determine step env REF_NAME exactly github.ref_name"
+assert_contains_line 'INPUT_TAG: ${{ inputs.tag }}' "$det_step_env_section" "determine step env INPUT_TAG exactly inputs.tag"
+
+echo "== Extracted run blocks =="
+
+extract_run_block "Create source tarball" "$BUILD_BLOCK"
+extract_run_block "Determine Release Tag" "$DET_BLOCK"
+extract_run_block "Verify release tag and artifact provenance" "$VERIFY_BLOCK"
+extract_run_block "Generate SHA256SUMS" "$GEN_BLOCK"
+
+if [ ! -s "$BUILD_BLOCK" ]; then
+    fail "extraction produced a usable Create source tarball block"
+fi
+if [ ! -s "$DET_BLOCK" ]; then
+    fail "extraction produced a usable Determine Release Tag block"
+fi
+if [ ! -s "$VERIFY_BLOCK" ]; then
+    fail "extraction produced a usable Verify release tag and artifact provenance block"
+fi
+if [ ! -s "$GEN_BLOCK" ]; then
+    fail "extraction produced a usable Generate SHA256SUMS block"
+fi
+
+assert_file_matches '^set -euo pipefail' "$BUILD_BLOCK" "build block starts with set -euo pipefail"
+assert_file_matches '^set -euo pipefail' "$DET_BLOCK" "determine block starts with set -euo pipefail"
+assert_file_matches '^set -euo pipefail' "$VERIFY_BLOCK" "verify block starts with set -euo pipefail"
+assert_file_matches '^set -euo pipefail' "$GEN_BLOCK" "generate block starts with set -euo pipefail"
+assert_file_not_contains '${{' "$BUILD_BLOCK" "build block contains no GitHub expressions"
+assert_file_not_contains '${{' "$DET_BLOCK" "determine block contains no GitHub expressions"
+assert_file_not_contains '${{' "$VERIFY_BLOCK" "verify block contains no GitHub expressions"
+assert_file_not_contains '${{' "$GEN_BLOCK" "generate block contains no GitHub expressions"
+assert_file_contains 'git archive --format=tar.gz' "$BUILD_BLOCK" "build block sentinel: git archive --format=tar.gz"
+assert_contains_line 'sha256sum -- "dist/${tarball}"' "$(cat "$BUILD_BLOCK")" "build block sentinel: sha256sum provenance line"
+assert_file_not_contains 'ls -l' "$BUILD_BLOCK" "build block has no ls -l provenance line"
+assert_file_contains 'git check-ref-format' "$BUILD_BLOCK" "build block sentinel: git check-ref-format"
+assert_file_contains 'git check-ref-format' "$DET_BLOCK" "determine block sentinel: git check-ref-format"
+assert_file_contains 'GITHUB_OUTPUT' "$DET_BLOCK" "determine block sentinel: GITHUB_OUTPUT"
+assert_file_contains 'gh api' "$VERIFY_BLOCK" "verify block sentinel: gh api"
+assert_file_contains 'git/ref/tags/' "$VERIFY_BLOCK" "verify block sentinel: git/ref/tags/"
+assert_file_contains 'git/refs' "$VERIFY_BLOCK" "verify block sentinel: git/refs"
+assert_file_contains 'get-tar-commit-id' "$VERIFY_BLOCK" "verify block sentinel: get-tar-commit-id"
+assert_file_contains 'gzip -dc' "$VERIFY_BLOCK" "verify block sentinel: gzip -dc"
+assert_file_contains '(HTTP 404)' "$VERIFY_BLOCK" "verify block sentinel: (HTTP 404) 404 detection"
+assert_not_matches '\| git get-tar-commit-id' "$(cat "$VERIFY_BLOCK")" "verify block has no '| git get-tar-commit-id' pipe form"
+assert_file_contains 'check-ref-format' "$VERIFY_BLOCK" "verify block sentinel: git check-ref-format"
+assert_file_contains 'not a valid commit id' "$VERIFY_BLOCK" "verify block sentinel: embedded commit hex validation"
+assert_file_contains 'hp-chromebook-13-g1-linux-${TAG}' "$GEN_BLOCK" "generate block sentinel: expected tarball filename pattern"
+assert_file_contains '> SHA256SUMS.txt' "$GEN_BLOCK" "generate block sentinel: redirects to SHA256SUMS.txt"
+assert_file_not_contains 'assets=(' "$GEN_BLOCK" "generate block has no generic assets=( array"
+assert_file_not_contains 'nullglob' "$GEN_BLOCK" "generate block has no nullglob"
+
+if [ ! -s "$BUILD_BLOCK" ] || [ ! -s "$DET_BLOCK" ] || [ ! -s "$VERIFY_BLOCK" ] || [ ! -s "$GEN_BLOCK" ]; then
+    echo "FAIL: extraction failed; skipping executed cases" >&2
+    echo "FAIL: $FAIL check(s) failed ($PASS passed)" >&2
+    exit 1
+fi
+
+echo "== Build block cases =="
+
+make_fixture "$FIXTURE"
+HEAD_SHA="$(git -C "$FIXTURE" rev-parse HEAD)"
+SHORT_SHA="$(printf '%.7s' "$HEAD_SHA")"
+
+# B1: tag push names the tarball (and prefix) after the tag; untracked
+# junk and VCS/site/dist content never ship.
+run_build_block "$FIXTURE" "tag" "v1.2.3" "" "$HEAD_SHA" "push" ""
+assert_eq "0" "$BUILD_RC" "B1 tag push build exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-v1.2.3.tar.gz" "B1 tag tarball exists"
+listing=""
+if [ -f "$FIXTURE/dist/${TARBALL_PREFIX}-v1.2.3.tar.gz" ]; then
+    listing="$(tar -tzf "$FIXTURE/dist/${TARBALL_PREFIX}-v1.2.3.tar.gz")"
+fi
+assert_contains "${TARBALL_PREFIX}-v1.2.3/README.md" "$listing" "B1 tarball lists prefixed README.md"
+assert_contains "${TARBALL_PREFIX}-v1.2.3/hello.sh" "$listing" "B1 tarball lists prefixed hello.sh"
+assert_not_contains "${TARBALL_PREFIX}-v1.2.3/.env" "$listing" "B1 tarball excludes .env"
+assert_not_contains "${TARBALL_PREFIX}-v1.2.3/site/" "$listing" "B1 tarball excludes site/"
+assert_not_contains "${TARBALL_PREFIX}-v1.2.3/dist/" "$listing" "B1 tarball excludes dist/"
+assert_not_contains "${TARBALL_PREFIX}-v1.2.3/untracked.txt" "$listing" "B1 tarball excludes untracked.txt"
+assert_not_contains "${TARBALL_PREFIX}-v1.2.3/.git/" "$listing" "B1 tarball excludes .git/"
+
+# B2: branch dispatch with publish=true names the tarball after INPUT_TAG.
+run_build_block "$FIXTURE" "branch" "main" "v1.94.10" "$HEAD_SHA" "workflow_dispatch" "true"
+assert_eq "0" "$BUILD_RC" "B2 dispatch publish build exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-v1.94.10.tar.gz" "B2 dispatch tarball named by INPUT_TAG"
+
+# B3: dispatch with publish=true requires INPUT_TAG and fails early.
+run_build_block "$FIXTURE" "branch" "main" "" "$HEAD_SHA" "workflow_dispatch" "true"
+assert_eq "1" "$BUILD_RC" "B3 dispatch publish without tag exits 1"
+assert_no_tarball "$FIXTURE" "B3 dispatch publish without tag creates no tarball"
+assert_contains "set the 'tag' input" "$BUILD_OUT_TEXT" "B3 error gives set-tag-input guidance"
+
+# B4: dispatch with publish=false ignores INPUT_TAG (with a warning)
+# and falls back to the short commit SHA.
+run_build_block "$FIXTURE" "branch" "main" "v9.9.9" "$HEAD_SHA" "workflow_dispatch" "false"
+assert_eq "0" "$BUILD_RC" "B4 dispatch no-publish build exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-${SHORT_SHA}.tar.gz" "B4 tarball named by short SHA, not INPUT_TAG"
+assert_tarball_absent "$FIXTURE" "${TARBALL_PREFIX}-v9.9.9.tar.gz" "B4 no tarball named by ignored INPUT_TAG"
+assert_contains '::warning::' "$BUILD_OUT_TEXT" "B4 emits a ::warning:: for the ignored tag input"
+assert_contains_re 'ignored|ignoring' "$BUILD_OUT_TEXT" "B4 warning says the tag input is ignored"
+assert_contains_re 'INPUT_TAG|tag input' "$BUILD_OUT_TEXT" "B4 warning mentions the tag input"
+
+# B5: dispatch with publish=false and no tag input also uses short SHA.
+run_build_block "$FIXTURE" "branch" "main" "" "$HEAD_SHA" "workflow_dispatch" "false"
+assert_eq "0" "$BUILD_RC" "B5 dispatch no-publish untagged build exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-${SHORT_SHA}.tar.gz" "B5 tarball named by short SHA"
+assert_not_contains '::warning::' "$BUILD_OUT_TEXT" "B5 no warning when no tag input is ignored"
+
+# B6: with every env var empty, fall back to `git rev-parse` in the repo.
+run_build_block "$FIXTURE" "" "" "" "" "" ""
+assert_eq "0" "$BUILD_RC" "B6 all-env-empty build exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-${SHORT_SHA}.tar.gz" "B6 tarball named by rev-parse fallback"
+
+# B6b: with every env var unset (not merely empty), the same fallback
+# applies under `set -u`.
+run_build_block_unset "$FIXTURE"
+assert_eq "0" "$BUILD_RC" "B6b all-env-unset build exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-${SHORT_SHA}.tar.gz" "B6b tarball named by rev-parse fallback"
+
+# B6c: a tag ref on workflow_dispatch with publish=false still names
+# the tarball after the tag (the tag-ref branch ignores publish
+# intent; the counterpart determine case is D7).
+run_build_block "$FIXTURE" "tag" "v1.2.3" "" "$HEAD_SHA" "workflow_dispatch" "false"
+assert_eq "0" "$BUILD_RC" "B6c tag ref dispatch publish=false build exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-v1.2.3.tar.gz" "B6c tarball named by tag ref"
+
+# B7: a conflicting INPUT_TAG on a tag ref fails; an equal one passes.
+run_build_block "$FIXTURE" "tag" "v1.2.3" "v9.9.9" "$HEAD_SHA" "workflow_dispatch" "true"
+assert_eq "1" "$BUILD_RC" "B7 conflicting INPUT_TAG on tag ref exits 1"
+assert_no_tarball "$FIXTURE" "B7 conflicting INPUT_TAG creates no tarball"
+run_build_block "$FIXTURE" "tag" "v1.2.3" "v1.2.3" "$HEAD_SHA" "workflow_dispatch" "true"
+assert_eq "0" "$BUILD_RC" "B7 equal INPUT_TAG on tag ref exits 0"
+assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-v1.2.3.tar.gz" "B7 equal INPUT_TAG tarball named by tag"
+
+# B8: COMMIT_SHA must match the checked-out HEAD.
+run_build_block "$FIXTURE" "tag" "v1.2.3" "" "0000000000000000000000000000000000000000" "push" ""
+assert_eq "1" "$BUILD_RC" "B8 COMMIT_SHA mismatch exits 1"
+assert_no_tarball "$FIXTURE" "B8 COMMIT_SHA mismatch creates no tarball"
+
+# B8b: a second, valid commit proves the guard is attributable: with
+# HEAD at commit2 and COMMIT_SHA=commit1 (a real commit), the build
+# must fail -- without the guard it would archive commit1 and exit 0.
+# A control run with COMMIT_SHA=commit2 succeeds on the same fixture.
+make_fixture "$FIXTURE_HEAD"
+HEAD1_SHA="$(git -C "$FIXTURE_HEAD" rev-parse HEAD)"
+printf '%s\n' "second commit content" >> "$FIXTURE_HEAD/hello.sh"
+git -C "$FIXTURE_HEAD" add hello.sh
+GIT_AUTHOR_DATE="2020-01-02T00:00:00+00:00" \
+    GIT_COMMITTER_DATE="2020-01-02T00:00:00+00:00" \
+    git -C "$FIXTURE_HEAD" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "second fixture commit"
+HEAD2_SHA="$(git -C "$FIXTURE_HEAD" rev-parse HEAD)"
+run_build_block "$FIXTURE_HEAD" "tag" "v1.2.3" "" "$HEAD1_SHA" "push" ""
+assert_eq "1" "$BUILD_RC" "B8b COMMIT_SHA=first commit while HEAD=second exits 1"
+assert_no_tarball "$FIXTURE_HEAD" "B8b stale COMMIT_SHA creates no tarball"
+run_build_block "$FIXTURE_HEAD" "tag" "v1.2.3" "" "$HEAD2_SHA" "push" ""
+assert_eq "0" "$BUILD_RC" "B8b COMMIT_SHA=HEAD control exits 0"
+assert_tarball_exists "$FIXTURE_HEAD" "${TARBALL_PREFIX}-v1.2.3.tar.gz" "B8b control tarball exists"
+
+# B8c: tag-ref names that pass the allowlist but are invalid git refs
+# are rejected by check-ref-format before any tarball is created.
+for bad_tag_ref in 'v1.2.3.lock' 'v1.2.3.'; do
+    run_build_block "$FIXTURE" "tag" "$bad_tag_ref" "" "$HEAD_SHA" "push" ""
+    assert_eq "1" "$BUILD_RC" "B8c invalid tag ref $bad_tag_ref rejected"
+    assert_no_tarball "$FIXTURE" "B8c invalid tag ref $bad_tag_ref creates no tarball"
+done
+
+# B8d: with no git on PATH the build fails at the git guard, before
+# mkdir/archive, with a git-required error.
+run_build_block_no_git "$FIXTURE"
+assert_eq "1" "$BUILD_RC" "B8d build without git exits 1"
+assert_no_tarball "$FIXTURE" "B8d build without git creates no tarball"
+assert_contains "git is required" "$BUILD_OUT_TEXT" "B8d error mentions git is required"
+
+# B9: invalid versions rejected via dispatch+publish INPUT_TAG; valid
+# controls pass the allowlist and check-ref-format.
+invalid_tags=(
+    'v1.2.3.lock'
+    'v1.2.3.'
+    'v1..2'
+    '-rf'
+    '.v1'
+    '_v1'
+    'v1/2'
+    'v1 2'
+    'v1;id'
+    'v1$(id)'
+    'v1:2'
+    $'v1\ntag=pwned'
+)
+for bad_tag in "${invalid_tags[@]}"; do
+    printf -v bad_quoted '%q' "$bad_tag"
+    run_build_block "$FIXTURE" "branch" "main" "$bad_tag" "$HEAD_SHA" "workflow_dispatch" "true"
+    assert_eq "1" "$BUILD_RC" "B9 invalid INPUT_TAG=$bad_quoted rejected"
+    assert_no_tarball "$FIXTURE" "B9 invalid INPUT_TAG=$bad_quoted creates no tarball"
+done
+
+valid_tags=(
+    '1.2.3'
+    'v1_2-3.x'
+    'v1.LOCK'
+)
+for good_tag in "${valid_tags[@]}"; do
+    run_build_block "$FIXTURE" "branch" "main" "$good_tag" "$HEAD_SHA" "workflow_dispatch" "true"
+    assert_eq "0" "$BUILD_RC" "B9 valid INPUT_TAG=$good_tag accepted"
+    assert_tarball_exists "$FIXTURE" "${TARBALL_PREFIX}-${good_tag}.tar.gz" "B9 valid INPUT_TAG=$good_tag tarball exists"
+done
+
+# B10: identical commit content/dates in a second repo produce a
+# byte-identical tarball (archive determinism follows the commit).
+echo "== Build determinism (B10) =="
+make_fixture "$FIXTURE_DET"
+HEAD_SHA_DET="$(git -C "$FIXTURE_DET" rev-parse HEAD)"
+run_build_block "$FIXTURE_DET" "tag" "v1.2.3" "" "$HEAD_SHA_DET" "push" ""
+assert_eq "0" "$BUILD_RC" "B10 second fixture build exits 0"
+run_build_block "$FIXTURE" "tag" "v1.2.3" "" "$HEAD_SHA" "push" ""
+assert_eq "0" "$BUILD_RC" "B10 first fixture rebuild exits 0"
+tarball_one="$FIXTURE/dist/${TARBALL_PREFIX}-v1.2.3.tar.gz"
+tarball_two="$FIXTURE_DET/dist/${TARBALL_PREFIX}-v1.2.3.tar.gz"
+if [ -f "$tarball_one" ] && [ -f "$tarball_two" ]; then
+    sum_one="$(sha256sum -- "$tarball_one" | awk '{print $1}')"
+    sum_two="$(sha256sum -- "$tarball_two" | awk '{print $1}')"
+    assert_eq "$sum_one" "$sum_two" "B10 tarballs from identical commits are byte-identical"
+else
+    fail "B10 both tarballs exist for comparison"
+fi
+
+echo "== Determine Release Tag cases =="
+
+# D1: tag push takes the tag from the ref.
+run_determine_block "tag" "v1.2.3" ""
+assert_eq "0" "$DET_RC" "D1 tag push determine exits 0"
+assert_eq "tag=v1.2.3" "$DET_OUTPUT_TEXT" "D1 GITHUB_OUTPUT is exactly tag=v1.2.3"
+
+# D2: branch dispatch takes the tag from INPUT_TAG.
+run_determine_block "branch" "main" "v2.0.0"
+assert_eq "0" "$DET_RC" "D2 dispatch determine exits 0"
+assert_eq "tag=v2.0.0" "$DET_OUTPUT_TEXT" "D2 GITHUB_OUTPUT is exactly tag=v2.0.0"
+
+# D3: branch without INPUT_TAG fails and writes nothing.
+run_determine_block "branch" "main" ""
+assert_eq "1" "$DET_RC" "D3 untagged dispatch determine exits 1"
+assert_file_empty "$DET_OUTPUT_FILE" "D3 GITHUB_OUTPUT stays empty"
+assert_contains "No release tag" "$DET_OUT_TEXT" "D3 error mentions No release tag"
+
+# D4: conflicting INPUT_TAG on a tag ref fails; an equal one passes.
+run_determine_block "tag" "v1.2.3" "v9.9.9"
+assert_eq "1" "$DET_RC" "D4 conflicting INPUT_TAG determine exits 1"
+assert_file_empty "$DET_OUTPUT_FILE" "D4 conflict leaves GITHUB_OUTPUT empty"
+run_determine_block "tag" "v1.2.3" "v1.2.3"
+assert_eq "0" "$DET_RC" "D4 equal INPUT_TAG determine exits 0"
+assert_eq "tag=v1.2.3" "$DET_OUTPUT_TEXT" "D4 equal INPUT_TAG GITHUB_OUTPUT is tag=v1.2.3"
+
+# D5: invalid tags are rejected before GITHUB_OUTPUT is written, so a
+# newline can never inject a second output key.
+invalid_det_tags=(
+    'v1.2.3.lock'
+    'v1.2.3.'
+    'v1..2'
+    $'v1\ntag=pwned'
+    $'v1\n'
+    '-rf'
+)
+for bad_tag in "${invalid_det_tags[@]}"; do
+    printf -v bad_quoted '%q' "$bad_tag"
+    run_determine_block "branch" "main" "$bad_tag"
+    assert_eq "1" "$DET_RC" "D5 invalid INPUT_TAG=$bad_quoted rejected"
+    assert_file_empty "$DET_OUTPUT_FILE" "D5 invalid INPUT_TAG=$bad_quoted leaves GITHUB_OUTPUT empty"
+done
+
+# D6: tag-ref names that pass the allowlist but are invalid git refs
+# are rejected by check-ref-format before GITHUB_OUTPUT is written.
+for bad_tag_ref in 'v1.2.3.lock' 'v1.2.3.'; do
+    run_determine_block "tag" "$bad_tag_ref" ""
+    assert_eq "1" "$DET_RC" "D6 invalid tag ref $bad_tag_ref rejected"
+    assert_file_empty "$DET_OUTPUT_FILE" "D6 invalid tag ref $bad_tag_ref leaves GITHUB_OUTPUT empty"
+done
+
+# D7: a tag ref still resolves to the tag name in the determine
+# block (counterpart of B6c; publish intent is a job-gate concern,
+# not a determine-block concern).
+run_determine_block "tag" "v1.2.3" ""
+assert_eq "0" "$DET_RC" "D7 tag ref determine exits 0"
+assert_eq "tag=v1.2.3" "$DET_OUTPUT_TEXT" "D7 GITHUB_OUTPUT is tag=v1.2.3"
+
+# D8: with REF_TYPE/REF_NAME/INPUT_TAG unset, determine fails with
+# the No-release-tag error and writes nothing.
+run_determine_block_unset
+assert_eq "1" "$DET_RC" "D8 all-env-unset determine exits 1"
+assert_file_empty "$DET_OUTPUT_FILE" "D8 GITHUB_OUTPUT stays empty"
+assert_contains "No release tag" "$DET_OUT_TEXT" "D8 error mentions No release tag"
+
+# D9: with no git on PATH a valid tag still fails at the git guard
+# and writes nothing to GITHUB_OUTPUT.
+run_determine_block_no_git
+assert_eq "1" "$DET_RC" "D9 determine without git exits 1"
+assert_file_empty "$DET_OUTPUT_FILE" "D9 GITHUB_OUTPUT stays empty"
+assert_contains "git is required" "$DET_OUT_TEXT" "D9 error mentions git is required"
+
+echo "== Verify provenance and Generate SHA256SUMS cases =="
+
+# Fake `gh` shim, written by this test into the sandbox bin dir and
+# put first on PATH only for the verify cases. Driven by env
+# FAKE_GH_STATE pointing at a per-case state dir:
+#   ref.json         stdout for GET git/ref/tags/* (absent -> HTTP 404)
+#   tag-<sha>.json   stdout for GET git/tags/<sha> (absent -> HTTP 404)
+#   getfail500       if present, GET ref fails with HTTP 500
+#   create_mode      ok|fail403|race|lie for POST git/refs (default ok)
+#   race_sha         sha written by the race mode (default 111...40)
+# Every call is appended to calls.log as "<METHOD> <endpoint> <args>".
+# Unknown arguments/endpoints/modes exit 99 so drift fails loudly.
+mkdir -p "$FAKE_BIN"
+cat > "$FAKE_GH" << 'FAKE_GH_EOF'
+#!/usr/bin/env bash
+state="${FAKE_GH_STATE:?FAKE_GH_STATE is required}"
+orig_args="$*"
+method="GET"
+endpoint=""
+field_sha=""
+field_ref=""
+# Only the argument forms the workflow actually uses are supported:
+# `api <endpoint>` (implicit GET), `api -X POST <endpoint>`, and
+# separate-arg `-f k=v`. Anything else exits 99 so drift fails loudly.
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        api)
+            shift
+            ;;
+        -X)
+            if [ "$#" -lt 2 ]; then
+                echo "gh fake: $1 requires an argument" >&2
+                exit 99
+            fi
+            method="$2"
+            shift 2
+            ;;
+        -f)
+            if [ "$#" -lt 2 ]; then
+                echo "gh fake: $1 requires an argument" >&2
+                exit 99
+            fi
+            case "$2" in
+                sha=*) field_sha="${2#sha=}" ;;
+                ref=*) field_ref="${2#ref=}" ;;
+                *)
+                    echo "gh fake: unsupported -f argument: $2" >&2
+                    exit 99
+                    ;;
+            esac
+            shift 2
+            ;;
+        -*)
+            echo "gh fake: unsupported argument: $1" >&2
+            exit 99
+            ;;
+        *)
+            if [ -n "$endpoint" ]; then
+                echo "gh fake: unexpected positional argument: $1" >&2
+                exit 99
+            fi
+            endpoint="$1"
+            shift
+            ;;
+    esac
+done
+endpoint="${endpoint#/}"
+if [ -z "$endpoint" ]; then
+    echo "gh fake: missing endpoint" >&2
+    exit 99
+fi
+method="$(printf '%s' "$method" | tr '[:lower:]' '[:upper:]')"
+mkdir -p "$state"
+printf '%s %s %s\n' "$method" "$endpoint" "$orig_args" >> "$state/calls.log"
+case "$method" in
+    GET|POST) ;;
+    *)
+        echo "gh fake: unsupported method: $method" >&2
+        exit 99
+        ;;
+esac
+kind=""
+case "$endpoint" in
+    */git/ref/tags/*) kind="get_ref" ;;
+    */git/tags/*) kind="get_tag" ;;
+    */git/refs) kind="post_refs" ;;
+    *)
+        echo "gh fake: unknown endpoint: $endpoint" >&2
+        exit 99
+        ;;
+esac
+if [ "$kind" = "post_refs" ] && [ "$method" != "POST" ]; then
+    echo "gh fake: git/refs requires POST, got $method" >&2
+    exit 99
+fi
+if [ "$kind" != "post_refs" ] && [ "$method" != "GET" ]; then
+    echo "gh fake: $endpoint requires GET, got $method" >&2
+    exit 99
+fi
+json=""
+case "$kind" in
+    get_ref)
+        if [ -f "$state/getfail500" ]; then
+            echo "gh: Server Error (HTTP 500)" >&2
+            exit 1
+        fi
+        if [ -f "$state/ref.json" ]; then
+            json="$(cat "$state/ref.json")"
+        else
+            echo "gh: Not Found (HTTP 404)" >&2
+            exit 1
+        fi
+        ;;
+    get_tag)
+        tag_sha="${endpoint##*/git/tags/}"
+        if [ -f "$state/tag-$tag_sha.json" ]; then
+            json="$(cat "$state/tag-$tag_sha.json")"
+        else
+            echo "gh: Not Found (HTTP 404)" >&2
+            exit 1
+        fi
+        ;;
+    post_refs)
+        if [ -z "$field_sha" ]; then
+            echo "gh fake: POST git/refs without a sha= field" >&2
+            exit 99
+        fi
+        mode="ok"
+        if [ -f "$state/create_mode" ]; then
+            mode="$(cat "$state/create_mode" | tr -d '[:space:]')"
+        fi
+        case "$mode" in
+            ok)
+                printf '{"ref":"%s","object":{"sha":"%s","type":"commit"}}\n' "$field_ref" "$field_sha" > "$state/ref.json"
+                json="$(cat "$state/ref.json")"
+                ;;
+            fail403)
+                echo "gh: Resource not accessible by integration (HTTP 403)" >&2
+                exit 1
+                ;;
+            race)
+                race_sha="1111111111111111111111111111111111111111"
+                if [ -f "$state/race_sha" ]; then
+                    race_sha="$(cat "$state/race_sha" | tr -d '[:space:]')"
+                fi
+                printf '{"ref":"%s","object":{"sha":"%s","type":"commit"}}\n' "$field_ref" "$race_sha" > "$state/ref.json"
+                echo "gh: Validation Failed (HTTP 422)" >&2
+                exit 1
+                ;;
+            lie)
+                json='{}'
+                ;;
+            *)
+                echo "gh fake: unknown create_mode: $mode" >&2
+                exit 99
+                ;;
+        esac
+        ;;
+esac
+printf '%s\n' "$json"
+FAKE_GH_EOF
+chmod +x "$FAKE_GH"
+if [ -x "$FAKE_GH" ]; then
+    ok
+else
+    fail "fake gh shim is executable"
+fi
+
+# Real tarball templates for the verify cases: one archived from the
+# fixture HEAD (embedded commit == HEAD_SHA) and one from the second
+# fixture commit (embedded commit == HEAD2_SHA), both named with the
+# expected tag prefix so only the embedded commit differs.
+VERIFY_TAG="v1.2.3"
+VERIFY_ASSET_NAME="${TARBALL_PREFIX}-${VERIFY_TAG}.tar.gz"
+VERIFY_ASSET_GOOD="$SANDBOX/verify-good.tar.gz"
+VERIFY_ASSET_OTHER="$SANDBOX/verify-other.tar.gz"
+OTHER_COMMIT_SHA="2222222222222222222222222222222222222222"
+TAG_OBJECT_SHA="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+TAG_OBJECT_SHA_2="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+BLOB_SHA="3333333333333333333333333333333333333333"
+git -C "$FIXTURE" archive --format=tar.gz --prefix="${TARBALL_PREFIX}-${VERIFY_TAG}/" --output="$VERIFY_ASSET_GOOD" "$HEAD_SHA"
+git -C "$FIXTURE_HEAD" archive --format=tar.gz --prefix="${TARBALL_PREFIX}-${VERIFY_TAG}/" --output="$VERIFY_ASSET_OTHER" "$HEAD2_SHA"
+if [ -f "$VERIFY_ASSET_GOOD" ]; then
+    ok
+else
+    fail "verify good template tarball created"
+fi
+if [ -f "$VERIFY_ASSET_OTHER" ]; then
+    ok
+else
+    fail "verify other-commit template tarball created"
+fi
+
+# V1: existing lightweight tag already at the expected commit.
+setup_case_dir "v1"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "0" "$VERIFY_RC" "V1 existing lightweight tag at expected commit exits 0"
+assert_file_contains "git/ref/tags/${VERIFY_TAG}" "$STATE_DIR/calls.log" "V1 resolved the tag via GET git/ref/tags"
+assert_call_count "0" "POST" "V1 makes no POST create call"
+
+# V2: existing lightweight tag at a different commit fails closed.
+setup_case_dir "v2"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$OTHER_COMMIT_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V2 existing tag at different commit exits 1"
+assert_call_count "0" "POST" "V2 makes no POST create call"
+
+# V3: annotated tag peeling to the expected commit passes.
+setup_case_dir "v3"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$TAG_OBJECT_SHA" "tag"
+write_tag_state "$TAG_OBJECT_SHA" "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "0" "$VERIFY_RC" "V3 annotated tag peeling to expected commit exits 0"
+assert_call_count "0" "POST" "V3 makes no POST create call"
+
+# V4: annotated tag peeling to a different commit fails.
+setup_case_dir "v4"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$TAG_OBJECT_SHA" "tag"
+write_tag_state "$TAG_OBJECT_SHA" "$OTHER_COMMIT_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V4 annotated tag peeling to different commit exits 1"
+assert_call_count "0" "POST" "V4 makes no POST create call"
+
+# V5: nested annotated tags (tag -> tag -> commit) peel to expected.
+setup_case_dir "v5"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$TAG_OBJECT_SHA" "tag"
+write_tag_state "$TAG_OBJECT_SHA" "$TAG_OBJECT_SHA_2" "tag"
+write_tag_state "$TAG_OBJECT_SHA_2" "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "0" "$VERIFY_RC" "V5 nested tag peeling to expected commit exits 0"
+assert_call_count "0" "POST" "V5 makes no POST create call"
+
+# V6: peeling that ends at a non-commit (blob) fails.
+setup_case_dir "v6"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$TAG_OBJECT_SHA" "tag"
+write_tag_state "$TAG_OBJECT_SHA" "$BLOB_SHA" "blob"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V6 tag peeling to a blob exits 1"
+assert_call_count "0" "POST" "V6 makes no POST create call"
+
+# V7: missing tag is created at EXPECTED_COMMIT, then re-read.
+setup_case_dir "v7"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "0" "$VERIFY_RC" "V7 missing tag created at expected commit exits 0"
+assert_call_count "1" "POST" "V7 POSTs the create exactly once"
+assert_file_contains "sha=${HEAD_SHA}" "$STATE_DIR/calls.log" "V7 POST creates the ref at EXPECTED_COMMIT"
+assert_file_contains "ref=refs/tags/${VERIFY_TAG}" "$STATE_DIR/calls.log" "V7 POST creates the ref for the requested tag"
+assert_call_count_at_least "2" "git/ref/tags/${VERIFY_TAG}" "V7 re-resolves the ref after creating it"
+
+# V8: missing tag, create forbidden (403) fails closed.
+setup_case_dir "v8"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+printf '%s\n' "fail403" > "$STATE_DIR/create_mode"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V8 missing tag with 403 create exits 1"
+assert_call_count "1" "POST" "V8 attempted the POST create exactly once"
+
+# V9: missing tag, create raced by a different ref appearing (422).
+setup_case_dir "v9"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+printf '%s\n' "race" > "$STATE_DIR/create_mode"
+printf '%s\n' "$OTHER_COMMIT_SHA" > "$STATE_DIR/race_sha"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V9 missing tag lost create race to a different commit exits 1"
+assert_call_count "1" "POST" "V9 attempted the POST create exactly once"
+
+# V10: missing tag, create claims success but writes nothing (lie);
+# the authoritative re-read still finds no ref, so it must fail.
+setup_case_dir "v10"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+printf '%s\n' "lie" > "$STATE_DIR/create_mode"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V10 missing tag with lying create exits 1"
+assert_call_count "1" "POST" "V10 attempted the POST create exactly once"
+
+# V11: GET failure other than 404 (500) fails without any create POST.
+setup_case_dir "v11"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+: > "$STATE_DIR/getfail500"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V11 GET ref HTTP 500 exits 1"
+assert_call_count "0" "POST" "V11 makes no POST create call on HTTP 500"
+
+# V12: expected asset missing from release-assets/ fails.
+setup_case_dir "v12"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V12 missing expected asset exits 1"
+
+# V13: asset whose embedded commit differs from EXPECTED_COMMIT fails.
+setup_case_dir "v13"
+cp -- "$VERIFY_ASSET_OTHER" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V13 embedded commit mismatch exits 1"
+
+# V14a: an extra regular file next to the expected asset fails.
+setup_case_dir "v14-extra"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+printf '%s\n' "extra" > "$CASE_DIR/release-assets/extra.txt"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V14 extra file in release-assets exits 1"
+
+# V14b: an extra dotfile next to the expected asset also fails.
+setup_case_dir "v14-dotfile"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+printf '%s\n' "hidden" > "$CASE_DIR/release-assets/.hidden"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V14 extra dotfile in release-assets exits 1"
+
+# V15: non-hex EXPECTED_COMMIT is rejected before any API call.
+setup_case_dir "v15"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "xyz-not-hex"
+assert_eq "1" "$VERIFY_RC" "V15 non-hex EXPECTED_COMMIT exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "V15 makes no gh calls for invalid EXPECTED_COMMIT"
+
+# V16: a tag that fails check-ref-format is rejected before any API.
+setup_case_dir "v16"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/${TARBALL_PREFIX}-v1.2.3.lock.tar.gz"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "v1.2.3.lock" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V16 invalid tag ref exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "V16 makes no gh calls for invalid tag ref"
+
+# V17: a large (>1MiB incompressible) asset still verifies. Regression
+# for the embedded-commit SIGPIPE blocker: piping `gzip -dc` into
+# `git get-tar-commit-id` (which exits after the pax header) makes
+# gzip die with SIGPIPE (141) under pipefail on multi-megabyte input.
+# The two-step decompress-to-tempfile form must exit 0 here.
+FIXTURE_BIG="$SANDBOX/fixture-big"
+VERIFY_ASSET_BIG="$SANDBOX/verify-big.tar.gz"
+make_fixture "$FIXTURE_BIG"
+head -c 2097152 /dev/urandom > "$FIXTURE_BIG/big.bin"
+git -C "$FIXTURE_BIG" add big.bin
+GIT_AUTHOR_DATE="2020-01-03T00:00:00+00:00" \
+    GIT_COMMITTER_DATE="2020-01-03T00:00:00+00:00" \
+    git -C "$FIXTURE_BIG" -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "big fixture commit"
+BIG_HEAD_SHA="$(git -C "$FIXTURE_BIG" rev-parse HEAD)"
+git -C "$FIXTURE_BIG" archive --format=tar.gz --prefix="${TARBALL_PREFIX}-${VERIFY_TAG}/" --output="$VERIFY_ASSET_BIG" "$BIG_HEAD_SHA"
+if [ -f "$VERIFY_ASSET_BIG" ]; then
+    ok
+else
+    fail "V17 big template tarball created"
+fi
+setup_case_dir "v17"
+cp -- "$VERIFY_ASSET_BIG" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$BIG_HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$BIG_HEAD_SHA"
+assert_eq "0" "$VERIFY_RC" "V17 large asset exits 0"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_contains "Verified ${VERIFY_TAG} -> ${BIG_HEAD_SHA}" "$verify_out" "V17 output contains Verified line"
+
+# V18: a truncated/corrupt gzip asset fails closed at the decompress
+# step, with an ::error:: and no Verified line.
+setup_case_dir "v18"
+head -c 64 -- "$VERIFY_ASSET_GOOD" > "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V18 corrupt asset exits 1"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_contains "::error::" "$verify_out" "V18 output contains ::error::"
+assert_contains "Failed to decompress" "$verify_out" "V18 error reports failed decompress"
+assert_not_contains "Verified " "$verify_out" "V18 output has no Verified line"
+
+# V19: valid gzip of non-tar content fails closed at the embedded
+# commit step, with an ::error:: and no Verified line.
+setup_case_dir "v19"
+printf '%s\n' "plain text, not a tar archive" | gzip -c > "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V19 valid-gzip non-tar asset exits 1"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_contains "::error::" "$verify_out" "V19 output contains ::error::"
+assert_contains "does not embed a git commit id" "$verify_out" "V19 error reports missing embedded commit id"
+assert_not_contains "Verified " "$verify_out" "V19 output has no Verified line"
+
+# V20: a ref object sha containing a newline followed by a forged
+# workflow command must not forge a column-0 ::error:: line when the
+# non-commit error renders it; the sha is %q-escaped mid-line. The
+# %s argument keeps the backslash-n as a JSON escape in ref.json, so
+# jq decodes the sha to a real newline at runtime.
+setup_case_dir "v20"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+printf '{"ref":"refs/tags/%s","object":{"sha":"%s","type":"blob"}}\n' "$VERIFY_TAG" 'abc123\n::error::FORGED_LINE' > "$STATE_DIR/ref.json"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V20 tag pointing to blob with forged-line sha exits 1"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_not_matches '^::error::FORGED_LINE' "$verify_out" "V20 output has no column-0 forged ::error:: line"
+assert_contains 'FORGED_LINE' "$verify_out" "V20 output contains escaped FORGED_LINE rendering"
+
+# V21: a crafted pax comment embedding a newline plus a forged
+# workflow command must fail the embedded-commit hex validation
+# without forging a column-0 ::error:: line; the %q rendering keeps
+# the forged text mid-line. The uncompressed tar's 40-byte comment
+# value is patched in place (same length) at the offset of
+# "comment=$HEAD_SHA", then gzipped under the expected asset name.
+setup_case_dir "v21"
+verify_uncompressed="$CASE_DIR/good.tar"
+git -C "$FIXTURE" archive --format=tar --prefix="${TARBALL_PREFIX}-${VERIFY_TAG}/" --output="$verify_uncompressed" "$HEAD_SHA"
+patch_offset="$(grep -abo "comment=${HEAD_SHA}" "$verify_uncompressed" | cut -d: -f1)"
+forged_value="$(printf 'abc\n::error::FORGED_LINE')"
+while [ "${#forged_value}" -lt 40 ]; do
+    forged_value="${forged_value}x"
+done
+printf '%s' "$forged_value" | dd of="$verify_uncompressed" conv=notrunc bs=1 seek="$((patch_offset + 8))" 2> /dev/null
+gzip -c -- "$verify_uncompressed" > "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V21 crafted pax comment with forged line exits 1"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_not_matches '^::error::FORGED_LINE' "$verify_out" "V21 output has no column-0 forged ::error:: line"
+assert_contains 'FORGED_LINE' "$verify_out" "V21 output contains escaped FORGED_LINE rendering"
+assert_contains 'not a valid commit id' "$verify_out" "V21 error reports embedded commit is not a valid commit id"
+
+# V22: a corrupt asset with a missing tag must fail on the local
+# payload checks before any tag creation: no POST (and no Verified
+# line), proving local checks precede tag resolution/creation.
+setup_case_dir "v22"
+head -c 64 -- "$VERIFY_ASSET_GOOD" > "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V22 missing tag with corrupt asset exits 1"
+assert_call_count "0" "POST" "V22 makes no POST create call when asset is corrupt"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_not_contains "Verified " "$verify_out" "V22 output has no Verified line"
+
+# V23: a tag that passes check-ref-format but fails the allowlist
+# (v1/2) is rejected by the Verify regex mirror before any gh call.
+setup_case_dir "v23"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block 'v1/2' "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V23 tag failing allowlist exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "V23 makes no gh calls for tag failing allowlist"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_contains 'Invalid release tag' "$verify_out" "V23 error reports invalid release tag"
+
+# G-N1: expected asset present -> exactly its bare-filename hash line,
+# and the generated file verifies with sha256sum -c.
+setup_case_dir "g-n1"
+printf '%s\n' "fixture tarball content" > "$CASE_DIR/release-assets/${TARBALL_PREFIX}-v1.2.3.tar.gz"
+run_generate_block "v1.2.3"
+assert_eq "0" "$GEN_RC" "G-N1 expected asset present exits 0"
+gen_sums="$CASE_DIR/release-assets/SHA256SUMS.txt"
+if [ -f "$gen_sums" ]; then
+    ok
+else
+    fail "G-N1 SHA256SUMS.txt created"
+fi
+gen_line_count=0
+if [ -f "$gen_sums" ]; then
+    gen_line_count="$(awk 'END {print NR}' "$gen_sums")"
+fi
+assert_eq "1" "$gen_line_count" "G-N1 SHA256SUMS.txt has exactly one line"
+assert_file_contains "${TARBALL_PREFIX}-v1.2.3.tar.gz" "$gen_sums" "G-N1 SHA256SUMS.txt names the expected tarball"
+assert_file_not_contains 'release-assets/' "$gen_sums" "G-N1 SHA256SUMS.txt uses the bare filename"
+gen_check_rc=0
+(
+    cd "$CASE_DIR/release-assets" || exit 99
+    sha256sum -c SHA256SUMS.txt > /dev/null 2>&1
+) || gen_check_rc=$?
+assert_eq "0" "$gen_check_rc" "G-N1 sha256sum -c verifies the generated SHA256SUMS.txt"
+
+# G-N2: expected asset missing -> fail, and no SHA256SUMS.txt created.
+setup_case_dir "g-n2"
+run_generate_block "v1.2.3"
+assert_eq "1" "$GEN_RC" "G-N2 expected asset missing exits 1"
+gen_sums="$CASE_DIR/release-assets/SHA256SUMS.txt"
+if [ -e "$gen_sums" ]; then
+    fail "G-N2 creates no SHA256SUMS.txt"
+else
+    ok
+fi
+
+# G-N3: extra files alongside the expected asset are not hashed (the
+# sole-entry rule is the verify step's job, by design).
+setup_case_dir "g-n3"
+printf '%s\n' "fixture tarball content" > "$CASE_DIR/release-assets/${TARBALL_PREFIX}-v1.2.3.tar.gz"
+printf '%s\n' "extra" > "$CASE_DIR/release-assets/extra.txt"
+run_generate_block "v1.2.3"
+assert_eq "0" "$GEN_RC" "G-N3 extra file alongside expected asset exits 0"
+gen_sums="$CASE_DIR/release-assets/SHA256SUMS.txt"
+gen_line_count=0
+if [ -f "$gen_sums" ]; then
+    gen_line_count="$(awk 'END {print NR}' "$gen_sums")"
+fi
+assert_eq "1" "$gen_line_count" "G-N3 SHA256SUMS.txt still has exactly one line"
+assert_file_contains "${TARBALL_PREFIX}-v1.2.3.tar.gz" "$gen_sums" "G-N3 SHA256SUMS.txt names only the expected tarball"
+assert_file_not_contains 'extra.txt' "$gen_sums" "G-N3 SHA256SUMS.txt does not hash the extra file"
+
+# G-N4: tarball named for a different tag only -> expected missing.
+setup_case_dir "g-n4"
+printf '%s\n' "fixture tarball content" > "$CASE_DIR/release-assets/${TARBALL_PREFIX}-v9.9.9.tar.gz"
+run_generate_block "v1.2.3"
+assert_eq "1" "$GEN_RC" "G-N4 tarball for a different tag exits 1"
+gen_sums="$CASE_DIR/release-assets/SHA256SUMS.txt"
+if [ -e "$gen_sums" ]; then
+    fail "G-N4 creates no SHA256SUMS.txt"
+else
+    ok
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+    echo "FAIL: $FAIL check(s) failed ($PASS passed)" >&2
+    exit 1
+fi
+echo "All release workflow checks passed ($PASS passed, 0 failed)."
