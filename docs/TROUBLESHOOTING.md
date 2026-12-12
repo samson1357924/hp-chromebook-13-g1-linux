@@ -21,7 +21,7 @@ This guide collects the most common problems encountered when installing and usi
 * **Solution**: run the project script.
 
   ```bash
-  ./scripts/fix-graphics.sh
+  bash ./scripts/fix-graphics.sh
   ```
 
 **Debian/Ubuntu manual example only** (does not install the modprobe
@@ -82,10 +82,10 @@ are in the canonical §9 note below). After reboot, verify
 * **Solution**:
   ```bash
   # Quick live recovery (triggers DPMS cycle / modeset to bump CDCLK to 450 MHz)
-  ./scripts/fix-graphics.sh --cycle-dpms
+  bash ./scripts/fix-graphics.sh --cycle-dpms
 
   # Permanent fix (ensures kernel params + installs startup auto-fix service)
-  sudo ./scripts/fix-graphics.sh
+  sudo bash ./scripts/fix-graphics.sh
   ```
 * **Deep-Dive**: See [docs/deep-dive/i915-graphics-cdclk.md](deep-dive/i915-graphics-cdclk.md) for full hardware analysis.
 
@@ -102,20 +102,20 @@ are in the canonical §9 note below). After reboot, verify
 * **Solution**:
 
   ```bash
-  sudo ./audio/install-audio.sh --install   # conf.d symlinks + ,1/,2 -> ,0 + mixers + WirePlumber
-  ./audio/diagnose-audio.sh
+  sudo bash ./audio/install-audio.sh --install   # conf.d symlinks + ,1/,2 -> ,0 + mixers + WirePlumber
+  bash ./audio/diagnose-audio.sh
   wpctl status                              # expect Built-in Speakers (SSM4567) + Internal Digital Mic (DMIC)
   speaker-test -D plughw:SSM4567,0 -c2 -l1   # new numbering only
   ```
 
-  > **After `alsa-ucm-conf` package updates, re-run the installer**: upgrades overwrite the patched UCM HiFi files and the stale `,1`/`,2` indices come back. Run `./audio/install-audio.sh --check` first — new numbering: re-run to re-patch; legacy with UCM already `,0`: installer aborts by design, restore stock / disable obsolete per §5 instead of blindly re-running.
+  > **After `alsa-ucm-conf` package updates, re-run the installer**: upgrades overwrite the patched UCM HiFi files and the stale `,1`/`,2` indices come back. Run `bash ./audio/install-audio.sh --check` first — new numbering: re-run to re-patch; legacy with UCM already `,0`: installer aborts by design, restore stock / disable obsolete per §5 instead of blindly re-running.
   Chell uses Intel AVS (`snd_soc_avs`) and needs no SOF UCM (unlike c640 `sof-rt5682`).
 
 ### 4.1 Speaker volume extremely low / silent after login
 
 * **Root cause**: WirePlumber restores its saved node volume on login (observed as low as `0.06`) and writes it to the `DSP Volume` mixer, overriding the installer value; after reinstall/reboot `Left/Right Master` also resets to `15/255 (-65dB)` and `DSP Volume` to `0` — effective mute with switches `[on]`.
 * **Check**: `wpctl get-volume @DEFAULT_AUDIO_SINK@` (the diagnose script warns below `0.2`).
-* **Solution**: `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` is the persistent knob; if the mixer itself was reset, run `./audio/install-audio.sh --check` first, then re-run `sudo ./audio/install-audio.sh --install` (sets `Left/Right Master 191`, `DSP 1500000000`, `alsactl store`) — legacy with UCM already `,0` aborts by design, so restore stock / disable obsolete per §5 instead of blindly re-running.
+* **Solution**: `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` is the persistent knob; if the mixer itself was reset, run `bash ./audio/install-audio.sh --check` first, then re-run `sudo bash ./audio/install-audio.sh --install` (sets `Left/Right Master 191`, `DSP 1500000000`, `alsactl store`) — legacy with UCM already `,0` aborts by design, so restore stock / disable obsolete per §5 instead of blindly re-running.
 
 ### 4.2 Internal microphone not working (DMIC) or device disappears
 
@@ -123,8 +123,8 @@ are in the canonical §9 note below). After reboot, verify
 * **Check / solution**:
 
   ```bash
-  ./audio/install-audio.sh --check          # first: detected numbering + UCM mismatch
-  sudo ./audio/install-audio.sh --install   # also fixes the DMIC CapturePCM index (new numbering)
+  bash ./audio/install-audio.sh --check          # first: detected numbering + UCM mismatch
+  sudo bash ./audio/install-audio.sh --install   # also fixes the DMIC CapturePCM index (new numbering)
   wpctl status                              # source: Internal Digital Mic (DMIC)
   arecord -l                                # note the listed DMIC capture device
   aplay -l                                  # note the listed SSM4567 playback device
@@ -150,8 +150,8 @@ are in the canonical §9 note below). After reboot, verify
   The device `0` example is new numbering only; legacy numbering may list
   NAU8825 at device `1` — use the listed device for both capture and
   playback. If the card/profile is off, run
-  `./audio/install-audio.sh --check` first; rerun
-  `sudo ./audio/install-audio.sh --install` only for a mismatch repairable
+  `bash ./audio/install-audio.sh --check` first; rerun
+  `sudo bash ./audio/install-audio.sh --install` only for a mismatch repairable
   under the detected numbering (new numbering: stale `,1`/`,2`; legacy
   numbering: stock `,1`/`,2` kept). With legacy numbering but UCM already
   `,0`, the installer aborts by design — do **not** blindly reinstall;
@@ -181,7 +181,7 @@ are in the canonical §9 note below). After reboot, verify
   systemctl --user restart pipewire wireplumber
   ```
 
-* **Verify**: check `wpctl status` / run `./audio/diagnose-audio.sh`. If
+* **Verify**: check `wpctl status` / run `bash ./audio/diagnose-audio.sh`. If
   still muted, recheck the §4.1 mixer values (`Left/Right Master`,
   `DSP Volume`).
 
@@ -199,13 +199,13 @@ are in the canonical §9 note below). After reboot, verify
 * **Solution**:
 
   ```bash
-  ./setup.sh --keyboard
+  bash ./setup.sh --keyboard
   ```
 
 ### 6.1 Need F1-F10 from the top row, or Delete from Search+Backspace, or set Search to tap CapsLock / hold Super/Meta?
 
 * **Solution**: The default `hwdb` mapping (item 6) is a prerequisite: install it
-  first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
+  first with `bash ./setup.sh --keyboard`, because the `keyd` config binds hwdb key
   names. Then follow the canonical `keyd` procedure in
   [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
   read-only inspection, decision gate (for a new install, an existing
@@ -277,8 +277,9 @@ are in the canonical §9 note below). After reboot, verify
 
 * **Check**: `ls -l /dev/cros_ec`. On stock permissions it may be
   `crw-------` root-only — use `sudo ectool` in that case. After
-  `./ec/install-ec.sh` expect `crw-rw----` root `plugdev` (mode `0660`,
-  including the `uaccess` tag — the installer installs the udev rule).
+  `./ec/install-ec.sh` expect `crw-rw----+` root `plugdev` (mode `0660`;
+  the trailing `+` is the `uaccess` ACL from the installed udev rule, not
+  part of the mode).
 * **Solution**: Ensure MrChromebox UEFI, not stock ChromeOS firmware.
 * **If the node is missing entirely**, check before assuming firmware:
   `lsmod | grep cros_ec`, `dmesg | grep cros_ec`, and the
@@ -362,8 +363,8 @@ are in the canonical §9 note below). After reboot, verify
      after a comparable lid-closed period), then check:
 
      ```bash
-     ./scripts/check-s0ix.sh
-     ./power/install-power.sh --check
+     bash ./scripts/check-s0ix.sh
+     bash ./power/install-power.sh --check
      cat /sys/power/mem_sleep
      cat /sys/module/pcie_aspm/parameters/policy
      iw phy                     # find the phy name if phy0 is wrong
@@ -385,13 +386,13 @@ are in the canonical §9 note below). After reboot, verify
      reset, so reapply it after rebooting, or persist it via your
      network manager. Remeasure the drain after this change alone.
 
-  3. **Ensure a power daemon is active**: `./setup.sh --power` on
+  3. **Ensure a power daemon is active**: `bash ./setup.sh --power` on
      Debian/Fedora/Arch/openSUSE families tries to install `thermald` +
      `tlp` and enable them with `--now` (enable failures are ignored);
      on NixOS/unsupported distros it does not install packages (install
      them declaratively/manually) though the config files are still
      deployed. Verify with `systemctl is-active thermald tlp` —
-     `./power/install-power.sh --check` warns about an inactive
+     `bash ./power/install-power.sh --check` warns about an inactive
      `thermald` but does not report an inactive `tlp` or
      `power-profiles-daemon`. Use `power-profiles-daemon` **or** TLP,
      not both.
@@ -660,7 +661,7 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 ### 10. Closing the lid does not suspend
 
 * **Solution**: Confirm `/etc/systemd/logind.conf.d/99-hp-chell-lid.conf`
-  (installed by `./power/install-power.sh`), or `/etc/systemd/logind.conf`,
+  (installed by `bash ./power/install-power.sh`), or `/etc/systemd/logind.conf`,
   sets:
 
   ```ini
@@ -687,7 +688,7 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 
   ```bash
   # Do not do this:
-  sudo systemctl restart systemd-logind
+  # sudo systemctl restart systemd-logind
 
   # Do this instead — the lid rule takes effect after reboot:
   sudo systemctl reboot
@@ -716,8 +717,8 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     tuning `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` as a candidate
     fix for suspend/resume black screens. Installed and rebooted on this unit
     2026-08-19, it did **not** resolve the local lid-open black screen (a
-    keypress is still needed — accepted behaviour; see
-    [verification.md](verification.md)).
+    keypress is still needed — the project treats this as a known
+    limitation, not verified behaviour).
 
     **Primary — one-variable PSR-only trial:** test the PSR candidate
     alone with a trial file containing **only**
@@ -894,7 +895,7 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     Then reboot only if the rebuild succeeded and re-run the baseline
     i915 listing to verify.
 
-    Note `./power/install-power.sh` additionally tries to
+    Note `bash ./power/install-power.sh` additionally tries to
     install/enable `tlp` + `thermald` (supported families; see §9),
     deploys the TLP profile, the lid drop-in, and the
     WirePlumber anti-pop rule — it changes many variables, so it is not an
@@ -920,8 +921,8 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 
 * **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind;
   after disconnecting, reload with
-  `sudo modprobe -r iwlwifi && sudo modprobe iwlwifi`, or reboot.
+  `sudo modprobe -r iwlmvm iwlwifi && sudo modprobe iwlmvm`, or reboot.
 * **Fingerprint**: HP Chromebook 13 G1 has no fingerprint sensor (see
   [COMPATIBILITY.md](COMPATIBILITY.md)); this repo ships no fingerprint
   installer, and c640-only fingerprint docs/code do not apply to chell.
-* **More**: See `docs/pitfalls/01-safe-graphics-nomodeset.md`
+* **More**: See [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)

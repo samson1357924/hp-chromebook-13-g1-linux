@@ -2,7 +2,7 @@
 
 # 🔄 Uninstallation & Rollback Guide (chell)
 
-`./setup.sh --uninstall` removes the components this project installed.
+`bash setup.sh --uninstall` removes the components this project installed.
 Files changed by the installers are backed up to
 `/var/backups/cros-enablement/` with a manifest (`install-manifest.json` in
 `/var/lib/cros-enablement/`). Rollback restores the recorded file backups
@@ -12,18 +12,22 @@ qualified notes below); it is not a whole-system snapshot.
 Before uninstalling, inspect what is recorded:
 
 ```bash
-./scripts/backup-restore.sh --list
+bash ./scripts/backup-restore.sh --list
 ```
 
 Run uninstall as your normal user (the scripts use `sudo` internally) or
-with `sudo ./setup.sh --uninstall` from the same account you installed
-from. A pure root shell can skip adding/removing the invoking user from
-`plugdev` and skip user-session cleanup.
+with `sudo bash setup.sh --uninstall` from the same account you installed
+from. The scripts resolve the invoking user via `get_real_user()`, which
+prefers `SUDO_USER` but ignores it when it is `root`, so `sudo -i` from
+your account still counts as you. In a **root** shell with `SUDO_USER`
+unset (e.g. `su -` or console root), the invoking user is `root`: the
+user-session block still runs (as `root`) instead of being skipped, and
+`plugdev` removal is skipped for `root` (membership is kept).
 
 ## One-Click Full Uninstall
 
 ```bash
-./setup.sh --uninstall
+bash setup.sh --uninstall
 ```
 
 Removes: (list order is not execution order)
@@ -33,8 +37,8 @@ Removes: (list order is not execution order)
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
 3. Power tuning (logind settings)
-4. EC utilities, the battery-limit service (default 90%; pass e.g. `85`
-   for a 20–95 value) and the `c640-ec-sleep.sh` sleep/resume hook
+4. EC utilities, the battery-limit service (configured limit, default 90%,
+   valid 20-95) and the `c640-ec-sleep.sh` sleep/resume hook
 5. Graphics fix (nomodeset removal).
    **Limitation: graphics uninstall restores/removes only the
    manifest-recorded files (including a recorded `/etc/default/grub`) and
@@ -59,7 +63,7 @@ Removes: (list order is not execution order)
    `/etc/systemd/system/chell-cdclk-fix.service` unconditionally, so it can
    delete a pre-existing copy that rollback had just restored, or one
    rollback left intact because no backup was recorded. Check the command
-   output: `./setup.sh --uninstall` does not fail or report an error if the
+   output: `bash setup.sh --uninstall` does not fail or report an error if the
    graphics step fails.
 6. Restores the recorded backups and recorded systemd service states
    (`thermald`, `tlp`, `c640-battery-limit.service`, ...), and removes
@@ -75,9 +79,10 @@ Removes: (list order is not execution order)
    Rollback covers only the recorded targets and recorded service states
    when restoration succeeds — it is not an unconditional whole-system
    snapshot, and untracked side effects are not covered. For `plugdev`,
-   uninstall removes membership only for the invoking/recorded user
-   (`SUDO_USER`/`get_real_user`), only if the installer added it (a
-   pre-existing membership is kept), and only if no other rule in
+   uninstall removes membership only for the invoking user
+   (`get_real_user`, preferring `SUDO_USER`), and only if that user is the
+   one recorded at install and the installer added the membership (a
+   pre-existing membership is kept); it also requires that no other rule in
    `/etc/udev/rules.d/` still references `GROUP="plugdev"`.
 
 Fedora BLS/`grubby` restore (only entries/tokens that differ from the
@@ -167,13 +172,13 @@ full-uninstall order handles them.
 * **Audio only**:
 
   ```bash
-  ./audio/install-audio.sh --uninstall
+  bash ./audio/install-audio.sh --uninstall
   ```
 
 * **Keyboard only**:
 
   ```bash
-  ./keyboard/install-keyboard.sh --uninstall
+  bash ./keyboard/install-keyboard.sh --uninstall
   ```
 
 * **Power only** (logind settings, TLP settings, thermald
@@ -187,12 +192,22 @@ full-uninstall order handles them.
         system crash (observed on HP Chromebook 13 G1, 2026-08-18).
 
   ```bash
-  ./power/install-power.sh --uninstall
+  bash ./power/install-power.sh --uninstall
   ```
 
+  After rollback, run one final successful bootloader regeneration and
+  initramfs rebuild per the canonical §9 note in the
+  [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md) (e.g.
+  Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u -k all`;
+  Fedora: `sudo dracut --regenerate-all --force`; Arch:
+  `sudo grub-mkconfig -o /boot/grub/grub.cfg && sudo mkinitcpio -P`),
+  verify the active boot entry, and reboot only if regeneration and the
+  rebuild both succeeded. Rollback restores only the recorded files: do
+  not re-run the install-time kernel-argument changes.
+
 * **EC only** (including the battery-limit service
-  `c640-battery-limit.service` (default 90%; pass e.g. `85` for a 20–95
-  value) and `c640-ec-sleep.sh`):
+  `c640-battery-limit.service` (configured limit, default 90%, valid 20-95)
+  and `c640-ec-sleep.sh`):
 
   ```bash
   ./ec/install-ec.sh --uninstall
@@ -209,12 +224,12 @@ full-uninstall order handles them.
   per §9):
 
   ```bash
-  ./scripts/fix-graphics.sh --uninstall
+  bash ./scripts/fix-graphics.sh --uninstall
   ```
 
 ## keyd Rollback (optional F1-F10 layer)
 
-The keyboard installer and `setup.sh --uninstall` only handle the `hwdb` file;
+The keyboard installer and `bash setup.sh --uninstall` only handle the `hwdb` file;
 the optional `keyd` config is managed separately. If you followed
 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md),
 use the snapshot path it printed (`/etc/keyd.bak.XXXXXXXX`) and the service
@@ -286,7 +301,7 @@ need to reapply `setxkbmap` after restarting keyd.
 `./ec/install-ec.sh --enable-battery-limit` installs and enables
 `c640-battery-limit.service`, holding the charge limit at the chosen value
 (default 90%; pass e.g. `85` for 85%) to extend battery life. It is removed
-by `./ec/install-ec.sh --uninstall` or `./setup.sh --uninstall`.
+by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
 
 !!! note
     **State after uninstall**: when `/usr/local/bin/c640-ec-control` is still
@@ -296,8 +311,9 @@ by `./ec/install-ec.sh --uninstall` or `./setup.sh --uninstall`.
     `./scripts/c640-ec-control.sh status` (the installed copy may have been
     removed). The `plugdev` group itself is not removed
     (other components or distro packages may still need it) — only the
-    invoking/recorded user's membership is removed, and only if the installer
-    added it (a pre-existing membership is kept) and no other rule in
+    membership of the user recorded at install (the invoking user) is
+    removed, and only if the installer added it (a pre-existing membership
+    is kept) and no other rule in
     `/etc/udev/rules.d/` still references `GROUP="plugdev"`. `/dev/cros_ec`
     keeps its `0660` permissions until the device is replugged or the system
     reboots.

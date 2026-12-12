@@ -13,26 +13,25 @@ Copy and run the commands below to automatically install the keyboard top-row ma
 ```bash
 git clone https://github.com/samson1357924/hp-chromebook-13-g1-linux.git ~/projects/hp-chromebook-13-g1-linux
 cd ~/projects/hp-chromebook-13-g1-linux
-chmod +x setup.sh
-./setup.sh --all
+bash setup.sh --all
 ```
 
 ## 🧭 Common Commands
 
 | Purpose | Command |
 | :--- | :--- |
-| **Full install (keyboard + audio + power + EC + graphics fix)** | `./setup.sh --all` |
-| **Audio install/fix (AVS SSM4567/NAU8825)** | `./setup.sh --audio` or `./audio/install-audio.sh --install` |
-| **Audio diagnostics only** | `./audio/install-audio.sh --check` |
-| **Keyboard top-row mapping** | `./setup.sh --keyboard` or `./keyboard/install-keyboard.sh` |
-| **Power tuning** | `./setup.sh --power` |
-| **EC utility only** | `./setup.sh --ec` |
+| **Full install (keyboard + audio + power + EC + graphics fix)** | `bash setup.sh --all` |
+| **Audio install/fix (AVS SSM4567/NAU8825)** | `bash setup.sh --audio` or `bash ./audio/install-audio.sh --install` |
+| **Audio diagnostics only** | `bash ./audio/install-audio.sh --check` |
+| **Keyboard top-row mapping** | `bash setup.sh --keyboard` or `bash ./keyboard/install-keyboard.sh` |
+| **Power tuning** | `bash setup.sh --power` |
+| **EC utility only** | `bash setup.sh --ec` |
 | **Battery-limit service (default 90%; e.g. 85%; restart service if already running)** | `./ec/install-ec.sh --enable-battery-limit 85` |
-| **Graphics fix (remove nomodeset; script: Debian/Arch GRUB only — other distros: see step 1 below and Troubleshooting §9)** | `./setup.sh --graphics` or `./scripts/fix-graphics.sh` |
-| **Hardware diagnostics** | `./setup.sh --check` or `./scripts/detect-hardware.sh` |
-| **Diagnostic bundle** | `./setup.sh --sysreport` |
-| **Dry-run preview** | `./setup.sh --all --dry-run` |
-| **Uninstall & rollback** | `./setup.sh --uninstall` |
+| **Graphics fix (remove nomodeset; script: Debian/Arch GRUB only — other distros: see step 1 below and Troubleshooting §9)** | `bash setup.sh --graphics` or `bash ./scripts/fix-graphics.sh` |
+| **Hardware diagnostics** | `bash setup.sh --check` or `bash ./scripts/detect-hardware.sh` |
+| **Diagnostic bundle** | `bash setup.sh --sysreport` |
+| **Dry-run preview** | `bash setup.sh --all --dry-run` |
+| **Uninstall & rollback** | `bash setup.sh --uninstall` |
 
 ## 📝 After Install
 
@@ -52,7 +51,7 @@ else
 fi
 ```
 
-1. **Graphics**: If you installed via safe graphics, run `./scripts/fix-graphics.sh`
+1. **Graphics**: If you installed via safe graphics, run `bash ./scripts/fix-graphics.sh`
    first to enable `i915` acceleration. Script scope: it only attempts
    Debian/Arch GRUB regeneration (failures are tolerated) in its
    `nomodeset` branch, before writing the modprobe conf, and
@@ -83,9 +82,9 @@ fi
    `plughw:SSM4567,1`). In either case, `wpctl status` should list
    `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`; only
    `Dummy Output` **may** indicate a missing/mismatched UCM PCM fix — run
-   `./audio/install-audio.sh --check` and see Troubleshooting §4 before
+   `bash ./audio/install-audio.sh --check` and see Troubleshooting §4 before
    `--install`.
-3. **EC & battery**: After `./setup.sh --all` (or `./setup.sh --ec`), the EC utility is
+3. **EC & battery**: After `bash setup.sh --all` (or `bash setup.sh --ec`), the EC utility is
    installed as `c640-ec-control`. `c640-ec-control status` shows battery via
    sysfs always; fan and thermals only when ectool is present (the EC installer
    does not supply ectool unless you placed `ec/bin/ectool`).
@@ -111,7 +110,7 @@ fi
    ectool (requires ectool); the script does no temperature monitoring or
    time-limit — restore with `c640-ec-control fan-auto` afterwards, or if
    temperatures rise use `c640-ec-control fan-auto`.
-4. **Keyboard**: The default `systemd-hwdb` maps the top row to ChromeOS/media actions (Back, Forward, Refresh, Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — not F1-F10. For F1-F10, run `./setup.sh --keyboard` first (keyd binds hwdb key names), then follow the canonical `keyd` procedure in [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md): read-only inspection, decision gate (for a new install, an existing `chell.conf` means STOP — do not overwrite it; an existing sole-owner config is updated only via the staged-copy "Updating an existing installation" subsection; a wildcard-only `default.conf` does not conflict), unique snapshot, validation before activation, current-invocation verification and full rollback. It installs the optional config as `/etc/keyd/chell.conf` and never replaces `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id line. Search is Meta/Super immediately while held (`overload(meta, capslock)` + `overload_tap_timeout=200`: tap → CapsLock, hold → Meta layer `[meta:M]`); a tap under 200 ms with no other key pressed also emits CapsLock. Search+top-row emits F1-F10 in either release order; a top-row key alone keeps its media/action key. In the same `[meta:M]` layer, hold Search/Meta + Backspace → `Delete` (plain Backspace stays Backspace); Left Alt+Backspace → `Delete` is an optional commented-out `[alt:A]` block, inactive by default and only enabled by uncommenting both lines (`# [alt:A]` and `# backspace = delete`) — in the repo `cros.conf` for a fresh canonical install, or in the staged owning config for an existing installation (if that installed file predates the commented block, add/merge the `[alt:A]` block as described in the Updating subsection; never edit a live file under `/etc/keyd/` directly, and never copy the repo `cros.conf` over an existing/customized config); it can coexist with the Search binding (see [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) for the terminal word-delete trade-off). `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the internal Chell keyboard), not a Chell DMI identity; USB/Bluetooth external keyboards keep their own config (any other AT keyboard advertising `0001:0001`, e.g. PS/2 or uinput, would also match).
+4. **Keyboard**: The default `systemd-hwdb` maps the top row to ChromeOS/media actions (Back, Forward, Refresh, Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — not F1-F10. For F1-F10, run `bash setup.sh --keyboard` first (keyd binds hwdb key names), then follow the canonical `keyd` procedure in [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md): read-only inspection, decision gate (for a new install, an existing `chell.conf` means STOP — do not overwrite it; an existing sole-owner config is updated only via the staged-copy "Updating an existing installation" subsection; a wildcard-only `default.conf` does not conflict), unique snapshot, validation before activation, current-invocation verification and full rollback. It installs the optional config as `/etc/keyd/chell.conf` and never replaces `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id line. Search is Meta/Super immediately while held (`overload(meta, capslock)` + `overload_tap_timeout=200`: tap → CapsLock, hold → Meta layer `[meta:M]`); a tap under 200 ms with no other key pressed also emits CapsLock. Search+top-row emits F1-F10 in either release order; a top-row key alone keeps its media/action key. In the same `[meta:M]` layer, hold Search/Meta + Backspace → `Delete` (plain Backspace stays Backspace); Left Alt+Backspace → `Delete` is an optional commented-out `[alt:A]` block, inactive by default and only enabled by uncommenting both lines (`# [alt:A]` and `# backspace = delete`) — in the repo `cros.conf` for a fresh canonical install, or in the staged owning config for an existing installation (if that installed file predates the commented block, add/merge the `[alt:A]` block as described in the Updating subsection; never edit a live file under `/etc/keyd/` directly, and never copy the repo `cros.conf` over an existing/customized config); it can coexist with the Search binding (see [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) for the terminal word-delete trade-off). `k:0001:0001` scopes keyd to the AT keyboard vendor/product pair (the internal Chell keyboard), not a Chell DMI identity; USB/Bluetooth external keyboards keep their own config (any other AT keyboard advertising `0001:0001`, e.g. PS/2 or uinput, would also match).
 
 ## 📖 Next Steps
 

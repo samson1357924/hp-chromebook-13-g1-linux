@@ -4,7 +4,7 @@
 
 # 🔄 系統復原與解除安裝指南 (Uninstallation & Rollback)
 
-執行 `./setup.sh --uninstall` 會移除本專案安裝的元件。所有透過
+執行 `bash setup.sh --uninstall` 會移除本專案安裝的元件。所有透過
 `setup.sh` 或各子模組安裝的檔案均備份至 `/var/backups/cros-enablement/`，
 並以 `/var/lib/cros-enablement/install-manifest.json` 清單記錄。還原僅涵蓋
 清單中已記錄的檔案備份與 systemd 服務狀態，且以還原成功為限（詳見下方
@@ -13,12 +13,16 @@
 解除安裝前，請先檢查已記錄的內容：
 
 ```bash
-./scripts/backup-restore.sh --list
+bash ./scripts/backup-restore.sh --list
 ```
 
 請以一般使用者執行解除安裝（腳本內部會使用 `sudo`），或從與安裝時相同
-的帳號執行 `sudo ./setup.sh --uninstall`。純 root shell 可略過呼叫者
-的 `plugdev` 成員新增/移除，並略過使用者 session 清理。
+的帳號執行 `sudo bash setup.sh --uninstall`。腳本透過 `get_real_user()`
+解析呼叫者，優先採用 `SUDO_USER`，但當其為 `root` 時會忽略，因此從您的
+帳號執行 `sudo -i` 仍算您本人。在以 `root` 執行且未設定 `SUDO_USER`
+的 shell（例如 `su -` 或主控台 root）中，呼叫者為 `root`：使用者
+session 區塊仍會以 `root` 執行（而非略過），且 `root` 不會被移除
+`plugdev` 成員資格（成員資格保留）。
 
 ---
 
@@ -27,7 +31,7 @@
 在專案目錄下執行：
 
 ```bash
-./setup.sh --uninstall
+bash setup.sh --uninstall
 ```
 
 移除項目：（此順序非執行順序）
@@ -36,14 +40,14 @@
 2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`，並在 rollback 後以
    `systemd-hwdb update` 與 udev trigger 重新產生 hwdb 資料庫。
 3. 移除電源管理調校（logind 設定）。
-4. 移除 EC 工具、電池保護服務（預設 90%；可傳入 `85` 等 20–95 值）與
+4. 移除 EC 工具、電池保護服務（已設定的上限，預設 90%，有效 20-95）與
    `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
    **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線（絕不重新覆寫），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
    之後的後備清理還會無條件移除 `/usr/local/bin/chell-cdclk-fix.sh` 與
    `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
    剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
-   `./setup.sh --uninstall` 不會因圖形步驟失敗而失敗或回報錯誤。
+   `bash setup.sh --uninstall` 不會因圖形步驟失敗而失敗或回報錯誤。
 6. 從清單記錄的檔案備份還原，並還原安裝器曾修改的 systemd 服務啟用/運作
    狀態（`thermald`、`tlp`、`c640-battery-limit.service` 等），同時移除安裝器
    新增的 `plugdev` 成員資格（安裝前已存在的成員資格會被保留）。
@@ -54,9 +58,9 @@
    UCM/PCM 檔案），安裝器會刷新該備份，rollback 改為還原刷新後較新的套件
    版本。Rollback 僅涵蓋還原成功時的已記錄目標與已記錄服務狀態，並非
    無條件的整機快照，未追蹤的副作用不在涵蓋範圍。關於 `plugdev`：僅移除
-   安裝器為呼叫/已記錄使用者（`SUDO_USER`/`get_real_user`）新增的成員資格；
-   安裝前已存在的成員資格會被保留；若 `/etc/udev/rules.d/` 仍有其他規則引用
-   `GROUP="plugdev"`，也會保留。
+   呼叫者（`get_real_user`，優先採用 `SUDO_USER`）的成員資格，且僅限該使用者
+   就是安裝時記錄的使用者、並由安裝器新增者；安裝前已存在的成員資格會被
+   保留；若 `/etc/udev/rules.d/` 仍有其他規則引用 `GROUP="plugdev"`，也會保留。
 
 Fedora BLS/`grubby` 還原（僅還原與 QUICKSTART／第 9 節儲存一次的基線不同的
 條目／參數；基線絕不覆寫）：
@@ -139,13 +143,13 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
 * **僅移除音訊 UCM 配置**：
 
   ```bash
-  ./audio/install-audio.sh --uninstall
+  bash ./audio/install-audio.sh --uninstall
   ```
 
 * **僅移除鍵盤頂排映射**：
 
   ```bash
-  ./keyboard/install-keyboard.sh --uninstall
+  bash ./keyboard/install-keyboard.sh --uninstall
   ```
 
 * **僅移除電源管理調校**（logind 設定、TLP 設定、thermald 服務啟用）：
@@ -157,11 +161,19 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
         外觀上與系統當機完全相同（HP Chromebook 13 G1 實測，2026-08-18）。
 
   ```bash
-  ./power/install-power.sh --uninstall
+  bash ./power/install-power.sh --uninstall
   ```
 
+  rollback 後請依 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明
+  執行一次最終的成功 bootloader 重新產生與 initramfs 重建（例如
+  Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；
+  Fedora：`sudo dracut --regenerate-all --force`；Arch：
+  `sudo grub-mkconfig -o /boot/grub/grub.cfg && sudo mkinitcpio -P`），
+  驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機。rollback 僅
+  還原已記錄的檔案：不要重新執行安裝時的核心參數變更。
+
 * **僅移除 EC 工具與服務**（含電池保護 `c640-battery-limit.service`
-  （預設 90%，可傳入 85 等 20–95 值）與 `c640-ec-sleep.sh`）：
+  （已設定的上限，預設 90%，有效 20-95）與 `c640-ec-sleep.sh`）：
 
   ```bash
   ./ec/install-ec.sh --uninstall
@@ -170,14 +182,14 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
 * **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；rollback 後請依疑難排解第 9 節執行一次最終的成功 bootloader 重新產生與 initramfs 重建，僅在兩者都成功時才重新開機；共用 modprobe conf 若記錄於 power 之下，可能保留，若 power 之後移除／還原它，請在該之後再次執行重新產生與重建，僅在兩者都成功時才重新開機；Fedora BLS/`grubby` 編輯不在清單中——請依第 9 節僅還原你自己已儲存的變更）：
 
   ```bash
-  ./scripts/fix-graphics.sh --uninstall
+  bash ./scripts/fix-graphics.sh --uninstall
   ```
 
 ---
 
 ## ⌨️ keyd 還原（選用的 F1-F10 層）
 
-鍵盤安裝器與 `setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作（中文版：`keyboard/README.zh-TW.md`），請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態。請在子 shell 或專用的 root shell 中執行下列區塊：`exit 1` 會關閉執行它的 shell。
+鍵盤安裝器與 `bash setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作（中文版：`keyboard/README.zh-TW.md`），請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態。請在子 shell 或專用的 root shell 中執行下列區塊：`exit 1` 會關閉執行它的 shell。
 
 ```bash
 snap=/etc/keyd.bak.XXXXXXXX   # 安裝時印出的快照
@@ -233,14 +245,14 @@ esac
 
 `./ec/install-ec.sh --enable-battery-limit` 會安裝並啟動 `c640-battery-limit.service`，
 將電池充電上限維持在設定值（預設 90%，傳入 `85` 則為 85%）以延長壽命。執行 `./ec/install-ec.sh --uninstall` 或
-`./setup.sh --uninstall` 時會一併移除。
+`bash setup.sh --uninstall` 時會一併移除。
 
 !!! note
     **解除安裝後之狀態還原**：`/usr/local/bin/c640-ec-control` 仍存在時，
     解除安裝會以盡力方式執行 `battery-full`（標準 100% 完整充電）與
     `fan-auto`（自動風扇溫控）；`fan-auto` 另需 `ectool`。之後請以
     `./scripts/c640-ec-control.sh status` 確認（已安裝的副本可能已遭移除）。`plugdev` 群組本身不會被移除（其他元件或
-    系統套件可能仍依賴它），僅移除呼叫/已記錄使用者的成員資格，且僅限
-    安裝器新增者（安裝前已存在的會保留），並且
+    系統套件可能仍依賴它），僅移除安裝時記錄的使用者（即呼叫者）的成員資格，
+    且僅限安裝器新增者（安裝前已存在的會保留），並且
     `/etc/udev/rules.d/` 沒有其他規則仍引用 `GROUP="plugdev"` 時才移除。
     `/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重新開機。

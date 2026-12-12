@@ -23,7 +23,7 @@
 * **解決方法**：執行本專案腳本。
 
   ```bash
-  ./scripts/fix-graphics.sh
+  bash ./scripts/fix-graphics.sh
   ```
 
 **僅限 Debian/Ubuntu 手動範例**（不會安裝 modprobe conf——見第 11 節）：
@@ -63,10 +63,10 @@ fi
 * **解決方法**：
   ```bash
   # 線上即時復原（發送 DPMS 訊號觸發 Modeset 重算時鐘至 450 MHz）
-  ./scripts/fix-graphics.sh --cycle-dpms
+  bash ./scripts/fix-graphics.sh --cycle-dpms
 
   # 一鍵持久化設定（安裝開機自動修復服務 + 配置 i915 參數）
-  sudo ./scripts/fix-graphics.sh
+  sudo bash ./scripts/fix-graphics.sh
   ```
 * **深度剖析**：詳見 [docs/zh-TW/deep-dive/i915-graphics-cdclk.md](deep-dive/i915-graphics-cdclk.md)。
 
@@ -83,20 +83,20 @@ fi
 * **解決方法**：執行本專案一鍵安裝指令：
 
   ```bash
-  sudo ./audio/install-audio.sh --install   # conf.d symlink + ,1/,2 -> ,0 + mixer + WirePlumber
-  ./audio/diagnose-audio.sh
+  sudo bash ./audio/install-audio.sh --install   # conf.d symlink + ,1/,2 -> ,0 + mixer + WirePlumber
+  bash ./audio/diagnose-audio.sh
   wpctl status                              # 應見 Built-in Speakers (SSM4567) + Internal Digital Mic (DMIC)
   speaker-test -D plughw:SSM4567,0 -c2 -l1   # 僅新編號
   ```
 
-  > **`alsa-ucm-conf` 套件更新後請重跑安裝器**：更新會覆寫已修補的 UCM HiFi 檔，`,1`／`,2` 舊索引會回來。請先執行 `./audio/install-audio.sh --check`——新編號：重跑以重新修補；舊編號且 UCM 已為 `,0`：安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
+  > **`alsa-ucm-conf` 套件更新後請重跑安裝器**：更新會覆寫已修補的 UCM HiFi 檔，`,1`／`,2` 舊索引會回來。請先執行 `bash ./audio/install-audio.sh --check`——新編號：重跑以重新修補；舊編號且 UCM 已為 `,0`：安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
   Chell 使用 Intel AVS（`snd_soc_avs`），不需要 SOF UCM（與 c640 的 `sof-rt5682` 不同）。
 
 ### 4.1 登入後喇叭音量極低或無聲
 
 * **根本原因**：登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定；重裝/重新開機後 `Left/Right Master` 也會重置到 `15/255 (-65dB)`、`DSP Volume` 回到 `0`，等效靜音但開關顯示 `[on]`。
 * **檢查**：`wpctl get-volume @DEFAULT_AUDIO_SINK@`（diagnose 腳本在低於 `0.2` 時警告）。
-* **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，請先執行 `./audio/install-audio.sh --check`，再重跑 `sudo ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）——舊編號且 UCM 已為 `,0` 時安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
+* **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，請先執行 `bash ./audio/install-audio.sh --check`，再重跑 `sudo bash ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）——舊編號且 UCM 已為 `,0` 時安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
 
 ### 4.2 內建麥克風 (DMIC) 無聲或裝置消失
 
@@ -104,8 +104,8 @@ fi
 * **檢查／解決方法**：
 
   ```bash
-  ./audio/install-audio.sh --check          # 先行：偵測到的編號 + UCM 是否不符
-  sudo ./audio/install-audio.sh --install   # 同時修 DMIC CapturePCM 索引（新編號）
+  bash ./audio/install-audio.sh --check          # 先行：偵測到的編號 + UCM 是否不符
+  sudo bash ./audio/install-audio.sh --install   # 同時修 DMIC CapturePCM 索引（新編號）
   wpctl status                              # Sources: Internal Digital Mic (DMIC)
   arecord -l                                # 記下列出的 DMIC 擷取裝置
   aplay -l                                  # 記下列出的 SSM4567 播放裝置
@@ -126,7 +126,7 @@ fi
   aplay -l   # 記下 NAU8825 播放裝置
   ```
 
-  device `0` 範例僅適用於新編號；舊編號可能列出 device `1`——擷取與播放都請使用列出的裝置。若聲卡／profile 處於 off，請先執行 `./audio/install-audio.sh --check`；僅在偵測到的編號下屬於可修復的不符時，才重跑 `sudo ./audio/install-audio.sh --install`（新編號：陳舊的 `,1`／`,2`；舊編號：保留原廠 `,1`／`,2`）。舊編號但 UCM 已為 `,0` 時，安裝器會依設計中止——**不要**盲目重裝；請還原原廠 UCM（重新安裝 `alsa-ucm-conf` 或使用安裝器備份——見 [audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md) 的 obsolete 編號程序），或停用 `obsolete_card_names` 並重新開機，再依第 4 節重跑。
+  device `0` 範例僅適用於新編號；舊編號可能列出 device `1`——擷取與播放都請使用列出的裝置。若聲卡／profile 處於 off，請先執行 `bash ./audio/install-audio.sh --check`；僅在偵測到的編號下屬於可修復的不符時，才重跑 `sudo bash ./audio/install-audio.sh --install`（新編號：陳舊的 `,1`／`,2`；舊編號：保留原廠 `,1`／`,2`）。舊編號但 UCM 已為 `,0` 時，安裝器會依設計中止——**不要**盲目重裝；請還原原廠 UCM（重新安裝 `alsa-ucm-conf` 或使用安裝器備份——見 [audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md) 的 obsolete 編號程序），或停用 `obsolete_card_names` 並重新開機，再依第 4 節重跑。
 
 ### 5.1 耳機插入後喇叭仍出聲，或無法自動切換
 
@@ -146,7 +146,7 @@ fi
   systemctl --user restart pipewire wireplumber
   ```
 
-* **驗證**：查看 `wpctl status`，或執行 `./audio/diagnose-audio.sh`。若仍靜音，請重新檢查第 4.1 節的 mixer 值（`Left/Right Master`、`DSP Volume`）。
+* **驗證**：查看 `wpctl status`，或執行 `bash ./audio/diagnose-audio.sh`。若仍靜音，請重新檢查第 4.1 節的 mixer 值（`Left/Right Master`、`DSP Volume`）。
 
 ---
 
@@ -159,12 +159,12 @@ fi
 * **解決方法**：
 
   ```bash
-  ./setup.sh --keyboard
+  bash ./setup.sh --keyboard
   ```
 
 ### 6.1 想要 F1-F10、用 Search+Backspace 產生 Delete，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
-* **解決方法**：先安裝並套用 hwdb 頂排映射（`./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只移除 Chell 的 id 行。
+* **解決方法**：先安裝並套用 hwdb 頂排映射（`bash ./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只移除 Chell 的 id 行。
 * **行為**：按住 Search 時會立即作為 Meta/Super（`overload(meta, capslock)` + `[global] overload_tap_timeout=200`：輕觸 → CapsLock、按住 → Meta 層）；短於 200 ms 且按住 Search 期間未按其他鍵的輕觸才送出 CapsLock（≥200 ms 或期間按過其他鍵則不會）。Search+頂排無論放開順序都會產生 F1-F10；單按頂排鍵則保留其多媒體/動作鍵。在同一 `[meta:M]` 層中，按住 Search/Meta + Backspace → `Delete`（此綁定在 `cros.conf` 中預設啟用）；單按 Backspace 仍為 Backspace。
 * **選用的左側 Alt+Backspace → `Delete`（預設未啟用）**：絕不直接編輯 `/etc/keyd/` 下的生效中檔案，也絕不將 repo 的 `cros.conf` 複製覆寫至既有或已客製化的設定。請只依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md)（中文版：`keyboard/README.zh-TW.md`）的自包含「更新既有安裝」小節操作：它只暫存並驗證單一擁有者設定，只啟用該檔案；配對存在時取消兩行註解，配對缺失時依小節所述新增或合併 `[alt:A]` 區塊（本機 `backspace` 綁定衝突時停止）；它保留已記錄的服務狀態（已停止或 disabled 的服務不會僅因更新而被 enable 或啟動，即時驗證延至下次啟動時依當時的服務狀態判斷：active 則驗證、仍 inactive 則延後、`failed`／未知或原 active 現已停止則失敗並還原）、驗證新的現行 invocation 仍匹配同一擁有者，並在出錯時只還原該擁有者。不要以安裝或遷移的啟用／還原步驟替代它；還原經由同一小節進行。它可與 Search 綁定共存，右側 Alt／AltGr（`rightalt`／`altgr`）維持不變。取捨：左側 Alt+Backspace 在終端機中通常是刪除前一個字，因此啟用後會在內建鍵盤上全系統取代該行為。
 * `k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分。USB/藍牙外接鍵盤有不同 id，會保有自己的設定；任何宣稱 `0001:0001` 的其他 AT 鍵盤（例如 PS/2、uinput）也會符合。
@@ -178,7 +178,7 @@ fi
 
 ### 7. `/dev/cros_ec` 缺失
 
-* **檢查**：`ls -l /dev/cros_ec`。原廠權限下它可能是 `crw-------` 僅 root 可讀寫——此時請使用 `sudo ectool`。執行 `./ec/install-ec.sh` 之後應為 `crw-rw----`、屬主 root、屬組 `plugdev`（模式 `0660`，含 `uaccess` 標籤——安裝器會安裝 udev 規則）。
+* **檢查**：`ls -l /dev/cros_ec`。原廠權限下它可能是 `crw-------` 僅 root 可讀寫——此時請使用 `sudo ectool`。執行 `./ec/install-ec.sh` 之後應為 `crw-rw----+`、屬主 root、屬組 `plugdev`（模式 `0660`；結尾的 `+` 是 udev 規則賦予的 `uaccess` ACL，不屬於模式本身）。
 * **解決方法**：確認使用 MrChromebox UEFI，而非原廠 ChromeOS 韌體。
 * **若節點完全缺失**，先檢查再假設韌體問題：`lsmod | grep cros_ec`、`dmesg | grep cros_ec`，以及 `/sys/class/chromeos/cros_ec` 綁定。
 
@@ -215,8 +215,8 @@ fi
   1. **先診斷**——記錄基線耗電（以相當時長的蓋上盒蓋期間前後的電池 % 為準），再檢查：
 
      ```bash
-     ./scripts/check-s0ix.sh
-     ./power/install-power.sh --check
+     bash ./scripts/check-s0ix.sh
+     bash ./power/install-power.sh --check
      cat /sys/power/mem_sleep
      cat /sys/module/pcie_aspm/parameters/policy
      iw phy                     # 若 phy0 不對，先由此找 phy 名稱
@@ -233,7 +233,7 @@ fi
 
      此為**僅執行期間有效**：重新開機與介面重置後會恢復，請在重新開機後重新套用，或透過網路管理程式持久設定。此項單獨變更後請重新量測耗電。
 
-  3. **確認省電守護程式已啟用**：`./setup.sh --power` 在 Debian/Fedora/Arch/openSUSE 家族會嘗試安裝 `thermald`＋`tlp` 並以 `--now` 啟用（啟用失敗會被忽略）；在 NixOS／不支援的發行版上不會安裝套件（請以宣告式或手動方式安裝），但設定檔仍會部署。請以 `systemctl is-active thermald tlp` 驗證——`./power/install-power.sh --check` 只會警告 `thermald` 未啟動，不會回報 `tlp` 或 `power-profiles-daemon` 未啟動。請使用 `power-profiles-daemon` **或** TLP，不要同時使用兩者。
+  3. **確認省電守護程式已啟用**：`bash ./setup.sh --power` 在 Debian/Fedora/Arch/openSUSE 家族會嘗試安裝 `thermald`＋`tlp` 並以 `--now` 啟用（啟用失敗會被忽略）；在 NixOS／不支援的發行版上不會安裝套件（請以宣告式或手動方式安裝），但設定檔仍會部署。請以 `systemctl is-active thermald tlp` 驗證——`bash ./power/install-power.sh --check` 只會警告 `thermald` 未啟動，不會回報 `tlp` 或 `power-profiles-daemon` 未啟動。請使用 `power-profiles-daemon` **或** TLP，不要同時使用兩者。
 
   4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才依下方正典說明持久寫入（Fedora：對測試過的條目使用 `sudo grubby --update-kernel=DEFAULT --args="pcie_aspm=force"`，絕不使用 `ALL`；Debian/Ubuntu/openSUSE/Arch：將它加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再依說明重新產生並重建；NixOS：加入 `boot.kernelParams`；systemd-boot：加入該條目的 `options` 行），並驗證實際啟動條目，僅在設定產生與 initramfs 重建都成功時才重新開機，並重新量測。移除：以相同方式只撤銷該參數（Fedora：`sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force"`），重新產生並重建，僅在兩者都成功時才重新開機，並重新量測。每種情況都請量測變更前後差異。
 
@@ -393,7 +393,7 @@ grep -H '^options' "$entry"
 ### 10. 蓋上盒蓋時筆電不會進入睡眠
 
 * **解決方法**：確認 `/etc/systemd/logind.conf.d/99-hp-chell-lid.conf`
-  （由 `./power/install-power.sh` 安裝）或 `/etc/systemd/logind.conf` 中設定：
+  （由 `bash ./power/install-power.sh` 安裝）或 `/etc/systemd/logind.conf` 中設定：
 
   ```ini
   [Login]
@@ -413,7 +413,7 @@ grep -H '^options' "$entry"
 
   ```bash
   # 不要這樣做：
-  sudo systemctl restart systemd-logind
+  # sudo systemctl restart systemd-logind
 
   # 請這樣做——重新開機後蓋上盒蓋規則即生效：
   sudo systemctl reboot
@@ -437,8 +437,7 @@ grep -H '^options' "$entry"
 * **解決方法（本專案）**：`power/install-power.sh` 的 modprobe 調校
     `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 是 repo 針對
     睡眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重新開機，但**未解決本機的
-    黑屏問題**（仍須按鍵才亮——使用者已接受此行為；見
-    [VERIFICATION.md](verification.md)）。
+    黑屏問題**（仍須按鍵才亮——此為已知限制，並非已驗證的行為）。
 
     **主要方式——單一變數的 PSR-only 試驗：**僅以試驗檔案中**只有** `options i915 enable_psr=0` 來單獨測試 PSR 候選對策。整份隨附設定還另外設定 FBC/DC 與 iwlwifi，因此整份複製後無論有無變化，都無法歸因於 PSR 本身。
 
@@ -578,7 +577,7 @@ grep -H '^options' "$entry"
 
     然後僅在重建成功時才重新開機，並重跑基線 i915 清單以驗證。
 
-    請注意 `./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。其 modprobe 部署**是**在安裝清單追蹤範圍內且有備份的。
+    請注意 `bash ./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。其 modprobe 部署**是**在安裝清單追蹤範圍內且有備份的。
 
     !!! note
         隨附的 `99-hp-chell-power.conf` 只是省略了上游已移除（>= 7.0）的
@@ -593,8 +592,8 @@ grep -H '^options' "$entry"
 
 ## 📌 其他
 
-* **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`；斷線後以 `sudo modprobe -r iwlwifi && sudo modprobe iwlwifi` 重載，或直接重新開機。
+* **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`；斷線後以 `sudo modprobe -r iwlmvm iwlwifi && sudo modprobe iwlmvm` 重載，或直接重新開機。
 * **指紋辨識**：HP Chromebook 13 G1 無指紋感測器（見
   [COMPATIBILITY.md](COMPATIBILITY.md)）；本 repo 未提供指紋安裝器，c640 專屬的
   指紋文件與程式碼不適用於 Chell。
-* **更多**：見 `docs/pitfalls/01-safe-graphics-nomodeset.md`。
+* **更多**：見 [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)。
