@@ -4,7 +4,7 @@
 
 # 🔄 系統復原與解除安裝指南 (Uninstallation & Rollback)
 
-本專案具備完整的**無損撤銷（Idempotent & Reversible）**機制。所有透過
+本專案具備以備份與 manifest 為基礎的還原機制（與音訊 session 狀態有關的限制見下方「音訊還原」一節）。所有透過
 `setup.sh` 或各子模組安裝的檔案均受到 `/var/lib/cros-enablement/install-manifest.json`
 與 `/var/backups/cros-enablement/` 的保護。
 
@@ -25,8 +25,8 @@
 3. 移除 `/etc/udev/rules.d/60-cros-fp.rules`。
 4. 移除電源管理調校（logind 設定與休眠輔助）。
 5. 移除 EC 工具、電池保護服務（本機 85%，預設 90%）與休眠喚醒鉤子。
-6. 從**本專案首次安裝前的最早備份**還原每個檔案（重裝會保留第一次備份，
-   因此 rollback 永遠還原到專案介入前的狀態）。
+6. 從**本專案安裝前的備份**還原有備份記錄的每個檔案（重裝通常會保留原備份；
+   重新安裝且內容變更時會更新基準；備份缺失時，對應的 manifest 記錄會回報失敗並被保留，見下方「音訊還原」）。
 7. 還原安裝器曾修改的 systemd 服務啟用/運作狀態（`thermald`、`tlp`、
    `c640-battery-limit.service` 等），並移除**安裝器新增的 plugdev 群組成員**
    （安裝前已存在、或仍被其他 udev 規則引用的成員資格會被保留）。
@@ -78,6 +78,30 @@
   ```bash
   ./ec/install-ec.sh --uninstall
   ```
+
+---
+
+## 🔊 音訊還原 (Audio)
+
+`./audio/install-audio.sh --uninstall` 會還原 install manifest 中已追蹤的音訊變更，但有以下限制。install 對音訊使用者狀態的變更（因此也是 uninstall 必須還原的項目）包括：
+
+* **舊版 per-user WirePlumber 覆寫**：install 會先備份、再移除正在呼叫的使用者（real user）遮蔽系統設定的舊版覆寫檔案（`~/.config` 下 `wireplumber/wireplumber.conf.d/` 的 `50-avs-rules.conf` 與 `50-avs-chell.conf`，或該使用者設定的 `$XDG_CONFIG_HOME` 對應目錄）。`$XDG_CONFIG_HOME` 僅在能從該使用者的 session 查詢、且位於其家目錄內時才採用（否則回退至 `~/.config` 並發出警告）；uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。
+* **ALSA 混音器狀態**：install 會在變更任何混音器狀態之前，先為 `/var/lib/alsa/asound.state` 建立快照。若該檔案在 install 前不存在，記錄會註記此事，uninstall 會移除 `alsactl` 建立的檔案。
+* **預設 sink pin**：install 在把 SSM4567 sink 釘選為預設輸出之前，會先把先前的 `wpctl` 預設 sink（id、node name、friendly description）記錄在備份目錄下的 sidecar 檔案中。若無法擷取先前的預設值（例如 install 時沒有使用中的 PipeWire session），SSM4567 pin 會被略過，uninstall 也不會僅因這次 install 而更動預設 sink（先前已擷取的預設值仍可能被還原）。
+
+uninstall 會還原 manifest 中已追蹤記錄的項目：
+
+* 系統的 WirePlumber/UCM 設定（與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
+* 上述正在呼叫的使用者（real user）被移除的舊版 WirePlumber 覆寫（依記錄的 owner 還原；僅限目前使用者，見下方限制）；
+* install 前的 `/var/lib/alsa/asound.state` 快照（或若 install 前不存在，移除 `alsactl` 建立的檔案）；以及
+* 先前的 `wpctl` 預設 sink——前提是它已被擷取、且仍可依名稱解析（先以 node name，再以 friendly description；舊版無名稱的 sidecar 會回退到儲存的 id，未經驗證）。
+
+限制與盡力而為的還原步驟：
+
+* **舊版覆寫僅限目前使用者**：legacy WirePlumber 覆寫的遷移與還原僅處理正在呼叫的使用者（real user）的家目錄。其他使用者的 `~/.config/wireplumber` 檔案不會被觸碰；如有需要請手動移除。（若偵測不到非 root 的 real user，則完全略過舊版清理。）
+* **即時 ALSA reload 為盡力而為**：僅當該檔案在 install 前存在時，uninstall 才會以 `alsactl restore` 重新套用還原後的 `asound.state`。若失敗，還原後的檔案會在下次開機/登入時生效；若該檔案在 install 前不存在，即時混音器狀態在重新開機前不會改變。
+* **即時 `wpctl` 還原需要使用中的 session**：若先前的預設 sink 在 uninstall 時已不存在，目前的預設值會保持不變（不會改用儲存的 session-scoped id 還原已命名的 sink）。sidecar 會保留以供重試：請登入後重新執行 `./audio/install-audio.sh --uninstall` 以還原先前的預設值。若 manifest rollback 本身失敗，ALSA/`wpctl` 還原會延後到重新執行成功為止。
+* **備份**：有記錄的備份存放在備份目錄下（預設 `/var/backups/cros-enablement`；覆寫：`CROS_ENABLEMENT_BACKUP_DIR`——必須與 install 時使用的值相同，否則記錄的路徑會被拒絕），uninstall 只會從該目錄下的備份還原。若備份被移動或刪除，受影響的記錄會明確失敗（fail loudly），其 manifest 記錄會被保留以供手動復原；uninstall 不會默默將這些記錄視為成功。擇一處理：（A）把備份檔案放回去：到 `/var/lib/cros-enablement/install-manifest.json` 找到該目標的記錄，讀取其 `backup_path`。若記錄有 `backup_path`，先以 `sudo mkdir -p "$(dirname "$backup_path")"` 建立父目錄鏈，再以 `sudo cp -a <your-copy> "$backup_path"`（`cp -a` 保留 symlink／模式）把你的副本複製回那個確切的 `backup_path`，然後重新執行 uninstall。若記錄中沒有 `backup_path`（舊版記錄），rollback 會回退到 glob 並選最舊的 `<backup-dir>/*<target>` 匹配項目，請把副本放到 `<backup-dir>/<timestamp><target>`（沿用同層備份的 timestamp；先建立父目錄鏈），或改用選項（B）。在共用記錄上重新執行此元件的 uninstall 只會釋放你的元件，最後一個剩餘的 owner 才會還原（或移除）該檔案；或（B）自行從任何副本還原目標檔案，再編輯 `/var/lib/cros-enablement/install-manifest.json`：編輯前先備份 `install-manifest.json`，並以 `python3 -m json.tool install-manifest.json > /dev/null` 驗證編輯結果（JSON 損壞時 rollback 會明確中止並保留 manifest）。若記錄列出多個 `components`，只從 `components` 清單移除你的元件，並把 `component` 設為第一個剩餘的 owner；只有你是唯一 owner 時才移除整筆記錄。然後重新執行 uninstall。未還原目標檔案就移除記錄（或其中的元件），等同放棄該檔案的 rollback（已安裝的檔案會保留）。
 
 ---
 
