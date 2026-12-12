@@ -17,12 +17,22 @@
 # shell assignment reading would not. Only the last BATTERY_LIMIT=
 # assignment is read; CR, trailing whitespace and surrounding quotes
 # are stripped, the value is validated as a 20-95 percent, and any
-# other content falls back to 90 with a stderr warning. This hook
-# always exits 0: resume must not fail boot.
+# other content falls back to 90 with a stderr warning.
+#
+# Re-evaluation runs only while c640-battery-limit.service is active.
+# If it is not currently running (stopped, disabled and never started,
+# failed, not-found, or state unconfirmable), this hook stands down so
+# a manual battery-full or battery-idle issued after stopping the
+# service persists across resume. Standing down on an unconfirmable
+# state is safe: a running daemon re-evaluates within one interval,
+# and the EC charge state persists across suspend.
+# This hook always exits 0: resume must not fail boot.
 
 case "${1}" in
     post)
-        if [ -x "/usr/local/bin/c640-ec-control" ]; then
+        if ! /usr/bin/systemctl is-active --quiet c640-battery-limit.service; then
+            : # not active/unconfirmable: stand down (see header)
+        elif [ -x "/usr/local/bin/c640-ec-control" ]; then
             # Parse (do not source) the user-configured limit: see the
             # header comment. Default is 90.
             limit=90

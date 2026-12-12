@@ -8,6 +8,7 @@ Description=HP Chromebook 13 G1 (Chell) Battery Charge Protection Daemon (Charge
 # Restart semantics: Restart=always covers crashes, not explicit `systemctl stop`.
 # Use `systemctl enable --now c640-battery-limit.service` to persist across
 # reboots; `stop` is intentional for maintenance and will not auto-restart.
+# The resume hook stands down while this service is not active, so manual modes persist across resume (manual battery-full/idle issued after stopping persists across resume; stopping itself restores auto).
 # StartLimitIntervalSec/StartLimitBurst bound crash-churn from an invalid
 # hand-edited BATTERY_LIMIT: without them Restart=always would retry the
 # failing daemon every RestartSec indefinitely. After the burst hits the
