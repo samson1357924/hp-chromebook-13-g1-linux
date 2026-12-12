@@ -440,6 +440,28 @@ assert_stub_contains() {
     fi
 }
 
+assert_stub_contains_re() {
+    # $1=ERE needle $2=label. The staging name embeds the runner PID
+    # (.chell-cdclk.tmp.<pid>), so atomic-write pins must match by ERE.
+    if [ -f "$STUB_LOG_FILE" ] && grep -qE -- "$1" "$STUB_LOG_FILE"; then
+        ok
+    else
+        fail "$2: stub log missing ERE '$1'"
+    fi
+}
+
+assert_stub_not_contains_re() {
+    # $1=ERE needle $2=label
+    if [ -f "$STUB_LOG_FILE" ] && grep -qE -- "$1" "$STUB_LOG_FILE"; then
+        fail "$2: stub log unexpectedly contains ERE '$1'"
+    else
+        ok
+    fi
+}
+
+UNIT_MV_RE='mv -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+ /etc/systemd/system/chell-cdclk-fix\.service$'
+WORKER_MV_RE='mv -f /usr/local/bin/\.chell-cdclk\.tmp\.[0-9]+ /usr/local/bin/chell-cdclk-fix\.sh$'
+
 assert_file_contains() {
     # $1=needle $2=file $3=label
     if grep -qF -- "$1" "$2"; then
@@ -752,8 +774,15 @@ backup_file_manifest_aware() {
     # (was_existing from a host -e probe; /usr/local|/etc targets are
     # absent on the test host -> false) and propagate its failure, so
     # ADD_ENTRY_RC=1 aborts at the backup step exactly as in real lib.
+    # BACKUP_FAKE_MISSING=1 models a lib backup_file that claimed a
+    # backup path but never created it: graphics_backup_checked must
+    # abort before overwriting the target (R2 backup verification).
     if [ "${BACKUP_RC:-0}" -ne 0 ]; then
         return "${BACKUP_RC:-0}"
+    fi
+    if [ "${BACKUP_FAKE_MISSING:-0}" = "1" ]; then
+        BACKUP_LAST_PATH="$STUB_STATE_DIR/missing-backup"
+        return 0
     fi
     local existed=0
     if [ -e "$1" ]; then
@@ -1293,7 +1322,7 @@ assert_run_contains "Enabled chell-cdclk-fix.service" "8.2 rc1 --install-service
 assert_stub_contains "install -Dm755" "8.2 worker install via sudo"
 assert_stub_contains "manifest_add_entry /usr/local/bin/chell-cdclk-fix.sh" "8.2 worker manifest record"
 assert_stub_contains "manifest_add_entry /etc/systemd/system/chell-cdclk-fix.service" "8.2 unit manifest record"
-assert_stub_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.2 unit write via sudo"
+assert_stub_contains_re "$UNIT_MV_RE" "8.2 unit installed via atomic staging mv"
 assert_stub_contains "systemctl daemon-reload" "8.2 daemon-reload"
 assert_stub_contains "systemctl enable chell-cdclk-fix.service" "8.2 enable"
 python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'
@@ -1329,11 +1358,11 @@ RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST
 RUN_RC=$?
 assert_run_rc 0 "8.3 snapshot-ordering run"
 svc_line="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
-unit_line="$(grep -n "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+unit_line="$(grep -nE "$UNIT_MV_RE" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
 if [ -n "$svc_line" ] && [ -n "$unit_line" ] && [ "$svc_line" -lt "$unit_line" ]; then
     ok
 else
-    fail "8.3 service snapshot (line '$svc_line') must precede unit write (line '$unit_line')"
+    fail "8.3 service snapshot (line '$svc_line') must precede unit install (line '$unit_line')"
 fi
 
 # 8.4 Worker-install failure: aborts before the unit is written and
@@ -1344,6 +1373,7 @@ RUN_RC=$?
 assert_run_rc 1 "8.4 worker-install failure aborts"
 assert_run_contains "Failed to install /usr/local/bin/chell-cdclk-fix.sh" "8.4 worker-install failure"
 assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.4 no unit write after worker-install failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "8.4 no atomic unit install after worker-install failure"
 assert_stub_not_contains "daemon-reload" "8.4 no daemon-reload after worker-install failure"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.4 no success after worker-install failure"
 
@@ -1355,7 +1385,7 @@ RUN_RC=$?
 assert_run_rc 1 "8.5 daemon-reload failure aborts"
 assert_run_contains "systemctl daemon-reload failed" "8.5 daemon-reload failure"
 assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "8.5 service snapshot recorded before daemon-reload"
-assert_stub_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.5 unit written before daemon-reload"
+assert_stub_contains_re "$UNIT_MV_RE" "8.5 unit installed before daemon-reload"
 assert_stub_contains "systemctl daemon-reload" "8.5 daemon-reload attempted"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.5 no enable after daemon-reload failure"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.5 no success after daemon-reload failure"
@@ -1386,6 +1416,7 @@ assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.7 no success after 
 assert_stub_contains "install -Dm755" "8.7 worker install logged before snapshot failure"
 assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "8.7 manifest_add_service attempted"
 assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.7 no unit write after snapshot failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "8.7 no atomic unit install after snapshot failure"
 assert_stub_not_contains "daemon-reload" "8.7 no daemon-reload after snapshot failure"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.7 no enable after snapshot failure"
 
@@ -1404,8 +1435,23 @@ assert_run_contains "manifest corrupt/unreadable (manifest_has_target rc=2 for /
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.8 no success after ensure-helper abort"
 assert_stub_contains "install -Dm755" "8.8 worker install logged before ensure-helper abort"
 assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.8 no unit write after ensure-helper abort"
+assert_stub_not_contains_re "$UNIT_MV_RE" "8.8 no atomic unit install after ensure-helper abort"
 assert_stub_not_contains "daemon-reload" "8.8 no daemon-reload after ensure-helper abort"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.8 no enable after ensure-helper abort"
+
+# 8.9 Backup verification failure (R2): the stub backup reports a
+#     path that does not exist, so graphics_backup_checked must abort
+#     at the first (worker) backup, before any sudo install, unit
+#     write, daemon-reload, enable or success claim.
+reset_install_state
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 BACKUP_FAKE_MISSING=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "8.9 missing-backup verification aborts install"
+assert_run_contains "Backup verification failed for /usr/local/bin/chell-cdclk-fix.sh" "8.9 backup verification wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.9 no success after backup verification failure"
+assert_stub_not_contains "install -Dm755" "8.9 no worker install after backup verification failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "8.9 no unit install after backup verification failure"
+assert_stub_not_contains "daemon-reload" "8.9 no daemon-reload after backup verification failure"
 
 # ---------------------------------------------------------------------------
 # 9. Service-state capture, checked quiesce and authoritative
@@ -2193,6 +2239,7 @@ if [ -e /etc/systemd/system/chell-cdclk-fix.service ]; then
     assert_run_rc 1 "10a dev-host install1 refused guessed baseline (cat fails, shadow unit exists)"
     assert_run_contains "unit exists but systemctl cat failed; refusing to snapshot guessed baseline" "10a dev-host install1 refusal wording"
     assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10a dev-host install1 must not write the unit after refusing the baseline"
+    assert_stub_not_contains_re "$UNIT_MV_RE" "10a dev-host install1 must not atomically install the unit after refusing the baseline"
     assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10a dev-host install1 must not enable after refusing the baseline"
     # install1b: unit visible to the stub manager, is-enabled
     # disabled / is-active inactive, so the cat-ok live probes
@@ -2205,7 +2252,7 @@ if [ -e /etc/systemd/system/chell-cdclk-fix.service ]; then
     assert_run_rc 0 "10a dev-host install1b cat-ok install"
     assert_manifest_svc_record false false "10a dev-host install1b baseline false/false from cat-ok probes"
     svc_line_10a="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
-    unit_line_10a="$(grep -n "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+    unit_line_10a="$(grep -nE "$UNIT_MV_RE" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
     if [ -n "$svc_line_10a" ] && [ -n "$unit_line_10a" ] && [ "$svc_line_10a" -lt "$unit_line_10a" ]; then
         ok
     else
@@ -2221,7 +2268,7 @@ else
     assert_run_rc 0 "10a install1 fresh install"
     assert_manifest_svc_record false false "10a install1 graphics baseline false/false pre-empts stub lib true/true"
     svc_line_10a="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
-    unit_line_10a="$(grep -n "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+    unit_line_10a="$(grep -nE "$UNIT_MV_RE" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
     if [ -n "$svc_line_10a" ] && [ -n "$unit_line_10a" ] && [ "$svc_line_10a" -lt "$unit_line_10a" ]; then
         ok
     else
@@ -2339,6 +2386,7 @@ RUN_RC=$?
 assert_run_rc 1 "10e baseline-before-failed-lib-snapshot install"
 assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "10e lib snapshot attempted after baseline"
 assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10e no unit write after lib snapshot failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "10e no atomic unit install after lib snapshot failure"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "10e no success after lib snapshot failure"
 assert_manifest_svc_record false false "10e graphics baseline persisted (exactly one false/false) before lib failure"
 
@@ -2380,7 +2428,7 @@ RUN_RC=$?
 assert_run_rc 0 "10f svc-present cat-fail refresh proceeds"
 assert_run_contains "baseline already recorded; not re-snapshotting on refresh" "10f short-circuit wording"
 assert_run_not_contains "refusing to snapshot guessed baseline" "10f must not refuse a guessed baseline when baseline already recorded"
-assert_stub_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10f unit write proceeds"
+assert_stub_contains_re "$UNIT_MV_RE" "10f atomic unit install proceeds"
 assert_stub_contains "systemctl daemon-reload" "10f daemon-reload proceeds"
 assert_stub_contains "systemctl enable chell-cdclk-fix.service" "10f enable proceeds"
 assert_manifest_svc_record true true "10f seeded baseline unchanged (exactly one true/true, no re-snapshot/reinsert overwrite)"
@@ -2736,6 +2784,110 @@ else
 fi
 assert_stub_not_contains "rm -f" "11f no opt-in: preserved files must not be rm-ed"
 assert_journal_absent "11f journal cleared after successful owned apply"
+
+# ---------------------------------------------------------------------------
+# 12. R2 (round 3 finding 2): symlink-safe atomic writes + backup
+#     verification. Dynamic failure injections use the log-only sudo
+#     stub (which never actually creates the staging file), so the
+#     cleanup `rm -f` line proves the cleanup branch was reached.
+# ---------------------------------------------------------------------------
+
+# 12a Unit final mv fails: rc1, cleanup attempted, no daemon/enable/success.
+reset_install_state
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*mv -f * /etc/systemd/system/chell-cdclk-fix.service*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "12a unit mv failure aborts"
+assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12a unit mv failure wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "12a no success after unit mv failure"
+assert_stub_contains_re "$UNIT_MV_RE" "12a unit mv attempted"
+assert_stub_contains_re 'rm -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+$' "12a staging cleanup after unit mv failure"
+assert_stub_not_contains "systemctl daemon-reload" "12a no daemon-reload after unit mv failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12a no enable after unit mv failure"
+
+# 12b Unit staging cat fails: same cleanup contract.
+reset_install_state
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN="*cat > '/etc/systemd/system/.chell-cdclk.tmp.*'" STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "12b unit staging cat failure aborts"
+assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12b unit cat failure wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "12b no success after unit cat failure"
+assert_stub_contains_re "cat > '/etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+'" "12b staging cat attempted"
+assert_stub_contains_re 'rm -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+$' "12b staging cleanup after cat failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "12b no unit mv after cat failure"
+assert_stub_not_contains "systemctl daemon-reload" "12b no daemon-reload after cat failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12b no enable after cat failure"
+
+# 12c Unit staging chmod fails: cleanup still runs, no mv.
+reset_install_state
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*chmod 644 /etc/systemd/system/.chell-cdclk.tmp.*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "12c staging chmod failure aborts"
+assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12c staging chmod failure wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "12c no success after chmod failure"
+assert_stub_contains_re 'chmod 644 /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+' "12c staging chmod attempted"
+assert_stub_contains_re 'rm -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+$' "12c staging cleanup after chmod failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "12c no unit mv after chmod failure"
+assert_stub_not_contains "systemctl daemon-reload" "12c no daemon-reload after chmod failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12c no enable after chmod failure"
+
+# 12d Worker final mv fails: worker staging cleaned, unit never touched.
+reset_install_state
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*mv -f * /usr/local/bin/chell-cdclk-fix.sh' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "12d worker mv failure aborts"
+assert_run_contains "Failed to install /usr/local/bin/chell-cdclk-fix.sh" "12d worker mv failure wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "12d no success after worker mv failure"
+assert_stub_contains_re "$WORKER_MV_RE" "12d worker mv attempted"
+assert_stub_contains_re 'rm -f /usr/local/bin/\.chell-cdclk\.tmp\.[0-9]+$' "12d worker staging cleanup after mv failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "12d no unit install after worker mv failure"
+assert_stub_not_contains "systemctl daemon-reload" "12d no daemon-reload after worker mv failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12d no enable after worker mv failure"
+
+# 12e Unit directory creation fails: abort before any staging write
+#     (no staging file was created, so no cleanup line is expected).
+reset_install_state
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*mkdir -p /etc/systemd/system*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "12e unit mkdir failure aborts"
+assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12e unit mkdir failure wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "12e no success after mkdir failure"
+assert_stub_contains "mkdir -p /etc/systemd/system" "12e unit dir creation attempted"
+assert_stub_not_contains_re "cat > '/etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+'" "12e no staging write after mkdir failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "12e no unit mv after mkdir failure"
+assert_stub_not_contains "systemctl daemon-reload" "12e no daemon-reload after mkdir failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12e no enable after mkdir failure"
+
+# 12f Static structure pins for the locked design.
+assert_file_contains 'mv -f "$tmp" "$dest"' "$GRAPHICS_SCRIPT" "R2 atomic rename via mv -f staging to dest"
+assert_file_contains '.chell-cdclk.tmp.$$' "$GRAPHICS_SCRIPT" "R2 deterministic PID-staged tmp name"
+assert_file_contains 'graphics_refuse_nonregular "$installed_script"' "$GRAPHICS_SCRIPT" "R2 worker non-regular refusal"
+assert_file_contains 'graphics_refuse_nonregular "$service_file"' "$GRAPHICS_SCRIPT" "R2 unit non-regular refusal"
+assert_file_contains 'graphics_refuse_nonregular "$MODPROBE_CONF"' "$GRAPHICS_SCRIPT" "R2 modprobe non-regular refusal"
+assert_file_contains 'graphics_backup_checked' "$GRAPHICS_SCRIPT" "R2 backup verification helper present"
+assert_file_not_contains "cat > '\$service_file'" "$GRAPHICS_SCRIPT" "R2 no direct unit cat write"
+assert_file_not_contains "cat > '\$MODPROBE_CONF'" "$GRAPHICS_SCRIPT" "R2 no direct modprobe cat write"
+assert_file_not_contains "chmod 644 \"\$service_file\"" "$GRAPHICS_SCRIPT" "R2 no separate unit chmod"
+assert_file_not_contains "chmod 644 \"\$MODPROBE_CONF\"" "$GRAPHICS_SCRIPT" "R2 no separate modprobe chmod"
+assert_file_not_contains "\"\$SCRIPT_DIR/fix-graphics.sh\" \"\$installed_script\"" "$GRAPHICS_SCRIPT" "R2 no direct worker install into destination"
+
+atomic_mv_count="$(grep -c 'sudo mv -f' "$GRAPHICS_SCRIPT")"
+if [ "$atomic_mv_count" -eq 2 ]; then
+    ok
+else
+    fail "R2 expected 2 sudo mv -f call sites, got $atomic_mv_count"
+fi
+backup_checked_count="$(grep -c 'graphics_backup_checked "' "$GRAPHICS_SCRIPT")"
+if [ "$backup_checked_count" -eq 4 ]; then
+    ok
+else
+    fail "R2 expected 4 graphics_backup_checked call sites, got $backup_checked_count"
+fi
+backup_lib_count="$(grep -c 'backup_file_manifest_aware "' "$GRAPHICS_SCRIPT")"
+if [ "$backup_lib_count" -eq 1 ]; then
+    ok
+else
+    fail "R2 expected 1 direct backup_file_manifest_aware call (inside the helper), got $backup_lib_count"
+fi
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

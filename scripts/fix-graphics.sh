@@ -110,6 +110,135 @@ graphics_require_backup_libs() {
     return 0
 }
 
+# R2 (round 3 finding 2): symlink-safe atomic writes. A named pipe,
+# directory or device at a destination (or at our staging path) must
+# never be written through: `cat > fifo` would block and a device would
+# be clobbered. Symlinks ARE allowed, including dangling ones: cp -a
+# backs up the link itself and a same-directory `mv -f` replaces the
+# link, leaving its referent untouched.
+graphics_refuse_nonregular() {
+    local path="$1"
+    local what="$2"
+    if { [ -e "$path" ] || [ -L "$path" ]; } && [ ! -f "$path" ] && [ ! -L "$path" ]; then
+        log_error "Refusing to replace $what $path: it exists and is not a regular file or symlink; remove it manually and re-run."
+        return 1
+    fi
+    return 0
+}
+
+# PID-suffixed staging path in the destination's own directory, so the
+# final `mv -f` is an atomic same-filesystem rename. The deterministic
+# $$ name (rather than mktemp) keeps the hermetic log-only sudo stub's
+# staging path reproducible.
+graphics_staging_path() {
+    local dest="$1"
+    local dest_dir
+    dest_dir="$(dirname "$dest")"
+    printf '%s\n' "${dest_dir}/.chell-cdclk.tmp.$$"
+}
+
+graphics_prepare_atomic_tmp() {
+    local tmp="$1"
+    graphics_refuse_nonregular "$tmp" "staging file" || return 1
+    if [ -e "$tmp" ] || [ -L "$tmp" ]; then
+        # Stale staging file (or a symlink planted at that name) from an
+        # interrupted run: remove the NAME, not the referent.
+        if ! sudo rm -f "$tmp"; then
+            log_error "Failed to remove stale staging file $tmp; aborting."
+            return 1
+        fi
+    fi
+    return 0
+}
+
+# Write stdin to a staging file, chmod it, then atomically rename over
+# dest. Every step is guarded; every failure after the staging file may
+# exist is cleaned up (`sudo rm -f || true`). Callers invoke this under
+# `|| rc=$?` with errexit suppressed, so all returns are explicit.
+graphics_atomic_write_file() {
+    local dest="$1"
+    local mode="$2"
+    local dest_dir
+    dest_dir="$(dirname "$dest")"
+    local tmp
+    tmp="$(graphics_staging_path "$dest")"
+    local rc=0
+
+    if ! sudo mkdir -p "$dest_dir"; then
+        log_error "Failed to create $dest_dir for $dest; aborting."
+        return 1
+    fi
+    graphics_prepare_atomic_tmp "$tmp" || return 1
+
+    sudo bash -c "cat > '$tmp'" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_error "Failed to write staging file $tmp for $dest; aborting."
+        sudo rm -f "$tmp" || true
+        return 1
+    fi
+    if ! sudo chmod "$mode" "$tmp"; then
+        log_error "Failed to chmod staging file $tmp for $dest; aborting."
+        sudo rm -f "$tmp" || true
+        return 1
+    fi
+    if ! sudo mv -f "$tmp" "$dest"; then
+        log_error "Failed to move staging file $tmp to $dest; aborting."
+        sudo rm -f "$tmp" || true
+        return 1
+    fi
+    return 0
+}
+
+# Same sequence from a source file. Keep the combined -Dm flag: the
+# hermetic installer pins match its exact log form (`install -Dm755`).
+graphics_atomic_install_file() {
+    local src="$1"
+    local dest="$2"
+    local mode="$3"
+    local dest_dir
+    dest_dir="$(dirname "$dest")"
+    local tmp
+    tmp="$(graphics_staging_path "$dest")"
+
+    if ! sudo mkdir -p "$dest_dir"; then
+        log_error "Failed to create $dest_dir for $dest; aborting."
+        return 1
+    fi
+    graphics_prepare_atomic_tmp "$tmp" || return 1
+    if ! sudo install -Dm"$mode" "$src" "$tmp"; then
+        log_error "Failed to install $src to staging file $tmp for $dest; aborting."
+        sudo rm -f "$tmp" || true
+        return 1
+    fi
+    if ! sudo mv -f "$tmp" "$dest"; then
+        log_error "Failed to move staging file $tmp to $dest; aborting."
+        sudo rm -f "$tmp" || true
+        return 1
+    fi
+    return 0
+}
+
+# Verify the backup recorded by the lib actually exists before any
+# overwrite. BACKUP_LAST_PATH is set by lib/backup.sh's backup_file
+# ONLY when the target existed; an empty value means there was nothing
+# to back up, not a failure. This checks a missing backup copy; a
+# partial/truncated existing copy remains a lib/#54 residual.
+graphics_backup_checked() {
+    local target="$1"
+    local component="$2"
+    local bp=""
+    BACKUP_LAST_PATH=""
+    if ! backup_file_manifest_aware "$target" "$component"; then
+        return 1
+    fi
+    bp="${BACKUP_LAST_PATH:-}"
+    if [ -n "$bp" ] && [ ! -e "$bp" ] && [ ! -L "$bp" ]; then
+        log_error "Backup verification failed for $target: expected backup $bp does not exist (backup copy may have failed); aborting before overwriting $target."
+        return 1
+    fi
+    return 0
+}
+
 # Ensure a manifest record exists for a target (#54 forward-compat):
 # capture manifest_has_target's rc instead of treating every nonzero
 # as "absent" -- rc 0 = tracked, rc 1 = absent, rc > 1 = corrupt/
@@ -959,18 +1088,25 @@ install_autofix_service() {
         return 1
     fi
 
+    # Refuse non-regular destinations UPFRONT, after the manifest
+    # preflights but before ANY worker backup/install mutation. Both
+    # paths are checked here so a fifo/device unit fails before the
+    # worker is touched; symlinks (including dangling) are allowed.
+    graphics_refuse_nonregular "$installed_script" "worker script" || return 1
+    graphics_refuse_nonregular "$service_file" "unit file" || return 1
+
     # Install a portable copy so the service does not depend on the git checkout path.
     # The copy is self-contained for its --cycle-dpms* runtime (fallback
     # loggers above); it must not be run as an installer (guard above).
     local existed_script=0
-    if [ -e "$installed_script" ]; then
+    if [ -e "$installed_script" ] || [ -L "$installed_script" ]; then
         existed_script=1
     fi
-    if ! backup_file_manifest_aware "$installed_script" "graphics"; then
+    if ! graphics_backup_checked "$installed_script" "graphics"; then
         log_error "Failed to back up/record $installed_script in the manifest; aborting before install."
         return 1
     fi
-    if ! sudo install -Dm755 "$SCRIPT_DIR/fix-graphics.sh" "$installed_script"; then
+    if ! graphics_atomic_install_file "${SCRIPT_DIR}/fix-graphics.sh" "$installed_script" 755; then
         log_error "Failed to install $installed_script; aborting."
         return 1
     fi
@@ -978,10 +1114,10 @@ install_autofix_service() {
     graphics_ensure_manifest_entry "$installed_script" "$existed_script" || return 1
 
     local existed_service=0
-    if [ -e "$service_file" ]; then
+    if [ -e "$service_file" ] || [ -L "$service_file" ]; then
         existed_service=1
     fi
-    if ! backup_file_manifest_aware "$service_file" "graphics"; then
+    if ! graphics_backup_checked "$service_file" "graphics"; then
         log_error "Failed to back up/record $service_file in the manifest; aborting before writing the unit."
         return 1
     fi
@@ -1123,7 +1259,7 @@ install_autofix_service() {
     # their Wants units, so After=<own target> is a reciprocal ordering
     # cycle. Depend only on the actual display-manager prerequisites.
     local write_rc=0
-    sudo bash -c "cat > '$service_file'" << SERVICE_EOF || write_rc=$?
+    graphics_atomic_write_file "$service_file" 644 << SERVICE_EOF || write_rc=$?
 [Unit]
 Description=HP Chromebook 13 G1 CDCLK Fastboot Fix
 After=gdm.service display-manager.service
@@ -1144,10 +1280,6 @@ SERVICE_EOF
         return 1
     fi
 
-    if ! sudo chmod 644 "$service_file"; then
-        log_error "Failed to chmod $service_file; aborting."
-        return 1
-    fi
     graphics_ensure_manifest_entry "$service_file" "$existed_service" || return 1
     # daemon-reload/enable failures below are propagated (#39
     # honesty): the success log is printed only after every step
@@ -2075,10 +2207,17 @@ if [ "$needs_regen" = "1" ]; then
         fi
     else
         if [ -f "$GRUB_FILE" ]; then
-            if ! backup_file_manifest_aware "$GRUB_FILE" "graphics"; then
+            if ! graphics_backup_checked "$GRUB_FILE" "graphics"; then
                 log_error "Failed to back up/record $GRUB_FILE in the manifest; aborting before editing the boot configuration."
                 exit 1
             fi
+            # Symlink note (R2): GNU sed -i writes a temp file and
+            # renames it over the pathname, so a symlink at $GRUB_FILE
+            # is REPLACED by a regular file and its referent is left
+            # untouched; cp -a above backed up the link itself, which
+            # rollback restores. The [ -f ] guard here already keeps
+            # non-regular/fifo/dangling-link destinations out of this
+            # edit path.
             # Fail closed BEFORE sed: without a recorded pending
             # regeneration, a later regen failure could be forgotten
             # by a retry (nomodeset already sed'ed away above).
@@ -2120,33 +2259,30 @@ if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /de
         log_dryrun "Would record in manifest: [graphics] $MODPROBE_CONF"
         log_dryrun "Install -D -m 0644 $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf -> $MODPROBE_CONF (or embedded options)"
     else
-        if ! backup_file_manifest_aware "$MODPROBE_CONF" "graphics"; then
+        # Refuse non-regular destinations before the backup/install, so
+        # a fifo/device here is never written through (symlinks remain
+        # allowed: atomic install/rename replaces the link itself).
+        graphics_refuse_nonregular "$MODPROBE_CONF" "modprobe config" || exit 1
+        if ! graphics_backup_checked "$MODPROBE_CONF" "graphics"; then
             log_error "Failed to back up/record $MODPROBE_CONF in the manifest; aborting before installing the i915 tuning config."
             exit 1
         fi
-        if ! sudo mkdir -p "$(dirname "$MODPROBE_CONF")"; then
-            log_error "Failed to create $(dirname "$MODPROBE_CONF") for $MODPROBE_CONF; aborting."
-            exit 1
-        fi
-        # Prefer source file if present, else embedded fallback
+        # Prefer source file if present, else embedded fallback. The
+        # atomic helpers create the destination directory themselves.
         if [ -f "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" ]; then
-            if ! sudo install -D -m 0644 "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF"; then
+            if ! graphics_atomic_install_file "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF" 0644; then
                 log_error "Failed to install $MODPROBE_CONF from $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf; aborting."
                 exit 1
             fi
         else
             modprobe_write_rc=0
-            sudo bash -c "cat > '$MODPROBE_CONF'" << 'CONF_EOF' || modprobe_write_rc=$?
+            graphics_atomic_write_file "$MODPROBE_CONF" 644 << 'CONF_EOF' || modprobe_write_rc=$?
 # HP Chromebook 13 G1 (Chell) Graphics & Wireless Tuning
 options i915 enable_psr=0 enable_fbc=0 enable_dc=0
 options iwlwifi power_save=1 uapsd_disable=0
 CONF_EOF
             if [ "$modprobe_write_rc" -ne 0 ]; then
                 log_error "Failed to write $MODPROBE_CONF; aborting."
-                exit 1
-            fi
-            if ! sudo chmod 644 "$MODPROBE_CONF"; then
-                log_error "Failed to chmod $MODPROBE_CONF; aborting."
                 exit 1
             fi
         fi
