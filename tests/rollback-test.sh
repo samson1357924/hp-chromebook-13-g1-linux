@@ -2789,6 +2789,107 @@ EOF
             sudo rmdir /home/a-1 2> /dev/null || true
         fi
     fi
+
+    # Dry-run validator scoping: per-record user/components checks
+    # apply only to records attributable to the target component
+    # (legacy component match OR components contains it, shared
+    # included); another component's malformed user record — and any
+    # groups[].user value, which real file rollback never consults —
+    # must not warn in the preview.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'CUSTOM-GOOD\n' > "$sandbox/etc/demo.conf"
+    printf 'ORIGINAL-GOOD\n' > "$sandbox/backups/manual/demo.conf"
+    printf 'CUSTOM-OTHER\n' > "$sandbox/etc/other.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": os.path.join(root, "backups", "manual", "demo.conf")},
+    {"target": os.path.join(root, "etc", "other.conf"), "component": "power", "components": ["power"], "user": "9bad", "was_existing": True, "backup_path": ""},
+]
+groups = [{"group": "plugdev", "user": "9bad", "component": "power", "was_member": False}]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": groups}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: preview rc=0 with another component's malformed user record"
+    if grep -qF "corrupt or unreadable" "$sandbox/out.txt"; then fail "dry validator scoping: other-component malformed user (and groups[].user) does not warn"; else ok; fi
+    assert_eq "CUSTOM-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: demo target unchanged by the preview"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry validator scoping: manifest untouched by the preview"
+
+    # The preview was accurate: a real demo rollback restores.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: real demo rollback succeeds after the clean preview"
+    assert_eq "ORIGINAL-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: good demo record restored"
+    assert_eq "CUSTOM-OTHER" "$(cat "$sandbox/etc/other.conf")" "dry validator scoping: other-component target untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "dry validator scoping: only the other-component record remains"
+
+    # Same-component malformed user record: warns as before.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'CUSTOM-GOOD\n' > "$sandbox/etc/demo.conf"
+    printf 'ORIGINAL-GOOD\n' > "$sandbox/backups/manual/demo.conf"
+    printf 'CUSTOM-BAD\n' > "$sandbox/etc/bad.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": os.path.join(root, "backups", "manual", "demo.conf")},
+    {"target": os.path.join(root, "etc", "bad.conf"), "component": "demo", "components": ["demo"], "user": "9bad", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: same-component malformed preview still rc=0"
+    assert_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "dry validator scoping: same-component malformed user warns"
+    assert_eq "CUSTOM-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: same-component preview leaves the good target unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry validator scoping: same-component preview leaves the manifest unchanged"
+
+    # Shared record attributable via components (legacy component is
+    # the other owner): malformed user still warns for demo.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'CUSTOM-GOOD\n' > "$sandbox/etc/demo.conf"
+    printf 'ORIGINAL-GOOD\n' > "$sandbox/backups/manual/demo.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": os.path.join(root, "backups", "manual", "demo.conf")},
+    {"target": os.path.join(root, "etc", "shared.conf"), "component": "power", "components": ["power", "demo"], "user": "9bad", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: shared malformed preview still rc=0"
+    assert_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "dry validator scoping: shared record attributable via components warns for demo"
+    assert_eq "CUSTOM-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: shared preview leaves the good target unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry validator scoping: shared preview leaves the manifest unchanged"
 }
 
 # ---------------------------------------------------------------------------

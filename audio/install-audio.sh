@@ -707,9 +707,9 @@ show_help() {
     echo "  may only apply at next boot/login), and the previous wpctl default sink"
     echo "  when it was captured and can still be resolved by name (legacy"
     echo "  name-less sidecars fall back to the stored id, unverified). Only the"
-    echo "  invoking (real) user's home is migrated/restored for legacy overrides;"
-    echo "  other users' ~/.config/wireplumber files are not touched -- remove them"
-    echo "  manually if needed."
+    echo "  invoking user's home is migrated at install; uninstall restores"
+    echo "  tracked legacy records by their recorded owner (whoever runs it);"
+    echo "  untracked files of other users are not touched."
     echo "  If the previous default sink could not be captured (no active PipeWire"
     echo "  session at install), the SSM4567 pin is skipped and uninstall will not"
     echo "  change the default sink on account of that run (an earlier captured"
@@ -1301,12 +1301,20 @@ snapshot_asound_state() {
     local recorded_state recorded_backup recorded_rc=0
     recorded_state="$(manifest_record_was_existing "$ASOUND_STATE")"
     if [ "$recorded_state" = "corrupt" ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "ALSA state record for $ASOUND_STATE is corrupt (corrupt manifest, or a matched record with missing/non-boolean was_existing); a real install would abort here. Fix or remove the corrupt manifest record manually, then retry."
+            return 0
+        fi
         log_error "ALSA state record for $ASOUND_STATE is corrupt (corrupt manifest, or a matched record with missing/non-boolean was_existing); refusing to snapshot. Fix or remove the corrupt manifest record manually, then retry."
         return 1
     fi
     if [ "$recorded_state" = "true" ]; then
         recorded_backup="$(manifest_recorded_backup_path "$ASOUND_STATE")" || recorded_rc=$?
         if [ "$recorded_rc" -eq 2 ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_warn "Cannot verify the recorded ALSA state backup for $ASOUND_STATE (corrupt/unreadable manifest); a real install would abort here. Fix or remove the manifest manually, then retry."
+                return 0
+            fi
             log_error "Cannot verify the recorded ALSA state backup for $ASOUND_STATE (corrupt/unreadable manifest); refusing to snapshot. Fix or remove the manifest manually, then retry."
             return 1
         fi
@@ -1395,7 +1403,8 @@ deploy_wireplumber() {
     # config dir is cleaned and recorded; other users' homes are
     # intentionally untouched (their overrides, if any, are theirs to
     # remove). The config dir resolves the real user's
-    # XDG_CONFIG_HOME (runtime query as that user; strictly validated)
+    # XDG_CONFIG_HOME (queried from that user's manager environment
+    # via systemctl --user show-environment; strictly validated)
     # and falls back to ~/.config. Each legacy file is backed up
     # first via backup_file_manifest_aware (%N-precision timestamp
     # under $BACKUP_BASE_DIR, so same-second installs cannot
@@ -1423,41 +1432,56 @@ deploy_wireplumber() {
     # Any skipped/failed/rejected query falls back to ~/.config but
     # MUST warn: a custom XDG_CONFIG_HOME would then not be migrated
     # (silent fallback claims a clean migration that never happened).
-    # No warn only when printenv legitimately prints nothing AND the
-    # runtime query succeeded — that is the default-`~/.config` case.
-    # The inner `|| true` keeps printenv's exit-1-on-unset from
-    # masquerading as a sudo -n failure (empty output either way, but
-    # only the sudo failure means the query never ran).
-    local xdg_query_rc=0
+    # No warn only when the query succeeds AND finds no line — that
+    # is the default-`~/.config` case. The query is the user
+    # manager's own environment (`systemctl --user
+    # show-environment`, canonical for the session): a `printenv`
+    # under `sudo -u` would only reflect sudo's PAM session, whose
+    # environment is not imported from the user's logind session, so
+    # it could miss an XDG_CONFIG_HOME the user manager carries.
+    # show-environment prints one NAME=value line per variable, so
+    # take the first exact `XDG_CONFIG_HOME=` prefix match.
+    local xdg_query_rc=0 queried_env="" xdg_env_line="" xdg_found=0
     if [ -n "$try_uid" ] && [ -d "$CROS_RUNTIME_DIR_BASE/$try_uid" ]; then
-        queried_xdg="$(sudo -n -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" sh -c 'printenv XDG_CONFIG_HOME || true' 2> /dev/null)" || xdg_query_rc=$?
+        queried_env="$(sudo -n -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)" || xdg_query_rc=$?
         if [ "$xdg_query_rc" -ne 0 ]; then
             log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
-        elif [ -z "$queried_xdg" ]; then
-            : # Legitimately unset in the user session: ~/.config is correct.
         else
-            case "$queried_xdg" in
-                /*) ;;
-                *) queried_xdg="" ;;
-            esac
-            case "/$queried_xdg/" in
-                *"/../"*) queried_xdg="" ;;
-            esac
-            if [ -z "$queried_xdg" ]; then
-                log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
+            while IFS= read -r xdg_env_line; do
+                case "$xdg_env_line" in
+                    XDG_CONFIG_HOME=*)
+                        queried_xdg="${xdg_env_line#XDG_CONFIG_HOME=}"
+                        xdg_found=1
+                        break
+                        ;;
+                esac
+            done <<< "$queried_env"
+            if [ "$xdg_found" != "1" ]; then
+                : # Legitimately unset in the user session: ~/.config is correct.
             else
-                home_real="$(realpath "$home_dir" 2> /dev/null || printf '%s' "$home_dir")"
-                xdg_real="$(realpath -m "$queried_xdg" 2> /dev/null || printf '%s' "$queried_xdg")"
-                # Accept ONLY under the realpath'd home (aligns with
-                # the lib/backup.sh writer scope check): an
-                # owned-by-user XDG dir outside the home would be
-                # rejected by the writer and abort the legacy backup,
-                # so do not select it here.
-                if [ "$xdg_real" = "$home_real" ] \
-                    || [ "${xdg_real#"$home_real"/}" != "$xdg_real" ]; then
-                    xdg_config_home="$queried_xdg"
-                else
+                case "$queried_xdg" in
+                    /*) ;;
+                    *) queried_xdg="" ;;
+                esac
+                case "/$queried_xdg/" in
+                    *"/../"*) queried_xdg="" ;;
+                esac
+                if [ -z "$queried_xdg" ]; then
                     log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
+                else
+                    home_real="$(realpath "$home_dir" 2> /dev/null || printf '%s' "$home_dir")"
+                    xdg_real="$(realpath -m "$queried_xdg" 2> /dev/null || printf '%s' "$queried_xdg")"
+                    # Accept ONLY under the realpath'd home (aligns with
+                    # the lib/backup.sh writer scope check): an
+                    # owned-by-user XDG dir outside the home would be
+                    # rejected by the writer and abort the legacy backup,
+                    # so do not select it here.
+                    if [ "$xdg_real" = "$home_real" ] \
+                        || [ "${xdg_real#"$home_real"/}" != "$xdg_real" ]; then
+                        xdg_config_home="$queried_xdg"
+                    else
+                        log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
+                    fi
                 fi
             fi
         fi

@@ -81,6 +81,38 @@ sys.exit(0 if cand != base and cand.startswith(prefix) else 1)
 ' "$BACKUP_BASE_DIR" "$1" 2> /dev/null
 }
 
+_backup_path_is_deletable() {
+    # $1=candidate path; deletion confinement for a backup THIS call
+    # just created (orphan/partial cleanup only — the pre-creation
+    # write check in backup_file stays strict via
+    # _backup_path_is_confined). A final-component symlink (cp -a
+    # preserves the original link, which may point outside the base)
+    # is confined by its parent-resolved LOCATION strictly under the
+    # base — the same rule as rollback confinement for a recorded
+    # symlink backup, and safe to delete with rm -f, which unlinks
+    # the link itself and never its target. Everything else requires
+    # the strict full realpath strictly under the base. The candidate
+    # is normalised first (trailing slashes stripped, except root):
+    # islink("link/") is False on Linux, so an unstripped trailing
+    # slash would take the strict branch and resolve through the
+    # link to its target instead of confining by parent location.
+    # Fails closed.
+    [ -n "${BACKUP_BASE_DIR:-}" ] && [ -n "${1:-}" ] || return 1
+    command -v python3 > /dev/null 2>&1 || return 1
+    python3 -c '
+import os, sys
+base = os.path.realpath(sys.argv[1])
+cand_path = sys.argv[2]
+cand_path = cand_path.rstrip("/") or "/"
+if os.path.islink(cand_path) and os.path.basename(cand_path) not in (".", "..", ""):
+    cand = os.path.join(os.path.realpath(os.path.dirname(cand_path) or "."), os.path.basename(cand_path))
+else:
+    cand = os.path.realpath(cand_path)
+prefix = "/" if base == "/" else base.rstrip("/") + "/"
+sys.exit(0 if cand != base and cand.startswith(prefix) else 1)
+' "$BACKUP_BASE_DIR" "$1" 2> /dev/null
+}
+
 manifest_has_target() {
     # $1=target; returns 0 if already tracked in the manifest, 1 if absent
     # or untracked, and 2 if the manifest exists but is corrupt/unreadable.
@@ -285,29 +317,45 @@ backup_file_manifest_aware() {
         # on disk. In dry-run BACKUP_LAST_PATH stays empty, so this is
         # a no-op. Empty parent dirs left by the copy are pruned up to
         # (not including) BACKUP_BASE_DIR. The deletion itself is
-        # confined: BACKUP_LAST_PATH must realpath under
-        # BACKUP_BASE_DIR or it is left in place with a warning.
-        if [ -n "${BACKUP_LAST_PATH:-}" ] && { [ -e "$BACKUP_LAST_PATH" ] || [ -L "$BACKUP_LAST_PATH" ]; }; then
+        # confined for deletion (_backup_path_is_deletable: a
+        # just-created final-component symlink backup is confined by
+        # its parent-resolved location and unlinked with rm -f, never
+        # followed; only a real dir — after stripping trailing
+        # slashes, so [ -L ] sees a "link/" backup as a link — gets
+        # rm -rf) or it is left in place with an outside-base warning.
+        local stripped_orphan_path="${BACKUP_LAST_PATH:-}"
+        while [ "$stripped_orphan_path" != "/" ] && [ "${stripped_orphan_path%/}" != "$stripped_orphan_path" ]; do
+            stripped_orphan_path="${stripped_orphan_path%/}"
+        done
+        if [ -n "${BACKUP_LAST_PATH:-}" ] && { [ -e "$stripped_orphan_path" ] || [ -L "$stripped_orphan_path" ]; }; then
             local quoted_backup_path="" quoted_target=""
             printf -v quoted_backup_path '%q' "$BACKUP_LAST_PATH"
             printf -v quoted_target '%q' "$target"
-            if ! _backup_path_is_confined "$BACKUP_LAST_PATH"; then
+            if ! _backup_path_is_deletable "$stripped_orphan_path"; then
                 log_warn "Refusing to remove orphaned backup $quoted_backup_path for $quoted_target after manifest recording failed: path is outside the backup base; remove it manually."
-            elif ! sudo rm -rf -- "$BACKUP_LAST_PATH"; then
-                log_warn "Could not remove orphaned backup $quoted_backup_path for $quoted_target after manifest recording failed; remove it manually."
             else
-                local orphan_parent orphan_base="$BACKUP_BASE_DIR"
-                # Defensive normalisation (the assignment at the top
-                # of this file already strips trailing slashes, but a
-                # caller may have reassigned BACKUP_BASE_DIR since).
-                while [ "$orphan_base" != "/" ] && [ "${orphan_base%/}" != "$orphan_base" ]; do
-                    orphan_base="${orphan_base%/}"
-                done
-                orphan_parent="$(dirname "$BACKUP_LAST_PATH")"
-                while [ -n "$orphan_parent" ] && [ "$orphan_parent" != "$orphan_base" ] && [ "$orphan_parent" != "/" ]; do
-                    sudo rmdir -- "$orphan_parent" 2> /dev/null || break
-                    orphan_parent="$(dirname "$orphan_parent")"
-                done
+                local orphan_rm_failed=0
+                if [ -d "$stripped_orphan_path" ] && [ ! -L "$stripped_orphan_path" ]; then
+                    sudo rm -rf -- "$stripped_orphan_path" || orphan_rm_failed=1
+                else
+                    sudo rm -f -- "$stripped_orphan_path" || orphan_rm_failed=1
+                fi
+                if [ "$orphan_rm_failed" = "1" ]; then
+                    log_warn "Could not remove orphaned backup $quoted_backup_path for $quoted_target after manifest recording failed; remove it manually."
+                else
+                    local orphan_parent orphan_base="$BACKUP_BASE_DIR"
+                    # Defensive normalisation (the assignment at the top
+                    # of this file already strips trailing slashes, but a
+                    # caller may have reassigned BACKUP_BASE_DIR since).
+                    while [ "$orphan_base" != "/" ] && [ "${orphan_base%/}" != "$orphan_base" ]; do
+                        orphan_base="${orphan_base%/}"
+                    done
+                    orphan_parent="$(dirname "$stripped_orphan_path")"
+                    while [ -n "$orphan_parent" ] && [ "$orphan_parent" != "$orphan_base" ] && [ "$orphan_parent" != "/" ]; do
+                        sudo rmdir -- "$orphan_parent" 2> /dev/null || break
+                        orphan_parent="$(dirname "$orphan_parent")"
+                    done
+                fi
             fi
         fi
         log_error "Failed to record backup for $target in install manifest; aborting."
@@ -683,16 +731,31 @@ backup_file() {
         fi
         if ! sudo cp -a "$target" "$backup_path"; then
             # A failed cp may have left a partial destination behind;
-            # remove just-created backup_path (confined to the backup
-            # base, rm -rf so a partial directory copy goes too)
+            # remove just-created backup_path (deletion-confined to
+            # the backup base: a partial final-component symlink copy
+            # is confined by its parent-resolved location and
+            # unlinked with rm -f, never followed; only a real dir —
+            # after stripping trailing slashes, so [ -L ] sees a
+            # "link/" partial copy as a link — gets rm -rf so a
+            # partial directory copy goes too)
             # before clearing BACKUP_LAST_PATH, so it cannot be
             # mistaken for a complete pre-install backup later.
-            if [ -e "$backup_path" ] || [ -L "$backup_path" ]; then
+            local stripped_partial_path="$backup_path"
+            while [ "$stripped_partial_path" != "/" ] && [ "${stripped_partial_path%/}" != "$stripped_partial_path" ]; do
+                stripped_partial_path="${stripped_partial_path%/}"
+            done
+            if [ -e "$stripped_partial_path" ] || [ -L "$stripped_partial_path" ]; then
                 local quoted_partial_backup="" quoted_target=""
                 printf -v quoted_partial_backup '%q' "$backup_path"
                 printf -v quoted_target '%q' "$target"
-                if _backup_path_is_confined "$backup_path"; then
-                    if ! sudo rm -rf -- "$backup_path"; then
+                if _backup_path_is_deletable "$stripped_partial_path"; then
+                    local partial_rm_failed=0
+                    if [ -d "$stripped_partial_path" ] && [ ! -L "$stripped_partial_path" ]; then
+                        sudo rm -rf -- "$stripped_partial_path" || partial_rm_failed=1
+                    else
+                        sudo rm -f -- "$stripped_partial_path" || partial_rm_failed=1
+                    fi
+                    if [ "$partial_rm_failed" = "1" ]; then
                         log_warn "Could not remove partial backup $quoted_partial_backup for $quoted_target after cp failed; remove it manually."
                     fi
                 else
@@ -1182,16 +1245,33 @@ rollback_component() {
         # Dry-run policy (mirrors backup_file_manifest_aware): a corrupt
         # manifest warns loudly but neither aborts the preview nor mutates
         # anything; a real rollback would fail before touching any file.
-        # Validation mirrors the real rollback exactly (dict top level;
-        # records/services/groups must be lists when present, missing
-        # keys default to empty; any present "components" must be a list
-        # of non-empty strings) and reads via sudo -n like the real
-        # rollback, so a root-owned 0600 manifest does not warn spuriously
-        # for an unprivileged caller.
+        # Validation is scoped to this component, mirroring the real
+        # rollback's attribution (not a wholesale mirror): structural
+        # checks stay global (dict top level; records/services/groups
+        # must be lists when present, missing keys default to empty),
+        # while per-record "components"/"user" checks apply only to
+        # records attributable to $target_comp — legacy "component"
+        # match OR "components" contains $target_comp (shared records
+        # included), and every record when $target_comp is "all" — so
+        # another component's malformed record does not warn here.
+        # groups[].user is not checked: the real file rollback never
+        # consults groups. Reads via sudo -n like the real rollback,
+        # so a root-owned 0600 manifest does not warn spuriously for
+        # an unprivileged caller.
         if ! command -v python3 > /dev/null 2>&1; then
             log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
         elif ! sudo -n python3 -c '
 import json, re, sys
+target_comp = sys.argv[2] if len(sys.argv) > 2 else "all"
+def attributable(r):
+    if target_comp == "all":
+        return True
+    if not isinstance(r, dict):
+        return False
+    if r.get("component") == target_comp:
+        return True
+    comps = r.get("components")
+    return isinstance(comps, list) and target_comp in comps
 try:
     with open(sys.argv[1]) as f:
         d = json.load(f)
@@ -1201,17 +1281,21 @@ try:
         if not isinstance(d.get(key, []), list):
             sys.exit(1)
     for r in d.get("records", []):
-        if isinstance(r, dict) and "components" in r:
+        if not attributable(r):
+            continue
+        if not isinstance(r, dict):
+            sys.exit(1)
+        if "components" in r:
             comps = r["components"]
             if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
                 sys.exit(1)
-        if isinstance(r, dict) and "user" in r:
+        if "user" in r:
             u = r["user"]
             if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
                 sys.exit(1)
 except Exception:
     sys.exit(1)
-' "$MANIFEST_FILE" 2> /dev/null; then
+' "$MANIFEST_FILE" "$target_comp" 2> /dev/null; then
             log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
         fi
         return 0
@@ -1455,7 +1539,7 @@ def find_backup(rec, target):
     # cp -a link copies there.)
     for match in sorted(glob.glob(pattern)):
         match_real = os.path.realpath(match)
-        if match_real.startswith(base_real.rstrip("/") + "/"):
+        if match_real != base_real and match_real.startswith(base_real.rstrip("/") + "/"):
             return match
     return None
 
@@ -1886,7 +1970,7 @@ for rec in records:
                 _bp_real = os.path.join(os.path.realpath(os.path.dirname(recorded_backup)), os.path.basename(recorded_backup))
             else:
                 _bp_real = os.path.realpath(recorded_backup)
-            if not _bp_real.startswith(_base_real.rstrip("/") + "/"):
+            if _bp_real == _base_real or not _bp_real.startswith(_base_real.rstrip("/") + "/"):
                 print(f"  [FAILED] {target}: recorded backup_path {recorded_backup} is outside backup base {backup_base}; keeping record.", file=sys.stderr)
                 remaining_records.append(rec)
                 failures += 1

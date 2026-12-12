@@ -56,7 +56,7 @@ Uninstall restores, for the records tracked in the manifest:
   e.g. `50-disable-suspend.conf` shared with power, are only released by
   this uninstall and left in place);
 * the invoking (real) user's removed legacy WirePlumber overrides listed
-  above (restored by the record's owner; see the current-user-only limit
+  above (restored by the record's owner; see the legacy-overrides limit
   below);
 * the pre-install `/var/lib/alsa/asound.state` snapshot (or removal of the
   `alsactl`-created file if none existed before install); and
@@ -66,11 +66,11 @@ Uninstall restores, for the records tracked in the manifest:
 
 Limits and best-effort steps:
 
-* **Current user only for legacy overrides**: only the invoking (real) user's
-  home is migrated/restored for legacy WirePlumber overrides. Other users'
-  `~/.config/wireplumber` files are not touched; remove them manually if
-  needed. (When no non-root real user is detected, legacy cleanup is skipped
-  entirely.)
+* **Legacy overrides (install-time migration scope)**: only the invoking
+  user's home is migrated at install; uninstall restores tracked legacy
+  records by their recorded owner (whoever runs it); untracked files of
+  other users are not touched — remove them manually if needed. (When no
+  non-root real user is detected, legacy cleanup is skipped entirely.)
 * **Live ALSA reload is best-effort**: uninstall reapplies the restored
   `asound.state` with `alsactl restore` only when the file existed before
   install. If that fails, the restored file applies at next boot/login; if the

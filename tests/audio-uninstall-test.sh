@@ -148,9 +148,12 @@ mkdir -p "$SANDBOX/bin" "$SANDBOX/backups" "$SANDBOX/manifest" \
 cat > "$SANDBOX/bin/sudo" << 'EOF'
 #!/bin/sh
 # Ordered CALL_LOG entry first (sudo-u=<user> prefix when -u present,
-# plus any XDG_RUNTIME_DIR= assignment found in the argv), then the
-# XDG printenv special case, then env-switched failures, then strip
-# sudo options and exec the real command as the invoker.
+# plus any XDG_RUNTIME_DIR= assignment found in the argv), then
+# env-switched failures, then strip sudo options and exec the real
+# command as the invoker. The XDG show-environment query reaches the
+# systemctl stub through this sudo stub (env ... systemctl --user
+# show-environment): the systemctl stub prints the line and touches
+# the show-environment marker.
 sudo_user=""
 sudo_user_next=0
 xdg_runtime=""
@@ -174,13 +177,6 @@ if [ -n "$xdg_runtime" ]; then
     log_prefix="${log_prefix}XDG_RUNTIME_DIR=$xdg_runtime "
 fi
 printf '%ssudo %s\n' "$log_prefix" "$orig" >> "$CALL_LOG"
-case "$orig" in
-    *printenv\ XDG_CONFIG_HOME*)
-        : > "$SANDBOX/printenv-queried"
-        printf '%s\n' "${TEST_XDG_CONFIG_HOME:-}"
-        exit 0
-        ;;
-esac
 while [ $# -gt 0 ]; do
     case "$1" in
         -n | -E | -H) shift ;;
@@ -252,8 +248,19 @@ cat > "$SANDBOX/bin/systemctl" << 'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$SANDBOX/systemctl.log"
 printf 'systemctl %s\n' "$*" >> "$CALL_LOG"
+show_environment=0
+for arg in "$@"; do
+    if [ "$arg" = "show-environment" ]; then
+        show_environment=1
+        : > "$SANDBOX/show-environment-queried"
+        break
+    fi
+done
 if [ "${SYSTEMCTL_FAIL:-}" = "1" ]; then
     exit 1
+fi
+if [ "$show_environment" = "1" ] && [ -n "${TEST_XDG_CONFIG_HOME:-}" ]; then
+    printf 'XDG_CONFIG_HOME=%s\n' "$TEST_XDG_CONFIG_HOME"
 fi
 exit 0
 EOF
@@ -408,7 +415,7 @@ reset_sandbox() {
     mkdir -p "$SANDBOX/backups" "$SANDBOX/manifest" "$SANDBOX/alsa" "$WP_DST" "$UCM_DST" \
         "$CROS_RUNTIME_DIR_BASE/1000" "$CROS_RUNTIME_DIR_BASE/1001" "$CROS_RUNTIME_DIR_BASE/0"
     rm -f "$SANDBOX/wpctl-status.txt" "$SANDBOX/wpctl-status-n.txt"
-    rm -f "$SANDBOX/printenv-queried"
+    rm -f "$SANDBOX/show-environment-queried"
     : > "$SANDBOX/wpctl.log"
     : > "$SANDBOX/alsactl.log"
     : > "$SANDBOX/systemctl.log"
@@ -970,6 +977,56 @@ backup_entries="$(find "$SANDBOX/backups" -mindepth 1 -print | wc -l | tr -d '[:
 assert_eq "0" "$backup_entries" "T8: dry snapshots create no backup entries"
 if [ ! -e "$SANDBOX/manifest/install-manifest.json" ]; then ok; else fail "T8: dry snapshots create no manifest"; fi
 
+# Dry snapshot with a corrupt manifest: preview warns "would abort"
+# and continues rc=0; the real run still aborts rc!=0 unchanged.
+reset_sandbox
+printf 'S0\n' > "$ASOUND_STATE"
+printf 'GARBAGE NOT JSON\n' > "$SANDBOX/manifest/install-manifest.json"
+printf 'GARBAGE NOT JSON\n' > "$SANDBOX/expected-garbage"
+DRY_RUN=1 snapshot_asound_state > "$SANDBOX/t8-snap-corrupt.out" 2>&1
+t8_rc=$?
+assert_eq "0" "$t8_rc" "T8 dry corrupt snapshot: preview continues rc=0 despite the corrupt manifest"
+assert_contains "would abort" "$WARN_LOG" "T8 dry corrupt snapshot: warns a real install would abort here"
+DRY_RUN=0 snapshot_asound_state > "$SANDBOX/t8-snap-corrupt-real.out" 2>&1
+t8_rc=$?
+if [ "$t8_rc" -ne 0 ]; then ok; else fail "T8 dry corrupt snapshot: real run still aborts rc!=0 on the corrupt manifest"; fi
+assert_file_cmp "$SANDBOX/expected-garbage" "$SANDBOX/manifest/install-manifest.json" "T8 dry corrupt snapshot: corrupt manifest left byte-identical by both runs"
+
+# Dry snapshot with a recorded-but-missing backup (B3): a valid
+# was_existing=true record whose backup_path no longer exists —
+# preview warns "would abort" and continues rc=0; the real run
+# aborts rc!=0.
+# B2 (recorded_rc=2) is statically unreachable by construction: a "true" pre-read already proved this manifest parses cleanly.
+reset_sandbox
+printf 'S0\n' > "$ASOUND_STATE"
+printf 'S0\n' > "$SANDBOX/expected-s0"
+missing_asound_backup="$SANDBOX/backups/missing-asound-backup"
+cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
+{
+  "version": "2.0",
+  "records": [
+    {
+      "target": "$ASOUND_STATE",
+      "component": "audio",
+      "components": ["audio"],
+      "was_existing": true,
+      "installed_at": "2026-01-01 00:00:00",
+      "backup_path": "$missing_asound_backup"
+    }
+  ],
+  "services": [],
+  "groups": []
+}
+SEED_EOF
+DRY_RUN=1 snapshot_asound_state > "$SANDBOX/t8-snap-missing.out" 2>&1
+t8_rc=$?
+assert_eq "0" "$t8_rc" "T8 dry missing-backup snapshot: preview continues rc=0 despite the missing recorded backup"
+assert_contains "would abort" "$WARN_LOG" "T8 dry missing-backup snapshot: warns a real install would abort here"
+assert_file_cmp "$SANDBOX/expected-s0" "$ASOUND_STATE" "T8 dry missing-backup snapshot: dry run leaves the state file untouched"
+DRY_RUN=0 snapshot_asound_state > "$SANDBOX/t8-snap-missing-real.out" 2>&1
+t8_rc=$?
+if [ "$t8_rc" -ne 0 ]; then ok; else fail "T8 dry missing-backup snapshot: real run still aborts rc!=0 when the recorded backup is missing"; fi
+
 # ---------------------------------------------------------------------------
 # Scenario T9: failure switches.
 # ---------------------------------------------------------------------------
@@ -988,8 +1045,34 @@ assert_file_cmp "$SANDBOX/expected-legacy-chell" "$LEGACY_CHELL" "T9(i): legacy 
 backup_entries="$(find "$SANDBOX/backups" -mindepth 1 -print | wc -l | tr -d '[:space:]')"
 assert_eq "0" "$backup_entries" "T9(i): orphaned backup cleaned (no new backup-base entries)"
 assert_call_present "cp -a $LEGACY_CHELL" "T9(i): legacy cp happened before the manifest failure (orphan was created, not never-created)"
-assert_call_present "rm -rf -- $SANDBOX/backups/" "T9(i): orphaned timestamped backup under backups/ was rm -rf cleaned after the manifest failure"
+assert_call_present "rm -f -- $SANDBOX/backups/" "T9(i): orphaned regular-file timestamped backup under backups/ was rm -f cleaned after the manifest failure (non-dir deletion)"
 assert_contains "Backup failed; leaving" "$WARN_LOG" "T9(i): legacy backup failure is warned about"
+
+# (i-symlink) MANIFEST_PY_FAIL with a dangling outside-pointing
+# legacy symlink: cp -a preserves the link, so the orphan backup is
+# a symlink whose strict realpath escapes the backup base. Deletion
+# confinement is by the link's parent-resolved location, so the
+# orphan link (and its timestamp tree) is unlinked with rm -f and
+# removed, the outside target stays untouched, and the legacy link
+# is left in place.
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+outside_target="$SANDBOX/outside-target.conf"
+ln -s "$outside_target" "$LEGACY_CHELL"
+export MANIFEST_PY_FAIL=1
+DRY_RUN=0 deploy_wireplumber > "$SANDBOX/t9-manifestpy-link.out" 2>&1
+t9_link_rc=$?
+unset MANIFEST_PY_FAIL
+if [ "$t9_link_rc" -ne 0 ]; then ok; else fail "T9(i-symlink): deploy fails when the manifest writer fails"; fi
+if [ -L "$LEGACY_CHELL" ]; then ok; else fail "T9(i-symlink): legacy symlink left in place"; fi
+assert_eq "$outside_target" "$(readlink "$LEGACY_CHELL")" "T9(i-symlink): legacy link target unchanged"
+if [ ! -e "$outside_target" ] && [ ! -L "$outside_target" ]; then ok; else fail "T9(i-symlink): outside link target untouched (still absent)"; fi
+backup_entries="$(find "$SANDBOX/backups" -mindepth 1 -print | wc -l | tr -d '[:space:]')"
+assert_eq "0" "$backup_entries" "T9(i-symlink): orphan symlink backup and its timestamp tree removed from the backup base"
+assert_call_present "cp -a $LEGACY_CHELL" "T9(i-symlink): legacy cp happened before the manifest failure (orphan link was created, not never-created)"
+assert_call_present "rm -f -- $SANDBOX/backups/" "T9(i-symlink): orphaned symlink backup under backups/ was rm -f unlinked after the manifest failure"
+if grep -qF "Refusing to remove orphaned backup" "$WARN_LOG"; then fail "T9(i-symlink): no outside-base refusal warning for an in-base symlink orphan"; else ok; fi
+assert_contains "Backup failed; leaving" "$WARN_LOG" "T9(i-symlink): legacy backup failure is warned about"
 
 # (ii) Corrupt manifest legacy deploy: left in place, rc!=0, and the
 # strengthened manifest helpers report CORRUPT rather than 0/NORECORD.
@@ -1320,11 +1403,68 @@ DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg.out" 2>&1
 xdg_rc=$?
 unset TEST_XDG_CONFIG_HOME
 assert_eq "0" "$xdg_rc" "XDG: deploy succeeds with an in-home XDG_CONFIG_HOME"
-if [ -f "$SANDBOX/printenv-queried" ]; then ok; else fail "XDG: sudo printenv stub path was queried (stub touched the marker file)"; fi
+if [ -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG: systemctl --user show-environment stub path was queried (stub touched the marker file)"; fi
+assert_call_present "systemctl --user show-environment" "XDG: show-environment queried through the sudo stub (CALL_LOG)"
 if [ ! -e "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then ok; else fail "XDG: XDG legacy file migrated"; fi
 assert_file_cmp "$SANDBOX/expected-config" "$LEGACY_CHELL" "XDG: ~/.config legacy file untouched"
 assert_eq "alice" "$(manifest_field "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" user)" "XDG: XDG record carries user=alice"
 assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "XDG: no ~/.config record created"
+
+# Scenario XDG unset: show-environment succeeds with no
+# XDG_CONFIG_HOME line (TEST_XDG_CONFIG_HOME unset, so the stub
+# omits it) — legitimately unset, so ~/.config is migrated with NO
+# fallback warning.
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+printf 'CONFIG-V\n' > "$LEGACY_CHELL"
+printf 'CONFIG-V\n' > "$SANDBOX/expected-config"
+DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-unset.out" 2>&1
+xdg_unset_rc=$?
+assert_eq "0" "$xdg_unset_rc" "XDG unset: deploy succeeds when show-environment carries no XDG_CONFIG_HOME line"
+if [ -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG unset: show-environment was queried (stub touched the marker file)"; fi
+if grep -qF "Could not determine" "$WARN_LOG"; then fail "XDG unset: no fallback warning when XDG_CONFIG_HOME is legitimately unset"; else ok; fi
+if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG unset: ~/.config legacy file migrated"; fi
+assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG unset: ~/.config record carries user=alice"
+
+# Scenario XDG runtime-absent: the strict uid/runtime gating skips
+# the query entirely — fallback to ~/.config WITH a warning, and
+# the show-environment marker is never touched.
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+printf 'CONFIG-V\n' > "$LEGACY_CHELL"
+printf 'CONFIG-V\n' > "$SANDBOX/expected-config"
+rm -rf "$CROS_RUNTIME_DIR_BASE/1000"
+DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-noruntime.out" 2>&1
+xdg_noruntime_rc=$?
+assert_eq "0" "$xdg_noruntime_rc" "XDG runtime-absent: deploy still succeeds via the ~/.config fallback"
+if [ ! -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG runtime-absent: show-environment not queried when the runtime dir is absent (strict gating)"; fi
+assert_contains "Could not determine" "$WARN_LOG" "XDG runtime-absent: fallback is warned about"
+if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG runtime-absent: ~/.config legacy file migrated via fallback"; fi
+assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG runtime-absent: ~/.config record carries user=alice"
+
+# Scenario XDG systemctl-fail: the show-environment query itself fails
+# (SYSTEMCTL_FAIL=1) — the stub touches the marker on attempt before
+# failing, so the query was attempted — falling back to ~/.config
+# with a warning; the custom XDG file is NOT migrated.
+reset_sandbox
+XDG_FAKE_HOME="$FAKE_HOME/xdg-config"
+mkdir -p "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d" "$LEGACY_DIR"
+printf 'XDG-V\n' > "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf"
+printf 'XDG-V\n' > "$SANDBOX/expected-xdg"
+printf 'CONFIG-V\n' > "$LEGACY_CHELL"
+printf 'CONFIG-V\n' > "$SANDBOX/expected-config"
+export TEST_XDG_CONFIG_HOME="$XDG_FAKE_HOME"
+export SYSTEMCTL_FAIL=1
+DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-sysfail.out" 2>&1
+xdg_sysfail_rc=$?
+unset TEST_XDG_CONFIG_HOME SYSTEMCTL_FAIL
+assert_eq "0" "$xdg_sysfail_rc" "XDG systemctl-fail: deploy succeeds via the ~/.config fallback when show-environment fails"
+if [ -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG systemctl-fail: show-environment was queried (stub touched the marker file on attempt, before failing)"; fi
+assert_contains "falling back" "$WARN_LOG" "XDG systemctl-fail: fallback after failed query is warned about"
+if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG systemctl-fail: ~/.config legacy file migrated via fallback"; fi
+assert_file_cmp "$SANDBOX/expected-xdg" "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" "XDG systemctl-fail: custom XDG legacy file NOT migrated (left in place)"
+assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG systemctl-fail: ~/.config record carries user=alice"
+assert_eq "NORECORD" "$(manifest_field "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" user)" "XDG systemctl-fail: no XDG record created"
 
 # ---------------------------------------------------------------------------
 # Wiring: snapshot/restore calls stay in the right order in the CLI paths
