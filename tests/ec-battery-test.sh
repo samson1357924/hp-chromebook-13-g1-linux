@@ -42,17 +42,21 @@ export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
 mkdir -p "$CROS_ENABLEMENT_BACKUP_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
 
 STUB_BIN="$SANDBOX/bin"
+export STUB_BIN
 mkdir -p "$STUB_BIN"
 export FAKE_SYSTEMCTL_STATE_DIR="$SANDBOX/systemctl-state"
 export FAKE_SYSTEMCTL_LOG="$SANDBOX/systemctl-argv.log"
 export FAKE_SYSTEMCTL_ROOT="$SANDBOX/fakeroot"
 export FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
 export FAKE_SYSTEMCTL_FAIL=""
+export FAKE_SYSTEMCTL_SHOW_FAIL=0
+export FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
 export FAKE_SYSTEMCTL_CRASH_AFTER_START=0
 export FAKE_ECTOOL_LOG="$SANDBOX/ectool.log"
 export FAKE_ECTOOL_MODE=ok
 export FAKE_ECTOOL_MODE_FILE="$SANDBOX/ectool-mode"
 export FAKE_EC_CONTROL_BIN="$REPO_ROOT/scripts/c640-ec-control.sh"
+export FAKE_EC_CONTROL_LOG="$SANDBOX/ec-control-argv.log"
 export FAKE_SUDO_TEE_FAIL=0
 export FAKE_SUDO_TEE_FAIL_TMP=0
 export FAKE_SUDO_PROBE_FAIL=0
@@ -248,11 +252,37 @@ bump_gen() {
 if [ -n "${FAKE_SYSTEMCTL_FAIL:-}" ] && [ "$FAKE_SYSTEMCTL_FAIL" = "$cmd" ]; then
     exit 1
 fi
+if [ "${FAKE_SYSTEMCTL_SHOW_FAIL:-0}" = "1" ] && [ "$cmd" = "show" ]; then
+    echo "fake systemctl show failure" >&2
+    exit 42
+fi
 case "$cmd" in
     daemon-reload)
+        if [ -n "$root" ] && [ -f "$root/etc/systemd/system/c640-battery-limit.service" ]; then
+            touch "$state/present"
+        else
+            rm -f "$state/present"
+        fi
+        exit 0
+        ;;
+    show)
+        if [ "${FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE:-0}" = "1" ]; then
+            printf 'ActiveState=inactive\nLoadState=not-found\n'
+            exit 0
+        fi
+        if [ ! -e "$state/present" ]; then
+            printf 'UnitFileState=%s\nActiveState=%s\nLoadState=not-found\n' \
+                "$([ -e "$state/enabled" ] && printf enabled)" \
+                "$([ -e "$state/active" ] && printf active || printf inactive)"
+        else
+            printf 'UnitFileState=%s\nActiveState=%s\nLoadState=loaded\n' \
+                "$([ -e "$state/enabled" ] && printf enabled || printf disabled)" \
+                "$([ -e "$state/active" ] && printf active || printf inactive)"
+        fi
         exit 0
         ;;
     enable)
+        touch "$state/present"
         touch "$state/enabled"
         if [ "$now" -eq 1 ] && [ ! -e "$state/active" ]; then
             bump_gen
@@ -270,10 +300,12 @@ case "$cmd" in
         exit 0
         ;;
     stop)
+        [ -e "$state/present" ] || exit 5
         rm -f "$state/active"
         exit 0
         ;;
     disable)
+        [ -e "$state/present" ] || exit 5
         # Faithful systemd: disable always clears enabled, but
         # only stops (clears active) with --now.
         rm -f "$state/enabled"
@@ -372,14 +404,13 @@ done
 cmd="${1:-}"
 case "$cmd" in
     /usr/local/bin/c640-ec-control)
-        # Advisory battery-eval from the installer: run the repo
-        # script (with the test's C640_* seams) instead of any real
-        # installed binary on the host.
+        # Advisory calls are routed through the same isolated PATH wrapper
+        # used by uninstall. Never execute an installed host binary.
         shift
-        if [ -n "${FAKE_EC_CONTROL_BIN:-}" ]; then
-            exec "$FAKE_EC_CONTROL_BIN" "$@"
+        if [ -x "${STUB_BIN:-}/c640-ec-control" ]; then
+            exec "${STUB_BIN}/c640-ec-control" "$@"
         fi
-        exec /usr/local/bin/c640-ec-control "$@"
+        exit 99
         ;;
     systemctl)
         shift
@@ -654,7 +685,8 @@ case "$cmd" in
         # for real on the host. Final allowlist: systemctl, tee,
         # sed, grep, cat, test, rm, mv, chmod, install, cp, mkdir,
         # groupadd, usermod, gpasswd, udevadm, python3, ectool
-        # (bare or */ectool), and /usr/local/bin/c640-ec-control.
+        # (bare or */ectool). The host control path above is intercepted
+        # and routed to the hermetic PATH wrapper only.
         printf 'fake sudo denied: %s\n' "$*" >> "${FAKE_SUDO_LOG:-/dev/null}" 2> /dev/null || true
         echo "fake sudo: denied not-allowlisted command: $*" >&2
         exit 99
@@ -663,9 +695,26 @@ esac
 EOF
 chmod +x "$STUB_BIN/sudo"
 
+cat > "$STUB_BIN/c640-ec-control" << 'EOF'
+#!/usr/bin/env bash
+printf 'c640-ec-control %s\n' "$*" >> "${FAKE_EC_CONTROL_LOG:?}"
+exec "${FAKE_EC_CONTROL_BIN:?}" "$@"
+EOF
+chmod +x "$STUB_BIN/c640-ec-control"
+
+cat > "$STUB_BIN/getent" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "passwd" ] && [ "${2:-}" = "c640-sandbox-user" ]; then
+    printf 'c640-sandbox-user:x:42424:42424::%s:\n' "${FAKE_TEST_HOME:?}"
+    exit 0
+fi
+exec /usr/bin/getent "$@"
+EOF
+chmod +x "$STUB_BIN/getent"
+
 # D6: generated stubs must at least parse; fail early and loudly
 # here rather than as a cascade of confusing case failures.
-for stub_path in "$STUB_BIN/ectool" "$STUB_BIN/systemctl" "$STUB_BIN/sudo"; do
+for stub_path in "$STUB_BIN/ectool" "$STUB_BIN/systemctl" "$STUB_BIN/sudo" "$STUB_BIN/c640-ec-control" "$STUB_BIN/getent"; do
     if bash -n "$stub_path" 2> "$SANDBOX/stub-syntax.err"; then
         ok
     else
@@ -855,6 +904,7 @@ reset_systemctl() {
     # Legacy: $1=1 => enabled+active, $1=0 => neither.
     # Explicit: $1=enabled(1/0) $2=active(1/0) seeds any combination
     # (e.g. "0 1" active-but-disabled, "1 0" enabled-but-inactive).
+    # $3=unit-present (default 1), independent of enabled/active state.
     # Gen semantics: active-seeded => gen 1 with the snapshot taken
     # from the seeded EnvFile; otherwise gen 0. Manifest/backup
     # state is also cleared here (C-11) so installer cases cannot
@@ -862,7 +912,7 @@ reset_systemctl() {
     # persistence across a reset (each installer case resets,
     # then seeds/runs once; the corrupt-manifest case seeds its
     # manifest after this reset).
-    local seeded_enabled=0 seeded_active=0 seeded_pct=""
+    local seeded_enabled=0 seeded_active=0 seeded_pct="" seeded_present="${3:-1}"
     if [ "$#" -ge 2 ]; then
         seeded_enabled="$1"
         seeded_active="$2"
@@ -871,12 +921,17 @@ reset_systemctl() {
         seeded_active=1
     fi
     rm -rf "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT" "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
-    mkdir -p "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT/etc/default" "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+    mkdir -p "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT/etc/default" "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system" "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
     printf 'BATTERY_LIMIT=90\n' > "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+    if [ "$seeded_present" = "1" ]; then
+        touch "$FAKE_SYSTEMCTL_STATE_DIR/present"
+    fi
     seeded_pct=$(grep '^BATTERY_LIMIT=' "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null | tail -n 1 | cut -d= -f2- || true)
     printf '%s\n' "${seeded_pct:-90}" > "$FAKE_SYSTEMCTL_STATE_DIR/pct"
     : > "$FAKE_SYSTEMCTL_LOG"
     FAKE_SYSTEMCTL_FAIL=""
+    FAKE_SYSTEMCTL_SHOW_FAIL=0
+    FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
     FAKE_SYSTEMCTL_CRASH_AFTER_START=0
     if [ "$seeded_active" = "1" ]; then
         printf '1\n' > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
@@ -3077,36 +3132,22 @@ assert_rc_eq 0 "$RUN_RC" "installer --enable-battery-limit 085: rc0 normalized"
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer 085: success banner uses normalized 85"
 assert_contains "BATTERY_LIMIT=85" "$(cat "$env_file" 2> /dev/null || true)" "installer 085: EnvFile uses normalized 85"
 
-# B-N9 uninstall honesty. Hermeticity: the direct invocations
-# below set every C640_* seam (and the manifest dir) explicitly
-# inline, and reset_systemctl clears the sandbox manifest/backup
-# dirs before each case (the corrupt-manifest case seeds its
-# manifest after that reset) so rollback_component cannot touch
-# host paths. In this harness env /usr/local/bin/c640-ec-control
-# EXISTS (an older host build predating those seams, which hardcodes
-# /sys/... paths — the fake-sudo tee guard above turns its
-# charge_behaviour writes into no-ops, and its ectool calls resolve
-# to the PATH stub), while in other envs the [ -x ] check simply
-# skips the block; either way the block is `|| true` in prod. Fake
-# sudo remaps the rm of /usr/local/bin/kbd-follow-idle.sh into the
-# fakeroot. The plain `rm -f "$user_sd"` of the kbd user service is
-# NOT remapped, so the uninstall cases pin
-# SUDO_USER=c640-nonexistent-test-user: get_real_user
-# (lib/distro.sh) prefers a non-root $SUDO_USER over $USER, and getent
-# passwd for that nonexistent user is empty (rc 2), so $user_sd is
-# /.config/systemd/user/kbd-backlight-follow-idle.service (absent).
-# The sudo -u "$real_user" systemctl --user calls have their -u
-# option stripped by fake sudo and reach the fake systemctl with
-# the --user flag (first-nonflag verb parsing; the disable-fail
-# injection also fails those calls, harmlessly under || true), and
-# remove_group_membership returns 0 with no sandbox manifest. USER
-# stays set to the host user on purpose, proving SUDO_USER
-# precedence keeps the host home away.
+# Uninstall fixtures are hermetic: control is resolved from STUB_BIN and
+# execs the repo script with test seams; service/config/manifest state is
+# rooted below SANDBOX; getent maps the synthetic user to a sandbox home.
+export FAKE_TEST_HOME="$SANDBOX/test-home"
+mkdir -p "$FAKE_TEST_HOME/.config/systemd/user"
+run_uninstaller() {
+    RUN_RC=0
+    RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER=c640-sandbox-user bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+}
+
+# A present service that fails disable still rolls back files and attempts
+# daemon-reload; both failures are reported honestly.
 reset_installer_bat_ok
 reset_systemctl 1
 FAKE_SYSTEMCTL_FAIL=disable
-RUN_RC=0
-RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall disable-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail: honest partial-removal error"
@@ -3118,8 +3159,7 @@ assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail: 
 reset_installer_bat_ok
 reset_systemctl 1
 FAKE_SYSTEMCTL_FAIL=daemon-reload
-RUN_RC=0
-RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall daemon-reload-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall daemon-reload-fail: honest partial-removal error"
@@ -3131,8 +3171,7 @@ assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall daemon-reload-
 reset_installer_bat_ok
 reset_systemctl 1
 printf 'not json\n' > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
-RUN_RC=0
-RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall rollback-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall rollback-fail: honest partial-removal error"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall rollback-fail: no clean removed claim"
@@ -3140,8 +3179,7 @@ assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall rollback-fail:
 # Successful uninstall keeps the clean success claim.
 reset_installer_bat_ok
 reset_systemctl 1
-RUN_RC=0
-RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall success: rc"
 assert_contains "EC utilities removed." "$RUN_OUT" "uninstall success: clean removed claim preserved"
 if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
@@ -3149,6 +3187,101 @@ if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE
 else
     fail "uninstall success: disable --now must clear enabled and active"
 fi
+
+# T1/T2: tools-only and repeated uninstall. Absent + inactive + not-enabled
+# is the sole case that skips disable; daemon-reload still runs each time.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall T1 tools-only absent: rc"
+assert_contains "unit is absent and inactive; skipping disable" "$RUN_OUT" "uninstall T1 tools-only absent: informational skip"
+assert_not_contains "systemctl disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T1 tools-only absent: disable skipped"
+assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T1 tools-only absent: reload always attempted"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall T2 repeated absent: rc"
+assert_not_contains "systemctl disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T2 repeated absent: disable still skipped"
+
+# T3: a present but disabled unit is still actively disabled (and succeeds).
+reset_installer_bat_ok
+reset_systemctl 0 0 1
+rm -f "$FAKE_SYSTEMCTL_STATE_DIR/enabled"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall T3 present-disabled: rc"
+assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T3 present-disabled: disable attempted"
+
+# T4: not-found is not enough when the manager reports active; attempt the
+# operation, preserve its failure and still reload.
+reset_installer_bat_ok
+reset_systemctl 0 1 0
+FAKE_SYSTEMCTL_FAIL=disable
+run_uninstaller
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall T4 not-found active: rc"
+assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4 not-found active: disable attempted"
+assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4 not-found active: reload attempted"
+
+# The absent/inactive pair is still insufficient if systemd reports an
+# enabled unit-file state.
+reset_installer_bat_ok
+reset_systemctl 1 0 0
+FAKE_SYSTEMCTL_FAIL=disable
+run_uninstaller
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall T4b not-found enabled: rc"
+assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4b not-found enabled: disable attempted"
+
+# A successful but incomplete report is unknown, not confirmation that
+# UnitFileState is empty. Even with not-found + inactive, attempt disable.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=1
+FAKE_SYSTEMCTL_FAIL=disable
+run_uninstaller
+FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall T4c incomplete show: rc"
+assert_contains "systemctl show --all c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4c incomplete show: requests all properties"
+assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4c incomplete show: missing property triggers disable"
+
+# T5: a failed probe is unknown, not proof of absence; try disable and
+# preserve a real disable failure.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+FAKE_SYSTEMCTL_SHOW_FAIL=1
+FAKE_SYSTEMCTL_FAIL=disable
+run_uninstaller
+FAKE_SYSTEMCTL_SHOW_FAIL=0
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall T5 show error: rc"
+assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T5 show error: conservative disable attempted"
+
+# T6/T7: conditional remediation reflects only failed operations.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+FAKE_SYSTEMCTL_FAIL=daemon-reload
+run_uninstaller
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall T6 absent reload failure: rc"
+assert_not_contains "disable manually:" "$RUN_OUT" "uninstall T6 absent reload failure: no disable hint"
+assert_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall T6 absent reload failure: reload hint"
+
+reset_installer_bat_ok
+reset_systemctl 0 0 1
+FAKE_SYSTEMCTL_FAIL=disable
+run_uninstaller
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall T7 disable failure: rc"
+assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall T7 disable failure: disable hint"
+assert_not_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall T7 disable failure: no reload hint"
+
+# T8: the actual control invocation comes from the test PATH wrapper and
+# is logged; no /usr/local host binary fallback is permitted.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+: > "$FAKE_EC_CONTROL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall T8 control isolation: rc"
+assert_contains "c640-ec-control battery-full" "$(cat "$FAKE_EC_CONTROL_LOG")" "uninstall T8 control isolation: PATH wrapper invoked"
 
 echo ""
 echo "ec-battery tests: $PASS passed, $FAIL failed"

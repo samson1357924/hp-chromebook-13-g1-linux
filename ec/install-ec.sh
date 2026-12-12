@@ -609,13 +609,33 @@ uninstall_ec_tools() {
     local rollback_failed=0
     local daemon_reload_failed=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        if [ -x "/usr/local/bin/c640-ec-control" ]; then
-            /usr/local/bin/c640-ec-control battery-full 2> /dev/null || true
-            /usr/local/bin/c640-ec-control fan-auto 2> /dev/null || true
+        # Resolve through PATH so test harnesses and alternate installs can
+        # provide an isolated control program. Never fall back to a host path.
+        local ec_control=""
+        ec_control="$(command -v c640-ec-control 2> /dev/null || true)"
+        if [ -n "$ec_control" ] && [ -x "$ec_control" ]; then
+            "$ec_control" battery-full 2> /dev/null || true
+            "$ec_control" fan-auto 2> /dev/null || true
         fi
-        # Capture the result (no silent swallow): on failure we keep
-        # rolling back the files, then report a partial removal.
-        if ! sudo systemctl disable --now c640-battery-limit.service; then
+        # A successful, complete systemd report is the only evidence that
+        # allows skipping disable: the unit is absent and neither active nor
+        # enabled. Probe errors/unknown states are treated conservatively.
+        local unit_state="" load_state="__unknown__" active_state="__unknown__" unit_file_state="__unknown__"
+        local key="" value=""
+        if unit_state="$(sudo systemctl show --all c640-battery-limit.service -p LoadState -p ActiveState -p UnitFileState 2> /dev/null)"; then
+            while IFS='=' read -r key value; do
+                case "$key" in
+                    LoadState) load_state="$value" ;;
+                    ActiveState) active_state="$value" ;;
+                    UnitFileState) unit_file_state="$value" ;;
+                esac
+            done <<< "$unit_state"
+        fi
+        if [ "$load_state" = "not-found" ] \
+            && [ "$active_state" = "inactive" ] \
+            && [ "$unit_file_state" = "" ]; then
+            log_info "Battery protection unit is absent and inactive; skipping disable."
+        elif ! sudo systemctl disable --now c640-battery-limit.service; then
             disable_failed=1
         fi
         # Optional kbd follow idle cleanup (user service, not tracked in manifest)
@@ -643,7 +663,14 @@ uninstall_ec_tools() {
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
     fi
     if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ]; then
-        log_error "EC utilities partially removed (disable/rollback/daemon-reload may have failed): disable manually: sudo systemctl disable --now c640-battery-limit.service; sudo systemctl daemon-reload"
+        local remediation=""
+        if [ "$disable_failed" = "1" ]; then
+            remediation=" disable manually: sudo systemctl disable --now c640-battery-limit.service;"
+        fi
+        if [ "$daemon_reload_failed" = "1" ]; then
+            remediation="${remediation} sudo systemctl daemon-reload;"
+        fi
+        log_error "EC utilities partially removed (disable/rollback/daemon-reload may have failed):${remediation}"
         return 1
     fi
     log_success "EC utilities removed."
