@@ -3,18 +3,37 @@
 
 [Unit]
 Description=HP Chromebook 13 G1 (Chell) Battery Charge Protection Daemon (Charge Limit)
-After=multi-user.target
+# No After=<target>: WantedBy below already pulls this unit in via the
+# target's Wants; a reciprocal After can create a boot ordering cycle.
 # Restart semantics: Restart=always covers crashes, not explicit `systemctl stop`.
-# Use `systemctl enable --now` to persist across reboots; `stop` is intentional
-# for maintenance and will not auto-restart.
+# Use `systemctl enable --now c640-battery-limit.service` to persist across
+# reboots; `stop` is intentional for maintenance and will not auto-restart.
+# StartLimitIntervalSec/StartLimitBurst bound crash-churn from an invalid
+# hand-edited BATTERY_LIMIT: without them Restart=always would retry the
+# failing daemon every RestartSec indefinitely. After the burst hits the
+# unit stays failed; fix /etc/default/c640-battery-limit, then recover
+# with `systemctl reset-failed c640-battery-limit` and start it again.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=exec
 # Configurable via /etc/default/c640-battery-limit (BATTERY_LIMIT=85).
 # Fallback 90% if file absent. Override with: echo BATTERY_LIMIT=85 | sudo tee /etc/default/c640-battery-limit
+# After editing that file a RUNNING daemon keeps the limit captured at
+# startup until `sudo systemctl restart c640-battery-limit` re-reads it.
 EnvironmentFile=-/etc/default/c640-battery-limit
-ExecStart=/bin/bash -c 'exec /usr/local/bin/c640-ec-control battery-daemon ${BATTERY_LIMIT:-90}'
-ExecStop=/usr/local/bin/c640-ec-control battery-full
+ExecStart=/bin/bash -c 'exec /usr/local/bin/c640-ec-control battery-daemon "${BATTERY_LIMIT:-90}"'
+# Restore-to-auto on stop is best-effort: the `-` prefix means a
+# battery-full failure here must not fail the stop/restart
+# (battery-full errors are still journalled by the command itself).
+# On a normal stop ExecStop runs first, then the daemon's TERM trap
+# makes a final restore attempt; ExecStop also covers stops where
+# the main process has already exited. TimeoutStopSec bounds each
+# phase separately (the ExecStop run and the trap restore), not the
+# total stop time.
+ExecStop=-/usr/local/bin/c640-ec-control battery-full
+TimeoutStopSec=30s
 Restart=always
 RestartSec=5
 
