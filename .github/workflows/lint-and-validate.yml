@@ -53,6 +53,9 @@ jobs:
       - name: Run keyd Update Verify Mock Test
         run: bash tests/keyd-update-verify-test.sh
 
+      - name: Run EC kbd-follow-idle Tracking Test
+        run: bash tests/ec-kbd-idle-test.sh
+
   hardware-configs:
     name: Validate hwdb, udev & keyd
     runs-on: ubuntu-latest

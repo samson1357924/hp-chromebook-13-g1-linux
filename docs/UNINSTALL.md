@@ -16,6 +16,10 @@ Removes:
 3. Power/EC tweaks, `c640-battery-limit`-style daemon
 4. Restores original backups
 
+EC uninstall attempts `battery-full` and disables `c640-battery-limit.service` only
+when its unit file is manifest-tracked and the service is currently enabled; fan
+state is left untouched.
+
 ## Per-Module
 
 * **Keyboard only**: `./keyboard/install-keyboard.sh --uninstall`

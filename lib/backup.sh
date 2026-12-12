@@ -15,14 +15,19 @@ BACKUP_BASE_DIR="${CROS_ENABLEMENT_BACKUP_DIR:-/var/backups/cros-enablement}"
 MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
-# User-scoped manifest records (#48, shared contract with #47): a record
-# may carry "user": "<username>" (absent = system/root record, as before).
+# User-scoped manifest records (#48, shared contract with #47): a file
+# record or a service record may carry "user": "<username>" (absent =
+# system/root record, as before); service records captured from an
+# unreachable user bus additionally carry "state_unknown": true.
 # rollback_component scopes such a record to its owner's home only —
 # /home/<user>/ (or /root/ when user=root) — never a blanket /home, and
 # writers validate the value against ^[a-z_][a-z0-9_-]*$ (root matches);
 # a malformed user field is treated like a malformed "components" field:
 # corrupt-abort for manifest writers/readers, per-record isolation on
-# rollback, and a warning from the dry-run validator.
+# rollback, and a warning from the dry-run validator. The "user" and
+# "state_unknown" fields are additive to the "2.0" schema; rollback with
+# pre-#47 code would misread a user record as a system record, so
+# downgrade rollback across this boundary is unsupported.
 
 manifest_has_target() {
     # $1=target; returns 0 if already tracked in the manifest, 1 if absent
@@ -279,16 +284,317 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
-if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp for s in data["services"]):
+if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and not s.get("user") for s in data["services"]):
     data["services"].append({
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
     })
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp, mp)
+tmp = mp + f".tmp{os.getpid()}"
+try:
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
+}
+
+manifest_add_service_user() {
+    # $1=unit $2=component $3=user — record the enable/active state of a
+    # per-user systemd unit (systemctl --user on the target user's bus)
+    # at install time so rollback can restore it on uninstall. The record
+    # carries the optional "user" field of the shared #48 schema (absent
+    # on system records). First record for (name, component, user) wins:
+    # a reinstall must not overwrite the state captured at the original
+    # install. Capture goes through the owner's bus with an explicit
+    # runtime dir (sudo strips XDG_RUNTIME_DIR, so relying on the
+    # caller's environment would talk to the wrong/no user manager):
+    #   sudo -u <user> env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...
+    # Bus reachability is probed directly (systemctl --user
+    # show-environment rc) BEFORE probing the unit — never inferred
+    # from error text, whose wording varies by systemd version/locale.
+    # If the probe fails (user manager down / not logged in), the
+    # record is written with was_enabled/was_active=false plus
+    # "state_unknown": true — file tracking still protects the unit
+    # content, but rollback will not touch the service state for it
+    # (guessing would corrupt pre-existing state). First-record-wins
+    # means a rerun while logged in fixes the install/enable but does
+    # NOT heal this record: the pre-install service state remains
+    # unknown permanently. That tradeoff is accepted over guessing.
+    # A cat failure on a reachable bus is NOT trusted as "absent unit"
+    # on its own: the bus/unit may have raced between probe and cat
+    # (see the re-probe + cross-check below). Unit and component are
+    # validated before any systemctl call (and re-validated in the
+    # python writer) so a leading-dash unit or component, slash- or
+    # whitespace/control-containing value cannot be smuggled into
+    # systemctl/sudo argv parsing. Capture subprocesses are bounded
+    # with timeout(1) when available (timeout --kill-after=2s 5s:
+    # SIGTERM at 5s, SIGKILL 2s later for a process that ignores
+    # TERM, yielding rc 137 rather than hanging): a timeout on
+    # id/probe classifies as bus-unavailable (unknown), on cat it
+    # feeds the re-probe logic, and on a state query it records
+    # unknown rather than a guessed false. On the cat-ok path an
+    # either-nonzero (small rc) state result is only trusted as
+    # observed when a post-query show-environment re-probe still
+    # succeeds (see below).
+    local unit="$1" component="$2" user="$3"
+    if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_error "Invalid user '$user' for user service record of $unit; refusing to record it."
+        return 1
+    fi
+    if ! [[ "$unit" =~ ^[A-Za-z0-9_.@:-]+$ ]] || [[ "$unit" == -* ]]; then
+        log_error "Invalid unit '$unit' for user service record (component $component, user $user); refusing to record it."
+        return 1
+    fi
+    if ! [[ "$component" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+        log_error "Invalid component '$component' for user service record of $unit (user $user); refusing to record it."
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record user service state: $unit for user $user"
+        return 0
+    fi
+    local -a id_cmd=(id -u "$user")
+    if command -v timeout > /dev/null 2>&1; then
+        id_cmd=(timeout --kill-after=2s 5s "${id_cmd[@]}")
+    fi
+    local uid=""
+    uid="$("${id_cmd[@]}" 2> /dev/null)" || uid=""
+    local enabled=0 active=0 unknown=0
+    if ! [[ "$uid" =~ ^[0-9]+$ ]]; then
+        unknown=1
+        log_warn "Cannot determine UID for user '$user'; service state for $unit will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+    else
+        local -a user_systemctl=(sudo -u "$user" env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user)
+        if command -v timeout > /dev/null 2>&1; then
+            user_systemctl=(timeout --kill-after=2s 5s "${user_systemctl[@]}")
+        fi
+        # Probe bus reachability directly (rc only; stderr text is
+        # kept for the warning log, never classified on).
+        local probe_err="" probe_rc=0
+        probe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || probe_rc=$?
+        if [ "$probe_rc" -ne 0 ]; then
+            unknown=1
+            log_warn "User bus for '$user' unavailable while capturing $unit state (show-environment failed${probe_err:+: $probe_err}); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit). A rerun while logged in will not recapture this state."
+        else
+            local cat_rc=0 en_rc=0 ac_rc=0
+            local postprobe_err="" postprobe_rc=0
+            "${user_systemctl[@]}" cat "$unit" > /dev/null 2>&1 || cat_rc=$?
+            if [ "$cat_rc" -eq 0 ]; then
+                "${user_systemctl[@]}" is-enabled "$unit" > /dev/null 2>&1 || en_rc=$?
+                # A timeout (124/137) on the first state query already
+                # classifies the capture as unknown below, so skip the
+                # second query instead of spending another timeout on it.
+                if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
+                    "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                fi
+                if [ "$en_rc" -eq 0 ]; then
+                    enabled=1
+                fi
+                if [ "$ac_rc" -eq 0 ]; then
+                    active=1
+                fi
+                if [ "$en_rc" -eq 124 ] || [ "$en_rc" -eq 137 ] || [ "$ac_rc" -eq 124 ] || [ "$ac_rc" -eq 137 ]; then
+                    # timeout(1) killed a state query (rc 124 for TERM,
+                    # 137 when --kill-after had to SIGKILL): the unit
+                    # exists (cat succeeded) but its state was not
+                    # observed, so do not guess false.
+                    unknown=1
+                    enabled=0
+                    active=0
+                    log_warn "Timed out capturing enabled/active state of $unit for user '$user'; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
+                    # rc >= 128 not from a timeout above is death by
+                    # signal (128+signum): legitimate is-enabled/
+                    # is-active rcs are small, so the state was not
+                    # observed — unknown directly, with no post-query
+                    # re-probe.
+                    unknown=1
+                    enabled=0
+                    active=0
+                    log_warn "Capturing enabled/active state of $unit for user '$user' died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                elif [ "$en_rc" -ne 0 ] || [ "$ac_rc" -ne 0 ]; then
+                    # Either query returned a small nonzero rc
+                    # (disabled/inactive as far as it reported) — but
+                    # the bus may have died between cat and that query,
+                    # making it fail for the wrong reason. Only trust
+                    # the recorded values when a post-query
+                    # show-environment re-probe still reaches the bus;
+                    # if it fails (incl. timeout), the state was not
+                    # observed — unknown, resetting both flags false.
+                    # Uniform either-nonzero probing (rather than
+                    # exempting en-nonzero/ac-rc0, which the later rc0
+                    # corroborates) keeps this simple; both rc0 needs
+                    # no re-probe.
+                    postprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || postprobe_rc=$?
+                    if [ "$postprobe_rc" -ne 0 ]; then
+                        unknown=1
+                        enabled=0
+                        active=0
+                        log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after is-enabled/is-active returned nonzero (is-enabled rc=$en_rc, is-active rc=$ac_rc)); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    fi
+                fi
+            else
+                # Probe ok but cat failed (including a cat timeout):
+                # an absent unit OR a transient bus/unit race between
+                # probe and cat. Re-probe the bus, then cross-check
+                # with is-enabled/is-active (rc only, never stderr
+                # text): rc 0 from either definitively reports the
+                # unit enabled/active, i.e. it exists and the cat
+                # failure was a race — record unknown. Only when both
+                # return small nonzero rcs (is-enabled 1=disabled /
+                # >1 not-found, is-active nonzero = inactive/not-found;
+                # not timeout 124/137 and not signal death >= 128) AND
+                # a post-query show-environment re-probe still succeeds
+                # is the unit treated as known-absent (the common
+                # fresh-install case — the installer is about to create
+                # and enable the unit): the bus was reachable before
+                # and after the cross-check, so the nonzero rcs are
+                # attributed to disabled/inactive/absent rather than a
+                # dead bus. That narrows the race window but cannot
+                # eliminate a bus drop-and-recovery between probes; a
+                # failed post-query re-probe records unknown instead.
+                # (The cat-ok path above post-probes on either-nonzero
+                # for the same reason; here either rc0 already routes
+                # to unknown, so only the both-nonzero known-absent
+                # conclusion needs the re-probe.)
+                local reprobe_err="" reprobe_rc=0
+                reprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || reprobe_rc=$?
+                if [ "$reprobe_rc" -ne 0 ]; then
+                    unknown=1
+                    log_warn "User bus for '$user' became unavailable while capturing $unit state (show-environment re-probe failed${reprobe_err:+: $reprobe_err} after cat failed); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                else
+                    "${user_systemctl[@]}" is-enabled "$unit" > /dev/null 2>&1 || en_rc=$?
+                    # A timeout (124/137) on the first cross-check
+                    # query already classifies the capture as unknown
+                    # below, so skip the second query instead of
+                    # spending another timeout on it (mirrors the
+                    # cat-ok path above).
+                    if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
+                        "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                    fi
+                    if [ "$en_rc" -eq 124 ] || [ "$en_rc" -eq 137 ] || [ "$ac_rc" -eq 124 ] || [ "$ac_rc" -eq 137 ]; then
+                        unknown=1
+                        log_warn "Timed out cross-checking $unit state for user '$user' after cat failed; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
+                        # Signal death (128+signum, not a timeout): the
+                        # state was not observed — unknown directly.
+                        unknown=1
+                        log_warn "Cross-checking $unit state for user '$user' after cat failed died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    elif [ "$en_rc" -eq 0 ] || [ "$ac_rc" -eq 0 ]; then
+                        unknown=1
+                        log_warn "systemctl cat failed for $unit (user '$user') but is-enabled/is-active report it enabled/active, so the capture raced a transient bus/unit change; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    else
+                        # Both nonzero small rcs: trust known-absent only
+                        # if the bus is still reachable on a post-query
+                        # re-probe; a failed re-probe (incl. timeout)
+                        # means the state was not observed — unknown.
+                        postprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || postprobe_rc=$?
+                        if [ "$postprobe_rc" -ne 0 ]; then
+                            unknown=1
+                            log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after cat failed and is-enabled/is-active reported disabled/inactive); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                        else
+                            enabled=0
+                            active=0
+                        fi
+                    fi
+                fi
+            fi
+        fi
+    fi
+    # Bound the writer subprocesses (pre-mutation/atomic write is safe
+    # to time out) with timeout(1) when available; the whole rollback
+    # invocation is never wrapped this way.
+    local -a mkdir_cmd=(sudo mkdir -p "$MANIFEST_DIR")
+    if command -v timeout > /dev/null 2>&1; then
+        mkdir_cmd=(timeout --kill-after=2s 10s "${mkdir_cmd[@]}")
+    fi
+    "${mkdir_cmd[@]}" || return 1
+    # The python writer's stderr is captured (stdout discarded) so a
+    # dedup-hit note can be surfaced via log_warn below instead of
+    # leaking raw, and so the bash warnings above never assert
+    # "recorded as unknown" before the first-record-wins outcome is
+    # known. Corrupt-manifest errors are re-emitted via log_error.
+    local py_err="" py_rc=0
+    local -a py_cmd=(sudo python3 -c '
+import json, re, sys, os
+mp, name, comp, enabled, active, user, unknown = sys.argv[1:8]
+if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user or ""):
+    print(f"Error: invalid user {user!r} for service record of {name}", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", name or "") or name.startswith("-"):
+    print(f"Error: invalid unit {name!r} for service record (component {comp!r}, user {user})", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", comp or ""):
+    print(f"Error: invalid component {comp!r} for service record of {name} (user {user})", file=sys.stderr)
+    sys.exit(1)
+data = {"version":"2.0","records":[],"services":[],"groups":[]}
+if os.path.exists(mp):
+    try:
+        with open(mp) as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            raise ValueError("top level is not a JSON object")
+    except Exception as e:
+        # Corrupt manifest: abort without touching the file (preserved
+        # byte-for-byte) instead of silently replacing it with an empty
+        # one and wiping every previously recorded file/service/group.
+        print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
+        sys.exit(1)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+for key in ("records", "services", "groups"):
+    if not isinstance(data[key], list):
+        print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
+        sys.exit(1)
+if any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and s.get("user") == user for s in data["services"]):
+    # Dedup hit: first record wins. Note it on stderr so bash can
+    # surface it via log_warn; a bus-down reinstall must not silently
+    # appear to have recorded its (unknown) state over a known first
+    # record (or vice versa).
+    print(f"Note: service record for {name} (component {comp}, user {user}) already exists; keeping the first record (first record wins) and ignoring the newly captured state.", file=sys.stderr)
+else:
+    rec = {
+        "name": name, "component": comp,
+        "was_enabled": enabled == "1", "was_active": active == "1",
+        "user": user
+    }
+    if unknown == "1":
+        rec["state_unknown"] = True
+    data["services"].append(rec)
+tmp = mp + f".tmp{os.getpid()}"
+try:
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+except BaseException:
+    # Do not orphan the writer tmp on a failed write/replace;
+    # the manifest itself is untouched until os.replace succeeds.
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+' "$MANIFEST_FILE" "$unit" "$component" "$enabled" "$active" "$user" "$unknown")
+    if command -v timeout > /dev/null 2>&1; then
+        py_cmd=(timeout --kill-after=2s 10s "${py_cmd[@]}")
+    fi
+    py_err="$("${py_cmd[@]}" 2>&1 > /dev/null)" || py_rc=$?
+    if [ "$py_rc" -ne 0 ]; then
+        if [ -n "$py_err" ]; then
+            log_error "$py_err"
+        fi
+        return 1
+    fi
+    if [ -n "$py_err" ]; then
+        log_warn "Manifest writer note for user service record of $unit: $py_err"
+    fi
 }
 
 manifest_add_group() {
@@ -336,10 +642,17 @@ if not any(isinstance(g, dict) and g.get("group") == group and g.get("user") == 
         "group": group, "user": user, "component": comp,
         "was_member": member == "1"
     })
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp, mp)
+tmp = mp + f".tmp{os.getpid()}"
+try:
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 ' "$MANIFEST_FILE" "$1" "$2" "$3" "$was_member" || return 1
 }
 
@@ -418,10 +731,17 @@ except Exception as e:
     sys.exit(1)
 d.setdefault("groups", [])
 d["groups"] = [g for g in d["groups"] if not (isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(d, f, indent=2)
-os.replace(tmp, mp)
+tmp = mp + f".tmp{os.getpid()}"
+try:
+    with open(tmp, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, mp)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
 ' "$MANIFEST_FILE" "$1" "$2" "$3"
 }
 
@@ -615,10 +935,17 @@ else:
         new_rec["user"] = rec_user
     data["records"].append(new_rec)
 
-tmp_manifest = manifest_path + ".tmp"
-with open(tmp_manifest, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp_manifest, manifest_path)
+tmp_manifest = manifest_path + f".tmp{os.getpid()}"
+try:
+    with open(tmp_manifest, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_manifest, manifest_path)
+except BaseException:
+    try:
+        os.unlink(tmp_manifest)
+    except OSError:
+        pass
+    raise
 ' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh" "$user" || return 1
 }
 
@@ -641,7 +968,11 @@ rollback_component() {
         # keys default to empty; any present "components" must be a list
         # of non-empty strings) and reads via sudo -n like the real
         # rollback, so a root-owned 0600 manifest does not warn spuriously
-        # for an unprivileged caller.
+        # for an unprivileged caller. Per-record checks (user, bool
+        # types) are scoped to the previewed component like the real
+        # per-component rollback: malformed records belonging to other
+        # components are preserved untouched by a real rollback of this
+        # component, so they must not warn "corrupt" for this preview.
         if ! command -v python3 > /dev/null 2>&1; then
             log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
         elif ! sudo -n python3 -c '
@@ -649,23 +980,61 @@ import json, re, sys
 try:
     with open(sys.argv[1]) as f:
         d = json.load(f)
+    target_comp = sys.argv[2]
     if not isinstance(d, dict):
         sys.exit(1)
     for key in ("records", "services", "groups"):
         if not isinstance(d.get(key, []), list):
             sys.exit(1)
+    def record_in_scope(r):
+        # Mirror rec_owners attribution in the real rollback: a valid
+        # non-empty "components" list wins, an empty list falls back to
+        # the legacy component, and a malformed list falls back to the
+        # legacy component only for attribution.
+        if target_comp == "all":
+            return True
+        if "components" in r:
+            comps = r["components"]
+            if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
+                return target_comp in comps
+            if isinstance(comps, list) and not comps:
+                pass
+            else:
+                return r.get("component") == target_comp
+        return r.get("component") == target_comp
     for r in d.get("records", []):
-        if isinstance(r, dict) and "components" in r:
+        if not isinstance(r, dict):
+            sys.exit(1)
+        if not record_in_scope(r):
+            continue
+        if "components" in r:
             comps = r["components"]
             if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
                 sys.exit(1)
-        if isinstance(r, dict) and "user" in r:
+        if "user" in r:
             u = r["user"]
             if not isinstance(u, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", u or ""):
                 sys.exit(1)
+    for s in d.get("services", []):
+        if not isinstance(s, dict):
+            sys.exit(1)
+        if target_comp != "all" and s.get("component") != target_comp:
+            continue
+        name = s.get("name")
+        if not isinstance(name, str) or not name:
+            sys.exit(1)
+        if "user" in s:
+            u = s["user"]
+            if not isinstance(u, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", u or ""):
+                sys.exit(1)
+        if "state_unknown" in s and not isinstance(s.get("state_unknown"), bool):
+            sys.exit(1)
+        if not s.get("state_unknown"):
+            if not isinstance(s.get("was_enabled"), bool) or not isinstance(s.get("was_active"), bool):
+                sys.exit(1)
 except Exception:
     sys.exit(1)
-' "$MANIFEST_FILE" 2> /dev/null; then
+' "$MANIFEST_FILE" "$target_comp" 2> /dev/null; then
             log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
         fi
         return 0
@@ -714,6 +1083,57 @@ def in_user_scope(path, user):
         if p.endswith(f"/home/{user}/") or (user == "root" and p.endswith("/root/")):
             prefixes.append(p)
     return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in prefixes)
+
+def user_home_candidates(user):
+    # pw_dir first (covers non-/home homes), then the /home/<user>
+    # fallback used by in_user_scope for unknown users, then any
+    # test-sandbox allowed prefix that is exactly a fake
+    # <root>/home/<user>/ tree (production defaults add none).
+    candidates = []
+    try:
+        pw_dir = pwd.getpwnam(user).pw_dir.rstrip("/")
+        if pw_dir:
+            candidates.append(pw_dir)
+    except KeyError:
+        pass
+    candidates.append(f"/home/{user}")
+    if user == "root":
+        candidates.append("/root")
+    for p in allowed_prefixes:
+        if p.endswith(f"/home/{user}/") or (user == "root" and p.endswith("/root/")):
+            candidates.append(p.rstrip("/"))
+    uniq = []
+    for c in candidates:
+        if c not in uniq:
+            uniq.append(c)
+    return uniq
+
+def cleanup_wants_symlinks(unit_name, unit_dirs):
+    # Remove symlink entries named exactly <unit_name> under
+    # <unit_dir>/*.wants/ so a leftover enablement symlink cannot
+    # resurrect a unit whose service record is dropped or whose
+    # unit file was removed in the file phase. Symlink-only: regular
+    # files/directories with that name are never touched. Best-effort:
+    # a removal failure is logged but does not change the caller
+    # record outcome (the unit file/record handling already decided it).
+    if not unit_name or "/" in unit_name or unit_name in (".", ".."):
+        return
+    for unit_dir in unit_dirs:
+        if not unit_dir:
+            continue
+        try:
+            wants_dirs = sorted(glob.glob(os.path.join(unit_dir, "*.wants")))
+        except OSError as e:
+            print(f"  [WARN] failed to scan wants dirs under {unit_dir}: {e}", file=sys.stderr)
+            continue
+        for wants_dir in wants_dirs:
+            candidate = os.path.join(wants_dir, unit_name)
+            try:
+                if os.path.islink(candidate):
+                    os.remove(candidate)
+                    print(f"  [REMOVED WANTS SYMLINK] {candidate} (wants enablement for removed unit {unit_name})")
+            except OSError as e:
+                print(f"  [WARN] failed to remove wants symlink {candidate}: {e}", file=sys.stderr)
 
 def find_backup(rec, target):
     # Prefer the backup recorded at install time. This is the
@@ -864,6 +1284,12 @@ except Exception as e:
 data.setdefault("services", [])
 services = data["services"]
 restored_services = []
+# User records restored in phase A (known-state, unit existed, actions
+# succeeded) that still need daemon-reload (+restart if was_active)
+# after the file phase; see the reload phase before persistence below.
+# data["services"] filtering is deferred until after that phase so a
+# reload failure can keep a record by removing it from this set.
+reload_candidates = []
 service_failures = 0
 import subprocess
 for svc in services:
@@ -875,13 +1301,112 @@ for svc in services:
         name = svc.get("name")
         if not isinstance(name, str) or not name:
             raise ValueError(f"malformed service record (name is not a non-empty string): {svc!r}")
-        print(f"Restoring service state: {name}")
-        unit_exists = subprocess.run(["systemctl", "cat", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        svc_user = svc.get("user")
+        if "user" in svc and (not isinstance(svc_user, str) or not USER_RE.fullmatch(svc_user or "")):
+            raise ValueError(f"malformed service record (user is not a valid username): {svc!r}")
+        print(f"Restoring service state: {name}" + (f" (user: {svc_user})" if svc_user else ""))
+        # Bool type validation before the state_unknown skip and before
+        # any action, shared by user and system records (same loop):
+        # "state_unknown" if present must be a bool, and on a
+        # non-unknown record was_enabled/was_active must be present
+        # bools. A string such as "false" must never be truthy-
+        # interpreted. Malformed -> ValueError below: failure counted,
+        # record kept, siblings proceed. A state_unknown record skips
+        # the was_* check (its was_* values are never acted on).
+        if "state_unknown" in svc and not isinstance(svc.get("state_unknown"), bool):
+            raise ValueError(f"malformed service record (state_unknown is not a bool): {svc!r}")
+        if svc.get("state_unknown"):
+            # Pre-install state was never captured (user bus was
+            # unavailable at install time): skip state actions entirely.
+            # The record is appended to restored_services immediately,
+            # so it is dropped from the persisted manifest regardless
+            # of the outcome for the file records (they are processed
+            # and persisted independently below). Touching the service
+            # here would mean guessing at state we never observed.
+            print(f"  [SKIPPED UNKNOWN STATE] {name}: leaving service state untouched.")
+            restored_services.append(svc)
+            continue
+        if not isinstance(svc.get("was_enabled"), bool) or not isinstance(svc.get("was_active"), bool):
+            raise ValueError(f"malformed service record (was_enabled/was_active must be bool): {svc!r}")
+        if svc_user:
+            # Per-user unit (#47): address the owner bus explicitly:
+            # sudo strips XDG_RUNTIME_DIR, so set it via env for the
+            # target user manager.
+            uid = None
+            try:
+                uid = pwd.getpwnam(svc_user).pw_uid
+            except KeyError:
+                try:
+                    id_result = subprocess.run(["id", "-u", svc_user], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+                except subprocess.TimeoutExpired:
+                    id_result = None
+                if id_result is not None and id_result.returncode == 0:
+                    try:
+                        uid = int(id_result.stdout.strip())
+                    except ValueError:
+                        uid = None
+            if uid is None:
+                # Deleted/renamed user poison pill: the owner can never
+                # be addressed again, so keeping this record would fail
+                # every future rollback forever. Log clearly, count one
+                # service failure, and drop the record like a vanished
+                # unit (file records are processed independently below).
+                # An id timeout lands here too: the fallback failed.
+                print(f"  [FAILED] cannot determine UID for user {svc_user!r} for {name} (pwd entry missing and id fallback failed or timed out); dropping service record like a vanished unit (user deleted/renamed?)", file=sys.stderr)
+                cleanup_wants_symlinks(name, [h + "/.config/systemd/user" for h in user_home_candidates(svc_user)])
+                service_failures += 1
+                restored_services.append(svc)
+                continue
+            prefix = ["sudo", "-u", svc_user, "env", "-u", "DBUS_SESSION_BUS_ADDRESS", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
+            # Probe owner-bus reachability directly (rc only; error
+            # text varies by systemd version/locale and is logged,
+            # never classified on). A user record whose owner bus is
+            # unreachable at rollback time is not a vanished unit:
+            # keep the record for a retry when the user is logged in
+            # instead of dropping it as missing.
+            probe_detail = ""
+            try:
+                probe_result = subprocess.run(prefix + ["show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+                bus_unavailable = probe_result.returncode != 0
+                probe_detail = (probe_result.stderr or "").strip()
+            except subprocess.TimeoutExpired:
+                bus_unavailable = True
+                probe_detail = "show-environment timed out after 5s"
+        else:
+            prefix = ["systemctl"]
+            probe_detail = ""
+            bus_unavailable = False
         actions = [["enable" if svc.get("was_enabled") else "disable", name],
                    ["start" if svc.get("was_active") else "stop", name]]
         failed = False
+        if bus_unavailable:
+            detail = probe_detail
+            print(f"  [FAILED] systemctl --user show-environment failed for {name} (user bus unavailable)" + (f": {detail}" if detail else ""), file=sys.stderr)
+            service_failures += 1
+            continue
+        cat_timed_out = False
+        try:
+            cat_result = subprocess.run(prefix + ["cat", name], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+            unit_exists = cat_result.returncode == 0
+        except subprocess.TimeoutExpired:
+            cat_timed_out = True
+            unit_exists = False
+        if cat_timed_out and svc_user:
+            # A cat timeout on a user record is a bus problem, not
+            # evidence the unit vanished: keep for retry like a failed
+            # show-environment probe, without running state actions.
+            print(f"  [FAILED] systemctl --user cat {name} timed out after 5s (user bus unavailable)", file=sys.stderr)
+            service_failures += 1
+            continue
+        if cat_timed_out:
+            print(f"  [FAILED] systemctl cat {name} timed out after 5s; treating unit as missing", file=sys.stderr)
         for action in actions:
-            result = subprocess.run(["systemctl"] + action, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            try:
+                result = subprocess.run(prefix + action, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                failed = True
+                print(f"  [FAILED] systemctl {action[0]} {name} timed out after 10s", file=sys.stderr)
+                continue
             if result.returncode != 0:
                 failed = True
                 detail = (result.stderr or "").strip()
@@ -889,11 +1414,18 @@ for svc in services:
         if failed and unit_exists:
             service_failures += 1
             continue
+        if svc_user and failed and not unit_exists:
+            # Vanished-drop path: remove wants enablement symlinks so
+            # the unit cannot be resurrected by a later enable.
+            cleanup_wants_symlinks(name, [h + "/.config/systemd/user" for h in user_home_candidates(svc_user)])
         restored_services.append(svc)
+        if svc_user and not failed and unit_exists:
+            reload_candidates.append((svc, name, list(prefix), svc.get("was_active")))
     except Exception as e:
         print(f"  [FAILED] restoring service state failed: {e}", file=sys.stderr)
         service_failures += 1
-data["services"] = [s for s in services if s not in restored_services]
+# data["services"] is filtered from restored_services after the
+# post-file reload phase, just before persistence (see below).
 
 records = data.get("records", [])
 remaining_records = []
@@ -1001,6 +1533,7 @@ for rec in records:
         if not os.path.lexists(target):
             if not was_existing:
                 print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
+                cleanup_wants_symlinks(os.path.basename(target), [os.path.dirname(target) or "."])
                 continue
             # Missing originally-existing target: restore it from the
             # recorded backup instead of silently dropping the record.
@@ -1028,6 +1561,11 @@ for rec in records:
                 if os.path.lexists(target):
                     raise RuntimeError(f"file {target} still exists after removal")
                 print(f"  [REMOVED FILE] {target}")
+            # Created-by-installer removal: also drop any wants
+            # enablement symlink for this basename under the target
+            # directory, so a bus-down first uninstall (service record
+            # kept for retry) leaves nothing that can resurrect the unit.
+            cleanup_wants_symlinks(os.path.basename(target), [os.path.dirname(target) or "."])
             continue
         original_backup = find_backup(rec, target)
         if original_backup:
@@ -1045,15 +1583,92 @@ for rec in records:
 if matched == 0:
     print(f"Warning: no manifest records matched component {target_comp}; nothing to rollback.", file=sys.stderr)
 
+# User daemon-reload + restart after the file phase, before manifest
+# persistence: phase-A start is a no-op on a stale loaded definition,
+# so a restored unit definition/file only takes effect after a reload
+# (and a restart when the unit was active before install). Only
+# restored USER records are handled here (known-state, unit existed,
+# phase-A actions succeeded; state_unknown/vanished/kept records are
+# never candidates). System records get no reload/restart here: the
+# ec caller daemon-reload compensates on the system side. A probe
+# or reload/restart failure (e.g. the bus died between phases) counts
+# a service failure and keeps the record for retry by removing it
+# from restored_services. Any other exception in a candidate (probe,
+# daemon-reload, or restart -- e.g. a missing systemctl binary) is
+# caught per candidate like phase A: logged, counted once, record
+# kept, next candidate proceeds, and persistence below still runs.
+# The inner TimeoutExpired handlers run first and never reach the
+# outer guard, so a timeout is never double-counted.
+for reload_svc, reload_name, reload_prefix, reload_was_active in reload_candidates:
+    try:
+        reload_detail = ""
+        reload_failed = False
+        try:
+            probe_result = subprocess.run(reload_prefix + ["show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+            if probe_result.returncode != 0:
+                reload_failed = True
+                reload_detail = (probe_result.stderr or "").strip()
+        except subprocess.TimeoutExpired:
+            reload_failed = True
+            reload_detail = "show-environment timed out after 5s"
+        if reload_failed:
+            print(f"  [FAILED] systemctl --user show-environment failed for {reload_name} in daemon-reload phase (user bus unavailable)" + (f": {reload_detail}" if reload_detail else ""), file=sys.stderr)
+            service_failures += 1
+            if reload_svc in restored_services:
+                restored_services.remove(reload_svc)
+            continue
+        try:
+            reload_result = subprocess.run(reload_prefix + ["daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
+            reload_failed = reload_result.returncode != 0
+            reload_detail = (reload_result.stderr or "").strip()
+        except subprocess.TimeoutExpired:
+            reload_failed = True
+            reload_detail = "daemon-reload timed out after 10s"
+        if reload_failed:
+            print(f"  [FAILED] systemctl --user daemon-reload for {reload_name} failed" + (f": {reload_detail}" if reload_detail else ""), file=sys.stderr)
+            service_failures += 1
+            if reload_svc in restored_services:
+                restored_services.remove(reload_svc)
+            continue
+        if reload_was_active:
+            restart_detail = ""
+            restart_failed = False
+            try:
+                restart_result = subprocess.run(reload_prefix + ["restart", reload_name], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
+                restart_failed = restart_result.returncode != 0
+                restart_detail = (restart_result.stderr or "").strip()
+            except subprocess.TimeoutExpired:
+                restart_failed = True
+                restart_detail = "restart timed out after 10s"
+            if restart_failed:
+                print(f"  [FAILED] systemctl --user restart {reload_name} failed" + (f": {restart_detail}" if restart_detail else ""), file=sys.stderr)
+                service_failures += 1
+                if reload_svc in restored_services:
+                    restored_services.remove(reload_svc)
+    except Exception as e:
+        print(f"  [FAILED] daemon-reload phase failed for {reload_name}: {e}", file=sys.stderr)
+        service_failures += 1
+        if reload_svc in restored_services:
+            restored_services.remove(reload_svc)
+
+data["services"] = [s for s in services if s not in restored_services]
+
 # Persist successes even when some records failed: remaining_records holds
 # only other-component, out-of-scope, and failed records, plus shared
 # records whose remaining owners still need the file (with the rolled-back
 # component removed from their owners list).
-tmp_manifest = manifest_path + ".tmp"
+tmp_manifest = manifest_path + f".tmp{os.getpid()}"
 data["records"] = remaining_records
-with open(tmp_manifest, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp_manifest, manifest_path)
+try:
+    with open(tmp_manifest, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_manifest, manifest_path)
+except BaseException:
+    try:
+        os.unlink(tmp_manifest)
+    except OSError:
+        pass
+    raise
 
 total_failures = failures + service_failures
 if total_failures:
