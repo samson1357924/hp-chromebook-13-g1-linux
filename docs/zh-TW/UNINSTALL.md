@@ -4,9 +4,10 @@
 
 # 🔄 系統復原與解除安裝指南 (Uninstallation & Rollback)
 
-本專案具備以備份與 manifest 為基礎的還原機制（與音訊 session 狀態有關的限制見下方「音訊還原」一節）。所有透過
+本專案具備備份還原（rollback）機制（與音訊 session 狀態有關的限制見下方「音訊還原」一節）。所有透過
 `setup.sh` 或各子模組安裝的檔案均受到 `/var/lib/cros-enablement/install-manifest.json`
-與 `/var/backups/cros-enablement/` 的保護。
+與 `/var/backups/cros-enablement/` 的保護；通常會還原至安裝前狀態，但套件升級觸發的
+force-refresh 會更新基準備份，此時還原的是更新後的基準（見下方「共享檔案、升級與降級」）。
 
 ---
 
@@ -25,12 +26,17 @@
 3. 移除 `/etc/udev/rules.d/60-cros-fp.rules`。
 4. 移除電源管理調校（logind 設定與休眠輔助）。
 5. 移除 EC 工具、電池保護服務（本機 85%，預設 90%）與休眠喚醒鉤子。
-6. 從**本專案安裝前的備份**還原有備份記錄的每個檔案（重裝通常會保留原備份；
-   重新安裝且內容變更時會更新基準；備份缺失時，對應的 manifest 記錄會回報失敗並被保留，見下方「音訊還原」）。
-7. 還原安裝器曾修改的 systemd 服務啟用/運作狀態（`thermald`、`tlp`、
+6. 移除顯示修復（還原 GRUB 的 `nomodeset` 移除、移除 CDCLK 自動修復服務與腳本；
+   modprobe 共享檔案若仍由電源模組使用則保留，見下方；全自動流程電源先於顯示
+   解除安裝，故顯示此時為最後擁有者，會還原／移除該檔案）。
+7. 從**本專案首次安裝前的備份**還原有備份記錄的每個檔案（重裝通常保留第一次備份；
+   但套件升級等情況觸發的 force-refresh 或重新安裝且內容變更會更新基準備份，
+   此時還原的是更新後的基準，而非首次安裝前的原始檔案；備份缺失時，對應的
+   manifest 記錄會回報失敗並被保留，見下方「音訊還原」）。
+8. 還原安裝器曾修改的 systemd 服務啟用/運作狀態（`thermald`、`tlp`、
    `c640-battery-limit.service` 等），並移除**安裝器新增的 plugdev 群組成員**
    （安裝前已存在、或仍被其他 udev 規則引用的成員資格會被保留）。
-8. 移除指紋加密種子 `/var/lib/fprint/crfpmoc.key`，並提示發行版重裝原生
+9. 移除指紋加密種子 `/var/lib/fprint/crfpmoc.key`，並提示發行版重裝原生
    `libfprint` 套件的指令。
 
 ---
@@ -78,6 +84,65 @@
   ```bash
   ./ec/install-ec.sh --uninstall
   ```
+
+* **僅移除顯示修復**（GRUB 的 `nomodeset` 移除、CDCLK 自動修復服務與腳本、modprobe 調校）：
+
+  ```bash
+  ./scripts/fix-graphics.sh --uninstall
+  ```
+
+  *（modprobe 共享檔案若仍由電源模組使用則保留，見下方「共享檔案、升級與降級」。）*
+
+---
+
+## 🧩 共享檔案、升級與降級
+
+兩個檔案由不只一個模組部署，並透過 `/var/lib/cros-enablement/install-manifest.json`
+中的 manifest `components` 清單參照計數：
+
+* `/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf` — 音訊與電源模組共用
+* `/etc/modprobe.d/99-hp-chell-power.conf` — 電源與顯示模組共用
+
+單一模組解除安裝若不是最後一個擁有者，會保留共享檔案並記錄
+`[KEPT SHARED FILE]`；只有最後一個擁有者的解除安裝才會還原記錄的備份
+（檔案在安裝前不存在時則移除）。順序不影響結果，全自動
+`./setup.sh --uninstall` 也只會還原／移除每個共享檔案一次。要查看全部
+擁有者，請檢查 manifest 中該目標記錄的 `components` 欄位——
+`scripts/backup-restore.sh --list` 只印出舊版的第一個 `component`，
+不會列出全部擁有者。
+
+最後一個擁有者還原的通常是首次安裝備份，但 force-refresh 重新建立
+基準後例外：例如套件升級還原了檔案、安裝器因此刷新備份（如音訊安裝器
+對 UCM 檔案的處理），還原時會還原刷新後的基準，而非首次安裝前的
+原始檔案。
+
+> [!WARNING]
+> **從舊版升級**：舊版 manifest 記錄只列單一擁有者，即使兩個模組都
+> 部署過該檔案也一樣。在任何單一模組解除安裝之前，請先確實（不要加
+> `--dry-run`）重跑每個先前安裝過的共享部署模組安裝器：
+> `./setup.sh --audio`、`./setup.sh --power`、`./setup.sh --graphics`
+> （或 `./scripts/fix-graphics.sh`），適用者皆然。真正執行能登記全部
+> 擁有者而不更動基準備份；`--dry-run` 不登記任何擁有者。新版 rollback
+> 也會依其他 manifest 證據（對方模組的其他記錄／服務／群組）惰性地
+> 補上共同擁有者並記錄 `[MATERIALIZED CO-OWNER]`——仍請事後重跑對方
+> 安裝器確認擁有權。全自動解除安裝不需要此調和。
+
+> [!WARNING]
+> **降級**：降級到舊版 checkout 前，請先用**新版**程式碼執行全自動
+> `./setup.sh --uninstall`。舊版只讀第一個擁有者（`component`）：只有由
+> 該第一／舊版記錄擁有者執行的單一模組解除安裝，才會破壞性地移除／還原
+> 仍由其他模組擁有的共享檔案——非第一擁有者的解除安裝在舊版配對邏輯下
+> 對該記錄為無操作；舊版 `manifest_add_entry` 只會替換（而非合併）其
+> 寫入的記錄（如 force-refresh／直接新增路徑），該處會遺失共同擁有者
+> 與基準備份，一般非 force 重跑則因舊版 aware early-return 而保留
+> 記錄。若已在裝有模組的狀態下降級，請回到新版在那邊執行全自動
+> 解除安裝；舊版程式碼僅全自動（`all`）解除安裝是安全的最終狀態。
+
+`scripts/backup-restore.sh` 是 manifest rollback 工具：
+`./scripts/backup-restore.sh --list` 列出記錄與備份，
+`./scripts/backup-restore.sh --rollback [COMP]` 還原單一元件
+（省略時為 `all`）。如上所述，其 `--list` 只顯示舊版的第一個
+`component`；共享檔案的全部擁有者請查 manifest 的 `components` 欄位。
 
 ---
 

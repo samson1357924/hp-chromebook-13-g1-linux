@@ -175,5 +175,6 @@
 
 ## 📌 Other
 
+* **Shared file still present after a single-module uninstall**: expected when another module still owns the file — the rollback logs `[KEPT SHARED FILE]` (and `[MATERIALIZED CO-OWNER]` when a legacy record is reconciled from other manifest evidence). Check the `components` owners for the target in `/var/lib/cros-enablement/install-manifest.json` (`/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf`: audio + power; `/etc/modprobe.d/99-hp-chell-power.conf`: power + graphics), then uninstall the remaining module(s) or run the full `./setup.sh --uninstall` to restore/remove it. See [UNINSTALL](UNINSTALL.md).
 * **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind, reload `sudo modprobe iwlwifi`
 * **More**: See `docs/pitfalls/01-safe-graphics-nomodeset.md`

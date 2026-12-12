@@ -22,6 +22,19 @@ done
 MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
+# Single source for the shared-file target paths (reference-counted across
+# installer components, see backup_file_manifest_aware), exported for the
+# installer scripts that consume them (adoption has landed: the audio,
+# power and graphics installers deploy via the CHELL_SHARED_* constants).
+# Precedence: a non-empty preset canonical var wins, then the
+# CROS_ENABLEMENT_* env test seam (following BACKUP_BASE_DIR/MANIFEST_DIR
+# above, so tests can point installers at sandbox paths without editing
+# production paths), then the production default. Canonical-first also
+# means a child process inheriting the export keeps the parent's value
+# on re-source instead of re-deriving it from a differing CROS_* var.
+export CHELL_SHARED_WP_SUSPEND_TARGET="${CHELL_SHARED_WP_SUSPEND_TARGET:-${CROS_ENABLEMENT_WP_SUSPEND_TARGET:-/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf}}"
+export CHELL_SHARED_MODPROBE_TARGET="${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENABLEMENT_MODPROBE_TARGET:-/etc/modprobe.d/99-hp-chell-power.conf}}"
+
 # User-scoped manifest records (#48, shared contract with #47): a record
 # may carry "user": "<username>" (absent = system/root record, as before).
 # rollback_component scopes such a record to its owner's home only —
@@ -134,7 +147,13 @@ try:
     if not isinstance(records, list):
         raise ValueError("\"records\" is not a list")
     for r in records:
-        if isinstance(r, dict) and "components" in r:
+        # A non-object record anywhere makes the manifest structure
+        # untrustworthy, so it is corrupt for every query. "components"
+        # shape is validated only for the queried target: malformed
+        # owners of an unrelated record must not abort work on this target.
+        if not isinstance(r, dict):
+            raise ValueError("\"records\" entry is not a JSON object")
+        if r.get("target") == t and "components" in r:
             comps = r["components"]
             if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
                 raise ValueError("\"components\" is not a list of non-empty strings")
@@ -201,11 +220,16 @@ try:
     if not isinstance(records, list):
         raise ValueError("\"records\" is not a list")
     for r in records:
-        if isinstance(r, dict) and "components" in r:
+        # Mirror manifest_has_target: a non-object record anywhere is
+        # corrupt for every query; "components" shape is validated only
+        # for the queried target, while "user" validation stays global.
+        if not isinstance(r, dict):
+            raise ValueError("\"records\" entry is not a JSON object")
+        if r.get("target") == t and "components" in r:
             comps = r["components"]
             if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
                 raise ValueError("\"components\" is not a list of non-empty strings")
-        if isinstance(r, dict) and "user" in r:
+        if "user" in r:
             u = r["user"]
             if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
                 raise ValueError("\"user\" is not a valid username")
@@ -243,7 +267,12 @@ backup_file_manifest_aware() {
     # tracked target does not re-back up, but is appended to the record's
     # "components" owners, and the file is only restored/removed when the
     # LAST owner rolls back. The legacy "component" field stays populated
-    # with the first owner for downgrade/mixed-version readers.
+    # with the first owner for downgrade/mixed-version readers. That field
+    # only prevents misparsing by older readers; it does NOT make a
+    # first-owner rollback by old code safe (old code reads only the first
+    # owner and would remove/restore a shared file other owners still
+    # need). Run a full uninstall with new code before downgrading; see
+    # the downgrade section in docs/UNINSTALL.md.
     local target="$1" component="$2" force="${3:-0}" user="${4:-}"
     local quoted_user="" quoted_target=""
     # bash =~ ^...$ also matches before a trailing newline, so reject
@@ -363,6 +392,83 @@ backup_file_manifest_aware() {
     fi
 }
 
+register_dependency_if_tracked() {
+    # $1=target $2=component — register $2 as a co-owner of $1 only when
+    # $1 is already tracked in the manifest (e.g. a component that depends
+    # on a shared file deployed by another component and whose own content
+    # is already correct, so it must not claim/backup the file itself).
+    # Explicit outcomes for callers:
+    #   0 = tracked, and $2 is now registered (already-owner also 0)
+    #       (in DRY_RUN, preview only — nothing is registered)
+    #   1 = untracked: intentional no-op, NO record is created (an
+    #       untracked user file stays unclaimed); also returned when the
+    #       record vanishes between the check and the write
+    #       (manifest_add_entry rc=3 with require-existing), or the
+    #       post-failure re-check finds the target untracked
+    #   2 = manifest cannot be trusted for this query
+    #       (manifest_has_target rc>1: unparseable, wrong shape,
+    #       matching-target malformed components, or a non-object
+    #       record anywhere)
+    #   3 = tracked, but the registration write failed (manifest_add_entry
+    #       returned nonzero other than rc=3, and a re-check still finds
+    #       the target tracked); rc=3 failures are already logged by the
+    #       writer (its python stderr / log lines), so this helper adds
+    #       no second log line of its own
+    #   4 = usage error: $1 or $2 empty/missing (nothing is registered)
+    # Callers under set -e MUST capture the outcome (rc=0; register_dependency_if_tracked ... || rc=$?) and branch on $rc — a bare call aborts on the intentional rc=1 no-op, and `if !` loses the rc=1/rc=2 distinction.
+    # Dry-run contract: traced through the primitives, manifest_has_target
+    # still returns 2 for a corrupt manifest under DRY_RUN (it only
+    # downgrades the log to a warning), while manifest_add_entry is a
+    # no-op preview returning 0 before any python runs. So in DRY_RUN
+    # this helper previews without mutating: tracked -> 0, untracked -> 1,
+    # corrupt-for-target -> 2.
+    local target="${1:-}" component="${2:-}"
+    if [ -z "$target" ] || [ -z "$component" ]; then
+        log_error "Usage: register_dependency_if_tracked <target> <component> (both arguments must be non-empty)."
+        return 4
+    fi
+    local has_rc=0
+    manifest_has_target "$target" || has_rc=$?
+    if [ "$has_rc" -gt 1 ]; then
+        return 2
+    fi
+    if [ "$has_rc" -ne 0 ]; then
+        return 1
+    fi
+    # Call manifest_add_entry directly with require-existing instead of
+    # backup_file_manifest_aware: aware's tracked branch is exactly this
+    # merge call with force/refresh=0 (the merge ignores the existed arg
+    # when a record exists and refresh is 0, so "" is safe), but aware
+    # re-checks tracked-ness — a TOCTOU fall-through to backup+new-record
+    # if the record vanishes in between, and corruption appearing in the
+    # window misreported as rc=3 — and logs a misleading "Reinstall:
+    # keeping original backup" INFO that does not apply to this path.
+    # Residual race: concurrent writers can still overwrite between read and os.replace (pre-existing; flock is a follow-up).
+    local add_rc=0
+    manifest_add_entry "$target" "$component" "" "" "0" "" "1" || add_rc=$?
+    if [ "$add_rc" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$add_rc" -eq 3 ]; then
+        return 1
+    fi
+    # Any other write failure: re-classify against the current manifest
+    # rather than assuming rc=3 — corruption or vanishing in the window
+    # must surface as rc=2/rc=1, not as a generic write failure. stderr
+    # is suppressed so a manifest that went corrupt in the window does
+    # not duplicate the writer's python error line above; the rc alone
+    # drives the classification.
+    local recheck_rc=0
+    manifest_has_target "$target" 2> /dev/null || recheck_rc=$?
+    if [ "$recheck_rc" -gt 1 ]; then
+        return 2
+    fi
+    if [ "$recheck_rc" -ne 0 ]; then
+        return 1
+    fi
+    return 3
+}
+
 backup_meson_install_plan() {
     # $1 = build dir, $2 = component [$3 = user: owning username for
     # user-scoped records; empty/absent = system]
@@ -447,7 +553,7 @@ manifest_add_service() {
     systemctl is-active "$1" > /dev/null 2>&1 && active=1 || active=0
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c '
-import json, re, sys, os
+import json, re, sys, os, tempfile
 mp, name, comp, enabled, active = sys.argv[1:6]
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(mp):
@@ -470,8 +576,25 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
+# Global records validation: unlike the scoped file writers
+# (manifest_add_entry / manifest_has_target, which only validate
+# "components" for their single file target), this writer has no
+# single file target to scope to. Recording service state requires
+# trustworthy ownership overall, so a non-object record or malformed
+# "components" anywhere aborts byte-preserving (rc=1, before any
+# write); retryable after the manifest is repaired manually.
+# records[].user / groups[].user are likewise validated for every
+# record/group (see the header contract at the top of this file).
 for r in data["records"]:
-    if isinstance(r, dict) and "user" in r:
+    if not isinstance(r, dict):
+        print(f"Error: corrupt install manifest {mp}: \"records\" entry is not a JSON object", file=sys.stderr)
+        sys.exit(1)
+    if "components" in r:
+        comps = r["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            print(f"Error: corrupt install manifest {mp}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+            sys.exit(1)
+    if "user" in r:
         u = r["user"]
         if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
             print(f"Error: corrupt install manifest {mp}: \"user\" is not a valid username", file=sys.stderr)
@@ -487,10 +610,29 @@ if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") 
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
     })
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp, mp)
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(mp) or "."
+fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(mp).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+finally:
+    if os.path.lexists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
 }
 
@@ -533,7 +675,7 @@ manifest_add_group() {
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c '
-import json, re, sys, os
+import json, re, sys, os, tempfile
 mp, group, user, comp, member = sys.argv[1:6]
 if user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", user):
     print(f"Error: invalid user {user!r} for group record {group}", file=sys.stderr)
@@ -559,8 +701,25 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
+# Global records validation: unlike the scoped file writers
+# (manifest_add_entry / manifest_has_target, which only validate
+# "components" for their single file target), this writer has no
+# single file target to scope to. Recording group state requires
+# trustworthy ownership overall, so a non-object record or malformed
+# "components" anywhere aborts byte-preserving (rc=1, before any
+# write); retryable after the manifest is repaired manually.
+# records[].user / groups[].user are likewise validated for every
+# record/group (see the header contract at the top of this file).
 for r in data["records"]:
-    if isinstance(r, dict) and "user" in r:
+    if not isinstance(r, dict):
+        print(f"Error: corrupt install manifest {mp}: \"records\" entry is not a JSON object", file=sys.stderr)
+        sys.exit(1)
+    if "components" in r:
+        comps = r["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            print(f"Error: corrupt install manifest {mp}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+            sys.exit(1)
+    if "user" in r:
         u = r["user"]
         if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
             print(f"Error: corrupt install manifest {mp}: \"user\" is not a valid username", file=sys.stderr)
@@ -576,10 +735,29 @@ if not any(isinstance(g, dict) and g.get("group") == group and g.get("user") == 
         "group": group, "user": user, "component": comp,
         "was_member": member == "1"
     })
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp, mp)
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(mp) or "."
+fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(mp).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+finally:
+    if os.path.lexists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 ' "$MANIFEST_FILE" "$1" "$2" "$3" "$was_member" || return 1
 }
 
@@ -657,7 +835,7 @@ sys.exit(1)
         return 0
     fi
     sudo python3 -c '
-import json, re, sys, os
+import json, re, sys, os, tempfile
 mp, group, user, comp = sys.argv[1:5]
 if not os.path.exists(mp):
     sys.exit(0)
@@ -687,10 +865,29 @@ except Exception as e:
     sys.exit(1)
 d.setdefault("groups", [])
 d["groups"] = [g for g in d["groups"] if not (isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(d, f, indent=2)
-os.replace(tmp, mp)
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(mp) or "."
+fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(mp).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, mp)
+finally:
+    if os.path.lexists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 ' "$MANIFEST_FILE" "$1" "$2" "$3"
 }
 
@@ -774,6 +971,12 @@ backup_file() {
 manifest_add_entry() {
     # $1=target $2=component $3=was_existing $4=backup_path [$5=force refresh]
     # [$6=user: owning username for user-scoped records; empty = system]
+    # [$7=require-existing: 1 = merge only into an already-tracked record]
+    # With $7=1 the write only merges into an already-tracked record:
+    # if no record for $1 exists when the python writer re-reads the
+    # manifest it exits rc=3 before any manifest write (and this wrapper returns
+    # 3), instead of creating a new record. Default $7=0 creates a
+    # record as before. Other writer failures return 1 as before.
     # Records are keyed by target and reference-counted by component: if the
     # target is already recorded, this MERGES instead of replacing — the
     # calling component is appended to "components" if new (legacy records
@@ -811,6 +1014,7 @@ manifest_add_entry() {
         log_error "Invalid user $quoted_user for manifest record of $quoted_target; refusing to record it."
         return 1
     fi
+    local require_existing="${7:-0}"
 
     local allowed_prefixes
     allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /var/lib/alsa/}"
@@ -917,23 +1121,30 @@ if os.path.exists(mp):
         if not isinstance(data, dict) or not isinstance(data.get("records", []), list) or not isinstance(data.get("services", []), list) or not isinstance(data.get("groups", []), list):
             print("INDETERMINATE")
             sys.exit(0)
-        # Corrupt-other validation mirroring the real writer: any
-        # malformed records[].components/user or groups[].user
-        # anywhere in the manifest is INDETERMINATE here (the real
-        # run would abort corrupt), never SCOPE_FAIL — SCOPE_FAIL is
-        # reserved for the target effective-user scope.
+        # Corrupt-other validation mirroring the scoped validation
+        # of the real writer: a non-object record anywhere, a malformed
+        # records[].user anywhere, or a malformed groups[].user is
+        # INDETERMINATE here (the real run would abort corrupt),
+        # never SCOPE_FAIL — SCOPE_FAIL is reserved for the target
+        # effective-user scope. "components" shape is validated only
+        # for the record(s) whose target is the one being added: a
+        # malformed components value on an unrelated record does not
+        # block (or mask) the scope check for this target, exactly as the
+        # real writer carries such a record through untouched.
         for r in data.get("records", []):
-            if isinstance(r, dict):
-                if "components" in r:
-                    comps = r["components"]
-                    if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
-                        print("INDETERMINATE")
-                        sys.exit(0)
-                if "user" in r:
-                    u = r["user"]
-                    if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
-                        print("INDETERMINATE")
-                        sys.exit(0)
+            if not isinstance(r, dict):
+                print("INDETERMINATE")
+                sys.exit(0)
+            if r.get("target") == target and "components" in r:
+                comps = r["components"]
+                if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+                    print("INDETERMINATE")
+                    sys.exit(0)
+            if "user" in r:
+                u = r["user"]
+                if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
+                    print("INDETERMINATE")
+                    sys.exit(0)
         for g in data.get("groups", []):
             if isinstance(g, dict) and "user" in g:
                 u = g["user"]
@@ -1000,14 +1211,18 @@ else:
     # corrupt-manifest failure on an absent manifest leaves no file
     # behind instead of an empty skeleton. The dry-run path above
     # likewise never creates the file.
+    # require-existing ($7=1) simply never reaches a dump on an absent
+    # manifest: the python writer exits rc=3 before any write, so an
+    # absent manifest stays absent in that mode too.
 
     # Append entry using python with atomic file write
     if ! command -v python3 > /dev/null 2>&1; then
         log_warn "python3 not found; install manifest cannot be updated. Rollback for this file will be unavailable."
         return 1
     fi
+    local py_rc=0
     sudo python3 -c '
-import fnmatch, json, pwd, re, sys, os
+import fnmatch, json, pwd, re, sys, os, tempfile
 manifest_path = sys.argv[1]
 target = sys.argv[2]
 comp = sys.argv[3]
@@ -1016,7 +1231,8 @@ ts = sys.argv[5]
 bp = sys.argv[6] if len(sys.argv) > 6 else ""
 refresh = len(sys.argv) > 7 and sys.argv[7] == "1"
 rec_user = sys.argv[8] if len(sys.argv) > 8 else ""
-allowed_prefixes = tuple(sys.argv[9].split()) if len(sys.argv) > 9 else ()
+require_existing = len(sys.argv) > 9 and sys.argv[9] == "1"
+allowed_prefixes = tuple(sys.argv[10].split()) if len(sys.argv) > 10 else ()
 if rec_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", rec_user):
     print(f"Error: invalid user {rec_user!r} for manifest record of {target}", file=sys.stderr)
     sys.exit(1)
@@ -1122,7 +1338,15 @@ for key in ("records", "services", "groups"):
         print(f"Error: corrupt install manifest {manifest_path}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
 for r in data["records"]:
-    if isinstance(r, dict) and "components" in r:
+    # A non-object record anywhere makes the manifest structure
+    # untrustworthy, so abort byte-preserving. "components" shape is
+    # validated only for the target being added: malformed owners of
+    # an unrelated record must not block this write, and that record is
+    # carried through (value-preserved) by the json.dump below.
+    if not isinstance(r, dict):
+        print(f"Error: corrupt install manifest {manifest_path}: \"records\" entry is not a JSON object", file=sys.stderr)
+        sys.exit(1)
+    if r.get("target") == target and "components" in r:
         comps = r["components"]
         if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
             print(f"Error: corrupt install manifest {manifest_path}: \"components\" is not a list of non-empty strings", file=sys.stderr)
@@ -1155,6 +1379,15 @@ for r in data["records"]:
     for owner in rec_owners:
         if owner not in owners:
             owners.append(owner)
+if require_existing and existing_rec is None:
+    # Require-existing: the record vanished since the caller check.
+    # Nothing has been written yet (the dump below is the only write,
+    # and the validation loops above have already run), so exit rc=3
+    # byte-preserving instead of creating a new record. Checked before
+    # the effective-user scope validation: in require-existing mode the
+    # record-absent outcome (rc=3) is the specific one callers branch on.
+    print(f"Error: cannot register co-owner for {target}: target is not tracked in install manifest {manifest_path} (require-existing); refusing to create a new record", file=sys.stderr)
+    sys.exit(3)
 # Effective-user scope validation (manifest loaded first, no write yet):
 # force-refresh with a non-empty incoming user re-scopes to the
 # incoming user; otherwise an existing record non-empty user wins
@@ -1224,11 +1457,38 @@ else:
         new_rec["user"] = rec_user
     data["records"].append(new_rec)
 
-tmp_manifest = manifest_path + ".tmp"
-with open(tmp_manifest, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp_manifest, manifest_path)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh" "$user" "$allowed_prefixes" || return 1
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(manifest_path) or "."
+fd, tmp_manifest = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(manifest_path).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_manifest, manifest_path)
+finally:
+    if os.path.lexists(tmp_manifest):
+        try:
+            os.remove(tmp_manifest)
+        except OSError:
+            pass
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh" "$user" "$require_existing" "$allowed_prefixes" || py_rc=$?
+    # Propagate the writer's rc=3 (require-existing: record vanished)
+    # distinctly; every other failure keeps the historical rc=1.
+    if [ "$py_rc" -eq 3 ]; then
+        return 3
+    fi
+    if [ "$py_rc" -ne 0 ]; then
+        return 1
+    fi
 }
 
 rollback_component() {
@@ -1240,63 +1500,435 @@ rollback_component() {
         return 0
     fi
 
+    local allowed_prefixes
+    # /var/lib/alsa/ is alsactl persistent state (asound.state), a
+    # component-managed file the audio installer snapshots (#48); the
+    # dry-run preview below must scope by the same default as the real
+    # rollback.
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /var/lib/alsa/}"
+
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
         # Dry-run policy (mirrors backup_file_manifest_aware): a corrupt
         # manifest warns loudly but neither aborts the preview nor mutates
-        # anything; a real rollback would fail before touching any file.
-        # Validation is scoped to this component, mirroring the real
-        # rollback's attribution (not a wholesale mirror): structural
-        # checks stay global (dict top level; records/services/groups
-        # must be lists when present, missing keys default to empty),
-        # while per-record "components"/"user" checks apply only to
-        # records attributable to $target_comp — legacy "component"
-        # match OR "components" contains $target_comp (shared records
-        # included), and every record when $target_comp is "all" — so
-        # another component's malformed record does not warn here.
-        # groups[].user is not checked: the real file rollback never
-        # consults groups. Reads via sudo -n like the real rollback,
-        # so a root-owned 0600 manifest does not warn spuriously for
-        # an unprivileged caller.
+        # anything. Structural validation mirrors the real rollback load
+        # (dict top level; records/services/groups must be lists when
+        # present, missing keys default to empty) and reads via sudo -n
+        # so a root-owned 0600 manifest does not warn spuriously for an
+        # unprivileged caller. The preview uses sudo -n (non-interactive)
+        # unlike the real rollback's plain sudo: password-required sudo
+        # therefore makes the preview warn (generic preview error) while
+        # a real run could prompt and succeed -- an accepted preview
+        # limitation, since a dry run must not block on a credential prompt.
+        # Per-record outcomes
+        # are classified below as in the real records loop, which runs
+        # services first and isolates each record: structural corruption
+        # fails before modifying anything, while malformed records are
+        # previewed as attributed failures (partial rollback) or
+        # unattributed kept-untouched notes, and shared records as kept
+        # for other owners (including legacy materialized co-owners).
+        # The preview itself never mutates anything.
+        # Per-record "user" validation and user-home scope follow the
+        # real rollback (#48): a malformed "user" on an attributable
+        # record is previewed as that record's failure, a malformed
+        # record of another component ("components" or "user") is
+        # previewed as unattributed/untouched (no spurious dry-run
+        # failure), and a user-scoped record is scoped against its
+        # owner's single canonical home using the parent-resolved
+        # scope path — never a blanket /home. groups[].user is not
+        # validated here: the real file rollback never consults
+        # groups. Only structural corruption (above) is fatal.
         if ! command -v python3 > /dev/null 2>&1; then
             log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
-        elif ! sudo -n python3 -c '
-import json, re, sys
-target_comp = sys.argv[2] if len(sys.argv) > 2 else "all"
-def attributable(r):
-    if target_comp == "all":
-        return True
-    if not isinstance(r, dict):
-        return False
-    if r.get("component") == target_comp:
-        return True
-    comps = r.get("components")
-    return isinstance(comps, list) and target_comp in comps
+        else
+            local preview_rc=0
+            sudo -n python3 -c '
+import fnmatch, json, os, pwd, re, sys
+
+manifest_path = sys.argv[1]
+target_comp = sys.argv[2]
+shared_wp_target = sys.argv[3] if len(sys.argv) > 3 else ""
+shared_modprobe_target = sys.argv[4] if len(sys.argv) > 4 else ""
+allowed_prefixes = tuple(sys.argv[5].split()) if len(sys.argv) > 5 else ()
+
+# Structural load validation only: exit 2 is reported by the caller as
+# fatal (a real rollback fails before modifying any files). Any other
+# preview failure exits nonzero but not 2, so the caller can warn
+# generically instead of claiming structural corruption.
 try:
-    with open(sys.argv[1]) as f:
+    with open(manifest_path) as f:
         d = json.load(f)
-    if not isinstance(d, dict):
-        sys.exit(1)
-    for key in ("records", "services", "groups"):
-        if not isinstance(d.get(key, []), list):
-            sys.exit(1)
-    for r in d.get("records", []):
-        if not attributable(r):
-            continue
-        if not isinstance(r, dict):
-            sys.exit(1)
-        if "components" in r:
-            comps = r["components"]
-            if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
-                sys.exit(1)
-        if "user" in r:
-            u = r["user"]
-            if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
-                sys.exit(1)
 except Exception:
-    sys.exit(1)
-' "$MANIFEST_FILE" "$target_comp" 2> /dev/null; then
-            log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
+    sys.exit(2)
+if not isinstance(d, dict):
+    sys.exit(2)
+for key in ("records", "services", "groups"):
+    if not isinstance(d.get(key, []), list):
+        sys.exit(2)
+
+# Scope helpers below are copies of the real-rollback helpers (user
+# scope, parent-resolved scope path, boundary/glob-aware in_scope) so
+# the preview classifies user-scoped/symlink records as the real
+# rollback would judge them. Keep in sync with those copies.
+def _is_glob_pattern(p):
+    # Glob-ness is decided ONCE, at construction, for entries sourced
+    # from the allowed-prefixes string (env/defaults): an entry
+    # containing * ? [ there is an intended pattern. Prefixes
+    # constructed from a pw_dir/fallback/root home are literals and
+    # are stored with is_glob=False below, so a bracket in a real
+    # home path (e.g. /tmp/al[ice]/home/alice/) is never fnmatched.
+    return any(c in p for c in "*?[")
+
+# (prefix, is_glob) pairs for system records; threaded through
+# expected_prefixes so _prefix_contains never re-derives glob-ness
+# from the string (which would misread literal brackets).
+allowed_prefix_pairs = tuple((p, _is_glob_pattern(p)) for p in allowed_prefixes)
+
+def in_scope(path):
+    # Same (prefix, is_glob) matching as _matches_user_prefixes (and
+    # the TOCTOU _prefix_contains recheck): literals are
+    # startswith+boundary (the prefix root itself or beneath it;
+    # "/" contains everything), globs are fnmatch against the
+    # pattern itself and against base+"/*" so a slashless glob
+    # pattern still covers targets at depth beneath it. Glob
+    # entries must NOT also use unconditional startswith, which
+    # would accept literal-pattern prefixes _prefix_contains
+    # rejects (and would miss glob targets at depth).
+    for p, is_glob in allowed_prefix_pairs:
+        if is_glob:
+            base = p.rstrip("/")
+            if not base:
+                return True
+            if fnmatch.fnmatch(path, base) or fnmatch.fnmatch(path, base + "/*"):
+                return True
+        elif p == "/":
+            return True
+        else:
+            base = p.rstrip("/")
+            if not base or path == base or path.startswith(base + "/"):
+                return True
+    return False
+
+def user_scope_prefixes(user):
+    # Single canonical home for a user-scoped record (#48), mirroring
+    # the writer check in manifest_add_entry: the pw_dir (realpathd)
+    # ONLY, and only when it really is that user home (basename ==
+    # user; for root only /root/ itself, never /home/root/). A
+    # pw_dir that is a parent/shared dir (e.g. /var/home) does not
+    # widen scope to a blanket prefix. Fallback is /home/<user>/
+    # (/root/ for root). Test sandboxes may add an allowed prefix
+    # that is exactly a fake <root>/home/<user>/ (or /root/) tree via
+    # CROS_ENABLEMENT_ALLOWED_PREFIXES (trusted-env-only test hatch);
+    # production defaults add none. Hatch entries are realpathd too.
+    # Returns (literal_prefixes, hatch_prefixes) as (prefix, is_glob)
+    # pairs: homes constructed here (pw_dir/fallback//root) are
+    # literals (is_glob=False, matched with plain startswith only,
+    # never fnmatch, even if the path contains brackets); hatch
+    # entries keep the glob-ness of their allowed-prefixes source
+    # entry (is_glob=True only when that source contained * ? [).
+    try:
+        pw_dir = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        pw_dir = None
+    # realpath("") is the CWD, not "no home": an empty pw_dir must take
+    # the fallback path, never widen scope to the CWD.
+    pw_real = os.path.realpath(pw_dir) if pw_dir else None
+    if pw_real and user == "root":
+        literals = [("/root/", False)]
+    elif pw_real and os.path.basename(pw_real) == user:
+        literals = [(pw_real.rstrip("/") + "/", False)]
+    elif user == "root":
+        literals = [("/root/", False)]
+    else:
+        literals = [(os.path.realpath("/home/" + user).rstrip("/") + "/", False)]
+    hatch = []
+    for p in allowed_prefixes:
+        if p.endswith(f"/home/{user}/") or (user == "root" and p.endswith("/root/")):
+            hatch.append((os.path.realpath(p).rstrip("/") + "/", _is_glob_pattern(p)))
+    return literals, hatch
+
+def _matches_user_prefixes(path, literals, hatch):
+    for p, is_glob in literals:
+        if is_glob:
+            if fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, p.rstrip("/") + "/*"):
+                return True
+        elif path.startswith(p):
+            return True
+    for p, is_glob in hatch:
+        if is_glob:
+            if fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, p.rstrip("/") + "/*"):
+                return True
+        elif path.startswith(p):
+            return True
+    return False
+
+def _target_scope_path(target):
+    # Parent-resolved scope path: parent components fully resolved,
+    # final component NEVER resolved (the link location if target
+    # is a symlink) — EXCEPT a final "." or "..", which denotes a
+    # directory itself, not a link: it is fully resolved by
+    # realpath so e.g. "/home/alice/.." scopes as "/home", never as
+    # a fake child "/home/alice/.." passing the alice home prefix
+    # (and bypassing
+    # PROTECTED_DIRS). A dangling/outside-pointing final symlink
+    # inside the scope is therefore in scope and rollback can
+    # restore/remove it as a link, while a parent component
+    # resolving outside the scope still fails. For regular files
+    # this equals the full realpath (a bare filename has dirname
+    # "" -> ".", so realpath(".") is the cwd). target="/" -> "/".
+    s = target.rstrip("/") or "/"
+    if s == "/":
+        return "/"
+    base = os.path.basename(s)
+    if base in (".", ".."):
+        return os.path.realpath(s)
+    parent = os.path.dirname(s) or "."
+    return os.path.join(os.path.realpath(parent), base)
+
+
+# Keep in sync with the real rollback copies of entry_owners/counterpart_evidence/rec_owners below.
+def entry_owners(entry):
+    if not isinstance(entry, dict):
+        return []
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+evidence_records = list(d.get("records", []))
+evidence_services = list(d.get("services", []))
+evidence_groups = list(d.get("groups", []))
+
+def counterpart_evidence(counterpart, exclude_rec, requesting_component):
+    for entry in evidence_records:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            entry_target = entry.get("target")
+            return f"record {entry_target!r} owned by {counterpart}"
+    for entry in evidence_services:
+        if entry is exclude_rec:
+            continue
+        if isinstance(entry, dict) and entry.get("component") == requesting_component:
+            continue
+        if counterpart in entry_owners(entry):
+            service_name = entry.get("name")
+            return f"service {service_name!r} owned by {counterpart}"
+    for entry in evidence_groups:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            group_name = entry.get("group")
+            group_user = entry.get("user")
+            return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
+    return None
+
+SHARED_TARGET_PAIRS = {}
+if shared_wp_target:
+    SHARED_TARGET_PAIRS[shared_wp_target] = ("audio", "power")
+if shared_modprobe_target:
+    SHARED_TARGET_PAIRS[shared_modprobe_target] = ("power", "graphics")
+
+def rec_owners(rec):
+    if "components" in rec:
+        comps = rec["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return None, True
+        if comps:
+            owners = []
+            for c in comps:
+                if c not in owners:
+                    owners.append(c)
+            return owners, False
+    comp = rec.get("component")
+    return ([comp] if isinstance(comp, str) and comp else []), False
+
+def type_problem(rec, target):
+    if not isinstance(target, str) or not target:
+        return "target is not a non-empty string"
+    recorded_backup = rec.get("backup_path")
+    if recorded_backup is not None and not isinstance(recorded_backup, str):
+        return "backup_path is not a string"
+    rec_user_value = rec.get("user")
+    if "user" in rec and rec_user_value != "" and (not isinstance(rec_user_value, str) or not re.fullmatch(r"[a-z_][a-z0-9_-]*", rec_user_value)):
+        return "user is not a valid username"
+    return None
+
+# Duplicate-target grouping: keep in sync with the real rollback
+# grouping below. Well-formed means dict with a non-empty string
+# target, valid "components" when present, and backup_path absent,
+# None, or a string. The evidence snapshot above holds the originals
+# (merged copies never `is` a snapshot entry), so duplicate-evidence
+# semantics mirror the real side exactly. Shared-target residual,
+# mirroring the real grouping comment: a rollback by a non-first
+# legacy owner is unattributed (the merged record reads as the first
+# owner only, no materialization), so it keeps the record untouched.
+def _grouping_owners(entry):
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps:
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+def _well_formed_for_grouping(entry):
+    if not isinstance(entry, dict):
+        return False
+    if not isinstance(entry.get("target"), str) or not entry.get("target"):
+        return False
+    if "components" in entry:
+        comps = entry["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return False
+    _bp = entry.get("backup_path")
+    if _bp is not None and not isinstance(_bp, str):
+        return False
+    return True
+
+records = d.get("records", [])
+_grouped_by_target = {}
+for _entry in records:
+    if isinstance(_entry, dict) and isinstance(_entry.get("target"), str) and _entry.get("target"):
+        _grouped_by_target.setdefault(_entry["target"], []).append(_entry)
+_merged_by_target = {}
+for _tgt, _dupes in _grouped_by_target.items():
+    if len(_dupes) < 2 or not all(_well_formed_for_grouping(_d) for _d in _dupes):
+        continue
+    _owners = []
+    _all_legacy = True
+    for _d in _dupes:
+        if isinstance(_d.get("components"), list) and _d["components"]:
+            _all_legacy = False
+        for _o in _grouping_owners(_d):
+            if _o not in _owners:
+                _owners.append(_o)
+    _merged = dict(_dupes[0])
+    if _all_legacy and _tgt in SHARED_TARGET_PAIRS:
+        _merged.pop("components", None)
+        if not (isinstance(_merged.get("component"), str) and _merged.get("component")) and _owners:
+            _merged["component"] = _owners[0]
+    else:
+        _merged["components"] = list(_owners)
+        if _owners:
+            _merged["component"] = _owners[0]
+    _merged_by_target[_tgt] = _merged
+if _merged_by_target:
+    _grouped_records = []
+    _seen_targets = set()
+    for _entry in records:
+        _tgt = _entry.get("target") if isinstance(_entry, dict) else None
+        if isinstance(_tgt, str) and _tgt in _merged_by_target:
+            if _tgt in _seen_targets:
+                continue
+            _seen_targets.add(_tgt)
+            _grouped_records.append(_merged_by_target[_tgt])
+        else:
+            _grouped_records.append(_entry)
+    records = _grouped_records
+
+PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
+
+if any(not isinstance(svc, dict) for svc in d.get("services", [])):
+    print("Dry-run rollback preview: malformed service entry (not an object) would fail a real rollback (service failure counted, malformed service record kept); valid services and sibling records may still be processed and persisted (partial rollback).")
+
+for rec in records:
+    owners_list = []
+    owners_malformed = False
+    comp = ""
+    try:
+        if not isinstance(rec, dict):
+            print(f"Dry-run rollback preview: malformed record (not an object) {rec!r} would fail a real rollback for every component and be kept; services may already have been restored before the failure and valid sibling records may still be processed and persisted (partial rollback).")
+            continue
+        comp = rec.get("component", "")
+        target = rec.get("target", "")
+        owners_list, owners_malformed = rec_owners(rec)
+        if owners_malformed:
+            if target_comp == "all" or comp == target_comp:
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            else:
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+            continue
+        materialized_counterpart = None
+        materialized_evidence = None
+        if target_comp != "all" and isinstance(target, str) and target in SHARED_TARGET_PAIRS and ("components" not in rec or rec.get("components") == []):
+            pair = SHARED_TARGET_PAIRS[target]
+            legacy_owner = comp if isinstance(comp, str) and comp else None
+            if legacy_owner in pair and target_comp == legacy_owner:
+                counterpart = pair[1] if legacy_owner == pair[0] else pair[0]
+                evidence = counterpart_evidence(counterpart, rec, target_comp)
+                if evidence is not None:
+                    materialized_counterpart = counterpart
+                    materialized_evidence = evidence
+                    owners_list = [legacy_owner, counterpart]
+        problem = type_problem(rec, target)
+        if target_comp == "all":
+            remaining_owners = []
+        elif target_comp in owners_list:
+            remaining_owners = [o for o in owners_list if o != target_comp]
+        else:
+            if problem is not None:
+                print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+            continue
+        if problem is not None:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            continue
+        # Same NUL/surrogate final-component check as the real
+        # rollback: _target_scope_path never syscalls on the final
+        # component, so raise here to take the per-record
+        # unpreviewable path instead of judging the record normally.
+        if "\x00" in target:
+            raise ValueError("target contains a NUL byte")
+        target.encode("utf-8")
+        real = _target_scope_path(target)
+        rec_user_value = rec.get("user") or None
+        if rec_user_value:
+            _lits, _hatches = user_scope_prefixes(rec_user_value)
+            scoped = _matches_user_prefixes(real, _lits, _hatches)
+        else:
+            scoped = in_scope(real)
+        if real in PROTECTED_DIRS or not scoped:
+            print(f"Dry-run rollback preview: record {target} would be skipped as out-of-scope and kept untouched.")
+            continue
+        if materialized_counterpart is not None:
+            print(f"Dry-run rollback preview: legacy shared record {target} would be KEPT via materialized co-owner {materialized_counterpart} (evidence: {materialized_evidence}); a real rollback would release {target_comp} without touching the file.")
+            continue
+        if remaining_owners:
+            remaining_str = ", ".join(remaining_owners)
+            print(f"Dry-run rollback preview: shared record {target} would be KEPT for other owners ({remaining_str}) after releasing {target_comp}; the file would be left in place.")
+    except Exception as e:
+        # Per-record isolation: the handler prints only {rec!r} (repr
+        # escapes NUL/lone surrogates) and the exception type name --
+        # never str(e) or a raw target, both of which may themselves be
+        # unencodable (e.g. a lone-surrogate target). No stdout
+        # reconfigure: strict encoding mirrors the real rollback, whose
+        # per-record try catches the same print/realpath failures.
+        problem = f"unpreviewable record ({type(e).__name__})"
+        safe_target_comp = target_comp.encode("ascii", "backslashreplace").decode("ascii") if isinstance(target_comp, str) else repr(target_comp)
+        attributed = (
+            target_comp == "all"
+            or not isinstance(rec, dict)
+            or (owners_malformed and comp == target_comp)
+            or (not owners_malformed and target_comp in owners_list)
+        )
+        if attributed:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+        else:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
+        continue
+' "$MANIFEST_FILE" "$target_comp" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" "$allowed_prefixes" 2> /dev/null || preview_rc=$?
+            if [ "$preview_rc" -eq 2 ]; then
+                log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail before modifying any files. Fix or remove it manually."
+            elif [ "$preview_rc" -ne 0 ]; then
+                log_warn "Dry-run rollback preview could not complete (unexpected preview error); treat per-record outcomes as unknown and fix the manifest/preview issue."
+            fi
         fi
         return 0
     fi
@@ -1314,6 +1946,8 @@ manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
 backup_base = sys.argv[3]
 allowed_prefixes = tuple(sys.argv[4].split())
+shared_wp_target = sys.argv[5] if len(sys.argv) > 5 else ""
+shared_modprobe_target = sys.argv[6] if len(sys.argv) > 6 else ""
 
 USER_RE = re.compile(r"[a-z_][a-z0-9_-]*")
 
@@ -1767,6 +2401,84 @@ except Exception as e:
     print(f"Error reading manifest: {e}", file=sys.stderr)
     sys.exit(1)
 
+# Known shared targets and their owner pairs (values threaded in from the
+# exported CHELL_SHARED_* constants): the WirePlumber suspend drop-in is
+# deployed by audio and power, the modprobe tuning file by power and
+# graphics. Legacy (pre-shared-ownership) records for these targets carry
+# a single "component" and no "components", even when both components
+# deployed the file, so a passive upgrade plus a single-component rollback
+# of the recorded owner would destructively remove a file the other
+# component still needs. The lazy reconciliation below materializes the
+# counterpart as co-owner only when the counterpart has other manifest
+# evidence of being installed (see counterpart_evidence).
+SHARED_TARGET_PAIRS = {}
+if shared_wp_target:
+    SHARED_TARGET_PAIRS[shared_wp_target] = ("audio", "power")
+if shared_modprobe_target:
+    SHARED_TARGET_PAIRS[shared_modprobe_target] = ("power", "graphics")
+
+# Keep in sync with the dry-run preview copies of entry_owners/counterpart_evidence/rec_owners above.
+def entry_owners(entry):
+    # Owners of any manifest entry (record, service, or group): a
+    # non-empty valid "components" list wins; otherwise (absent, empty,
+    # or malformed "components") fall back to the legacy "component"
+    # field when it is a non-empty string. Never raises on malformed
+    # entries, so evidence attribution cannot crash rollback.
+    if not isinstance(entry, dict):
+        return []
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+# Snapshot the entry lists before the services-first pass below mutates
+# data["services"], so evidence reflects the manifest as rollback found
+# it. Counterpart services are not restored by this run (the requesting
+# component is the legacy owner, not the counterpart), so their records
+# remain in the snapshot either way.
+evidence_records = list(data.get("records", []))
+evidence_services = list(data.get("services", []))
+evidence_groups = list(data.get("groups", []))
+
+def counterpart_evidence(counterpart, exclude_rec, requesting_component):
+    # Return a short basis string if counterpart owns any manifest entry
+    # other than exclude_rec (the shared record being rolled back), else
+    # None. Records are checked first, then services, then groups.
+    # Service entries whose legacy "component" is the requesting
+    # component are skipped: services are restored/dropped by that
+    # "component" field alone in this run, so such an entry (even if a
+    # "components" list on it names the counterpart) would be removed
+    # by the service pass for the requesting component and cannot support
+    # keeping the shared file for the counterpart. Records/groups are
+    # not selected that way, so they are not skipped.
+    for entry in evidence_records:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            entry_target = entry.get("target")
+            return f"record {entry_target!r} owned by {counterpart}"
+    for entry in evidence_services:
+        if entry is exclude_rec:
+            continue
+        if isinstance(entry, dict) and entry.get("component") == requesting_component:
+            continue
+        if counterpart in entry_owners(entry):
+            service_name = entry.get("name")
+            return f"service {service_name!r} owned by {counterpart}"
+    for entry in evidence_groups:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            group_name = entry.get("group")
+            group_user = entry.get("user")
+            return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
+    return None
+
 # Restore systemd service states BEFORE touching files, so units are still
 # present when systemctl disable/start is called. Per-entry isolation: a
 # malformed record or a failed systemctl call for a unit that still exists
@@ -1831,6 +2543,96 @@ def rec_owners(rec):
     comp = rec.get("component")
     return ([comp] if isinstance(comp, str) and comp else []), False
 
+# Duplicate-target grouping (well-formed sets only): collapse records
+# sharing the same string target into a copy of the FIRST duplicate
+# (its position and baseline was_existing/backup_path/installed_at),
+# with owners unioned in encounter order. Keep in sync with the
+# dry-run preview copy above. The evidence snapshot above
+# stays as-found (merged records are copies), so counterpart evidence
+# still sees the original duplicates. Sets involving any malformed
+# record (non-dict, bad target, malformed "components", or backup_path
+# present and neither None nor a string) are left ungrouped with the
+# existing per-record semantics below -- residual: such duplicates can
+# still be processed independently until repaired. The persist below
+# writes this grouped list, so any rollback run that reaches persist
+# collapses well-formed duplicates on disk (the writer-consistent
+# canonical form, mirroring manifest_add_entry), even when rolling
+# back an unrelated component. Legacy representation (no "components"
+# key) is retained ONLY for all-legacy sets on a known shared target
+# (SHARED_TARGET_PAIRS), where it is the Phase 3 materialization
+# trigger below; residual for that shared case: a rollback by the
+# non-first legacy owner is unattributed (the merged record reads as
+# the first owner only, no materialization), so it keeps the record
+# untouched -- file-safe. All-legacy non-shared sets use the union
+# representation below instead, so no owner is lost.
+def _grouping_owners(entry):
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps:
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+def _well_formed_for_grouping(entry):
+    if not isinstance(entry, dict):
+        return False
+    if not isinstance(entry.get("target"), str) or not entry.get("target"):
+        return False
+    if "components" in entry:
+        comps = entry["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return False
+    _bp = entry.get("backup_path")
+    if _bp is not None and not isinstance(_bp, str):
+        return False
+    return True
+
+_grouped_by_target = {}
+for _entry in records:
+    if isinstance(_entry, dict) and isinstance(_entry.get("target"), str) and _entry.get("target"):
+        _grouped_by_target.setdefault(_entry["target"], []).append(_entry)
+_merged_by_target = {}
+for _tgt, _dupes in _grouped_by_target.items():
+    if len(_dupes) < 2 or not all(_well_formed_for_grouping(_d) for _d in _dupes):
+        continue
+    _owners = []
+    _all_legacy = True
+    for _d in _dupes:
+        if isinstance(_d.get("components"), list) and _d["components"]:
+            _all_legacy = False
+        for _o in _grouping_owners(_d):
+            if _o not in _owners:
+                _owners.append(_o)
+    _merged = dict(_dupes[0])
+    if _all_legacy and _tgt in SHARED_TARGET_PAIRS:
+        # Legacy representation: no "components" key, so the Phase 3
+        # materialization below can still apply on shared targets
+        # (counterpart evidence includes the original duplicates).
+        _merged.pop("components", None)
+        if not (isinstance(_merged.get("component"), str) and _merged.get("component")) and _owners:
+            _merged["component"] = _owners[0]
+    else:
+        _merged["components"] = list(_owners)
+        if _owners:
+            _merged["component"] = _owners[0]
+    _merged_by_target[_tgt] = _merged
+if _merged_by_target:
+    _grouped_records = []
+    _seen_targets = set()
+    for _entry in records:
+        _tgt = _entry.get("target") if isinstance(_entry, dict) else None
+        if isinstance(_tgt, str) and _tgt in _merged_by_target:
+            if _tgt in _seen_targets:
+                continue
+            _seen_targets.add(_tgt)
+            _grouped_records.append(_merged_by_target[_tgt])
+        else:
+            _grouped_records.append(_entry)
+    records = _grouped_records
+
 for rec in records:
     if not isinstance(rec, dict):
         print(f"  [FAILED] malformed record (not an object): {rec!r}", file=sys.stderr)
@@ -1841,6 +2643,37 @@ for rec in records:
     target = rec.get("target", "")
     was_existing = rec.get("was_existing", False)
     owners_list, owners_malformed = rec_owners(rec)
+
+    # Lazy reconciliation for legacy shared records: a known shared
+    # target whose record is legacy ("components" absent or an empty
+    # list -- per rec_owners the only shapes that read as the sole
+    # legacy owner [component] without being malformed), rolled back
+    # by that sole owner, would be destructively removed below.
+    # Present non-list/falsy values (null, "", 0, false, {}) and any
+    # other malformed "components" are NOT legacy: they keep the
+    # isolated-failure behaviour below (owners_malformed) and never
+    # materialize. If the counterpart component has other manifest
+    # evidence of being installed, materialize it as co-owner first
+    # so the existing release-self path below keeps the file and
+    # persists the record with components=[counterpart]. New-format
+    # records (non-empty "components", valid or malformed) never
+    # materialize, and neither do "all" rollbacks, non-owner
+    # rollbacks, or legacy records with no counterpart evidence.
+    # This only adjusts the local owners list: rec itself (and its
+    # baseline fields) is untouched until the release copy below, and
+    # out-of-scope records still append the original rec further down.
+    materialized_counterpart = None
+    materialized_evidence = None
+    if target_comp != "all" and isinstance(target, str) and target in SHARED_TARGET_PAIRS and ("components" not in rec or rec.get("components") == []):
+        pair = SHARED_TARGET_PAIRS[target]
+        legacy_owner = comp if isinstance(comp, str) and comp else None
+        if legacy_owner in pair and target_comp == legacy_owner:
+            counterpart = pair[1] if legacy_owner == pair[0] else pair[0]
+            evidence = counterpart_evidence(counterpart, rec, target_comp)
+            if evidence is not None:
+                materialized_counterpart = counterpart
+                materialized_evidence = evidence
+                owners_list = [legacy_owner, counterpart]
 
     if owners_malformed:
         # Ownership cannot be trusted from "components"; fall back to the
@@ -1877,6 +2710,17 @@ for rec in records:
     try:
         if not isinstance(target, str) or not target:
             raise ValueError(f"malformed record (target is not a non-empty string): {rec!r}")
+        # A NUL byte or lone surrogate in the final component must
+        # still fail per-record here: the parent-resolved scope path
+        # below never syscalls on the final component, so without
+        # this check such a target on a shared record would take the
+        # release-only path below untouched instead of failing (and
+        # keeping its owners intact) as a full-realpath scope check
+        # did. The encode() call raises UnicodeEncodeError on lone
+        # surrogates; the dry-run preview applies the same check.
+        if "\x00" in target:
+            raise ValueError(f"malformed record (target contains a NUL byte): {rec!r}")
+        target.encode("utf-8")
         recorded_backup = rec.get("backup_path")
         if recorded_backup is not None and not isinstance(recorded_backup, str):
             raise ValueError(f"malformed record (backup_path is not a string): {rec!r}")
@@ -1918,14 +2762,24 @@ for rec in records:
                 print(f"Warning: user-scoped record for target {target!r} (user {rec_user!r}) is out of scope; skipping rollback for it, record kept", file=sys.stderr)
             remaining_records.append(rec)
             continue
-        print(f"Processing rollback for: {target} (component: {comp})")
+        # Name the requesting component, not the legacy first owner in
+        # "component": for a shared record rolled back by a non-first
+        # owner the latter misattributes the rollback. For "all" there
+        # is no single requester, so keep the per-record component.
+        display_comp = comp if target_comp == "all" else target_comp
+        print(f"Processing rollback for: {target} (component: {display_comp})")
         if remaining_owners:
             # Shared file with other owners remaining: release only this
             # component. The file (and its first-install baseline backup)
             # must stay in place for the remaining owners, so no filesystem
             # action happens here. Persist the record with the remaining
             # owners ("component" tracks the first remaining owner for
-            # legacy readers).
+            # legacy readers). That legacy field only prevents
+            # misparsing by older readers; it does NOT make an old-code
+            # first-owner rollback safe. See the downgrade section in
+            # docs/UNINSTALL.md.
+            if materialized_counterpart is not None:
+                print(f"  [MATERIALIZED CO-OWNER] {target}: legacy record listed only {target_comp}; counterpart {materialized_counterpart} has other manifest evidence ({materialized_evidence}); treating {materialized_counterpart} as co-owner and releasing {target_comp} without touching the file. Re-run the {materialized_counterpart} installer to confirm ownership; a full uninstall needs no reconciliation.")
             released = dict(rec)
             released["components"] = remaining_owners
             released["component"] = remaining_owners[0]
@@ -2028,17 +2882,36 @@ if matched == 0:
 # only other-component, out-of-scope, and failed records, plus shared
 # records whose remaining owners still need the file (with the rolled-back
 # component removed from their owners list).
-tmp_manifest = manifest_path + ".tmp"
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
 data["records"] = remaining_records
-with open(tmp_manifest, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp_manifest, manifest_path)
+tmp_dir = os.path.dirname(manifest_path) or "."
+fd, tmp_manifest = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(manifest_path).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_manifest, manifest_path)
+finally:
+    if os.path.lexists(tmp_manifest):
+        try:
+            os.remove(tmp_manifest)
+        except OSError:
+            pass
 
 total_failures = failures + service_failures
 if total_failures:
     print(f"Error: rollback failed for {total_failures} record(s) ({failures} file, {service_failures} service); their manifest records were kept for retry.", file=sys.stderr)
     sys.exit(1)
-' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" || py_rc=$?
+' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" || py_rc=$?
         if [ "$py_rc" -ne 0 ]; then
             log_error "Rollback failed for component [$target_comp] (rc=$py_rc)."
             return "$py_rc"
