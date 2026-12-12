@@ -616,14 +616,27 @@ uninstall_ec_tools() {
     local disable_failed=0
     local rollback_failed=0
     local daemon_reload_failed=0
+    local restore_failed=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        # Resolve through PATH so test harnesses and alternate installs can
-        # provide an isolated control program. Never fall back to a host path.
-        local ec_control=""
-        ec_control="$(command -v c640-ec-control 2> /dev/null || true)"
-        if [ -n "$ec_control" ] && [ -x "$ec_control" ]; then
-            "$ec_control" battery-full 2> /dev/null || true
-            "$ec_control" fan-auto 2> /dev/null || true
+        # This is the fixed path used by install_ec_tools. Do not use PATH:
+        # uninstall must restore the utility actually installed here.
+        local ec_control="/usr/local/bin/c640-ec-control"
+        if [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
+            if [ ! -x "$ec_control" ]; then
+                restore_failed=1
+                log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
+            else
+                if ! "$ec_control" battery-full 2> /dev/null; then
+                    restore_failed=1
+                    log_error "Failed to restore automatic battery charging with $ec_control battery-full."
+                fi
+                if ! "$ec_control" fan-auto 2> /dev/null; then
+                    restore_failed=1
+                    log_error "Failed to restore automatic fan control with $ec_control fan-auto."
+                fi
+            fi
+        else
+            log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
         fi
         # A successful, complete systemd report is the only evidence that
         # allows skipping disable: the unit is absent and neither active nor
@@ -670,15 +683,18 @@ uninstall_ec_tools() {
         # Reload user daemon if kbd follow was enabled
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
     fi
-    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ]; then
+    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$restore_failed" = "1" ]; then
         local remediation=""
+        if [ "$restore_failed" = "1" ]; then
+            remediation=" restore battery and fan modes manually with the repository script after removal: sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto;"
+        fi
         if [ "$disable_failed" = "1" ]; then
-            remediation=" disable manually: sudo systemctl disable --now c640-battery-limit.service;"
+            remediation="${remediation} disable manually: sudo systemctl disable --now c640-battery-limit.service;"
         fi
         if [ "$daemon_reload_failed" = "1" ]; then
             remediation="${remediation} sudo systemctl daemon-reload;"
         fi
-        log_error "EC utilities partially removed (disable/rollback/daemon-reload may have failed):${remediation}"
+        log_error "EC utilities partially removed (restoration/disable/rollback/daemon-reload may have failed):${remediation}"
         return 1
     fi
     log_success "EC utilities removed."

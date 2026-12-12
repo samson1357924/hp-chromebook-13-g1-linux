@@ -167,6 +167,11 @@ jobs:
       - name: Tools-Only Uninstall Is Idempotent (isolated container)
         run: |
           set -euo pipefail
+          uninstall_path="$(mktemp -d)"
+          ln -s /usr/local/bin/systemctl "$uninstall_path/systemctl"
+          ln -s /usr/local/bin/udevadm "$uninstall_path/udevadm"
+          ln -s /usr/bin/sudo "$uninstall_path/sudo"
+          uninstall_log="$(mktemp)"
           dmi_tools="$(mktemp -d)"
           printf 'Chell\n' > "$dmi_tools/board_name"
           printf 'HP Chromebook 13 G1\n' > "$dmi_tools/product_name"
@@ -175,8 +180,21 @@ jobs:
           export CROS_DMI_DIR="$dmi_tools"
           useradd -m smoketoolsonly
           DRY_RUN=0 USER=smoketoolsonly bash ec/install-ec.sh --install --allow-unverified
-          DRY_RUN=0 USER=smoketoolsonly bash ec/install-ec.sh --uninstall
-          DRY_RUN=0 USER=smoketoolsonly bash ec/install-ec.sh --uninstall
+          test -x /usr/local/bin/c640-ec-control
+          test -f /usr/local/lib/c640-ec/logger.sh
+          test -f /usr/local/lib/c640-ec/syscheck.sh
+          cat > /usr/local/bin/c640-ec-control <<'STUB'
+          #!/bin/bash
+          printf '%s\n' "$*" >> "$UNINSTALL_LOG"
+          exit 0
+          STUB
+          chmod +x /usr/local/bin/c640-ec-control
+          PATH="$uninstall_path:/usr/bin:/bin" UNINSTALL_LOG="$uninstall_log" USER=smoketoolsonly bash ec/install-ec.sh --uninstall
+          grep -qxF 'battery-full' "$uninstall_log"
+          grep -qxF 'fan-auto' "$uninstall_log"
+          : > "$uninstall_log"
+          PATH="$uninstall_path:/usr/bin:/bin" UNINSTALL_LOG="$uninstall_log" USER=smoketoolsonly bash ec/install-ec.sh --uninstall
+          test ! -s "$uninstall_log"
           test ! -e /usr/local/bin/c640-ec-control
           test ! -e /etc/systemd/system/c640-battery-limit.service
 
@@ -297,7 +315,20 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
-          USER=smoketest bash ec/install-ec.sh --uninstall
+          uninstall_path="$(mktemp -d)"
+          ln -s /usr/local/bin/systemctl "$uninstall_path/systemctl"
+          ln -s /usr/local/bin/udevadm "$uninstall_path/udevadm"
+          ln -s /usr/bin/sudo "$uninstall_path/sudo"
+          uninstall_log="$(mktemp)"
+          cat > /usr/local/bin/c640-ec-control <<'STUB'
+          #!/bin/bash
+          printf '%s\n' "$*" >> "$UNINSTALL_LOG"
+          exit 0
+          STUB
+          chmod +x /usr/local/bin/c640-ec-control
+          PATH="$uninstall_path:/usr/bin:/bin" UNINSTALL_LOG="$uninstall_log" USER=smoketest bash ec/install-ec.sh --uninstall
+          grep -qxF 'battery-full' "$uninstall_log"
+          grep -qxF 'fan-auto' "$uninstall_log"
           test ! -e /usr/local/bin/c640-ec-control
           test ! -e /usr/local/lib/c640-ec/logger.sh
           test ! -e /usr/local/lib/c640-ec/syscheck.sh
