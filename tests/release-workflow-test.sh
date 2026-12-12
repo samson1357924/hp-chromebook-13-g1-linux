@@ -5,22 +5,32 @@
 # the source-only release workflow in .github/workflows/release-packages.yml.
 #
 # The "Create source tarball" (build-source) and "Determine Release Tag",
-# "Verify release tag and artifact provenance", "Generate SHA256SUMS" and
-# "Verify existing release assets match local files" (publish-release)
-# run blocks are extracted from the workflow by step
+# "Verify release tag and artifact provenance", "Generate SHA256SUMS",
+# "Verify existing release assets match local files" and "Verify
+# published release assets match local files" (publish-release) run
+# blocks are extracted from the workflow by step
 # name, dedented, and executed in subshells against a throwaway git
 # fixture repository with the workflow env vars (REF_TYPE, REF_NAME,
 # INPUT_TAG, COMMIT_SHA, EVENT_NAME, INPUT_PUBLISH, TAG,
-# EXPECTED_COMMIT) exported per case. The verify and precheck steps run
-# against a fake `gh` shim on PATH driven by per-case state files; the
-# precheck fixtures exercise the releases/tags lookup, releases list,
-# release-assets list and asset-download endpoints (API asset digest
-# where present, otherwise download-and-hash, plus label/state/duplicate
-# guards). The Generate SHA256SUMS block also runs once per precheck case
-# to produce the local tarball/SHA256SUMS pair those cases verify.
+# EXPECTED_COMMIT, REQUIRE_BOTH_ASSETS, GH_TOKEN, GITHUB_REPOSITORY)
+# exported per case. The verify and pre/postcheck steps
+# run against a fake `gh` shim on PATH driven by per-case state files;
+# the pre/postcheck fixtures exercise the releases/tags lookup, releases
+# list, release-assets list and asset-download endpoints (API asset
+# digest where present, otherwise download-and-hash, plus
+# label/state/duplicate guards). The Generate SHA256SUMS block also runs
+# once per pre/postcheck case to produce the local tarball/SHA256SUMS pair
+# those cases verify.
+#
+# The pre-upload and post-upload verification run blocks are required to
+# be identical after extraction normalization (CR stripped, whitespace-only
+# lines normalized); a structural parity assert fails on any drift. Only
+# the REQUIRE_BOTH_ASSETS env value differs, selecting the pre policy
+# (absent expected assets are allowed because publish will upload them)
+# vs the post policy (both assets must be present after publish).
 # No network, no GitHub API and no real checkout are involved:
-# jq must be on PATH (the workflow Verify/Generate/precheck steps use jq;
-# GitHub ubuntu-latest runners ship it).
+# jq must be on PATH (the workflow Verify/Generate/pre/postcheck steps
+# use jq; GitHub ubuntu-latest runners ship it).
 #
 #   bash tests/release-workflow-test.sh
 #
@@ -32,7 +42,11 @@
 # determinism for a fixed commit, publish-job concurrency/timeouts, the
 # release tag/artifact provenance verification step (existing, annotated
 # and newly created tags, sole-asset and embedded-commit checks), and
-# exact-payload SHA256SUMS generation / publish file list.
+# exact-payload SHA256SUMS generation / publish file list, and the
+# shared pre/post-upload asset-verification body (policy-switched by
+# REQUIRE_BOTH_ASSETS; the post-check requires both assets after
+# publish and fails closed when either is absent, divergent or
+# unverifiable).
 
 set -euo pipefail
 
@@ -79,11 +93,13 @@ DET_BLOCK="$SANDBOX/determine-block.sh"
 VERIFY_BLOCK="$SANDBOX/verify-block.sh"
 GEN_BLOCK="$SANDBOX/generate-block.sh"
 PRE_BLOCK="$SANDBOX/precheck-block.sh"
+POST_BLOCK="$SANDBOX/postcheck-block.sh"
 BUILD_LOG="$SANDBOX/build-block.log"
 DET_LOG="$SANDBOX/determine-block.log"
 VERIFY_LOG="$SANDBOX/verify-block.log"
 GEN_LOG="$SANDBOX/generate-block.log"
 PRE_LOG="$SANDBOX/precheck-block.log"
+POST_LOG="$SANDBOX/postcheck-block.log"
 DET_OUTPUT_FILE="$SANDBOX/determine-output.txt"
 FAKE_BIN="$SANDBOX/fake-bin"
 FAKE_GH="$FAKE_BIN/gh"
@@ -100,6 +116,8 @@ VERIFY_RC=0
 GEN_RC=0
 PRE_RC=0
 PRE_OUT_TEXT=""
+POST_RC=0
+POST_OUT_TEXT=""
 PRE_LOCAL_TAR_SHA=""
 PRE_LOCAL_SUMS_SHA=""
 PRE_TAR_SIZE=""
@@ -389,6 +407,27 @@ extract_run_block() {
             }
         }
     ' "$WORKFLOW" > "$out_file"
+}
+
+# extract_full_step_section <step-name>
+# Prints the whole step block (from `- name: <step>` up to the next
+# step-level `- name:` or EOF), so step-level keys such as `if:` and
+# `continue-on-error:` are inspected even if they appear after the run
+# body.
+extract_full_step_section() {
+    local step_name="$1"
+    awk -v step="$step_name" '
+        { sub(/\r$/, "") }
+        !in_step {
+            if (index($0, "- name: " step)) {
+                in_step = 1
+                print
+            }
+            next
+        }
+        /^[[:space:]]*- name:/ { exit }
+        { print }
+    ' "$WORKFLOW"
 }
 
 # make_fixture <dir>
@@ -729,6 +768,33 @@ run_precheck_block() {
     PRE_OUT_TEXT="$(cat "$PRE_LOG")"
 }
 
+# run_postcheck_block <TAG> [unset-token] [require-both-assets]
+# Runs the extracted post-upload verification block in the current case
+# dir with the same fake-gh environment as run_precheck_block but
+# REQUIRE_BOTH_ASSETS=true (or the optional third argument, used to test
+# the policy guard). Results land in POST_RC / POST_OUT_TEXT.
+run_postcheck_block() {
+    local tag="$1"
+    local token_mode="${2:-}"
+    local require_both="${3:-true}"
+    POST_RC=0
+    (
+        cd "$CASE_DIR" || exit 99
+        unset EXPECTED_COMMIT REF_TYPE REF_NAME INPUT_TAG COMMIT_SHA EVENT_NAME INPUT_PUBLISH
+        export PATH="$FAKE_BIN:$PATH"
+        if [ "$token_mode" = "unset-token" ]; then
+            unset GH_TOKEN
+        else
+            export GH_TOKEN="fake-token"
+        fi
+        export GITHUB_REPOSITORY="owner/repo"
+        export FAKE_GH_STATE="$STATE_DIR"
+        export TAG="$tag" REQUIRE_BOTH_ASSETS="$require_both"
+        bash "$POST_BLOCK" > "$POST_LOG" 2>&1
+    ) || POST_RC=$?
+    POST_OUT_TEXT="$(cat "$POST_LOG")"
+}
+
 echo "== Structural asserts on release-packages.yml =="
 
 if [ ! -f "$WORKFLOW" ]; then
@@ -753,10 +819,15 @@ download_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, ""
 verify_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Verify release tag and artifact provenance/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
 gen_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Generate SHA256SUMS/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
 pre_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Verify existing release assets match local files/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
+post_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Verify published release assets match local files/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}')"
 publish_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Publish to GitHub Release/ {in_step = 1} in_step {print}')"
+publish_full_step_section="$(extract_full_step_section "Publish to GitHub Release")"
+pre_full_step_section="$(extract_full_step_section "Verify existing release assets match local files")"
+post_full_step_section="$(extract_full_step_section "Verify published release assets match local files")"
 verify_step_env_section="$(printf '%s\n' "$verify_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 gen_step_env_section="$(printf '%s\n' "$gen_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 pre_step_env_section="$(printf '%s\n' "$pre_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+post_step_env_section="$(printf '%s\n' "$post_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 publish_step_stripped_section="$(printf '%s\n' "$publish_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 
 # Publish gate: extract the job-level `if:` line from the
@@ -840,11 +911,13 @@ assert_matches '^[[:space:]]*name:[[:space:]]*source-tarball[[:space:]]*$' "$dow
 assert_matches '^[[:space:]]*merge-multiple:[[:space:]]*true[[:space:]]*$' "$download_step_section" "download step keeps merge-multiple: true"
 
 # Verify step sits between Determine and Generate in publish-release,
-# the pre-upload asset check between Generate and Publish.
-verify_step_order="$(printf '%s\n' "$publish_section" | awk '/- name: Determine Release Tag/ {det = NR} /- name: Verify release tag and artifact provenance/ {ver = NR} /- name: Generate SHA256SUMS/ {gen = NR} /- name: Verify existing release assets match local files/ {pre = NR} /- name: Publish to GitHub Release/ {pub = NR} END {print (det > 0 && ver > det && gen > ver && pre > gen && pub > pre) ? 1 : 0}')"
-assert_eq "1" "$verify_step_order" "step order is Determine < Verify < Generate < PreCheck < Publish"
+# the pre-upload asset check between Generate and Publish, and the
+# post-upload asset check after Publish.
+verify_step_order="$(printf '%s\n' "$publish_section" | awk '/- name: Determine Release Tag/ {det = NR} /- name: Verify release tag and artifact provenance/ {ver = NR} /- name: Generate SHA256SUMS/ {gen = NR} /- name: Verify existing release assets match local files/ {pre = NR} /- name: Publish to GitHub Release/ {pub = NR} /- name: Verify published release assets match local files/ {post = NR} END {print (det > 0 && ver > det && gen > ver && pre > gen && pub > pre && post > pub) ? 1 : 0}')"
+assert_eq "1" "$verify_step_order" "step order is Determine < Verify < Generate < PreCheck < Publish < PostCheck"
 
-# Verify/Generate step env contracts, checked on stripped sections.
+# Verify/Generate/pre/post step env contracts, checked on stripped
+# sections. The pre/post steps differ only in REQUIRE_BOTH_ASSETS.
 assert_contains_line 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$verify_step_env_section" "verify step env GH_TOKEN exactly secrets.GITHUB_TOKEN"
 assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$verify_step_env_section" "verify step env TAG exactly steps.get_tag.outputs.tag"
 assert_contains_line 'EXPECTED_COMMIT: ${{ github.sha }}' "$verify_step_env_section" "verify step env EXPECTED_COMMIT exactly github.sha"
@@ -852,6 +925,9 @@ assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$gen_step_env_sect
 assert_contains_line 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$pre_step_env_section" "precheck step env GH_TOKEN exactly secrets.GITHUB_TOKEN"
 assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$pre_step_env_section" "precheck step env TAG exactly steps.get_tag.outputs.tag"
 assert_contains_line "REQUIRE_BOTH_ASSETS: 'false'" "$pre_step_env_section" "precheck step env REQUIRE_BOTH_ASSETS is exactly 'false'"
+assert_contains_line 'GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}' "$post_step_env_section" "postcheck step env GH_TOKEN exactly secrets.GITHUB_TOKEN"
+assert_contains_line 'TAG: ${{ steps.get_tag.outputs.tag }}' "$post_step_env_section" "postcheck step env TAG exactly steps.get_tag.outputs.tag"
+assert_contains_line "REQUIRE_BOTH_ASSETS: 'true'" "$post_step_env_section" "postcheck step env REQUIRE_BOTH_ASSETS is exactly 'true'"
 
 # Publish step payload: exact files, no overwrites, fail on unmatched.
 assert_contains_line 'overwrite_files: false' "$publish_step_stripped_section" "publish step overwrite_files is false exactly"
@@ -859,6 +935,15 @@ assert_contains_line 'fail_on_unmatched_files: true' "$publish_step_stripped_sec
 assert_contains_line 'release-assets/hp-chromebook-13-g1-linux-${{ steps.get_tag.outputs.tag }}.tar.gz' "$publish_step_stripped_section" "publish step files list exact tarball path"
 assert_contains_line 'release-assets/SHA256SUMS.txt' "$publish_step_stripped_section" "publish step files list exact SHA256SUMS.txt path"
 assert_not_contains 'release-assets/*' "$publish_step_section" "publish step has no release-assets/* wildcard"
+
+# Step-key semantics (F1): these steps must run unconditionally on the
+# default success path and must not be allowed to fail without failing
+# the job. The anchored pattern only matches YAML key lines; shell `if`
+# commands and comments in the run bodies do not have the `if:` /
+# `continue-on-error:` key form.
+assert_not_matches '^[[:space:]]*(if|continue-on-error):' "$pre_full_step_section" "precheck step has no if:/continue-on-error: key"
+assert_not_matches '^[[:space:]]*(if|continue-on-error):' "$publish_full_step_section" "publish step has no if:/continue-on-error: key"
+assert_not_matches '^[[:space:]]*(if|continue-on-error):' "$post_full_step_section" "postcheck step has no if:/continue-on-error: key"
 
 assert_contains_line 'REF_TYPE: ${{ github.ref_type }}' "$build_step_env_section" "build step env REF_TYPE exactly github.ref_type"
 assert_contains_line 'REF_NAME: ${{ github.ref_name }}' "$build_step_env_section" "build step env REF_NAME exactly github.ref_name"
@@ -877,6 +962,7 @@ extract_run_block "Determine Release Tag" "$DET_BLOCK"
 extract_run_block "Verify release tag and artifact provenance" "$VERIFY_BLOCK"
 extract_run_block "Generate SHA256SUMS" "$GEN_BLOCK"
 extract_run_block "Verify existing release assets match local files" "$PRE_BLOCK"
+extract_run_block "Verify published release assets match local files" "$POST_BLOCK"
 
 if [ ! -s "$BUILD_BLOCK" ]; then
     fail "extraction produced a usable Create source tarball block"
@@ -892,6 +978,22 @@ if [ ! -s "$GEN_BLOCK" ]; then
 fi
 if [ ! -s "$PRE_BLOCK" ]; then
     fail "extraction produced a usable Verify existing release assets block"
+fi
+if [ ! -s "$POST_BLOCK" ]; then
+    fail "extraction produced a usable Verify published release assets block"
+fi
+
+# Drift guard: the pre- and post-upload steps must share one verbatim
+# run body; only their env (REQUIRE_BOTH_ASSETS) may differ. Compare the
+# dedented extractions with cmp -s. Extraction already strips CR and
+# normalizes whitespace-only lines to empty, so this asserts identity
+# after extraction normalization (CR stripped, whitespace-only lines
+# normalized) -- not raw-file byte identity.
+if cmp -s "$PRE_BLOCK" "$POST_BLOCK"; then
+    ok
+else
+    fail "pre/post verification blocks are identical (after extraction normalization: CR stripped, whitespace-only lines normalized)"
+    diff -u "$PRE_BLOCK" "$POST_BLOCK" >&2 || true
 fi
 
 assert_file_matches '^set -euo pipefail' "$BUILD_BLOCK" "build block starts with set -euo pipefail"
@@ -928,8 +1030,15 @@ assert_file_contains 'releases/assets/' "$PRE_BLOCK" "precheck block sentinel: r
 assert_file_contains 'application/octet-stream' "$PRE_BLOCK" "precheck block sentinel: application/octet-stream"
 assert_file_contains '::error::' "$PRE_BLOCK" "precheck block sentinel: ::error::"
 assert_file_not_contains '-X' "$PRE_BLOCK" "precheck block has no -X"
+assert_file_matches '^set -euo pipefail' "$POST_BLOCK" "postcheck block starts with set -euo pipefail"
+assert_file_not_contains '${{' "$POST_BLOCK" "postcheck block contains no GitHub expressions"
+assert_file_contains 'releases/tags/' "$POST_BLOCK" "postcheck block sentinel: releases/tags/"
+assert_file_contains 'releases/assets/' "$POST_BLOCK" "postcheck block sentinel: releases/assets/"
+assert_file_contains 'application/octet-stream' "$POST_BLOCK" "postcheck block sentinel: application/octet-stream"
+assert_file_contains '::error::' "$POST_BLOCK" "postcheck block sentinel: ::error::"
+assert_file_not_contains '-X' "$POST_BLOCK" "postcheck block has no -X"
 
-if [ ! -s "$BUILD_BLOCK" ] || [ ! -s "$DET_BLOCK" ] || [ ! -s "$VERIFY_BLOCK" ] || [ ! -s "$GEN_BLOCK" ] || [ ! -s "$PRE_BLOCK" ]; then
+if [ ! -s "$BUILD_BLOCK" ] || [ ! -s "$DET_BLOCK" ] || [ ! -s "$VERIFY_BLOCK" ] || [ ! -s "$GEN_BLOCK" ] || [ ! -s "$PRE_BLOCK" ] || [ ! -s "$POST_BLOCK" ]; then
     echo "FAIL: extraction failed; skipping executed cases" >&2
     echo "FAIL: $FAIL check(s) failed ($PASS passed)" >&2
     exit 1
@@ -1820,6 +1929,7 @@ write_assets_page 1 "[${pre_entry_a}]"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "1" "$PRE_RC" "A4 tarball-only digest mismatch exits 1"
 assert_contains "does not match" "$PRE_OUT_TEXT" "A4 reports the digest mismatch"
+assert_not_contains "post-upload verification failed" "$PRE_OUT_TEXT" "A4 pre-check does not use the post-upload failure hint"
 assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A4 makes no asset download on the digest path"
 
 # A5: SHA256SUMS only, digest matches -> ok, no download.
@@ -2155,6 +2265,127 @@ assert_contains "Existing release asset ${pre_asset_assets} matches local file" 
 assert_contains "Existing release assets for assets match local files" "$PRE_OUT_TEXT" "A38 reports success line"
 assert_file_contains 'releases/tags/assets' "$STATE_DIR/calls.log" "A38 resolves the release by tag"
 assert_file_contains 'releases/43/assets' "$STATE_DIR/calls.log" "A38 fetches assets from the by-tag release"
+
+echo "== Post-upload published release asset cases =="
+
+# P1: no release after upload (by-tag 404, list empty) -> fail, because
+# publish should have created it and the post-check must prove it.
+setup_precheck_case "p1"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "1" "$POST_RC" "P1 no release after upload exits 1"
+assert_contains "not found after upload" "$POST_OUT_TEXT" "P1 reports the release is missing after upload"
+
+# P2: only the tarball is present (digest matches) -> fail: both assets
+# are required after upload, with delete-BOTH recovery guidance.
+setup_precheck_case "p2"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "1" "$POST_RC" "P2 tarball-only after upload exits 1"
+assert_contains "Expected release asset 'SHA256SUMS.txt' missing from release" "$POST_OUT_TEXT" "P2 reports the sums asset missing from the release by name"
+assert_contains "missing from release" "$POST_OUT_TEXT" "P2 reports the sums asset missing from the release"
+assert_contains "delete BOTH assets" "$POST_OUT_TEXT" "P2 offers delete-BOTH-assets recovery"
+
+# P3: only SHA256SUMS.txt is present (digest matches) -> fail.
+setup_precheck_case "p3"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a}]"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "1" "$POST_RC" "P3 sums-only after upload exits 1"
+assert_contains "Expected release asset '${VERIFY_ASSET_NAME}' missing from release" "$POST_OUT_TEXT" "P3 reports the tarball missing from the release by name"
+assert_contains "missing from release" "$POST_OUT_TEXT" "P3 reports the tarball missing from the release"
+
+# P4: both assets present with matching digests -> post-check passes.
+setup_precheck_case "p4"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "0" "$POST_RC" "P4 both digest match after upload exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$POST_OUT_TEXT" "P4 reports success line"
+
+# P5: both assets have null digests, downloaded bytes match -> pass,
+# with exactly two asset downloads.
+setup_precheck_case "p5"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "null")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "null")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_asset_bytes 102 "$CASE_DIR/release-assets/SHA256SUMS.txt"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "0" "$POST_RC" "P5 both null digest bytes match after upload exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$POST_OUT_TEXT" "P5 reports success line"
+assert_call_count "2" "releases/assets/" "P5 downloads both assets"
+
+# P6: both present, SHA256SUMS.txt digest mismatches -> fail.
+setup_precheck_case "p6"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_OTHER_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "1" "$POST_RC" "P6 sums digest mismatch after upload exits 1"
+assert_contains "does not match" "$POST_OUT_TEXT" "P6 reports the digest mismatch"
+assert_contains "post-upload verification failed: the release may already contain assets" "$POST_OUT_TEXT" "P6 post-upload hint labels the failure and warns the release may already contain assets"
+
+# P7: both present, tarball digest mismatches -> fail.
+setup_precheck_case "p7"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_OTHER_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "1" "$POST_RC" "P7 tarball digest mismatch after upload exits 1"
+assert_contains "does not match" "$POST_OUT_TEXT" "P7 reports the digest mismatch"
+assert_contains "post-upload verification failed: the release may already contain assets" "$POST_OUT_TEXT" "P7 post-upload hint labels the failure and warns the release may already contain assets"
+
+# P8: null digest, truncated download (size field larger than bytes) ->
+# fail through the generic unverifiable path, which still offers the
+# delete-BOTH recovery.
+setup_precheck_case "p8"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$((PRE_TAR_SIZE + 10))" "null")"
+write_assets_page 1 "[${pre_entry_a}]"
+write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "1" "$POST_RC" "P8 truncated download after upload exits 1"
+assert_contains "could not verify" "$POST_OUT_TEXT" "P8 reports it could not verify the asset"
+assert_contains "delete BOTH assets" "$POST_OUT_TEXT" "P8 generic error includes delete-BOTH recovery"
+assert_contains "post-upload verification failed" "$POST_OUT_TEXT" "P8 post-upload hint labels the failure"
+
+# P9: by-tag 404, draft release found via list, both digests match ->
+# post-check passes.
+setup_precheck_case "p9"
+write_releases_page 1 "[$(make_release_json 55 "$VERIFY_TAG" true false)]"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "0" "$POST_RC" "P9 draft via list both match after upload exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$POST_OUT_TEXT" "P9 reports success line"
+assert_file_contains 'releases?per_page=100&page=1' "$STATE_DIR/calls.log" "P9 falls back to the releases list"
+assert_file_contains 'releases/55/assets' "$STATE_DIR/calls.log" "P9 fetches assets from the draft release id"
+
+# P10: release exists but its asset list is empty -> fail on the first
+# expected asset (the tarball).
+setup_precheck_case "p10"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+write_assets_page 1 '[]'
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "1" "$POST_RC" "P10 empty release assets after upload exits 1"
+assert_contains "Expected release asset '${VERIFY_ASSET_NAME}' missing from release" "$POST_OUT_TEXT" "P10 reports the first expected asset missing"
+
+# P11: an invalid REQUIRE_BOTH_ASSETS value is rejected before any API
+# call (the policy guard must fail closed even in the post step).
+setup_precheck_case "p11"
+run_postcheck_block "$VERIFY_TAG" "" "garbage"
+assert_eq "1" "$POST_RC" "P11 invalid REQUIRE_BOTH_ASSETS exits 1"
+assert_contains "must be 'true' or 'false'" "$POST_OUT_TEXT" "P11 reports the invalid REQUIRE_BOTH_ASSETS value"
+assert_file_empty "$STATE_DIR/calls.log" "P11 makes no gh calls before the policy guard"
 
 if [ "$FAIL" -ne 0 ]; then
     echo "FAIL: $FAIL check(s) failed ($PASS passed)" >&2
