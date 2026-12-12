@@ -2287,7 +2287,8 @@ write_user_service_stubs() {
     # real alice exists, else fake 1000; bob -> real uid if present,
     # else fake 1001) stubs. Phase 4a stub gates (all inactive by
     # default, so existing cases are unaffected): STUB_FAIL_VERB
-    # (comma list of verbs forced to exit 3 after logging),
+    # (comma list of verbs forced to exit ${STUB_VERB_EXIT_CODE:-3}
+    # after logging),
     # STUB_SLEEP_VERB/STUB_SLEEP_SECS (sleep before acting on a verb),
     # STUB_ID_FAIL=1 (id -u exits 1), and per-user state subdirs
     # ($STUB_STATE_DIR/<user> selected via STUB_CURRENT_USER, which
@@ -2350,7 +2351,7 @@ if [ -n "$verb" ] && [ -n "${STUB_FAIL_VERB:-}" ]; then
     case ",$STUB_FAIL_VERB," in
         *",$verb,"*)
             echo "stub systemctl: forced failure for verb $verb" >&2
-            exit 3
+            exit "${STUB_VERB_EXIT_CODE:-3}"
             ;;
     esac
 fi
@@ -3402,8 +3403,10 @@ test_user_service_daemon_reload() {
 # in addition to the Phase 1/2 checks above. Phase 4a also adds 3
 # asserts to #47 (is-active log line; was_active=false on the bus-down
 # and absent capture records) and replaces #49's vacuous grep-else
-# with a pre-created empty-log assert (net 0), so the isolated
-# user-service section (#47-#67) total is 158 + 3 + 128 = 289.
+# with a pre-created empty-log assert (net 0). The final-fixer
+# additions below (#68-#69: 20 reload-verb-failure + 9 capture
+# state-query timeout/signal) add 29 more, so the isolated
+# user-service section (#47-#69) total is 158 + 3 + 128 + 29 = 318.
 # Standalone cases below use mktemp sandboxes under /tmp/rollback-test-*
 # (matching the section allowed-prefix pattern) with cleanup; the
 # helper-based #57 keeps the helper's fixed-sandbox convention.
@@ -4087,6 +4090,197 @@ test_user_service_capture_timeout() {
 }
 
 # ---------------------------------------------------------------------------
+# 68. reload-phase verb failures (#70 final fixer): #61 covers the
+#     reload-phase show-environment probe failure; here the probe
+#     succeeds but daemon-reload (a) or restart (b) fails via
+#     STUB_FAIL_VERB (the stub's verb extraction takes the first
+#     non-option arg, so "daemon-reload"/"restart" match their
+#     gates). Each counts ONE service failure and removes the
+#     record from restored_services (kept for retry) while the
+#     file record is already restored/dropped; a verb-cleared
+#     retry then succeeds. (20 checks: 10 + 10)
+# ---------------------------------------------------------------------------
+test_user_service_reload_verb_failures() {
+    local sandbox
+    sandbox="$(mktemp -d /tmp/rollback-test-usersvc68a.XXXXXX)"
+    mkdir -p "$sandbox/backups/manual" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    local target="$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    printf 'CUSTOM\n' > "$target"
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"demo","components":["demo"],"user":"alice","was_existing":true,"backup_path":"%s"}],"services":[{"name":"demo-user.service","component":"demo","was_enabled":true,"was_active":true,"user":"alice"}],"groups":[]}' \
+        "$target" "$sandbox/backups/manual/demo-user.service" > "$sandbox/manifest/install-manifest.json"
+
+    local snippet_fail='
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/home/alice/ /tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$3"
+        export STUB_FAIL_VERB=daemon-reload
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet_fail" "$target")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "reload daemon-reload failure: rollback must fail (rc=$rc)"; fi
+    assert_contains "[FAILED] systemctl --user daemon-reload" "$(cat "$sandbox/out.txt")" "reload daemon-reload failure: failure is reported from the reload phase"
+    assert_eq "ORIGINAL" "$(cat "$target")" "reload daemon-reload failure: tracked file already restored"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "reload daemon-reload failure: file record already dropped"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "reload daemon-reload failure: service record kept for retry"
+    if grep -q -- "--user restart demo-user.service" "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "reload daemon-reload failure: restart must not be attempted after a failed daemon-reload"
+    else
+        ok
+    fi
+
+    local snippet_ok='
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/home/alice/ /tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$3"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    : > "$sandbox/systemctl.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet_ok" "$target")"
+    assert_eq "0" "$rc" "reload daemon-reload failure retry: rollback succeeds"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "reload daemon-reload failure retry: service record dropped"
+    assert_contains "--user daemon-reload" "$(cat "$sandbox/systemctl.log")" "reload daemon-reload failure retry: daemon-reload runs on the retry"
+    assert_contains "--user restart demo-user.service" "$(cat "$sandbox/systemctl.log")" "reload daemon-reload failure retry: restart runs on the retry"
+    rm -rf "$sandbox"
+
+    # (b) restart fails: daemon-reload runs (and succeeds) before the
+    # failed restart attempt, and the record is likewise kept.
+    sandbox="$(mktemp -d /tmp/rollback-test-usersvc68b.XXXXXX)"
+    mkdir -p "$sandbox/backups/manual" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    target="$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    printf 'CUSTOM\n' > "$target"
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    printf '{"version":"2.0","records":[{"target":"%s","component":"demo","components":["demo"],"user":"alice","was_existing":true,"backup_path":"%s"}],"services":[{"name":"demo-user.service","component":"demo","was_enabled":true,"was_active":true,"user":"alice"}],"groups":[]}' \
+        "$target" "$sandbox/backups/manual/demo-user.service" > "$sandbox/manifest/install-manifest.json"
+    snippet_fail='
+        export PATH="$2/stub:$PATH"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/home/alice/ /tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$3"
+        export STUB_FAIL_VERB=restart
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet_fail" "$target")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "reload restart failure: rollback must fail (rc=$rc)"; fi
+    assert_contains "[FAILED] systemctl --user restart" "$(cat "$sandbox/out.txt")" "reload restart failure: failure is reported from the reload phase"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "reload restart failure: service record kept for retry"
+    assert_eq "ORIGINAL" "$(cat "$target")" "reload restart failure: tracked file already restored"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "reload restart failure: file record already dropped"
+    local daemon_line restart_line
+    daemon_line="$(grep -n -- '--user daemon-reload' "$sandbox/systemctl.log" | head -n 1 | cut -d: -f1 || true)"
+    restart_line="$(grep -n -- '--user restart demo-user.service' "$sandbox/systemctl.log" | head -n 1 | cut -d: -f1 || true)"
+    if [ -n "$daemon_line" ] && [ -n "$restart_line" ] && [ "$daemon_line" -lt "$restart_line" ]; then
+        ok
+    else
+        fail "reload restart failure: log order must be daemon-reload before the failed restart attempt (daemon-reload=$daemon_line restart=$restart_line)"
+    fi
+
+    : > "$sandbox/systemctl.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet_ok" "$target")"
+    assert_eq "0" "$rc" "reload restart failure retry: rollback succeeds"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "reload restart failure retry: service record dropped"
+    assert_contains "--user daemon-reload" "$(cat "$sandbox/systemctl.log")" "reload restart failure retry: daemon-reload runs on the retry"
+    assert_contains "--user restart demo-user.service" "$(cat "$sandbox/systemctl.log")" "reload restart failure retry: restart runs on the retry"
+    rm -rf "$sandbox"
+}
+
+# ---------------------------------------------------------------------------
+# 69. capture state-query timeout + signal death (#70 final fixer):
+#     #67 covers a sleeping show-environment probe (bus-unavailable);
+#     here the probe and cat succeed (unit present) but is-enabled
+#     times out (a) or dies by signal (b, rc 139), and the cat-fail
+#     cross-check is-active dies by signal (c): each records
+#     state_unknown with false flags (the 124/137 timeout and
+#     rc>=128 signal branches, never a guessed false or a
+#     known-absent conclusion). STUB_SLEEP_VERB=is-enabled matches
+#     the stub's verb extraction (first non-option arg). (9 checks:
+#     3 + 3 + 3)
+# ---------------------------------------------------------------------------
+test_user_service_capture_state_query_failures() {
+    local sandbox
+    sandbox="$(mktemp -d /tmp/rollback-test-usersvc69a.XXXXXX)"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_SLEEP_VERB=is-enabled STUB_SLEEP_SECS=6
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    ')"
+    assert_eq "0" "$rc" "state-query timeout capture: succeeds recording unknown state"
+    local svc svc_summary
+    svc_summary="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", []); print(len(s), s[0]["was_enabled"], s[0]["was_active"], s[0].get("state_unknown"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1 False False True" "$svc_summary" "state-query timeout capture: is-enabled timeout records state_unknown with false flags"
+    assert_contains "--user is-enabled demo-user.service" "$(cat "$sandbox/systemctl.log")" "state-query timeout capture: the sleeping is-enabled query was attempted (and logged)"
+    rm -rf "$sandbox"
+
+    # (b) is-enabled dies by signal (exit 139): unknown directly, no
+    # guessed enabled state even though the stub state says enabled.
+    sandbox="$(mktemp -d /tmp/rollback-test-usersvc69b.XXXXXX)"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state" \
+        "$sandbox/home/alice/.config/systemd/user"
+    printf 'UNIT\n' > "$sandbox/home/alice/.config/systemd/user/demo-user.service"
+    write_user_service_stubs "$sandbox"
+    : > "$sandbox/state/enabled"
+    : > "$sandbox/state/active"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/home/alice/.config/systemd/user/demo-user.service"
+        export STUB_FAIL_VERB=is-enabled STUB_VERB_EXIT_CODE=139
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    ')"
+    assert_eq "0" "$rc" "state-query signal capture: succeeds recording unknown state"
+    svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    svc_summary="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", []); print(len(s), s[0]["was_enabled"], s[0]["was_active"], s[0].get("state_unknown"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1 False False True" "$svc_summary" "state-query signal capture: is-enabled signal death records state_unknown with false flags"
+    if printf '%s' "$svc" | grep -q '"was_enabled": true'; then
+        fail "state-query signal capture: signal death must not record was_enabled:true"
+    else
+        ok
+    fi
+    rm -rf "$sandbox"
+
+    # (c) cat-fail cross-check: unit absent (cat fails), is-enabled
+    # reports not-found (no state files) and is-active dies by
+    # signal (exit 139) -> unknown, not known-absent.
+    sandbox="$(mktemp -d /tmp/rollback-test-usersvc69c.XXXXXX)"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/state"
+    write_user_service_stubs "$sandbox"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SUDO_LOG="$2/sudo.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export STUB_STATE_DIR="$2/state" STUB_UNIT_FILE="$2/no-unit.service"
+        export STUB_FAIL_VERB=is-active STUB_VERB_EXIT_CODE=139
+        source "$1/lib/backup.sh"
+        manifest_add_service_user "demo-user.service" "demo" "alice"
+    ')"
+    assert_eq "0" "$rc" "cross-check signal capture: succeeds recording unknown state"
+    svc_summary="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", []); print(len(s), s[0]["was_enabled"], s[0]["was_active"], s[0].get("state_unknown"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1 False False True" "$svc_summary" "cross-check signal capture: is-active signal death records state_unknown, not known-absent"
+    assert_contains "--user is-active demo-user.service" "$(cat "$sandbox/systemctl.log")" "cross-check signal capture: the signal-killed is-active cross-check was attempted (and logged)"
+    rm -rf "$sandbox"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -4156,6 +4350,8 @@ test_user_service_root_record
 test_user_service_ghost_wants_already_gone
 test_user_service_malformed_variants
 test_user_service_capture_timeout
+test_user_service_reload_verb_failures
+test_user_service_capture_state_query_failures
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
