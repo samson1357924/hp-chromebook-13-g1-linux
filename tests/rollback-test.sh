@@ -3411,6 +3411,702 @@ test_graphics_real_uninstall_marker_write_failure_aborts() {
 }
 
 # ---------------------------------------------------------------------------
+# 62+. Legacy shared-target records (pre-shared-ownership manifests): the
+#     recorded owner is the sole "component" with no "components" key, even
+#     when both pair components deployed the shared file. Rolling back the
+#     recorded owner must materialize the counterpart as co-owner when
+#     counterpart evidence exists elsewhere in the manifest, keeping the
+#     file until the counterpart also rolls back. Sandbox shared targets
+#     use the CROS_ENABLEMENT_*_TARGET seams (set inside each snippet
+#     before sourcing lib, manifest targets == seam paths).
+# ---------------------------------------------------------------------------
+legacy_shared_target_path() {
+    # $1=sandbox $2=kind (wp|modprobe); prints the sandbox shared target
+    if [ "$2" = "modprobe" ]; then
+        printf '%s/etc/modprobe.d/99-hp-chell-power.conf' "$1"
+    else
+        printf '%s/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf' "$1"
+    fi
+}
+
+legacy_shared_backup_path() {
+    # $1=sandbox $2=kind (wp|modprobe); prints the manual baseline backup
+    if [ "$2" = "modprobe" ]; then
+        printf '%s/backups/manual/99-hp-chell-power.conf' "$1"
+    else
+        printf '%s/backups/manual/50-disable-suspend.conf' "$1"
+    fi
+}
+
+seed_legacy_shared_case() {
+    # $1=sandbox $2=kind (wp|modprobe) $3=legacy_owner $4=was_existing
+    # (true|false) $5=evidence_component ("" = no evidence) $6=evidence_target
+    # [$7=evidence_mode: record|service|group, default record]. For record
+    # mode $6 is the exclusive file target; for service mode it is the
+    # unit name; for group mode it is the group name (user fixed to
+    # testuser, matching manifest_add_group's record shape). Writes the
+    # current shared file, a manual ORIGINAL backup when was_existing is
+    # true, and a hand-written manifest exactly as the pre-shared-ownership
+    # writer produced it (target/component/was_existing/installed_at/
+    # backup_path, no "components" key). Prints the shared target path.
+    local sandbox="$1" kind="$2" owner="$3" was_existing="$4"
+    local evidence_comp="${5:-}" evidence_target="${6:-}" evidence_mode="${7:-record}"
+    local target backup_path backup_record
+    target="$(legacy_shared_target_path "$sandbox" "$kind")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "$kind")"
+    rm -rf "$sandbox"
+    mkdir -p "$(dirname "$target")" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'CUSTOM-SHARED\n' > "$target"
+    backup_record=""
+    if [ "$was_existing" = "true" ]; then
+        printf 'ORIGINAL\n' > "$backup_path"
+        backup_record="$backup_path"
+    fi
+    if [ "$evidence_mode" = "record" ] && [ -n "$evidence_comp" ] && [ -n "$evidence_target" ]; then
+        mkdir -p "$(dirname "$evidence_target")"
+        printf 'CUSTOM-EVIDENCE\n' > "$evidence_target"
+    fi
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$owner" "$was_existing" "$backup_record" "$evidence_comp" "$evidence_target" "$evidence_mode" << 'EOF'
+import json, sys
+mp, target, owner, was_existing, backup_path, evidence_comp, evidence_target, evidence_mode = sys.argv[1:9]
+installed_at = "2024-01-01 00:00:00"
+records = [{
+    "target": target, "component": owner,
+    "was_existing": was_existing == "true",
+    "installed_at": installed_at, "backup_path": backup_path
+}]
+services = []
+groups = []
+if evidence_comp:
+    if evidence_mode == "service":
+        services.append({
+            "name": evidence_target or "demo-evidence.service",
+            "component": evidence_comp, "was_enabled": True, "was_active": False
+        })
+    elif evidence_mode == "group":
+        groups.append({
+            "group": evidence_target or "plugdev", "user": "testuser",
+            "component": evidence_comp, "was_member": False
+        })
+    elif evidence_target:
+        records.append({
+            "target": evidence_target, "component": evidence_comp,
+            "was_existing": False, "installed_at": installed_at, "backup_path": ""
+        })
+data = {"version": "2.0", "records": records, "services": services, "groups": groups}
+json.dump(data, open(mp, "w"), indent=2)
+EOF
+    printf '%s' "$target"
+}
+
+manifest_record_field() {
+    # $1=sandbox $2=target $3=field; prints the field value, "<absent>"
+    # when the record has no such field, or NORECORD/NOMANIFEST
+    python3 -c '
+import json, os, sys
+mp, target, field = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.exists(mp):
+    print("NOMANIFEST")
+    raise SystemExit
+for r in json.load(open(mp)).get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        print(r[field] if field in r else "<absent>")
+        raise SystemExit
+print("NORECORD")
+' "$1/manifest/install-manifest.json" "$2" "$3"
+}
+
+run_legacy_shared_rollback() {
+    # $1=sandbox $2=component $3=outfile [$4=dry-run flag 1/0]; echoes rc.
+    # Sets the CROS_ENABLEMENT_* shared-target seams to the sandbox paths
+    # before sourcing lib, so the exported CHELL_SHARED_* constants equal
+    # the seeded manifest targets.
+    run_sandboxed_capture "$1" "$3" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        if [ "${4:-0}" = "1" ]; then
+            export DRY_RUN=1
+        fi
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$2" "${4:-0}"
+}
+
+# ---------------------------------------------------------------------------
+# 62. WP dual, audio-first legacy owner, was_existing=false: power evidence
+#     (exclusive power record) materializes power as co-owner on audio
+#     rollback; power rollback then removes the created file
+# ---------------------------------------------------------------------------
+test_legacy_shared_wp_dual_audio_first_new() {
+    local sandbox="/tmp/rollback-test-legacy62-wp-audio-first-new"
+    local target evidence_target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#62: seeded legacy WP record has no components key"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#62: audio rollback succeeds with power evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#62: materialization is logged"
+    assert_contains "$target" "$(cat "$sandbox/out.txt")" "#62: log names the shared WP target"
+    assert_contains "counterpart power" "$(cat "$sandbox/out.txt")" "#62: log names materialized counterpart power"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#62: log names the evidence basis"
+    assert_contains "Re-run the power installer to confirm ownership" "$(cat "$sandbox/out.txt")" "#62: log states the remedy"
+    assert_contains "full uninstall needs no reconciliation" "$(cat "$sandbox/out.txt")" "#62: log notes full uninstall needs no reconciliation"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#62: file kept byte-identical after audio rollback"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#62: record persisted with components=[power]"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#62: baseline backup_path preserved (empty)"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#62: baseline installed_at preserved"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#62: power exclusive record unchanged by audio rollback"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#62: power rollback succeeds as last owner"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#62: no materialization on the now-new-format record"
+    if [ ! -e "$target" ]; then ok; else fail "#62: last owner power removes the created WP file"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#62: shared record dropped after power rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#62: all records dropped after power rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 63. WP dual, audio-first legacy owner, was_existing=true: same
+#     materialization, power rollback restores the ORIGINAL backup content
+# ---------------------------------------------------------------------------
+test_legacy_shared_wp_dual_audio_first_existing() {
+    local sandbox="/tmp/rollback-test-legacy63-wp-audio-first-existing"
+    local target backup_path
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "wp")"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#63: audio rollback succeeds with power evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#63: materialization is logged"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#63: file kept byte-identical after audio rollback"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#63: CUSTOM kept, ORIGINAL not restored early"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#63: record persisted with components=[power], was_existing preserved"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#63: baseline backup_path preserved"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#63: baseline installed_at preserved"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#63: power rollback succeeds as last owner"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#63: last owner power restores the ORIGINAL backup content"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#63: shared record dropped after power rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#63: all records dropped after power rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 64. WP dual, power-first legacy owner, was_existing=true: mirror with
+#     audio evidence (exclusive audio record)
+# ---------------------------------------------------------------------------
+test_legacy_shared_wp_dual_power_first_existing() {
+    local sandbox="/tmp/rollback-test-legacy64-wp-power-first-existing"
+    local target evidence_target backup_path
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "true" "audio" "$sandbox/etc/audio-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/audio-exclusive.conf"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "wp")"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#64: power rollback succeeds with audio evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#64: materialization is logged"
+    assert_contains "counterpart audio" "$(cat "$sandbox/out.txt")" "#64: log names materialized counterpart audio"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#64: log names the audio evidence basis"
+    assert_contains "Re-run the audio installer to confirm ownership" "$(cat "$sandbox/out.txt")" "#64: log states the remedy"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#64: file kept byte-identical after power rollback"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#64: record persisted with components=[audio]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#64: baseline backup_path preserved"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#64: audio rollback succeeds as last owner"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#64: last owner audio restores the ORIGINAL backup content"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#64: shared record dropped after audio rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#64: all records dropped after audio rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 65. WP genuine single, audio-only (no power evidence anywhere): audio
+#     rollback is unchanged destructive behaviour (created file removed)
+# ---------------------------------------------------------------------------
+test_legacy_shared_wp_single_audio_only() {
+    local sandbox="/tmp/rollback-test-legacy65-wp-single-audio"
+    local target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "" "" "record")"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#65: seeded genuine-single legacy record"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#65: genuine-single audio rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#65: no materialization without evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#65: genuine-single audio rollback removes the created file"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#65: record dropped after audio rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#65: no records remain"
+}
+
+# ---------------------------------------------------------------------------
+# 66. WP genuine single, power-only (no audio evidence): power rollback
+#     restores the ORIGINAL backup (mirror of #65)
+# ---------------------------------------------------------------------------
+test_legacy_shared_wp_single_power_only() {
+    local sandbox="/tmp/rollback-test-legacy66-wp-single-power"
+    local target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "true" "" "" "record")"
+    assert_eq 'null|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#66: seeded genuine-single legacy record"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#66: genuine-single power rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#66: no materialization without evidence"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#66: genuine-single power rollback restores the ORIGINAL"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#66: record dropped after power rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#66: no records remain"
+}
+
+# ---------------------------------------------------------------------------
+# 67. Modprobe dual, power-first legacy owner, was_existing=false: graphics
+#     evidence (GRUB-like graphics record, different target) materializes
+#     graphics; graphics rollback then removes the created file
+# ---------------------------------------------------------------------------
+test_legacy_shared_modprobe_dual_power_first_new() {
+    local sandbox="/tmp/rollback-test-legacy67-modprobe-power-first-new"
+    local target evidence_target
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "power" "false" "graphics" "$sandbox/etc/default/grub" "record")"
+    evidence_target="$sandbox/etc/default/grub"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#67: power rollback succeeds with graphics evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#67: materialization is logged"
+    assert_contains "$target" "$(cat "$sandbox/out.txt")" "#67: log names the shared modprobe target"
+    assert_contains "counterpart graphics" "$(cat "$sandbox/out.txt")" "#67: log names materialized counterpart graphics"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#67: log names the GRUB-like evidence basis"
+    assert_contains "Re-run the graphics installer to confirm ownership" "$(cat "$sandbox/out.txt")" "#67: log states the remedy"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#67: file kept byte-identical after power rollback"
+    assert_eq '["graphics"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$target")" "#67: record persisted with components=[graphics]"
+    assert_eq 'null|graphics|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#67: graphics evidence record unchanged by power rollback"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#67: graphics rollback succeeds as last owner"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#67: no materialization on the now-new-format record"
+    if [ ! -e "$target" ]; then ok; else fail "#67: last owner graphics removes the created modprobe file"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#67: shared record dropped after graphics rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#67: all records dropped after graphics rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 68. Modprobe dual, graphics-first legacy owner, was_existing=true: power
+#     evidence (WP record owned by power, different target) materializes
+#     power; power rollback restores the ORIGINAL modprobe content
+# ---------------------------------------------------------------------------
+test_legacy_shared_modprobe_dual_graphics_first_existing() {
+    local sandbox="/tmp/rollback-test-legacy68-modprobe-graphics-first-existing"
+    local target evidence_target backup_path
+    target="$(legacy_shared_target_path "$sandbox" "modprobe")"
+    evidence_target="$(legacy_shared_target_path "$sandbox" "wp")"
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "graphics" "true" "power" "$evidence_target" "record")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "modprobe")"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#68: graphics rollback succeeds with power evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#68: materialization is logged"
+    assert_contains "counterpart power" "$(cat "$sandbox/out.txt")" "#68: log names materialized counterpart power"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#68: log names the WP evidence basis"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#68: file kept byte-identical after graphics rollback"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#68: record persisted with components=[power]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#68: baseline backup_path preserved"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#68: WP power evidence record unchanged by graphics rollback"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#68: power rollback succeeds as last owner"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#68: last owner power restores the ORIGINAL modprobe content"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#68: shared record dropped after power rollback"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#68: WP evidence record dropped by its own power rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#68: all records dropped after power rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 69. Counterpart-first legacy: WP owner audio with a power-owned exclusive
+#     evidence record. Power rollback first is a WP no-op (evidence may
+#     vanish via its own rollback); the later audio rollback then correctly
+#     treats the file as genuine-single and restores the ORIGINAL
+# ---------------------------------------------------------------------------
+test_legacy_shared_counterpart_first() {
+    local sandbox="/tmp/rollback-test-legacy69-counterpart-first"
+    local target evidence_target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#69: counterpart-first power rollback succeeds as WP no-op"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#69: no materialization on non-owner rollback"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#69: WP file untouched by counterpart rollback"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#69: legacy WP record unchanged (still no components) after power rollback"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#69: power exclusive record dropped by its own rollback"
+    if [ ! -e "$evidence_target" ]; then ok; else fail "#69: power exclusive file removed by its own rollback"; fi
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#69: only the legacy WP record remains"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#69: later audio rollback succeeds with evidence gone"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#69: no materialization once evidence has vanished"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#69: audio rollback restores the ORIGINAL (genuine-single once evidence is gone)"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#69: WP record dropped after audio rollback"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#69: no records remain"
+}
+
+# ---------------------------------------------------------------------------
+# 70. "all" rollback on a WP dual legacy record: exempt from reconciliation,
+#     restores once and drops the record regardless of evidence
+# ---------------------------------------------------------------------------
+test_legacy_shared_rollback_all() {
+    local sandbox="/tmp/rollback-test-legacy70-rollback-all"
+    local target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "all" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#70: rollback all succeeds on WP dual legacy record"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#70: rollback all never materializes"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#70: rollback all restores the ORIGINAL once"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#70: shared record dropped by rollback all"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#70: all records dropped by rollback all"
+}
+
+# ---------------------------------------------------------------------------
+# 71. Dry-run WP dual legacy: preview mutates nothing (manifest
+#     byte-identical, file unchanged, record still legacy/no components)
+# ---------------------------------------------------------------------------
+test_legacy_shared_dry_run() {
+    local sandbox="/tmp/rollback-test-legacy71-dry-run"
+    local target evidence_target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt" "1")"
+    assert_eq "0" "$rc" "#71: dry-run audio rollback preview succeeds"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#71: dry-run leaves manifest byte-identical"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#71: dry-run leaves file unchanged"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#71: dry-run record still legacy (no components materialized)"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#71: dry-run evidence record unchanged"
+}
+
+# ---------------------------------------------------------------------------
+# 72. New-format control: WP record already carries components=["audio"]
+#     (no legacy fallback) with power evidence present. Audio rollback
+#     removes the file (never materializes on new-format records)
+# ---------------------------------------------------------------------------
+test_legacy_shared_new_format_control() {
+    local sandbox="/tmp/rollback-test-legacy72-new-format"
+    local target evidence_target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = ["audio"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#72: seeded new-format WP record"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#72: new-format control audio rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#72: no materialization on new-format record despite evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#72: new-format audio rollback removes the created file"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#72: shared record dropped after audio rollback"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#72: power evidence record itself untouched by audio rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 73. Evidence via services/groups (not just records): WP legacy owner
+#     audio with a power service record, and WP legacy owner power with an
+#     audio group record. Each materializes its counterpart on owner
+#     rollback; the counterpart rollback then removes the created file.
+# ---------------------------------------------------------------------------
+test_legacy_shared_service_group_evidence() {
+    local sandbox="/tmp/rollback-test-legacy73-service-evidence"
+    local target
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "chell-power-evidence.service" "service")"
+    cp "$target" "$sandbox/shared.before"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#73: audio rollback succeeds with power service evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#73: service-evidence materialization is logged"
+    assert_contains "chell-power-evidence.service" "$(cat "$sandbox/out.txt")" "#73: log names the service evidence basis"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#73: file kept byte-identical on service evidence"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#73: record persisted with components=[power] on service evidence"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "#73: power service record still present after audio rollback"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#73: power rollback succeeds as last owner (service evidence case)"
+    if [ ! -e "$target" ]; then ok; else fail "#73: last owner power removes the created file (service evidence)"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#73: shared record dropped after power rollback (service evidence)"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "#73: power service record dropped by counterpart (power) rollback"
+
+    sandbox="/tmp/rollback-test-legacy73-group-evidence"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "false" "audio" "plugdev" "group")"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#73: power rollback succeeds with audio group evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#73: group-evidence materialization is logged"
+    assert_contains "plugdev" "$(cat "$sandbox/out.txt")" "#73: log names the group evidence basis"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#73: file kept byte-identical on group evidence"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#73: record persisted with components=[audio] on group evidence"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "#73: audio group record still present after power rollback"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#73: audio rollback succeeds as last owner (group evidence case)"
+    if [ ! -e "$target" ]; then ok; else fail "#73: last owner audio removes the created file (group evidence)"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#73: shared record dropped after audio rollback (group evidence)"
+    # Group entries are never mutated by rollback_component, so the
+    # audio group evidence record survives even the counterpart rollback.
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "#73: audio group record still present at end (groups never mutated by rollback)"
+}
+
+# ---------------------------------------------------------------------------
+# 74. Falsy-but-malformed "components" on a legacy shared record is NOT
+#     legacy: null/""/0/false/{} with counterpart evidence present keep
+#     the isolated-failure contract (rc=1, file and record unchanged, no
+#     materialization). components=[] is the one falsy shape that IS
+#     legacy-readable (per rec_owners) and materializes with evidence.
+# ---------------------------------------------------------------------------
+test_legacy_shared_falsy_malformed_components() {
+    local sandbox="/tmp/rollback-test-legacy74-falsy"
+    local target rc shape_json shape_label expected_components
+
+    for shape_json in 'null' '""' '0' 'false' '{}'; do
+        case "$shape_json" in
+            'null')
+                shape_label="null"
+                expected_components="null"
+                ;;
+            '""')
+                shape_label="empty-string"
+                expected_components='""'
+                ;;
+            '0')
+                shape_label="zero"
+                expected_components="0"
+                ;;
+            'false')
+                shape_label="false"
+                expected_components="false"
+                ;;
+            '{}')
+                shape_label="empty-object"
+                expected_components="{}"
+                ;;
+        esac
+        sandbox="/tmp/rollback-test-legacy74-falsy-$shape_label"
+        target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+        sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$shape_json" << 'EOF'
+import json, sys
+mp, target, shape_json = sys.argv[1:4]
+shape_value = json.loads(shape_json)
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = shape_value
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        cp "$target" "$sandbox/shared.before"
+        assert_eq "$expected_components|audio|False" "$(manifest_shared_summary "$sandbox" "$target")" "#74: seeded falsy-malformed components=$shape_label"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#74: seeded record count with components=$shape_label"
+
+        rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+        assert_eq "1" "$rc" "#74: falsy-malformed components=$shape_label fails isolated on audio rollback"
+        assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#74: no materialization for falsy-malformed components=$shape_label"
+        assert_file_unchanged "$target" "$sandbox/shared.before" "#74: file unchanged for falsy-malformed components=$shape_label"
+        assert_eq "$expected_components|audio|False" "$(manifest_shared_summary "$sandbox" "$target")" "#74: record unchanged for falsy-malformed components=$shape_label"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#74: record count unchanged for falsy-malformed components=$shape_label"
+    done
+
+    # components=[] is legacy-readable and materializes with evidence.
+    sandbox="/tmp/rollback-test-legacy74-empty-list"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = []
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    assert_eq '[]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#74: seeded components=[] WP record"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#74: components=[] audio rollback succeeds with power evidence materialized"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#74: components=[] materialization is logged"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#74: file kept byte-identical for components=[]"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#74: record persisted with components=[power] for components=[]"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#74: record count unchanged for components=[] materialization"
+}
+
+# ---------------------------------------------------------------------------
+# 75. Truthy malformed shared "components" and evidence attribution:
+#     (d) shared record components="power" with evidence fails isolated
+#         (rc=1, unchanged, no materialization);
+#     (e) counterpart evidence record with malformed components="power"
+#         plus component="power" materializes via fallback attribution;
+#     (f) counterpart evidence record with valid components=["power"]
+#         materializes via the valid-list attribution branch;
+#     (g) a service whose legacy component is the requesting component
+#         is skipped as evidence even when its components list names
+#         the counterpart (services are dropped by component alone).
+# ---------------------------------------------------------------------------
+test_legacy_shared_truthy_malformed_and_evidence_attribution() {
+    local sandbox="/tmp/rollback-test-legacy75-truthy-malformed"
+    local target evidence_target rc
+
+    # (d) Truthy malformed components="power" on the shared record.
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = "power"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    assert_eq '"power"|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#75(d): seeded truthy-malformed WP record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#75(d): seeded record count"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "1" "$rc" "#75(d): truthy-malformed shared record fails isolated on audio rollback"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#75(d): no materialization for truthy-malformed shared record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#75(d): file unchanged for truthy-malformed shared record"
+    assert_eq '"power"|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#75(d): shared record unchanged for truthy-malformed components"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#75(d): record count unchanged for truthy-malformed shared record"
+
+    # (e) Evidence record: malformed components="power", component="power"
+    #     (entry_owners falls back to the legacy component field).
+    sandbox="/tmp/rollback-test-legacy75-evidence-malformed"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$evidence_target" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["components"] = "power"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    assert_eq '"power"|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#75(e): seeded malformed evidence record"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#75(e): audio rollback succeeds with malformed-evidence fallback attribution"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#75(e): malformed evidence materialization is logged"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#75(e): log names the malformed evidence record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#75(e): file kept byte-identical on malformed evidence"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#75(e): record persisted with components=[power] on malformed evidence"
+    assert_eq '"power"|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#75(e): malformed evidence record unchanged by audio rollback"
+
+    # (f) Evidence record: valid components=["power"] (entry_owners
+    #     valid-list branch).
+    sandbox="/tmp/rollback-test-legacy75-evidence-valid"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$evidence_target" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["components"] = ["power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#75(f): seeded valid-list evidence record"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#75(f): audio rollback succeeds with valid-list evidence attribution"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#75(f): valid-list evidence materialization is logged"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#75(f): log names the valid-list evidence record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#75(f): file kept byte-identical on valid-list evidence"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#75(f): record persisted with components=[power] on valid-list evidence"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#75(f): valid-list evidence record unchanged by audio rollback"
+
+    # (g) Service evidence skipped when its legacy component is the
+    #     requesting component, even if components=["power"] names the
+    #     counterpart: no materialization, created file removed.
+    sandbox="/tmp/rollback-test-legacy75-service-skip"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "chell-power-skip-evidence.service" "service")"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+for s in d["services"]:
+    s["component"] = "audio"
+    s["components"] = ["power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "#75(g): seeded requesting-component service record"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#75(g): audio rollback succeeds without service-skip materialization"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#75(g): requesting-component service is not counterpart evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#75(g): created WP file removed when service evidence is skipped"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#75(g): shared record dropped when service evidence is skipped"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "#75(g): requesting-component service dropped by its own service pass"
+}
+
+# ---------------------------------------------------------------------------
+# 76. Out-of-scope legacy shared record with evidence: owner rollback is
+#     a no-op (rc=0, no materialization persisted, file and manifest
+#     semantically unchanged, record still legacy). The custom snippet
+#     overrides CROS_ENABLEMENT_ALLOWED_PREFIXES to exclude the sandbox
+#     target dir before sourcing (run_sandboxed sets a permitting value
+#     in the environment, which the snippet replaces).
+# ---------------------------------------------------------------------------
+test_legacy_shared_out_of_scope() {
+    local sandbox="/tmp/rollback-test-legacy76-out-of-scope"
+    local target evidence_target rc
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#76: seeded legacy WP record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#76: seeded record count"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#76: out-of-scope audio rollback succeeds as no-op"
+    assert_contains "[SKIPPED OUT-OF-SCOPE TARGET]" "$(cat "$sandbox/out.txt")" "#76: shared record skipped as out-of-scope"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#76: no materialization for out-of-scope record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#76: file unchanged for out-of-scope record"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#76: record still legacy (no components materialized) for out-of-scope"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#76: evidence record unchanged for out-of-scope"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#76: record count unchanged for out-of-scope"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -3474,6 +4170,21 @@ test_graphics_real_dry_run_previews
 test_graphics_real_deploy_aware_failure_pre_grub
 test_graphics_real_grub_corrupt_post_modprobe_retry
 test_graphics_real_uninstall_marker_write_failure_aborts
+test_legacy_shared_wp_dual_audio_first_new
+test_legacy_shared_wp_dual_audio_first_existing
+test_legacy_shared_wp_dual_power_first_existing
+test_legacy_shared_wp_single_audio_only
+test_legacy_shared_wp_single_power_only
+test_legacy_shared_modprobe_dual_power_first_new
+test_legacy_shared_modprobe_dual_graphics_first_existing
+test_legacy_shared_counterpart_first
+test_legacy_shared_rollback_all
+test_legacy_shared_dry_run
+test_legacy_shared_new_format_control
+test_legacy_shared_service_group_evidence
+test_legacy_shared_falsy_malformed_components
+test_legacy_shared_truthy_malformed_and_evidence_attribution
+test_legacy_shared_out_of_scope
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"
