@@ -214,7 +214,7 @@
 
   4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才依下方正典說明持久寫入（Fedora：`sudo grubby --update-kernel=ALL --args="pcie_aspm=force"`；Debian/Ubuntu/openSUSE/Arch：將它加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再依說明重新產生並重建；NixOS：加入 `boot.kernelParams`；systemd-boot：加入該條目的 `options` 行），並驗證實際啟動條目，僅在設定產生與 initramfs 重建都成功時才重新開機，並重新量測。移除：以相同方式只撤銷該參數（Fedora：`sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`），重新產生並重建，僅在兩者都成功時才重新開機，並重新量測。每種情況都請量測變更前後差異。
 
-**發行版開機設定說明（正典）：本第 9 節說明為正典程序；快速上手指南第 1 步、上方第 2／11 節的簡短形式，以及 [UNINSTALL.md](UNINSTALL.md)，皆連結至此處。**
+**發行版開機設定說明（正典）：本第 9 節說明為正典程序；快速上手指南第 1 步、上方第 2 節與下方第 11 節的簡短形式，以及 [UNINSTALL.md](UNINSTALL.md)，皆連結至此處。**
 
 * **順序規則——先寫入所有檔案，再做一次最終重建：** 先安裝或還原**所有**檔案（modprobe conf **與**核心參數），再執行**一次**最終成功的 bootloader 重新產生**與** initramfs 重建、驗證實際啟動條目，並**僅在兩者都成功時**才重新開機（腳本的 `|| true` 嘗試不算成功）。重新開機後請驗證：`cat /proc/cmdline`（無 `nomodeset`；僅在你已持久寫入該第 9 節實驗時才會有 `pcie_aspm=force`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
 * **腳本範圍：** `fix-graphics.sh` 僅在 `nomodeset` 分支中嘗試 Debian/Arch GRUB 重新產生（失敗以 `|| true` 容忍），且它在該嘗試**之後**才寫入 modprobe conf；`power/install-power.sh` 寫入相同 modprobe conf，但完全不做重建——因此即使腳本執行「成功」，在所有檔案就位後仍須手動執行最終重建（見下方）。
@@ -261,7 +261,7 @@ sudo grubby --info=ALL | grep -E '^(kernel|args)='
 sudo dracut --regenerate-all --force
 ```
 
-僅在一次開機測試確實有幫助後，才使用 `pcie_aspm=force` 行（第 9 節）。`--update-kernel=ALL` 為持久寫入：它套用至所有條目（與已儲存的預設值，且通常也會更新 `GRUB_CMDLINE_LINUX`／`/etc/kernel/cmdline`），而 `DEFAULT` 或確切的 `kernel=` 路徑僅改變單一條目，並會在下次 kernel 更新時遺失。請依已儲存檔案、逐參數僅還原**你自己的**變更：僅在已儲存檔案中原有 `nomodeset` 且你已移除它時才重新加入；僅在你已加入 `pcie_aspm=force` 時才移除它；單一條目的 `nomodeset` 還原請經由該確切 kernel 路徑，不要使用 `ALL`。在 Silverblue/CoreOS（rpm-ostree）上，請使用 `sudo rpm-ostree kargs --delete=nomodeset`／`sudo rpm-ostree kargs --append=pcie_aspm=force`，重新開機，並以 `rpm-ostree kargs` 與 `cat /proc/cmdline` 驗證。
+僅在一次開機測試確實有幫助後，才使用 `pcie_aspm=force` 行（第 9 節）。`--update-kernel=ALL` 為持久寫入：它套用至所有條目（與已儲存的預設值，且通常也會更新 `GRUB_CMDLINE_LINUX`／`/etc/kernel/cmdline`），而 `DEFAULT` 或確切的 `kernel=` 路徑僅改變單一條目，並會在下次 kernel 更新時遺失。請依已儲存檔案、逐參數僅還原**你自己的**變更：僅在已儲存檔案中原有 `nomodeset` 且你已移除它時才重新加入；僅在你已加入 `pcie_aspm=force` 時才移除它；單一條目的 `nomodeset` 還原請經由該確切 kernel 路徑，不要使用 `ALL`。在 Silverblue/CoreOS（rpm-ostree）上，請使用 `sudo rpm-ostree kargs --delete=nomodeset`／`sudo rpm-ostree kargs --append=pcie_aspm=force`，僅在 kargs 變更成功時才重新開機並確認 `rpm-ostree kargs` 與 `cat /proc/cmdline`。
 
 **NixOS：**
 
@@ -326,16 +326,65 @@ grep -H '^options' /boot/loader/entries/*.conf
     `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 是 repo 針對
     睡眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重新開機，但**未解決本機的
     黑屏問題**（仍須按鍵才亮——使用者已接受此行為；見
-    [VERIFICATION.md](verification.md)）。如想以隔離的 PSR 試驗方式試用，請手動安裝 modprobe 檔案：
+    [VERIFICATION.md](verification.md)）。
+
+    **主要方式——單一變數的 PSR-only 試驗：**僅以試驗檔案中**只有** `options i915 enable_psr=0` 來單獨測試 PSR 候選對策。整份隨附設定還另外設定 FBC/DC 與 iwlwifi，因此整份複製後無論有無變化，都無法歸因於 PSR 本身。
+
+    先檢查基線——在加入試驗檔案前，先記錄目前已生效的設定：
 
     ```bash
-     sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf \
-        /etc/modprobe.d/99-hp-chell-power.conf
+    sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
+    grep i915.enable_psr= /proc/cmdline || true
+    cat /sys/module/i915/parameters/enable_psr
+    ```
+
+    記錄上方 sysfs 讀值得到的 `enable_psr` 基線：若它已經是 `0`，此試驗不會新增任何效果。在 NixOS 上，請改用 `configuration.nix` 中的 `boot.extraModprobeConfig`，不要使用 `/etc/modprobe.d`（見第 9 節正典說明）。
+
+    若試驗檔案已存在，請先備份（`.bak.<timestamp>` 後綴不是 `.conf`，因此 modprobe 會忽略該備份），再建立試驗檔案：
+
+    ```bash
+    [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf "/etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.$(date +%Y%m%d%H%M%S)"
+    printf '%s\n' 'options i915 enable_psr=0' | sudo tee /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    sudo chmod 0644 /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    ```
+
+    然後在放入檔案**之後**，以你的發行版產生器執行**一次**最終成功的 initramfs 重建（第 9 節正典說明；下方為 Debian/Ubuntu 範例 `sudo update-initramfs -u`），並且僅在該重建成功時才重新開機：
+
+    ```bash
     sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
     sudo systemctl reboot
     ```
 
-    請注意 `./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。
+    重新開機後，請驗證試驗是否實際生效：
+
+    ```bash
+    cat /sys/module/i915/parameters/enable_psr
+    grep i915.enable_psr= /proc/cmdline || true
+    ```
+
+    sysfs 讀值預期為 `0`。此試驗不會改變 cmdline grep 的結果（它只設定 modprobe 選項）：cmdline 中的 `i915.enable_psr=` 值或排序較後的 modprobe 檔案可以覆寫試驗檔案，因此若 sysfs 不是 `0`，該結果無法說明 PSR 的效果——請先解決該衝突。其他檔案設定的其他 i915 參數仍會套用。
+
+    **還原：**移除試驗檔案，僅在已建立備份且你想還原試驗前的檔案時，才還原 `.bak.<timestamp>` 備份（見下方註解行），再在移除後**再次**重建 initramfs（依第 9 節使用你的發行版產生器），僅在該次重建成功時才重新開機，並驗證 sysfs 回到已記錄的基線：
+
+    ```bash
+    sudo rm /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    # 僅在上方已建立備份且你想還原試驗前的檔案時：
+    # sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.<timestamp> /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
+    sudo systemctl reboot
+    cat /sys/module/i915/parameters/enable_psr
+    ```
+
+    **組合實驗（次要方式，不是隔離的 PSR 試驗）：**隨附設定仍可作為組合實驗使用——它另外設定 FBC/DC 與 iwlwifi（`options iwlwifi power_save=1 uapsd_disable=0`），因此任何變化都無法歸因於 PSR 本身。若要整份試用，請先自行備份既有的目的檔案（模式相同；後綴不是 `.conf`，因此 modprobe 會忽略該備份），因為手動 `install -D` 不在安裝清單的追蹤範圍內，所以 `--uninstall` 不會還原它：
+
+    ```bash
+    [ ! -e /etc/modprobe.d/99-hp-chell-power.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-power.conf "/etc/modprobe.d/99-hp-chell-power.conf.bak.$(date +%Y%m%d%H%M%S)"
+    sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf /etc/modprobe.d/99-hp-chell-power.conf
+    ```
+
+    然後依第 9 節執行最終重建，並且僅在重建成功時才重新開機。要撤銷：還原備份（若當初不存在備份，則移除該檔案）、再次重建 initramfs，並且僅在該次重建成功時才重新開機。
+
+    請注意 `./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。其 modprobe 部署**是**在安裝清單追蹤範圍內且有備份的。
 
     !!! note
         隨附的 `99-hp-chell-power.conf` 只是省略了上游已移除（>= 7.0）的

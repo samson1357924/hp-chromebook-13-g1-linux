@@ -378,7 +378,7 @@ This guide collects the most common problems encountered when installing and usi
      Measure before/after in every case.
 
 **Distro boot-config note (canonical): this §9 note is the canonical
-procedure; the short forms in Quick Start step 1, §2/§11 above, and
+procedure; the short forms in Quick Start step 1, §2 above and §11 below, and
 [UNINSTALL.md](UNINSTALL.md) link here.**
 
 * **Order rule — all files first, then one final rebuild:** install or
@@ -461,8 +461,9 @@ Restore **only your own** changes per the saved file, per token: re-add
 `nomodeset` removal via that exact kernel path, not `ALL`. On
 Silverblue/CoreOS (rpm-ostree) use
 `sudo rpm-ostree kargs --delete=nomodeset` /
-`sudo rpm-ostree kargs --append=pcie_aspm=force`, reboot, and verify
-with `rpm-ostree kargs` and `cat /proc/cmdline`.
+`sudo rpm-ostree kargs --append=pcie_aspm=force`, then reboot only if
+the kargs change succeeded and verify with `rpm-ostree kargs` and
+`cat /proc/cmdline`.
 
 **NixOS:**
 
@@ -553,21 +554,104 @@ If the ESP is at `/efi` or `/boot/efi`, use that prefix instead of
     fix for suspend/resume black screens. Installed and rebooted on this unit
     2026-08-19, it did **not** resolve the local lid-open black screen (a
     keypress is still needed — accepted behaviour; see
-    [verification.md](verification.md)). To try it as an isolated PSR trial,
-    install the modprobe file manually:
+    [verification.md](verification.md)).
+
+    **Primary — one-variable PSR-only trial:** test the PSR candidate
+    alone with a trial file containing **only**
+    `options i915 enable_psr=0`. The wholesale shipped conf also sets
+    FBC/DC and iwlwifi, so a change (or no change) after copying it
+    wholesale cannot be attributed to PSR alone.
+
+    Inspect the baseline first — record what is already in effect
+    before adding the trial file:
 
     ```bash
-     sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf \
-        /etc/modprobe.d/99-hp-chell-power.conf
+    sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
+    grep i915.enable_psr= /proc/cmdline || true
+    cat /sys/module/i915/parameters/enable_psr
+    ```
+
+    Record the `enable_psr` baseline from the sysfs read above: if it
+    is already `0`, this trial adds nothing. On NixOS, use
+    `boot.extraModprobeConfig` in `configuration.nix` instead of
+    `/etc/modprobe.d` (see the canonical §9 note).
+
+    Back up an existing trial file if present (the `.bak.<timestamp>`
+    suffix is not `.conf`, so modprobe ignores the backup), then
+    create the trial file:
+
+    ```bash
+    [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf "/etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.$(date +%Y%m%d%H%M%S)"
+    printf '%s\n' 'options i915 enable_psr=0' | sudo tee /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    sudo chmod 0644 /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    ```
+
+    Then run ONE final successful initramfs rebuild with your
+    distro's generator AFTER placing the file (canonical §9 note;
+    Debian/Ubuntu example `sudo update-initramfs -u` below) and reboot
+    only if it succeeded:
+
+    ```bash
     sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
     sudo systemctl reboot
     ```
+
+    After reboot, verify the trial actually took effect:
+
+    ```bash
+    cat /sys/module/i915/parameters/enable_psr
+    grep i915.enable_psr= /proc/cmdline || true
+    ```
+
+    Expect `0` from the sysfs read. The cmdline grep is unchanged by
+    this trial (it only sets a modprobe option): a cmdline
+    `i915.enable_psr=` value or a later-sorting modprobe file can
+    override the trial file, so if sysfs is not `0` the result says
+    nothing about PSR — resolve that conflict first. Other i915
+    parameters set by other files still apply.
+
+    **Restore:** remove the trial file, restore the
+    `.bak.<timestamp>` backup only if a backup was made and you want
+    the pre-trial file back (commented line below), then rebuild the
+    initramfs AGAIN after the removal (your distro's generator, per
+    §9) and reboot only if it succeeded, and verify sysfs returns to
+    the recorded baseline:
+
+    ```bash
+    sudo rm /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    # Only if a backup was made above and you want the pre-trial file back:
+    # sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.<timestamp> /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    sudo systemctl reboot
+    cat /sys/module/i915/parameters/enable_psr
+    ```
+
+    **Combined experiment (secondary, not an isolated PSR trial):**
+    the shipped conf remains available as a combined experiment — it
+    also sets FBC/DC and iwlwifi
+    (`options iwlwifi power_save=1 uapsd_disable=0`), so any change
+    cannot be attributed to PSR alone. If you try it wholesale, back
+    up the existing destination yourself first (same pattern; the
+    suffix is not `.conf`, so modprobe ignores the backup), because a
+    manual `install -D` is not manifest-tracked, so `--uninstall`
+    will not restore it:
+
+    ```bash
+    [ ! -e /etc/modprobe.d/99-hp-chell-power.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-power.conf "/etc/modprobe.d/99-hp-chell-power.conf.bak.$(date +%Y%m%d%H%M%S)"
+    sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf /etc/modprobe.d/99-hp-chell-power.conf
+    ```
+
+    Then run the final rebuild per §9 and reboot only if it
+    succeeded. To undo: restore the backup (or remove the file if
+    none existed), rebuild the initramfs again, and reboot only if
+    that rebuild succeeded.
 
     Note `./power/install-power.sh` additionally tries to
     install/enable `tlp` + `thermald` (supported families; see §9),
     deploys the TLP profile, the lid drop-in, and the
     WirePlumber anti-pop rule — it changes many variables, so it is not an
-    isolated PSR trial.
+    isolated PSR trial. Its modprobe deployment is
+    manifest-tracked and backed up.
 
     !!! note
         The shipped `99-hp-chell-power.conf` simply omits the
