@@ -200,6 +200,7 @@ jobs:
           printf 'Hewlett-Packard\n' > "$dmi_chell/sys_vendor"
           printf 'Chell\n' > "$dmi_chell/product_family"
           export CROS_DMI_DIR="$dmi_chell"
+          rm -f /etc/default/c640-battery-limit
           printf 'c640-ec-control SENTINEL simulated-gate\n' > "$dmi_chell/sentinel.expected"
           cp "$dmi_chell/sentinel.expected" /usr/local/bin/c640-ec-control
           chmod +x /usr/local/bin/c640-ec-control
@@ -232,6 +233,7 @@ jobs:
             exit 1
           fi
           DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit --allow-unverified
+          test "$(stat -c '%U:%a' /etc/default/c640-battery-limit)" = "root:600"
           # First enable must leave the unit enabled AND active in
           # the stub state, and the installed unit must verify.
           systemctl is-enabled c640-battery-limit.service
@@ -242,7 +244,9 @@ jobs:
           # the running daemon exactly once. argv.log is truncated
           # first so only this run's invocations are counted.
           : > /tmp/c640-fake-systemctl-state/argv.log
+          chmod 0644 /etc/default/c640-battery-limit
           DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit 85 --allow-unverified
+          test "$(stat -c '%U:%a' /etc/default/c640-battery-limit)" = "root:600"
           restart_lines="$(grep -c '^systemctl restart ' /tmp/c640-fake-systemctl-state/argv.log || true)"
           if [ "$restart_lines" != "1" ]; then
             echo "::error::expected exactly one systemctl restart on second enable-battery-limit run, got $restart_lines (argv.log: $(cat /tmp/c640-fake-systemctl-state/argv.log))"

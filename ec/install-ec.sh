@@ -332,6 +332,7 @@ enable_battery_service() {
     local total_count=""
     local envfile_tmp=""
     local envfile_backup=""
+    local envfile_backup_dir=""
     local envfile_new_content=""
     local envfile_readback_norm=""
     local envfile_snapshot=""
@@ -340,6 +341,13 @@ enable_battery_service() {
     local verify_ok=1
     local advisory_ok=1
     local success_suffix=""
+
+    cleanup_envfile_backup() {
+        local backup_dir="$1"
+        [ -n "$backup_dir" ] || return 0
+        sudo rm -f "$backup_dir/original" 2> /dev/null || true
+        sudo rmdir "$backup_dir" 2> /dev/null || true
+    }
 
     # Preflight BEFORE any backup/mutation: both sources must exist,
     # so a broken tree can never leave a partial install behind.
@@ -427,7 +435,7 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
     backup_file_manifest_aware "$default_file" "ec"
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Deploy and enable $srv_dst with BATTERY_LIMIT=$pct"
-        log_dryrun "Write BATTERY_LIMIT=$pct to $default_file via atomic replace (temp file + chmod 0644 + mv), preserving safe lines and dropping existing BATTERY_LIMIT lines"
+        log_dryrun "Write BATTERY_LIMIT=$pct to $default_file via atomic replace (privileged temp mode 0600), preserving safe lines and dropping existing BATTERY_LIMIT lines"
     else
         if ! sudo install -D -m 0644 "$srv_src" "$srv_dst"; then
             log_error "Battery service unit not installed to $srv_dst; partial install — re-run installer or manually: sudo install -D -m 0644 $srv_src $srv_dst"
@@ -436,7 +444,8 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # Atomic same-directory replace (F2): the new content is the
         # validated preserved safe lines plus exactly one canonical
         # BATTERY_LIMIT line, written to a temp file in the same
-        # directory, chmodded, then mv'd over the target. No in-place
+        # directory, chmodded to root-only 0600, then mv'd over the target.
+        # This also tightens pre-existing configs to 0600. No in-place
         # sed/append ever touches exotic content, and a failure before
         # the mv leaves the original file untouched.
         envfile_new_content="${ENVFILE_PRESERVED}BATTERY_LIMIT=${pct}"$'\n'
@@ -445,29 +454,34 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
             return 1
         fi
         if [ "$envfile_existed" = "1" ]; then
-            if ! envfile_backup="$(sudo mktemp "${default_file}.c640-backup.XXXXXX")" \
-                || ! sudo cp -p "$default_file" "$envfile_backup"; then
+            if ! envfile_backup_dir="$(sudo mktemp -d "${default_file}.c640-backup.XXXXXX")"; then
                 [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
-                [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
+                log_error "BATTERY_LIMIT=$pct not written to $default_file: could not create a private backup directory; original was not modified."
+                return 1
+            fi
+            envfile_backup="$envfile_backup_dir/original"
+            if ! sudo cp -p "$default_file" "$envfile_backup"; then
+                [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+                cleanup_envfile_backup "$envfile_backup_dir"
                 log_error "BATTERY_LIMIT=$pct not written to $default_file: could not preserve the original file and mode; original was not modified."
                 return 1
             fi
         fi
         if ! printf '%s' "$envfile_new_content" | sudo tee "$envfile_tmp" > /dev/null; then
             [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
-            [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
+            cleanup_envfile_backup "$envfile_backup_dir"
             log_error "BATTERY_LIMIT=$pct not written to $default_file: the atomic temporary file could not be written; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
-        if ! sudo chmod 0644 "$envfile_tmp"; then
+        if ! sudo chmod 0600 "$envfile_tmp"; then
             [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
-            [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
-            log_error "BATTERY_LIMIT=$pct not written to $default_file: temporary-file mode could not be set to 0644; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
+            cleanup_envfile_backup "$envfile_backup_dir"
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: temporary-file mode could not be set to root-only 0600; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
         if ! sudo mv "$envfile_tmp" "$default_file"; then
             [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
-            [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
+            cleanup_envfile_backup "$envfile_backup_dir"
             log_error "BATTERY_LIMIT=$pct not written to $default_file: atomic replacement failed; the original file was not modified. Resolve the filesystem error and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
@@ -522,24 +536,18 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
                 envfile_restore_path="could not remove newly-created file; no original backup exists"
             fi
             if [ "$restored" = "1" ]; then
-                if [ -n "$envfile_backup" ] && [ -e "$envfile_backup" ]; then
-                    sudo rm -f "$envfile_backup" 2> /dev/null || true
-                fi
+                cleanup_envfile_backup "$envfile_backup_dir"
                 envfile_restore_path="original bytes and mode restored"
             else
                 if [ "$envfile_existed" = "1" ]; then
-                    envfile_restore_path="RECOVERY COPY retained at $envfile_backup; restore it to $default_file"
+                    envfile_restore_path="RECOVERY COPY retained at $envfile_backup; restore it to $default_file (private directory $envfile_backup_dir)"
                 fi
             fi
-            if [ -n "$envfile_tmp" ] && [ -e "$envfile_tmp" ]; then
-                sudo rm -f "$envfile_tmp" 2> /dev/null || true
-            fi
+            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
             log_error "BATTERY_LIMIT=$pct written to $default_file but readback verification failed (reject='${ENVFILE_REJECT:-}' count=${ENVFILE_COUNT:-} normalized='${envfile_readback_norm:-}' canonical=$canonical_count total=$total_count); battery protection was not enabled; $envfile_restore_path. Check and repair the file, then rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
-        if [ -n "$envfile_backup" ] && [ -e "$envfile_backup" ]; then
-            sudo rm -f "$envfile_backup" 2> /dev/null || true
-        fi
+        cleanup_envfile_backup "$envfile_backup_dir"
         # Record pre-install service state BEFORE enabling: the
         # manifest is first-record-wins, so was_enabled/was_active
         # must snapshot the state before this install enables the

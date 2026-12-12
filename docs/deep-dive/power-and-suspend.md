@@ -8,7 +8,8 @@ Chell exposes `[s2idle] deep` (s2idle default, deep available; no hardware S0ix 
 - Battery limit: `ec/systemd/c640-battery-limit.service` (90% default,
   configurable via `/etc/default/c640-battery-limit` `BATTERY_LIMIT=85` —
   restart a running daemon with `sudo systemctl restart c640-battery-limit`;
-  enable via `./ec/install-ec.sh --enable-battery-limit 85`)
+  enable via `./ec/install-ec.sh --enable-battery-limit 85`; edit the
+  root-only config with `sudoedit /etc/default/c640-battery-limit`)
   — `Restart=always` covers crashes, not explicit `systemctl stop`
   (stop is intentional maintenance). Keep the config to single-line
   assignments; unsupported syntax warns and skips resume evaluation.
