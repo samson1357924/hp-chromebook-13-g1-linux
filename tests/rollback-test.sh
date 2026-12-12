@@ -1558,7 +1558,7 @@ test_dry_run_rollback_structural_corrupt() {
 # ---------------------------------------------------------------------------
 test_was_existing_variants() {
     local variant sandbox manifest target rc kept dropped
-    for variant in null zero missing string_false one backup_path_numeric; do
+    for variant in null zero missing string_false one backup_path_numeric contradictory; do
         make_sandbox sandbox
         manifest="$sandbox/manifest/install-manifest.json"
         target="$sandbox/etc/demo.conf"
@@ -1592,6 +1592,9 @@ for r in d["records"]:
             r["was_existing"] = 1
         elif variant == "backup_path_numeric":
             r["backup_path"] = 123
+        elif variant == "contradictory":
+            # created file, yet a real original backup is recorded
+            r["was_existing"] = False
 json.dump(d, open(mp, "w"), indent=2)
 EOF
 
@@ -1608,8 +1611,9 @@ EOF
         assert_eq "False" "$dropped" "successful sibling dropped despite $variant"
     done
 
-    # directory target with a non-boolean was_existing must never be rmtree'd
-    for variant in null zero string_false one; do
+    # directory target with a non-boolean or contradictory was_existing must
+    # never be rmtree'd
+    for variant in null zero string_false one contradictory; do
         make_sandbox sandbox
         manifest="$sandbox/manifest/install-manifest.json"
         target="$sandbox/etc/appdir"
@@ -1625,7 +1629,7 @@ EOF
         as_root python3 - "$manifest" "$target" "$variant" << 'EOF'
 import json, sys
 mp, target, variant = sys.argv[1:4]
-value = {"null": None, "zero": 0, "string_false": "false", "one": 1}[variant]
+value = {"null": None, "zero": 0, "string_false": "false", "one": 1, "contradictory": False}[variant]
 d = json.load(open(mp))
 for r in d["records"]:
     if r["target"] == target:
@@ -1643,6 +1647,52 @@ EOF
         kept="$(python3 -c 'import json,sys; print(any(r.get("target") == sys.argv[2] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest" "$target")"
         assert_eq "True" "$kept" "directory record kept for was_existing=$variant"
     done
+
+    # positive controls: was_existing false with no original backup (""
+    # or missing key) still means "created by us" and is deleted with rc 0
+    for variant in empty_path no_key; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/created.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/created.conf" "demo"
+        '
+        echo "CREATED" > "$target"
+        if [ "$variant" = "no_key" ]; then
+            as_root python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+del d["records"][0]["backup_path"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        fi
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "false+$variant control still rolls back (rc=0)"
+        if [ ! -e "$target" ]; then ok; else fail "false+$variant control must still delete the created file"; fi
+    done
+
+    # contradictory record is untrusted for the validators too
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"demo","was_existing":false,"backup_path":"/some/backup"}],"services":[],"groups":[]}\n' "$sandbox" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_validate || rc=$?
+        echo "$rc" > "$2/validate.rc"
+        rc=0
+        manifest_has_target "$2/etc/demo.conf" || rc=$?
+        echo "$rc" > "$2/has.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/validate.rc")" "manifest_validate rejects the contradictory record (rc=2)"
+    assert_eq "2" "$(cat "$sandbox/has.rc")" "manifest_has_target rejects the contradictory record (rc=2)"
 }
 
 # ---------------------------------------------------------------------------
@@ -1706,7 +1756,8 @@ EOF
 test_service_flag_variants() {
     local variant sandbox manifest rc
     for variant in enabled_null enabled_zero enabled_missing enabled_string enabled_one \
-        active_null active_zero active_missing active_string active_one; do
+        active_null active_zero active_missing active_string active_one \
+        component_null component_missing component_numeric component_empty; do
         make_sandbox sandbox
         manifest="$sandbox/manifest/install-manifest.json"
         mkdir -p "$sandbox/backups" "$sandbox/manifest"
@@ -1737,6 +1788,14 @@ elif variant == "active_string":
     rec["was_active"] = "false"
 elif variant == "active_one":
     rec["was_active"] = 1
+elif variant == "component_null":
+    rec["component"] = None
+elif variant == "component_missing":
+    del rec["component"]
+elif variant == "component_numeric":
+    rec["component"] = 123
+elif variant == "component_empty":
+    rec["component"] = ""
 sibling = {"name": "demo2.service", "component": "demo", "was_enabled": False, "was_active": False}
 json.dump({"version": "2.0", "records": [], "services": [rec, sibling], "groups": []}, open(mp, "w"), indent=2)
 EOF
@@ -1756,7 +1815,66 @@ EOF
             "$(sort "$sandbox/systemctl.log")" "valid sibling service still processed despite $variant"
         assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$manifest")" "service $variant record kept"
         assert_eq "demo.service" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0]["name"])' "$manifest")" "service $variant is the kept record"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "manifest_validate must reject $variant (rc=$rc)"; fi
     done
+
+    # "all" must not act on an unattributable service either, while a valid
+    # sibling is still processed
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [
+               {"name": "bad.service", "component": None, "was_enabled": False, "was_active": False},
+               {"name": "good.service", "component": "demo", "was_enabled": False, "was_active": False},
+           ], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "all rollback must fail on an unattributable service (rc=$rc)"; fi
+    if grep -q "bad.service" "$sandbox/systemctl.log"; then
+        fail "all rollback must not invoke systemctl for an unattributable service"
+    else
+        ok
+    fi
+    assert_eq "$(printf 'disable good.service\nstop good.service' | sort)" "$(sort "$sandbox/systemctl.log")" "valid sibling service processed under all"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$manifest")" "unattributable service record kept under all"
+    assert_eq "bad.service" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0]["name"])' "$manifest")" "kept record is the unattributable one"
+
+    # the ONLY entry is an unattributable service: it is a reported failure,
+    # so the misleading "nothing to rollback" warning must not print too
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "bad.service", "component": None, "was_enabled": False, "was_active": False}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "unattributable-only service rollback must fail (rc=$rc)"; fi
+    assert_contains "[FAILED]" "$(cat "$sandbox/out.txt")" "unattributable-only service is reported"
+    if grep -q "no manifest records matched" "$sandbox/out.txt"; then
+        fail "unattributable-only service must not print the nothing-to-rollback warning"
+    else
+        ok
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2419,8 +2537,8 @@ test_backup_timestamp_collision() {
 # 43. reinstall fast path verifies the recorded backup still exists: a
 #     deleted backup is refreshed, an intact one is kept
 # ---------------------------------------------------------------------------
-test_reinstall_refreshes_missing_backup() {
-    local sandbox manifest target bp1 bp2
+test_reinstall_missing_backup_fails_closed() {
+    local sandbox manifest target bp1 bp2 rc
     make_sandbox sandbox
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
@@ -2442,19 +2560,111 @@ test_reinstall_refreshes_missing_backup() {
     assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reinstall with an intact backup creates no new backup"
     assert_eq "$bp1" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")" "reinstall keeps the recorded backup path"
 
-    # backup gone: reinstall creates a fresh one and refreshes the record
+    # provably deleted backup: reinstall FAILS CLOSED instead of
+    # re-baselining the installed CUSTOM file as the original
+    echo "CUSTOM" > "$target"
     as_root rm "$bp1"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "reinstall with a deleted recorded backup must fail (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "failed reinstall leaves the manifest byte-identical"
+    assert_eq "CUSTOM" "$(cat "$target")" "failed reinstall leaves the target untouched"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "failed reinstall creates no new backup"
+    assert_contains "refusing to re-baseline" "$(cat "$sandbox/out.txt")" "re-baseline refusal is reported"
+
+    # rollback afterwards must still fail and keep the record (no fake success)
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "rollback after a failed reinstall must fail (rc=$rc)"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "record kept after the failed rollback"
+    assert_eq "CUSTOM" "$(cat "$target")" "failed rollback leaves the target"
+
+    # target ALSO missing: the record must not flip to was_existing=false
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     '
+    bp1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
+    echo "CUSTOM" > "$target"
+    as_root rm "$bp1" "$target"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "reinstall with missing target and backup must fail (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "missing target/backup leaves the manifest unchanged"
+    assert_eq "True True $bp1" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"][0]; print(r["was_existing"], bool(r["backup_path"]), r["backup_path"])' "$manifest")" "record still says was_existing=true with the original path"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "rollback with missing target and backup must fail (rc=$rc)"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "record kept after the missing-target rollback"
+
+    # reader error (rc>=2) must abort too, never keep silently. Override the
+    # reader so the test cannot silently stop exercising the branch if the
+    # library source changes.
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_recorded_backup() { return 2; }
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "a failing recorded-backup reader must abort the reinstall (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "reader error leaves the manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reader error creates no new backup"
+
+    # dry-run: warn "would refuse", preview only, rc 0
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run with a missing backup previews (rc=0)"
+    assert_contains "would refuse" "$(cat "$sandbox/out.txt")" "dry-run warns that a real run would refuse"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "dry-run leaves the manifest unchanged"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "dry-run creates no new backup"
+
+    # force=1 (explicit opt-in) still refreshes the baseline
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    bp1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
+    echo "CUSTOM" > "$target"
+    as_root rm "$bp1"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo" 1
+    ')"
+    assert_eq "0" "$rc" "force refresh still succeeds"
     bp2="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
-    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ -e "$bp2" ]; then
+    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ "$(cat "$bp2")" = "CUSTOM" ]; then
         ok
     else
-        fail "missing recorded backup must be refreshed ('$bp1' -> '$bp2')"
+        fail "force refresh must record the current CUSTOM content as the new baseline"
     fi
-    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "refresh creates exactly one new backup"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    assert_eq "CUSTOM" "$(cat "$target")" "rollback after force refresh restores the refreshed baseline"
 
     # legacy record without backup_path keeps the old keep-the-backup
     # behavior even when the glob backup is gone (manifest byte-identical)
@@ -3788,57 +3998,115 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# 60. invalid matching group/service records are replaced by the validated
-#     snapshot, manifest_group_recorded reports them untrusted (2), and
-#     unrelated malformed entries survive a writer untouched.
+# 60. matching malformed group/service records make the writers FAIL CLOSED
+#     (manifest byte-identical, record preserved), manifest_group_recorded
+#     reports them untrusted (2), duplicates refuse, valid-only is a no-op,
+#     and unrelated malformed entries survive a writer untouched.
 # ---------------------------------------------------------------------------
-test_manifest_invalid_record_replacement() {
-    local sandbox manifest
+test_manifest_matching_malformed_refused() {
+    local sandbox manifest rc variant
+
+    # matching malformed group records are refused, never replaced by live
+    # state
+    for variant in member_zero member_missing; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/manifest"
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+rec = {"group": "plugdev", "user": "testuser", "component": "ec", "was_member": True}
+if variant == "member_zero":
+    rec["was_member"] = 0
+else:
+    del rec["was_member"]
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [rec]}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_group_recorded "plugdev" "testuser" "ec" || rc=$?
+            echo "$rc" > "$2/group.rc"
+            manifest_add_group "plugdev" "testuser" "ec" "1" || echo refused > "$2/add.out"
+        '
+        assert_eq "2" "$(cat "$sandbox/group.rc")" "group $variant stays untrusted (rc=2)"
+        assert_eq "refused" "$(cat "$sandbox/add.out" 2> /dev/null || true)" "group $variant write is refused"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "group $variant refusal preserves the manifest"
+    done
+
+    # matching malformed service records are refused even when the live
+    # state would produce a "nice" replacement
+    for variant in enabled_null enabled_zero; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        install_systemctl_state_stub "$sandbox"
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+rec = {"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}
+rec["was_enabled"] = None if variant == "enabled_null" else 0
+json.dump({"version": "2.0", "records": [], "services": [rec], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_IS_ENABLED_RC=0 STUB_IS_ACTIVE_RC=0
+            source "$1/lib/backup.sh"
+            manifest_add_service "demo.service" "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "service $variant write must be refused (rc=$rc)"; fi
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "service $variant refusal preserves the manifest"
+    done
+
+    # duplicate valid+invalid: refuse, preserve both
     make_sandbox sandbox
     manifest="$sandbox/manifest/install-manifest.json"
-    mkdir -p "$sandbox/manifest" "$sandbox/stub"
-    install_sudo_shim "$sandbox"
-    install_systemctl_state_stub "$sandbox"
+    mkdir -p "$sandbox/manifest"
     python3 - "$manifest" << 'EOF'
 import json, sys
 json.dump({"version": "2.0", "records": [], "services": [],
-           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": 0}]},
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": True},
+                      {"group": "plugdev", "user": "testuser", "component": "ec", "was_member": 0}]},
           open(sys.argv[1], "w"), indent=2)
 EOF
-    run_sandboxed "$sandbox" '
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        rc=0
-        manifest_group_recorded "plugdev" "testuser" "ec" || rc=$?
-        echo "$rc" > "$2/group.rc"
-        manifest_add_group "plugdev" "testuser" "ec" "1"
-    '
-    assert_eq "2" "$(cat "$sandbox/group.rc")" "malformed matching group record is untrusted (rc=2)"
-    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["groups"]))' "$manifest")" "invalid matching group record is replaced, not duplicated"
-    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$manifest")" "replaced group record carries the validated snapshot"
+        manifest_add_group "plugdev" "testuser" "ec" "0"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "duplicate valid+invalid group write must be refused (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "duplicate valid+invalid group records both preserved"
 
-    # matching malformed service record is replaced with the live snapshot
+    # valid-only matching record: first wins, no write at all
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
     python3 - "$manifest" << 'EOF'
 import json, sys
-mp = sys.argv[1]
-d = json.load(open(mp))
-d["services"] = [{"name": "demo.service", "component": "demo", "was_enabled": 0, "was_active": False}]
-json.dump(d, open(mp, "w"), indent=2)
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": True}]},
+          open(sys.argv[1], "w"), indent=2)
 EOF
-    run_sandboxed "$sandbox" '
-        export PATH="$2/stub:$PATH"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_service "demo.service" "demo"
-    '
-    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$manifest")" "invalid matching service record is replaced"
-    assert_eq "False False" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$manifest")" "replaced service record carries real booleans"
+        manifest_add_group "plugdev" "testuser" "ec" "0"
+    ')"
+    assert_eq "0" "$rc" "valid-only matching group write succeeds as a no-op"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "valid-only matching group manifest byte-identical"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$manifest")" "valid matching group record not overwritten"
 
     # unrelated malformed entries are preserved by a writer
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
     python3 - "$manifest" << 'EOF'
 import json, sys
-mp = sys.argv[1]
-d = json.load(open(mp))
-d["records"] = [{"target": 123, "component": "other", "was_existing": True}]
-json.dump(d, open(mp, "w"), indent=2)
+json.dump({"version": "2.0",
+           "records": [{"target": 123, "component": "other", "was_existing": True}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
 EOF
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
@@ -3847,41 +4115,36 @@ EOF
     assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "unrelated malformed record preserved by a writer"
     assert_eq "123" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["target"])' "$manifest")" "unrelated malformed record kept as-is"
 
-    # a valid matching record is never discarded in favor of the snapshot
-    python3 - "$manifest" << 'EOF'
+    # manifest_add_entry: matching malformed record refused
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/etc"
+    python3 - "$manifest" "$sandbox/etc/demo.conf" << 'EOF'
 import json, sys
-mp = sys.argv[1]
-d = json.load(open(mp))
-d["groups"] = [
-    {"group": "plugdev", "user": "testuser", "component": "ec", "was_member": True},
-    {"group": "plugdev", "user": "testuser", "component": "ec", "was_member": 0},
-]
-json.dump(d, open(mp, "w"), indent=2)
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": None}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
 EOF
-    run_sandboxed "$sandbox" '
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_group "plugdev" "testuser" "ec" "0"
-    '
-    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["groups"]))' "$manifest")" "only the invalid matching group record is dropped"
-    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$manifest")" "first valid matching group record wins over the snapshot"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "add_entry over a matching malformed record must be refused (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "add_entry refusal preserves the manifest"
 
-    python3 - "$manifest" << 'EOF'
-import json, sys
-mp = sys.argv[1]
-d = json.load(open(mp))
-d["services"] = [
-    {"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": False},
-    {"name": "demo.service", "component": "demo", "was_enabled": 0, "was_active": False},
-]
-json.dump(d, open(mp, "w"), indent=2)
-EOF
-    run_sandboxed "$sandbox" '
-        export PATH="$2/stub:$PATH"
+    # manifest_add_entry: minting the contradictory record is refused
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/etc"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_service "demo.service" "demo"
-    '
-    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$manifest")" "only the invalid matching service record is dropped"
-    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0]["was_enabled"])' "$manifest")" "first valid matching service record wins over the snapshot"
+        manifest_add_entry "$2/etc/new.conf" "demo" "0" "/var/backups/original"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "minting was_existing=false with a backup_path must be refused (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "contradiction refusal preserves the manifest"
 }
 
 # ---------------------------------------------------------------------------
@@ -3889,7 +4152,7 @@ EOF
 # ---------------------------------------------------------------------------
 test_list_populated() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
 
     cat > "$sandbox/manifest/install-manifest.json" << 'EOF'
@@ -3933,7 +4196,7 @@ EOF
         if [ "${ROLLBACK_TEST_REQUIRE_PRE312_PYTHON:-0}" = "1" ]; then
             fail "--list pre-3.12 matrix required (ROLLBACK_TEST_REQUIRE_PRE312_PYTHON=1) but neither python3.10 nor python3.11 (named or default) was exercised"
         else
-            echo "SKIP: --list pre-3.12 interpreter checks (python3.10/python3.11) not exercised; not required for ordinary runs"
+            skip "--list pre-3.12 interpreter checks (python3.10/python3.11) not exercised; not required for ordinary runs"
         fi
     fi
 }
@@ -3943,7 +4206,7 @@ EOF
 # ---------------------------------------------------------------------------
 test_list_empty() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     echo '{"version":"2.0","records":[],"services":[],"groups":[]}' \
         > "$sandbox/manifest/install-manifest.json"
@@ -3962,7 +4225,7 @@ test_list_empty() {
 # ---------------------------------------------------------------------------
 test_list_no_manifest() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
 
     local rc=0
@@ -3982,7 +4245,7 @@ test_list_no_manifest() {
 # ---------------------------------------------------------------------------
 test_list_corrupt_manifest() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '{ not json\n\n\n' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -3998,7 +4261,7 @@ test_list_corrupt_manifest() {
 # ---------------------------------------------------------------------------
 test_list_zero_byte_manifest() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4019,7 +4282,7 @@ test_list_zero_byte_manifest() {
 # ---------------------------------------------------------------------------
 test_list_records_not_list() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '{"records":{}}\n' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4042,7 +4305,7 @@ test_list_records_not_list() {
 # ---------------------------------------------------------------------------
 test_list_top_level_array() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '[]\n' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4065,7 +4328,7 @@ test_list_top_level_array() {
 # ---------------------------------------------------------------------------
 test_list_missing_records() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '%s\n' '{"version":"2.0","services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4081,7 +4344,7 @@ test_list_missing_records() {
 # ---------------------------------------------------------------------------
 test_list_mixed_valid_then_nonobject_record() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
 
     printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/a.conf","component":"demo","installed_at":"2026-01-01 00:00:00"},null],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
@@ -4106,7 +4369,7 @@ test_list_mixed_valid_then_nonobject_record() {
 # ---------------------------------------------------------------------------
 test_list_bad_field_types() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
 
     printf '%s\n' '{"version":"2.0","records":[{"target":123,"component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
@@ -4137,7 +4400,7 @@ test_list_bad_field_types() {
 # ---------------------------------------------------------------------------
 test_list_legacy_record_without_optional_fields() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '%s\n' '{"version":"1.0","records":[{"target":"/etc/legacy.conf","component":"demo","was_existing":true,"extra_record_key":"extra"}],"future_top":123}' > "$sandbox/manifest/install-manifest.json"
 
@@ -4161,7 +4424,7 @@ test_list_legacy_record_without_optional_fields() {
 # ---------------------------------------------------------------------------
 test_list_surrogate_and_controls_escaped() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/a.conf","component":"demo","installed_at":"2026-01-01 00:00:00"},{"target":"/etc/\ud800","component":"demo2","installed_at":"2026-01-02 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4275,7 +4538,7 @@ test_list_surrogate_and_controls_escaped() {
 # ---------------------------------------------------------------------------
 test_list_services_groups_wrong_type() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '%s\n' '{"version":"2.0","records":[],"services":{},"groups":[]}' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4298,7 +4561,7 @@ test_list_services_groups_wrong_type() {
 # ---------------------------------------------------------------------------
 test_list_invalid_utf8_manifest() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '{"version":"2.0","records":[{"target":"/etc/\xff.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4315,7 +4578,7 @@ test_list_invalid_utf8_manifest() {
 # ---------------------------------------------------------------------------
 test_list_nonregular_manifest() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest/install-manifest.json"
 
     local rc=0
@@ -4373,7 +4636,7 @@ test_list_nonregular_manifest() {
 # ---------------------------------------------------------------------------
 test_list_no_python_fallback() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/demo.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
 
@@ -4403,7 +4666,7 @@ test_list_no_python_fallback() {
 # ---------------------------------------------------------------------------
 test_list_backup_ls_failure() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/fakebin"
     printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/demo.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
     printf '#!/bin/sh\nexit 2\n' > "$sandbox/fakebin/ls"
@@ -4428,7 +4691,7 @@ test_list_backup_ls_failure() {
 # ---------------------------------------------------------------------------
 test_list_raw_utf8_ascii_locale() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '{"version":"2.0","records":[{"target":"/etc/caf\xc3\xa9.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
 
@@ -4455,7 +4718,7 @@ test_list_raw_utf8_ascii_locale() {
 # ---------------------------------------------------------------------------
 test_list_write_failures() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '%s\n' '{"version":"2.0","records":[{"target":"/etc/demo.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
 
@@ -4497,7 +4760,7 @@ test_list_write_failures() {
 # ---------------------------------------------------------------------------
 test_list_bom_manifest() {
     local sandbox
-    sandbox="$(mktemp -d /tmp/rollback-test-list-XXXXXX)"
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     printf '\357\273\277%s\n' '{"version":"2.0","records":[{"target":"/etc/demo.conf","component":"demo","installed_at":"2026-01-01 00:00:00"}],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
@@ -4553,7 +4816,7 @@ run_test test_rollback_manifest_write
 run_test test_group_remove_success
 run_test test_backup_staging_failure
 run_test test_backup_timestamp_collision
-run_test test_reinstall_refreshes_missing_backup
+run_test test_reinstall_missing_backup_fails_closed
 run_test test_meson_plan_retry
 run_test test_meson_plan_lists_and_filter
 run_test test_restore_preserves_metadata
@@ -4570,7 +4833,7 @@ run_test test_rollback_match_warning
 run_test test_rollback_glob_escape
 run_test test_rollback_backup_path_containment
 run_test test_group_remove_stale_record
-run_test test_manifest_invalid_record_replacement
+run_test test_manifest_matching_malformed_refused
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest

@@ -80,7 +80,8 @@ def load_for_write_or_exit(mp):
     # FIFO would hang and a directory would fail halfway through a write.
     # Only the container is validated here: unrelated malformed entries are
     # deliberately preserved (rollback reports them), never dropped by a
-    # writer that did not set out to change them.
+    # writer that did not set out to change them. A writer targeting a
+    # matching malformed entry refuses instead of replacing it.
     data, kind, detail = load_manifest(mp)
     if kind == "ok":
         return data
@@ -123,17 +124,28 @@ def save_or_exit(mp, data):
 def valid_record(rec):
     # Strict record typing: flags must be REAL JSON booleans. A missing
     # was_existing is corrupt/legacy-unknown, never inferred as False.
-    return (isinstance(rec, dict)
+    if not (isinstance(rec, dict)
             and isinstance(rec.get("target"), str) and bool(rec["target"])
             and isinstance(rec.get("component"), str) and bool(rec["component"])
             and isinstance(rec.get("was_existing"), bool)
             # "backup_path": null is rejected deliberately: no writer emits
             # it, and a present-but-null path must not silently mean "none".
-            and ("backup_path" not in rec or isinstance(rec["backup_path"], str)))
+            and ("backup_path" not in rec or isinstance(rec["backup_path"], str))):
+        return False
+    # A created file has no original to restore: was_existing false with a
+    # non-empty backup_path is contradictory (rollback would delete the
+    # target and ignore the real backup). false+"" and false+missing are
+    # valid because writers emit "" for created files.
+    if rec["was_existing"] is False and rec.get("backup_path"):
+        return False
+    return True
 
 def valid_service(svc):
     return (isinstance(svc, dict)
             and isinstance(svc.get("name"), str) and bool(svc["name"])
+            # mirror valid_group: a service without an attributable
+            # component must never be acted on
+            and isinstance(svc.get("component"), str) and bool(svc["component"])
             and isinstance(svc.get("was_enabled"), bool)
             and isinstance(svc.get("was_active"), bool))
 
@@ -345,11 +357,11 @@ backup_file_manifest_aware() {
     # $1=target $2=component [$3=force refresh: 1 backs up even if tracked]
     # On re-install of an already-tracked target, keep the ORIGINAL backup
     # (first backup) instead of overwriting it with our custom version, so
-    # rollback can always restore the pre-customization file - unless the
-    # recorded backup is gone, in which case a fresh backup is taken and the
-    # record refreshed (see the fast-path check below). Force refresh is used
-    # when the target has reverted to a package-provided file (e.g. after an
-    # alsa-ucm-conf upgrade) so rollback restores the upgraded file.
+    # rollback can always restore the pre-customization file. If the recorded
+    # backup is provably gone, reinstall FAILS CLOSED rather than re-baseline
+    # the installed file as the original. Force refresh (explicit opt-in) is
+    # used when the target has reverted to a package-provided file (e.g.
+    # after an alsa-ucm-conf upgrade) so rollback restores the upgraded file.
     local target="$1" component="$2" force="${3:-0}"
     local existed=0
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -376,30 +388,45 @@ backup_file_manifest_aware() {
     fi
 
     if [ "$force" != "1" ] && [ "$has_rc" -eq 0 ]; then
-        # The recorded backup may have been deleted since install: keeping
-        # it then would leave rollback with nothing to restore, so refresh
-        # the backup/record instead. Trade-off (accepted in review): the
-        # current target becomes the new "original", so if the old backup
-        # is really gone the true pre-install file is not recoverable -
-        # better than a record that guarantees a failed rollback. Legacy
-        # records without backup_path keep the old first-backup behavior.
+        # Never implicitly re-baseline an installed target: a missing or
+        # untrustworthy recorded original backup fails closed with manifest
+        # and target untouched (was_existing must not flip). Recovery is
+        # manual (restore the backup) or an explicit force refresh.
         local recorded_backup="" bp_rc=0 absent_rc=0
         recorded_backup="$(manifest_recorded_backup "$target")" || bp_rc=$?
         if [ "$bp_rc" -eq 0 ] && [ -n "$recorded_backup" ]; then
             # A root-owned 0700 backup tree is invisible to an unprivileged
-            # caller, so -e alone would wrongly re-baseline an intact
-            # backup. path_absent probes via sudo -n, and an unprovable
-            # absence (2) keeps the backup rather than overwriting it.
+            # caller, so path_absent probes via sudo -n; 1 (exists) and 2
+            # (unknown) both keep the original.
             path_absent "$recorded_backup" || absent_rc=$?
-            if [ "$absent_rc" -eq 0 ]; then
-                log_warn "Recorded backup $recorded_backup for $target is missing; creating a fresh backup."
-            else
-                log_info "Reinstall: keeping original backup for $target"
-                return 0
-            fi
-        else
+            case "$absent_rc" in
+                0)
+                    if [ "${DRY_RUN:-0}" = "1" ]; then
+                        log_warn "Dry-run: recorded backup $recorded_backup for $target is missing; a real reinstall would refuse to re-baseline it."
+                        return 0
+                    fi
+                    log_error "Recorded backup $recorded_backup for $target is missing; refusing to re-baseline the installed file as the original. Restore the backup or use an explicit force refresh."
+                    return 1
+                    ;;
+                1 | 2)
+                    log_info "Reinstall: keeping original backup for $target"
+                    return 0
+                    ;;
+            esac
+        elif [ "$bp_rc" -eq 1 ]; then
+            # Legacy record without a recorded path: keep the first backup
+            # (rollback's legacy glob fallback still applies).
             log_info "Reinstall: keeping original backup for $target"
             return 0
+        else
+            # rc>=2 (incl. unreadable) or rc=0 with empty output: the reader
+            # cannot be trusted, so do not touch the target.
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_warn "Dry-run: recorded backup path for $target cannot be trusted; a real reinstall would abort."
+                return 0
+            fi
+            log_error "Cannot trust the recorded backup path for $target; refusing to reinstall over it."
+            return 1
         fi
     fi
 
@@ -544,18 +571,19 @@ def is_match(s):
     return isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
 
 matching = [s for s in data["services"] if is_match(s)]
-valid_matches = [s for s in matching if valid_service(s)]
-# First valid record wins; matching malformed records are dropped (install
-# is about to change the state and uninstall would refuse them). The new
-# snapshot is appended only when no valid match was recorded.
-if not valid_matches or len(valid_matches) != len(matching):
-    data["services"] = [s for s in data["services"] if not (is_match(s) and not valid_service(s))]
-    if not valid_matches:
-        data["services"].append({
-            "name": name, "component": comp,
-            "was_enabled": enabled == "1", "was_active": active == "1"
-        })
-    save_or_exit(mp, data)
+# Fail closed on a matching malformed record: it may be the only copy of the
+# pre-install state, so never replace it with live installer-created state.
+if any(not valid_service(s) for s in matching):
+    print(f"Error: install manifest {mp}: matching service record for {name} is malformed; refusing to overwrite it with live state.", file=sys.stderr)
+    sys.exit(1)
+if matching:
+    # first record wins: the recorded pre-install state stays untouched
+    sys.exit(0)
+data["services"].append({
+    "name": name, "component": comp,
+    "was_enabled": enabled == "1", "was_active": active == "1"
+})
+save_or_exit(mp, data)
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
 }
 
@@ -593,18 +621,19 @@ def is_match(g):
     return isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp
 
 matching = [g for g in data["groups"] if is_match(g)]
-valid_matches = [g for g in matching if valid_group(g)]
-# First valid record wins; matching malformed records are dropped (install
-# is about to change the state and uninstall would refuse them). The new
-# snapshot is appended only when no valid match was recorded.
-if not valid_matches or len(valid_matches) != len(matching):
-    data["groups"] = [g for g in data["groups"] if not (is_match(g) and not valid_group(g))]
-    if not valid_matches:
-        data["groups"].append({
-            "group": group, "user": user, "component": comp,
-            "was_member": member == "1"
-        })
-    save_or_exit(mp, data)
+# Fail closed on a matching malformed record: it may be the only copy of the
+# pre-install state, so never replace it with live installer-created state.
+if any(not valid_group(g) for g in matching):
+    print(f"Error: install manifest {mp}: matching group record for {user}@{group} is malformed; refusing to overwrite it with live state.", file=sys.stderr)
+    sys.exit(1)
+if matching:
+    # first record wins: the recorded pre-install state stays untouched
+    sys.exit(0)
+data["groups"].append({
+    "group": group, "user": user, "component": comp,
+    "was_member": member == "1"
+})
+save_or_exit(mp, data)
 ' "$MANIFEST_FILE" "$1" "$2" "$3" "$was_member" || return 1
 }
 
@@ -863,6 +892,16 @@ data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
+matching = [r for r in data["records"] if isinstance(r, dict) and r.get("target") == target]
+# Fail closed on a matching malformed record: it may be the only copy of the
+# pre-install state, so never overwrite it with a new snapshot.
+if any(not valid_record(r) for r in matching):
+    print(f"Error: install manifest {manifest_path}: matching record for {target} is malformed; refusing to overwrite it.", file=sys.stderr)
+    sys.exit(1)
+# Never mint the contradictory state (created file with an original backup).
+if not existing and bp:
+    print(f"Error: install manifest {manifest_path}: refusing to record a created file with a backup_path.", file=sys.stderr)
+    sys.exit(1)
 data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and r.get("target") == target)]
 data["records"].append({
     "target": target,
@@ -1157,6 +1196,11 @@ for svc in services:
     try:
         if not isinstance(svc, dict):
             raise ValueError(f"malformed service record (not an object): {svc!r}")
+        # Unattributable component: fail it BEFORE the filter (which would
+        # otherwise skip it for a specific component, and let "all" act on
+        # it): keep the record, count a failure, call no systemctl.
+        if not isinstance(svc.get("component"), str) or not svc["component"]:
+            raise ValueError(f"malformed service record (component is not a non-empty string): {svc!r}")
         if target_comp != "all" and svc.get("component") != target_comp:
             remaining_services.append(svc)
             continue
@@ -1239,6 +1283,11 @@ for rec in records:
             raise ValueError(f"malformed record (was_existing is not a real boolean): {rec!r}")
         if "backup_path" in rec and not isinstance(rec["backup_path"], str):
             raise ValueError(f"malformed record (backup_path is not a string): {rec!r}")
+        # Contradictory state: a created file cannot have an original
+        # backup. Never let it reach the unlink/rmtree branch, which would
+        # delete the target and ignore the backup.
+        if rec["was_existing"] is False and rec.get("backup_path"):
+            raise ValueError(f"contradictory record (was_existing is false but backup_path is set): {rec!r}")
         was_existing = rec["was_existing"]
         real = os.path.realpath(target)
         if real in PROTECTED_DIRS or not in_scope(real):
@@ -1294,7 +1343,7 @@ for rec in records:
         failures += 1
         attributable_failures += 1
 
-if matched == 0 and matched_services == 0 and attributable_failures == 0 and failures == 0:
+if matched == 0 and matched_services == 0 and attributable_failures == 0 and failures == 0 and service_failures == 0:
     print(f"Warning: no manifest records matched component {target_comp}; nothing to rollback.", file=sys.stderr)
 
 # Deferred service restore: the file records have been restored by now, so
