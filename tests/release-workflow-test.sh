@@ -610,6 +610,7 @@ tag_inputs_section="$(awk '{ sub(/\r$/, "") } /^      tag:/ {in_section = 1} /^p
 build_step_section="$(awk '{ sub(/\r$/, "") } /- name: Create source tarball/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$WORKFLOW")"
 det_step_section="$(awk '{ sub(/\r$/, "") } /- name: Determine Release Tag/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$WORKFLOW")"
 build_checkout_section="$(printf '%s\n' "$build_section" | awk '{ sub(/\r$/, "") } /- name: Checkout repository/ {in_step = 1} in_step && !/- name: Checkout repository/ && /^[[:space:]]*- name:/ {exit} in_step {print}')"
+build_upload_step_section="$(printf '%s\n' "$build_section" | awk '{ sub(/\r$/, "") } /- name: Upload Source Tarball artifact/ {in_step = 1} in_step && !/- name: Upload Source Tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}')"
 build_step_env_section="$(printf '%s\n' "$build_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 det_step_env_section="$(printf '%s\n' "$det_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
 download_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Download source tarball artifact/ {in_step = 1} in_step && !/- name: Download source tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}')"
@@ -640,10 +641,11 @@ assert_file_not_matches '^  build-arch:' "$WORKFLOW" "no build-arch job key"
 
 assert_eq "$expected_gate" "$publish_if_line" "publish if exactly matches required gate expression"
 
-assert_matches '^[[:space:]]*needs:[[:space:]]*\[build-source\]' "$publish_section" "publish-release needs build-source"
+assert_matches '^    needs:[[:space:]]*\[build-source\]' "$publish_section" "publish-release needs build-source (anchored)"
 assert_matches '^[[:space:]]*contents:[[:space:]]*read[[:space:]]*$' "$header_section" "top-level contents: read permission"
-assert_matches '^[[:space:]]*contents:[[:space:]]*write[[:space:]]*$' "$publish_section" "publish job has contents: write permission"
+assert_matches '^      contents:[[:space:]]*write[[:space:]]*$' "$publish_section" "publish job has contents: write permission (anchored)"
 assert_not_matches '^[[:space:]]*contents:[[:space:]]*write[[:space:]]*$' "$build_section" "build job does not grant contents: write"
+assert_not_contains 'write-all' "$build_section" "build job does not grant write-all permission"
 
 assert_matches '^[[:space:]]*type:[[:space:]]*boolean[[:space:]]*$' "$publish_inputs_section" "publish input is boolean"
 assert_matches '^[[:space:]]*default:[[:space:]]*false[[:space:]]*$' "$publish_inputs_section" "publish input defaults to false"
@@ -652,9 +654,9 @@ assert_not_matches "^[[:space:]]*default:[[:space:]]*'v1[.]94[.]10'[[:space:]]*\
 
 assert_matches '^[[:space:]]*persist-credentials:[[:space:]]*false[[:space:]]*$' "$build_checkout_section" "build checkout step disables persisted credentials (anchored)"
 
-assert_file_matches '^[[:space:]]*if-no-files-found:[[:space:]]*error[[:space:]]*$' "$WORKFLOW" "upload fails when no files found"
-assert_file_matches '^[[:space:]]*target_commitish:[[:space:]]*[$][{][{][[:space:]]*github[.]sha[[:space:]]*[}][}][[:space:]]*$' "$WORKFLOW" "publish pins target_commitish to github.sha"
-assert_file_matches '^[[:space:]]*tag_name:[[:space:]]*[$][{][{][[:space:]]*steps[.]get_tag[.]outputs[.]tag[[:space:]]*[}][}][[:space:]]*$' "$WORKFLOW" "publish tag_name comes from get_tag output"
+assert_matches '^[[:space:]]*if-no-files-found:[[:space:]]*error[[:space:]]*$' "$build_upload_step_section" "upload fails when no files found"
+assert_contains_line 'target_commitish: ${{ github.sha }}' "$publish_step_stripped_section" "publish pins target_commitish to github.sha"
+assert_contains_line 'tag_name: ${{ steps.get_tag.outputs.tag }}' "$publish_step_stripped_section" "publish tag_name comes from get_tag output"
 
 # Phase 2 concurrency/timeouts: no workflow-level concurrency (the
 # header section ends at `jobs:`); publish-release carries job-level
@@ -764,6 +766,7 @@ assert_file_contains 'gzip -dc' "$VERIFY_BLOCK" "verify block sentinel: gzip -dc
 assert_file_contains '(HTTP 404)' "$VERIFY_BLOCK" "verify block sentinel: (HTTP 404) 404 detection"
 assert_not_matches '\| git get-tar-commit-id' "$(cat "$VERIFY_BLOCK")" "verify block has no '| git get-tar-commit-id' pipe form"
 assert_file_contains 'check-ref-format' "$VERIFY_BLOCK" "verify block sentinel: git check-ref-format"
+assert_file_contains 'not a valid commit id' "$VERIFY_BLOCK" "verify block sentinel: embedded commit hex validation"
 assert_file_contains 'hp-chromebook-13-g1-linux-${TAG}' "$GEN_BLOCK" "generate block sentinel: expected tarball filename pattern"
 assert_file_contains '> SHA256SUMS.txt' "$GEN_BLOCK" "generate block sentinel: redirects to SHA256SUMS.txt"
 assert_file_not_contains 'assets=(' "$GEN_BLOCK" "generate block has no generic assets=( array"
@@ -1417,6 +1420,52 @@ assert_eq "1" "$VERIFY_RC" "V20 tag pointing to blob with forged-line sha exits 
 verify_out="$(cat "$VERIFY_LOG")"
 assert_not_matches '^::error::FORGED_LINE' "$verify_out" "V20 output has no column-0 forged ::error:: line"
 assert_contains 'FORGED_LINE' "$verify_out" "V20 output contains escaped FORGED_LINE rendering"
+
+# V21: a crafted pax comment embedding a newline plus a forged
+# workflow command must fail the embedded-commit hex validation
+# without forging a column-0 ::error:: line; the %q rendering keeps
+# the forged text mid-line. The uncompressed tar's 40-byte comment
+# value is patched in place (same length) at the offset of
+# "comment=$HEAD_SHA", then gzipped under the expected asset name.
+setup_case_dir "v21"
+verify_uncompressed="$CASE_DIR/good.tar"
+git -C "$FIXTURE" archive --format=tar --prefix="${TARBALL_PREFIX}-${VERIFY_TAG}/" --output="$verify_uncompressed" "$HEAD_SHA"
+patch_offset="$(grep -abo "comment=${HEAD_SHA}" "$verify_uncompressed" | cut -d: -f1)"
+forged_value="$(printf 'abc\n::error::FORGED_LINE')"
+while [ "${#forged_value}" -lt 40 ]; do
+    forged_value="${forged_value}x"
+done
+printf '%s' "$forged_value" | dd of="$verify_uncompressed" conv=notrunc bs=1 seek="$((patch_offset + 8))" 2> /dev/null
+gzip -c -- "$verify_uncompressed" > "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V21 crafted pax comment with forged line exits 1"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_not_matches '^::error::FORGED_LINE' "$verify_out" "V21 output has no column-0 forged ::error:: line"
+assert_contains 'FORGED_LINE' "$verify_out" "V21 output contains escaped FORGED_LINE rendering"
+assert_contains 'not a valid commit id' "$verify_out" "V21 error reports embedded commit is not a valid commit id"
+
+# V22: a corrupt asset with a missing tag must fail on the local
+# payload checks before any tag creation: no POST (and no Verified
+# line), proving local checks precede tag resolution/creation.
+setup_case_dir "v22"
+head -c 64 -- "$VERIFY_ASSET_GOOD" > "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+run_verify_block "$VERIFY_TAG" "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V22 missing tag with corrupt asset exits 1"
+assert_call_count "0" "POST" "V22 makes no POST create call when asset is corrupt"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_not_contains "Verified " "$verify_out" "V22 output has no Verified line"
+
+# V23: a tag that passes check-ref-format but fails the allowlist
+# (v1/2) is rejected by the Verify regex mirror before any gh call.
+setup_case_dir "v23"
+cp -- "$VERIFY_ASSET_GOOD" "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
+write_ref_state "$HEAD_SHA" "commit"
+run_verify_block 'v1/2' "$HEAD_SHA"
+assert_eq "1" "$VERIFY_RC" "V23 tag failing allowlist exits 1"
+assert_file_empty "$STATE_DIR/calls.log" "V23 makes no gh calls for tag failing allowlist"
+verify_out="$(cat "$VERIFY_LOG")"
+assert_contains 'Invalid release tag' "$verify_out" "V23 error reports invalid release tag"
 
 # G-N1: expected asset present -> exactly its bare-filename hash line,
 # and the generated file verifies with sha256sum -c.
