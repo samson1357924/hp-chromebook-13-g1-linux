@@ -45,11 +45,24 @@ jobs:
     steps:
       - name: Prepare Minimal Container Environment
         run: |
-          apt-get update -y
+          # Retry apt-get update: transient mirror errors (Packages.gz size
+          # mismatch, exit 100; or warning-only index failures that exit 0)
+          # should not fail the job. Error-Mode=any makes the latter fail too.
+          apt_ok=0
+          for _ in 1 2 3; do
+            if apt-get -o APT::Update::Error-Mode=any update -y; then
+              apt_ok=1
+              break
+            fi
+            sleep 5
+          done
+          test "$apt_ok" -eq 1 || exit 1
           apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Stub Boot-Time Tools (systemctl / udevadm / ectool)
         run: |
@@ -154,11 +167,24 @@ jobs:
     steps:
       - name: Prepare Minimal Container Environment
         run: |
-          apt-get update -y
+          # Retry apt-get update: transient mirror errors (Packages.gz size
+          # mismatch, exit 100; or warning-only index failures that exit 0)
+          # should not fail the job. Error-Mode=any makes the latter fail too.
+          apt_ok=0
+          for _ in 1 2 3; do
+            if apt-get -o APT::Update::Error-Mode=any update -y; then
+              apt_ok=1
+              break
+            fi
+            sleep 5
+          done
+          test "$apt_ok" -eq 1 || exit 1
           apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run Rollback Sandbox Tests
         run: |
@@ -178,7 +204,18 @@ jobs:
     steps:
       - name: Prepare Minimal Container Environment
         run: |
-          apt-get update -y
+          # Same guarded apt retry as the other Prepare blocks in this file
+          # (keep in sync): strict Error-Mode makes warning-only index
+          # failures (exit 0 otherwise) retryable.
+          apt_ok=0
+          for _ in 1 2 3; do
+            if apt-get -o APT::Update::Error-Mode=any update -y; then
+              apt_ok=1
+              break
+            fi
+            sleep 5
+          done
+          test "$apt_ok" -eq 1 || exit 1
           apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo
           python3 --version
           python3.11 --version
@@ -186,6 +223,8 @@ jobs:
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Run Rollback Sandbox Tests (pre-3.12 required)
         env:
