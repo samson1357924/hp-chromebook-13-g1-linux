@@ -192,6 +192,63 @@ assert_keyboard_hwdb() {
     fi
 }
 
+assert_keyboard_hwdb_nocasematch() {
+    # $1=expected rc (0 = applies, 1 = not) $2=fixture dir $3=label
+    # nocasematch is set in the subshell before the call, so it cannot
+    # leak to the parent harness.
+    local expected="$1" fixture="$2" label="$3" rc=0
+    (
+        shopt -s nocasematch
+        export CROS_DMI_DIR="$fixture"
+        syscheck_keyboard_hwdb_applies
+    ) > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq "$expected" ]; then
+        ok
+    else
+        fail "$label: expected syscheck_keyboard_hwdb_applies (nocasematch) rc $expected, got $rc"
+    fi
+}
+
+assert_require_real_source_nocasematch() {
+    # $1=expected rc $2=fixture $3=component $4=policy $5=label
+    # Stubbed real source (see assert_require_real_source) plus
+    # nocasematch set in the subshell before the gate call.
+    local expected="$1" fixture="$2" component="$3" policy="$4" label="$5" rc=0
+    (
+        shopt -s nocasematch
+        export CROS_DMI_DIR="$fixture"
+        export DRY_RUN=0
+        export CROS_ENABLEMENT_ALLOW_UNVERIFIED=0
+        _syscheck_dmi_simulated() { return 1; }
+        if [ -n "$policy" ]; then
+            syscheck_require_mutation_allowed "$component" "$policy"
+        else
+            syscheck_require_mutation_allowed "$component"
+        fi
+    ) > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq "$expected" ]; then
+        ok
+    else
+        fail "$label: expected require (stubbed real source, nocasematch) rc $expected, got $rc"
+    fi
+}
+
+assert_raw_glob_nocasematch() {
+    # $1=expected rc $2=raw vendor $3=raw product $4=label
+    # Direct raw-glob helper call with nocasematch set before it in a
+    # subshell, so the setting cannot leak to the parent harness.
+    local expected="$1" vendor="$2" product="$3" label="$4" rc=0
+    (
+        shopt -s nocasematch
+        _syscheck_keyboard_hwdb_raw_glob_matches "$vendor" "$product"
+    ) > /dev/null 2>&1 || rc=$?
+    if [ "$rc" -eq "$expected" ]; then
+        ok
+    else
+        fail "$label: expected raw glob (nocasematch) rc $expected, got $rc"
+    fi
+}
+
 RUN_OUT=""
 RUN_RC=0
 
@@ -596,10 +653,161 @@ make_dmi kb-hp-google-lars "Lars" "Lars" "HP Google" ""
 assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP Google+Lars pair does not apply (first token hp, lars not an HP product)"
 
 make_dmi kb-hewlett-enterprise-c640 "Base Board" "HP Pro c640 Chromebook" "Hewlett Packard Enterprise" ""
-assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Hewlett Packard Enterprise+c640 pair applies (leading hewlett packard prefix)"
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Hewlett Packard Enterprise+HP Pro c640 Chromebook pair does not apply (space vendor != svnHewlett-Packard*)"
 
 make_dmi kb-hp-bare-g1 "Base Board" "Chromebook 13 G1" "HP" ""
 assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+bare Chromebook 13 G1 pair does not apply (full sequence required)"
+
+# Raw case-sensitive hwdb glob (intersection): the normalised token
+# side passes for each pair below, but the shipped case-sensitive hwdb
+# glob does not match the untrimmed vendor/product, so rc must be 1.
+make_dmi kb-google-lars-lowercase "Base Board" "lars" "Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Google+lars pair does not apply (raw pn*Lars* is case-sensitive)"
+
+make_dmi kb-google-glados-upper "Base Board" "GLADOS" "Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Google+GLADOS pair does not apply (raw pn*Glados*/pn*glados* case-sensitive)"
+
+make_dmi kb-google-lars-upper "Base Board" "LARS" "Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Google+LARS pair does not apply (raw pn*Lars* is case-sensitive)"
+
+make_dmi kb-google-hatch-lowercase "Base Board" "hatch" "Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Google+hatch pair does not apply (raw pn*Hatch* is case-sensitive)"
+
+make_dmi kb-google-dratini-upper "Base Board" "DRATINI" "Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Google+DRATINI pair does not apply (raw pn*Dratini*/pn*dratini* case-sensitive)"
+
+make_dmi kb-google-vendor-upper "Base Board" "Lars" "GOOGLE" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "GOOGLE+Lars pair does not apply (raw svnGOOGLE != svnGoogle*)"
+
+make_dmi kb-google-vendor-lower "Base Board" "Lars" "google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "google+Lars pair does not apply (raw svngoogle != svnGoogle*)"
+
+make_dmi kb-hp-c640-upper "Base Board" "C640" "HP" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+C640 pair does not apply (raw pn*c640* is case-sensitive)"
+
+make_dmi kb-hp-chell-lowercase "Base Board" "chell" "HP" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+chell pair does not apply (HP hwdb has only pn*Chell*)"
+
+make_dmi kb-hp-chell-upper "Base Board" "CHELL" "HP" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+CHELL pair does not apply (HP hwdb has only pn*Chell*)"
+
+make_dmi kb-hp-g1-lowercase "Base Board" "hp chromebook 13 g1" "HP" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+hp chromebook 13 g1 pair does not apply (raw pn*HP*Chromebook*13*G1* case-sensitive)"
+
+make_dmi kb-hewlett-space-c640 "Base Board" "c640" "Hewlett Packard" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Hewlett Packard+c640 pair does not apply (space vendor != svnHewlett-Packard*)"
+
+# Canonical raw hwdb positives not already covered above (the
+# capitalised Google/Chell, Google/Glados and Google/Dratini pairs are
+# asserted earlier in this section; the lowercase hwdb arms
+# pn*chell*/pn*glados*/pn*dratini* are asserted just below).
+make_dmi kb-google-glados-lowercase "Base Board" "glados" "Google" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google+glados pair applies (lowercase pn*glados* arm)"
+
+make_dmi kb-google-dratini-lowercase "Base Board" "dratini" "Google" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google+dratini pair applies (lowercase pn*dratini* arm)"
+
+make_dmi kb-google-chell-lowercase "Base Board" "chell" "Google" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google+chell pair applies (lowercase pn*chell* arm)"
+
+make_dmi kb-hewlett-c640 "Base Board" "c640" "Hewlett-Packard" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Hewlett-Packard+c640 pair applies"
+
+make_dmi kb-hewlett-hp-pro-c640 "Base Board" "HP Pro c640 Chromebook" "Hewlett-Packard" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Hewlett-Packard+HP Pro c640 Chromebook pair applies"
+
+make_dmi kb-hp-elite-c640 "Base Board" "Elite c640" "HP" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "HP+Elite c640 pair applies"
+
+make_dmi kb-google-inc-lars "Base Board" "Lars" "Google Inc" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Google Inc+Lars pair applies"
+
+make_dmi kb-hp-inc-c640 "Base Board" "c640" "HP Inc" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "HP Inc+c640 pair applies"
+
+make_dmi kb-hewlett-pd-enterprise-elite-c640 "Base Board" "Elite c640" "Hewlett-Packard Enterprise" ""
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "Hewlett-Packard Enterprise+Elite c640 pair applies (hyphen contrast: raw prefix Hewlett-Packard* passes)"
+
+# AND-guard: the raw hwdb glob passes but the normalised whole-token
+# side fails, so the intersection must still be rc 1.
+make_dmi kb-google-chella "Base Board" "Chella" "Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "Google+Chella pair does not apply (raw pn*Chell* passes but chella is not the chell token)"
+
+make_dmi kb-hp-nospace-g1 "Base Board" "HPChromebook13G1" "HP" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "HP+HPChromebook13G1 pair does not apply (raw HP*Chromebook*13*G1* passes but no hp chromebook 13 g1 token sequence)"
+
+# Raw value handling: untrimmed values reach the raw glob, so a leading
+# space fails svn anchoring even though the normalised token passes.
+make_dmi kb-google-lars-leading-space "Base Board" "Lars" " Google" ""
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "leading-space Google+Lars pair does not apply (raw svn Google != svnGoogle*)"
+
+# CRLF line endings: only a single trailing CR is stripped, so a CRLF
+# canonical pair still applies.
+make_dmi kb-google-lars-crlf "Base Board" "Lars" "Google" ""
+printf 'Google\r\n' > "$DMI_FIXTURE/sys_vendor"
+printf 'Lars\r\n' > "$DMI_FIXTURE/product_name"
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "CRLF Google+Lars pair applies (single trailing CR stripped)"
+
+# Interior CR is preserved in the raw value (only a trailing CR is
+# stripped), so Goo<CR>gle does not match svnGoogle* like the real
+# modalias would not.
+make_dmi kb-google-lars-interior-cr "Base Board" "Lars" "Google" ""
+printf 'Goo\rgle\n' > "$DMI_FIXTURE/sys_vendor"
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "interior-CR Goo<CR>gle+Lars pair does not apply (interior CR preserved)"
+
+# Gate-level (stubbed real source, keyboard allow-keyboard-hwdb, no
+# opt-in): helper false blocks the hwdb pair exception; canonical raw
+# matches pass; exact-tier pairs pass via the exact branch instead.
+make_dmi kb-gate-google-lars-lowercase "Base Board" "lars" "Google" ""
+assert_require_real_source 1 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+lars keyboard gate blocked on stubbed real source (raw case-sensitive)"
+
+make_dmi kb-gate-google-glados-upper "Base Board" "GLADOS" "Google" ""
+assert_require_real_source 1 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+GLADOS keyboard gate blocked on stubbed real source (raw case-sensitive)"
+
+make_dmi kb-gate-google-hatch-lowercase "Base Board" "hatch" "Google" ""
+assert_require_real_source 1 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+hatch keyboard gate blocked on stubbed real source (raw case-sensitive)"
+
+make_dmi kb-gate-google-dratini-upper "Base Board" "DRATINI" "Google" ""
+assert_require_real_source 1 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+DRATINI keyboard gate blocked on stubbed real source (raw case-sensitive)"
+
+make_dmi kb-gate-hp-c640-upper "Base Board" "C640" "HP" ""
+assert_require_real_source 1 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "HP+C640 keyboard gate blocked on stubbed real source (raw case-sensitive)"
+
+make_dmi kb-gate-hewlett-space-enterprise-c640 "Base Board" "HP Pro c640 Chromebook" "Hewlett Packard Enterprise" ""
+assert_require_real_source 1 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Hewlett Packard Enterprise+HP Pro c640 Chromebook keyboard gate blocked on stubbed real source (space vendor != svnHewlett-Packard*)"
+
+make_dmi kb-gate-google-glados-canonical "Base Board" "Glados" "Google" ""
+assert_require_real_source 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+Glados keyboard gate allowed on stubbed real source"
+
+make_dmi kb-gate-google-dratini-canonical "Base Board" "Dratini" "Google" ""
+assert_require_real_source 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+Dratini keyboard gate allowed on stubbed real source"
+
+make_dmi kb-gate-google-hatch-canonical "Base Board" "Hatch" "Google" ""
+assert_require_real_source 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+Hatch keyboard gate allowed on stubbed real source"
+
+make_dmi kb-gate-hewlett-hp-pro-c640 "Base Board" "HP Pro c640 Chromebook" "Hewlett-Packard" ""
+assert_require_real_source 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Hewlett-Packard+HP Pro c640 Chromebook keyboard gate allowed on stubbed real source"
+
+make_dmi kb-gate-hp-chell-lowercase "Base Board" "chell" "HP" ""
+assert_require_real_source 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "HP+chell keyboard gate allowed via exact branch despite helper false"
+
+make_dmi kb-gate-hp-g1-lowercase "Base Board" "hp chromebook 13 g1" "HP" ""
+assert_require_real_source 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "HP+hp chromebook 13 g1 keyboard gate allowed via exact branch despite helper false"
+
+# nocasematch regression: a caller with nocasematch set before the call
+# must not make the raw hwdb glob case-insensitive. The raw helper
+# forces case-sensitive matching in a subshell, so Google/lars stays
+# rc 1 (helper and gate) while canonical Google/Lars stays rc 0.
+assert_raw_glob_nocasematch 1 "Google" "lars" "Google+lars raw glob does not apply under nocasematch (case-sensitive)"
+assert_raw_glob_nocasematch 0 "Google" "Lars" "Google+Lars raw glob applies under nocasematch (canonical)"
+
+make_dmi kb-nocasematch-google-lars "Base Board" "lars" "Google" ""
+assert_keyboard_hwdb_nocasematch 1 "$DMI_FIXTURE" "Google+lars pair does not apply under nocasematch (case-sensitive)"
+assert_require_real_source_nocasematch 1 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+lars keyboard gate blocked on stubbed real source under nocasematch (case-sensitive)"
+
+make_dmi kb-nocasematch-google-Lars "Base Board" "Lars" "Google" ""
+assert_keyboard_hwdb_nocasematch 0 "$DMI_FIXTURE" "Google+Lars pair applies under nocasematch (canonical)"
+assert_require_real_source_nocasematch 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+Lars keyboard gate allowed on stubbed real source under nocasematch (canonical)"
 
 # Invalid opt-in spellings are not recognised as "1" (treated as 0).
 assert_require 1 "$FIX_EXACT_CANONICAL" power "" 0 true "allow-unverified=true is not recognised"

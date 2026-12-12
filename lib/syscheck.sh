@@ -32,9 +32,12 @@ source "$SCRIPT_DIR_SYSCHECK/logger.sh"
 # Keyboard-only exception: policy "allow-keyboard-hwdb" passes without
 # opt-in only on the real source when vendor+product match a shipped
 # rule in keyboard/90-chromebook-keyboard.hwdb (see
-# syscheck_keyboard_hwdb_applies). Only Skylake-Y Lars/Glados family
-# is related for Chell; Hatch/CometLake (dratini/jinlon) is not a
-# Chell tier match (dratini/hatch appear only in the keyboard pair).
+# syscheck_keyboard_hwdb_applies: normalised whole-token allowlist AND
+# raw case-sensitive hwdb glob match on the untrimmed vendor/product).
+# Exact tier short-circuits before that helper, so helper false does
+# not mean gate false on the exact tier. Only Skylake-Y Lars/Glados
+# family is related for Chell; Hatch/CometLake (dratini/jinlon) is not
+# a Chell tier match (dratini/hatch appear only in the keyboard pair).
 
 _syscheck_dmi_value() {
     # $1 = DMI file name; print trimmed first-line value, or nothing.
@@ -42,6 +45,21 @@ _syscheck_dmi_value() {
     local value=""
     if [ -f "$file" ]; then
         value="$(head -n 1 "$file" 2> /dev/null | tr -d '\r' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+    fi
+    printf '%s' "$value"
+}
+
+_syscheck_keyboard_hwdb_raw_value() {
+    # $1 = DMI file name; print untrimmed first-line value, or nothing.
+    # Strip a single trailing CR only (CRLF handling): no trimming
+    # (a leading space must fail svn anchoring like the real
+    # modalias) and no interior-CR removal (an interior CR would not
+    # match the real modalias either). Contrast _syscheck_dmi_value.
+    local file="${CROS_DMI_DIR:-/sys/class/dmi/id}/$1"
+    local value=""
+    if [ -f "$file" ]; then
+        value="$(head -n 1 "$file" 2> /dev/null)"
+        value="${value%$'\r'}"
     fi
     printf '%s' "$value"
 }
@@ -189,21 +207,97 @@ _syscheck_dmi_simulated() {
     return 0
 }
 
+_syscheck_keyboard_hwdb_raw_glob_matches() {
+    # $1 = raw sys_vendor (untrimmed), $2 = raw product_name (untrimmed).
+    # Build the modalias systemd-hwdb would see and case-match it
+    # against the patterns mirroring keyboard/90-chromebook-keyboard.hwdb
+    # L7-22 verbatim. Keep in sync with hwdb L7-22. The case match runs
+    # in a subshell with nocasematch forced off, so matching is always
+    # case-sensitive (like shipped hwdb matching) regardless of any
+    # caller nocasematch setting; the caller's option is untouched.
+    local vendor_raw="$1" product_raw="$2"
+    local modalias="evdev:atkbd:dmi:bvnX:bvrX:bdX:svn${vendor_raw}:pn${product_raw}:pvrX"
+    (
+        shopt -u nocasematch
+        case "$modalias" in
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Chell*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*chell*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Glados*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*glados*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Lars*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pn*HP*Chromebook*13*G1*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pn*Chell*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pn*HP*Chromebook*13*G1*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pn*Chell*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Dratini*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*dratini*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnGoogle*:pn*Hatch*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pnHP*Pro*c640*Chromebook*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHP*:pn*c640*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pnHP*Pro*c640*Chromebook*:pvr*)
+                exit 0
+                ;;
+            evdev:atkbd:dmi:bvn*:bvr*:bd*:svnHewlett-Packard*:pn*c640*:pvr*)
+                exit 0
+                ;;
+        esac
+        exit 1
+    )
+}
+
 syscheck_keyboard_hwdb_applies() {
-    # True (rc 0) iff the normalised vendor+product pair matches a
-    # shipped rule in keyboard/90-chromebook-keyboard.hwdb:
-    #   Google + product token chell/glados/lars/dratini/hatch, or
-    #   HP-family + product token chell, product token c640, or the
-    #   contiguous full sequence hp chromebook 13 g1 (the bare
-    #   chromebook 13 g1 sequence alone is not a pair product). The
-    #   vendor is anchored to the leading token(s), mirroring the
-    #   hwdb svn prefix: Google only when the first vendor token is
-    #   google; HP-family only when the first token is hp or the
-    #   first two tokens are hewlett packard. Board and family are
-    #   not consulted.
-    local vendor_norm product_norm
+    # True (rc 0) iff BOTH sides match a shipped rule in
+    # keyboard/90-chromebook-keyboard.hwdb (intersection, keep in sync
+    # with hwdb L7-22):
+    #   1. normalised whole-token allowlist: Google + product token
+    #      chell/glados/lars/dratini/hatch, or HP-family + product token
+    #      chell, product token c640, or the contiguous full sequence
+    #      hp chromebook 13 g1 (the bare chromebook 13 g1 sequence alone
+    #      is not a pair product). The vendor is anchored to the leading
+    #      token(s), mirroring the hwdb svn prefix: Google only when the
+    #      first vendor token is google; HP-family only when the first
+    #      token is hp or the first two tokens are hewlett packard.
+    #   2. raw case-sensitive hwdb glob match on the untrimmed
+    #      vendor/product (see _syscheck_keyboard_hwdb_raw_glob_matches),
+    #      so normalised-only variants the shipped hwdb cannot match
+    #      (e.g. Google/lars, HP/chell) do not pass here. Board and
+    #      family are not consulted. Exact tier short-circuits before
+    #      this helper in the gate, so helper false != gate false on
+    #      the exact tier.
+    local vendor_norm product_norm vendor_raw product_raw
+    local token_ok=0
     vendor_norm="$(_syscheck_dmi_normalize "$(_syscheck_dmi_value sys_vendor)")"
     product_norm="$(_syscheck_dmi_normalize "$(_syscheck_dmi_value product_name)")"
+    vendor_raw="$(_syscheck_keyboard_hwdb_raw_value sys_vendor)"
+    product_raw="$(_syscheck_keyboard_hwdb_raw_value product_name)"
 
     if [ "$vendor_norm" = "google" ] || [ "${vendor_norm#google }" != "$vendor_norm" ]; then
         if _syscheck_dmi_has_token "$product_norm" "chell" \
@@ -211,15 +305,19 @@ syscheck_keyboard_hwdb_applies() {
             || _syscheck_dmi_has_token "$product_norm" "lars" \
             || _syscheck_dmi_has_token "$product_norm" "dratini" \
             || _syscheck_dmi_has_token "$product_norm" "hatch"; then
-            return 0
+            token_ok=1
         fi
     fi
     if _syscheck_dmi_vendor_is_hp_family "$vendor_norm"; then
         if _syscheck_dmi_has_token "$product_norm" "chell" \
             || _syscheck_dmi_has_token "$product_norm" "c640" \
             || _syscheck_dmi_has_token "$product_norm" "hp chromebook 13 g1"; then
-            return 0
+            token_ok=1
         fi
+    fi
+
+    if [ "$token_ok" -eq 1 ] && _syscheck_keyboard_hwdb_raw_glob_matches "$vendor_raw" "$product_raw"; then
+        return 0
     fi
     return 1
 }
