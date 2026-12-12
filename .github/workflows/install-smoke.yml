@@ -376,6 +376,39 @@ jobs:
               esac
           done
           printf '%s %s\n' "$verb" "$unit" >> "$STATE/calls.log"
+          # R3 interruption injection: kill the owning installer script
+          # (and any python3 ancestor that would otherwise keep rolling
+          # back after the script dies) at a chosen verb. This models a
+          # hard kill mid-uninstall: the on-disk/journal state at that
+          # instant must be recovered by the next --uninstall. Ancestors
+          # are walked via /proc (procps is not installed in the minimal
+          # container). Absence of a matching ancestor still exits 137 so
+          # the injection is deterministic.
+          if [ -f "$STATE/kill-on-$verb" ]; then
+              echo "stub systemd interruption injection: kill -9 on $verb" >&2
+              kill_pids=""
+              pid="${PPID:-1}"
+              while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null; do
+                  if [ -r "/proc/$pid/cmdline" ] && { grep -qa 'fix-graphics\.sh' "/proc/$pid/cmdline" 2>/dev/null || grep -qa 'python3' "/proc/$pid/cmdline" 2>/dev/null; }; then
+                      kill_pids="$kill_pids $pid"
+                  fi
+                  stat_line="$(cat "/proc/$pid/stat" 2>/dev/null || true)"
+                  if [ -z "$stat_line" ]; then
+                      break
+                  fi
+                  rest="${stat_line##*) }"
+                  after_state="${rest#* }"
+                  parent="${after_state%% *}"
+                  if [ -z "$parent" ] || [ "$parent" = "$pid" ]; then
+                      break
+                  fi
+                  pid="$parent"
+              done
+              for p in $kill_pids; do
+                  kill -9 "$p" > /dev/null 2>&1 || true
+              done
+              exit 137
+          fi
           # "start"/"restart" handle their own fail-<verb> checks in
           # the case below (start must no-op rc0 when already active,
           # before fail-start is consulted).
@@ -385,6 +418,14 @@ jobs:
           fi
           case "$verb" in
               cat)
+                  # A masked unit is a symlink to /dev/null. Real
+                  # `systemctl cat` reports the mask with rc 0 instead
+                  # of reading /dev/null; follow that so install can
+                  # capture the (disabled/inactive) baseline honestly.
+                  if [ -L "$DISK" ] && [ "$(readlink "$DISK")" = "/dev/null" ]; then
+                      echo "# $DISK is masked (symlink to /dev/null)"
+                      exit 0
+                  fi
                   if [ -f "$DISK" ]; then
                       cat "$DISK"
                       exit 0
@@ -392,6 +433,10 @@ jobs:
                   exit 1
                   ;;
               is-enabled)
+                  if [ -L "$DISK" ] && [ "$(readlink "$DISK")" = "/dev/null" ]; then
+                      echo masked
+                      exit 1
+                  fi
                   if ls "$STATE"/*.wants/"$unit" >/dev/null 2>&1; then
                       echo enabled
                       exit 0
@@ -929,6 +974,7 @@ jobs:
           grep -qF "update-grub" /tmp/grub-regen.log
           grep -qF "update-initramfs" /tmp/grub-regen.log
           test ! -e /var/lib/cros-enablement/graphics-regen.pending
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
           cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
           cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
           cmp /tmp/svc-grub.expected /etc/default/grub
@@ -958,6 +1004,7 @@ jobs:
           test ! -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
           test -f /tmp/systemctl-state/active
           test ! -s /tmp/grub-regen.log
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
 
       - name: "Service State Preserved: Disabled+Inactive"
         run: |
@@ -1229,6 +1276,317 @@ jobs:
               print(f"::error::manifest graphics entries remain after second uninstall: {bad}")
               sys.exit(1)
           '
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
+
+      - name: Interrupted Uninstall Journal Recovery
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fix-graphics.sh
+          export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+          seed_i_case() {
+            rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+            mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+            rm -f /etc/systemd/system/chell-cdclk-fix.service /usr/local/bin/chell-cdclk-fix.sh /tmp/journal-*
+            printf '%s\n' \
+              '[Unit]' \
+              'Description=Original chell-cdclk-fix service sentinel' \
+              '[Service]' \
+              'Type=oneshot' \
+              'ExecStart=/sentinel/original-worker --orig' \
+              'RemainAfterExit=yes' \
+              '[Install]' \
+              'WantedBy=multi-user.target' \
+              > /etc/systemd/system/chell-cdclk-fix.service
+            cp /etc/systemd/system/chell-cdclk-fix.service /tmp/svc-unit.expected
+            printf 'ORIGINAL WORKER SENTINEL\n' > /usr/local/bin/chell-cdclk-fix.sh
+            chmod +x /usr/local/bin/chell-cdclk-fix.sh
+            cp /usr/local/bin/chell-cdclk-fix.sh /tmp/svc-worker.expected
+            mkdir -p /tmp/systemctl-state/multi-user.target.wants
+            : > /tmp/systemctl-state/multi-user.target.wants/chell-cdclk-fix.service
+            : > /tmp/systemctl-state/active
+            printf '/sentinel/original-worker --orig' > /tmp/systemctl-state/loaded-exec
+            bash scripts/fix-graphics.sh --install-service
+            rm -f /tmp/systemctl-state/exec.log /tmp/systemctl-state/calls.log
+          }
+          assert_manifest_drained() {
+            python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          bad = [r for r in d.get("records", []) if r.get("component") == "graphics"]
+          bad += [s for s in d.get("services", []) if s.get("component") == "graphics"]
+          if bad:
+              print(f"::error::manifest graphics entries remain after recovery: {bad}")
+              sys.exit(1)
+          '
+          }
+          assert_i_final() {
+            cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
+            cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
+            test -e /tmp/systemctl-state/multi-user.target.wants/chell-cdclk-fix.service
+            test ! -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
+            test -f /tmp/systemctl-state/active
+            test "$(grep -c '^START ' /tmp/systemctl-state/exec.log)" = "1"
+            test "$(grep '^START ' /tmp/systemctl-state/exec.log)" = 'START /sentinel/original-worker --orig'
+            test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
+            test ! -e /var/lib/cros-enablement/graphics-regen.pending
+            assert_manifest_drained
+          }
+          # I-a: kill at the lib's pre-file transient enable (after the
+          # sanitize rewrote was_active=false). The journal is written
+          # before quiesce; here the records are still unconsumed, no
+          # unit has been started, and the installer unit is still on
+          # disk. The python3 ancestor is killed too so it cannot finish
+          # the rollback after the script dies.
+          seed_i_case
+          : > /tmp/systemctl-state/kill-on-enable
+          rc=0
+          bash scripts/fix-graphics.sh --uninstall > /tmp/kill-a.out 2>&1 || rc=$?
+          cat /tmp/kill-a.out
+          if [ "$rc" -ne 137 ]; then
+            echo "::error::kill-on-enable uninstall rc=$rc, want 137 (SIGKILL)"
+            exit 1
+          fi
+          python3 -c '
+          import json, sys
+          p = "/var/lib/cros-enablement/graphics-service-state.pending.json"
+          try:
+              s = json.load(open(p))
+          except Exception as e:
+              print(f"::error::journal missing/invalid after kill-on-enable: {e}")
+              sys.exit(1)
+          want = {
+              "version": 1,
+              "unit": "chell-cdclk-fix.service",
+              "desired_enabled": True,
+              "desired_active": True,
+              "source": "manifest-service-record",
+              "sanitize_delete": False,
+          }
+          if s != want:
+              print(f"::error::journal after kill-on-enable mismatch: {s}")
+              sys.exit(1)
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          svcs = [x for x in d.get("services", []) if x.get("component") == "graphics"]
+          if len(svcs) != 1 or svcs[0].get("was_active") is not False:
+              print(f"::error::manifest svc record must stay sanitized and unconsumed (was_active=false): {svcs}")
+              sys.exit(1)
+          recs = [x for x in d.get("records", []) if x.get("component") == "graphics"]
+          if len(recs) < 2:
+              print(f"::error::manifest graphics records must remain unconsumed: {recs}")
+              sys.exit(1)
+          '
+          test ! -s /tmp/systemctl-state/exec.log
+          test -f /etc/systemd/system/chell-cdclk-fix.service
+          test ! -L /etc/systemd/system/chell-cdclk-fix.service
+          # Retry: the journal, not the sanitized/unconsumed manifest,
+          # restores enabled+active onto the restored original unit.
+          rm -f /tmp/systemctl-state/kill-on-enable
+          : > /tmp/systemctl-state/calls.log
+          : > /tmp/systemctl-state/exec.log
+          bash scripts/fix-graphics.sh --uninstall
+          assert_i_final
+          # Idle second uninstall: no records, no journal, no mutation.
+          : > /tmp/systemctl-state/calls.log
+          bash scripts/fix-graphics.sh --uninstall
+          if grep -Eq '^(stop|disable|enable|start|restart) chell-cdclk-fix\.service$' /tmp/systemctl-state/calls.log; then
+            echo "::error::idle uninstall after I-a recovery must not mutate chell-cdclk-fix.service"
+            cat /tmp/systemctl-state/calls.log
+            exit 1
+          fi
+          cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
+          cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
+          # I-b: kill at the post-rollback daemon-reload, after the lib
+          # consumed the manifest records and restored the sentinels but
+          # before the authoritative post-apply re-enables/starts. Only
+          # the journal can carry the desired state across this window.
+          seed_i_case
+          : > /tmp/systemctl-state/kill-on-daemon-reload
+          rc=0
+          bash scripts/fix-graphics.sh --uninstall > /tmp/kill-b.out 2>&1 || rc=$?
+          cat /tmp/kill-b.out
+          if [ "$rc" -ne 137 ]; then
+            echo "::error::kill-on-daemon-reload uninstall rc=$rc, want 137 (SIGKILL)"
+            exit 1
+          fi
+          test -e /var/lib/cros-enablement/graphics-service-state.pending.json
+          assert_manifest_drained
+          cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
+          cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
+          test ! -s /tmp/systemctl-state/exec.log
+          rm -f /tmp/systemctl-state/kill-on-daemon-reload
+          : > /tmp/systemctl-state/calls.log
+          : > /tmp/systemctl-state/exec.log
+          bash scripts/fix-graphics.sh --uninstall
+          assert_i_final
+
+      - name: Symlinked Unit Worker Atomic Replace And Restore
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fix-graphics.sh
+          export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+          UNIT=/etc/systemd/system/chell-cdclk-fix.service
+          WORKER=/usr/local/bin/chell-cdclk-fix.sh
+          reset_s() {
+            rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+            mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+            rm -f "$UNIT" "$WORKER" /tmp/s-unit.expected /tmp/s-worker.expected
+            rm -f /tmp/systemctl-state/*.wants/chell-cdclk-fix.service
+            rm -f /tmp/systemctl-state/calls.log /tmp/systemctl-state/exec.log /tmp/systemctl-state/active /tmp/systemctl-state/loaded-exec
+            rm -f /var/lib/cros-enablement/graphics-service-state.pending.json
+          }
+          unit_sentinel() {
+            printf '%s\n' \
+              '[Unit]' \
+              'Description=Symlink-safe sentinel unit' \
+              '[Service]' \
+              'Type=oneshot' \
+              'ExecStart=/sentinel/original-worker --orig' \
+              'RemainAfterExit=yes' \
+              '[Install]' \
+              'WantedBy=multi-user.target' \
+              > "$1"
+          }
+          assert_no_staging() {
+            local leaked
+            leaked="$(find /etc/systemd/system /usr/local/bin -name '.chell-cdclk.tmp.*' -print -quit)"
+            if [ -n "$leaked" ]; then
+              echo "::error::staging file leaked: $leaked"
+              exit 1
+            fi
+          }
+          # S1: a regular symlink to a real unit is backed up as the link
+          # itself; install replaces only the link (referent unchanged),
+          # uninstall restores the identical link.
+          reset_s
+          unit_sentinel /tmp/unit-referent.service
+          cp /tmp/unit-referent.service /tmp/s-unit.expected
+          ln -s /tmp/unit-referent.service "$UNIT"
+          printf 'ORIGINAL WORKER SENTINEL\n' > "$WORKER"
+          chmod +x "$WORKER"
+          cp "$WORKER" /tmp/s-worker.expected
+          bash scripts/fix-graphics.sh --install-service
+          cmp /tmp/unit-referent.service /tmp/s-unit.expected
+          test -f "$UNIT"
+          test ! -L "$UNIT"
+          grep -qF 'After=gdm.service display-manager.service' "$UNIT"
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          units = [r for r in d.get("records", []) if r.get("component") == "graphics" and r.get("target") == "/etc/systemd/system/chell-cdclk-fix.service"]
+          if len(units) != 1 or units[0].get("was_existing") is not True:
+              print(f"::error::S1 need exactly one unit record was_existing=true: {units}")
+              sys.exit(1)
+          svcs = [s for s in d.get("services", []) if s.get("component") == "graphics"]
+          if len(svcs) != 1 or svcs[0].get("was_enabled") is not False or svcs[0].get("was_active") is not False:
+              print(f"::error::S1 need exactly one service record false/false: {svcs}")
+              sys.exit(1)
+          '
+          assert_no_staging
+          bash scripts/fix-graphics.sh --uninstall
+          test -L "$UNIT"
+          test "$(readlink "$UNIT")" = /tmp/unit-referent.service
+          cmp /tmp/unit-referent.service /tmp/s-unit.expected
+          cmp "$WORKER" /tmp/s-worker.expected
+          assert_no_staging
+          # S2: dangling symlink. The link is still pre-existing
+          # (was_existing=true); it must never be followed or created at
+          # its referent, and uninstall restores the dangling link.
+          reset_s
+          ln -s /tmp/no-such-referent.service "$UNIT"
+          bash scripts/fix-graphics.sh --install-service
+          test -f "$UNIT"
+          test ! -L "$UNIT"
+          test ! -e /tmp/no-such-referent.service
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          units = [r for r in d.get("records", []) if r.get("component") == "graphics" and r.get("target") == "/etc/systemd/system/chell-cdclk-fix.service"]
+          if len(units) != 1 or units[0].get("was_existing") is not True:
+              print(f"::error::S2 need exactly one unit record was_existing=true: {units}")
+              sys.exit(1)
+          '
+          assert_no_staging
+          bash scripts/fix-graphics.sh --uninstall
+          test -L "$UNIT"
+          test ! -e "$UNIT"
+          test "$(readlink "$UNIT")" = /tmp/no-such-referent.service
+          test ! -e "$WORKER"
+          assert_no_staging
+          # S3: worker symlink is replaced atomically and restored.
+          reset_s
+          printf 'ORIGINAL WORKER SENTINEL\n' > /tmp/worker-referent.sh
+          chmod +x /tmp/worker-referent.sh
+          cp /tmp/worker-referent.sh /tmp/s-worker.expected
+          ln -s /tmp/worker-referent.sh "$WORKER"
+          bash scripts/fix-graphics.sh --install-service
+          cmp /tmp/worker-referent.sh /tmp/s-worker.expected
+          test -f "$WORKER"
+          test ! -L "$WORKER"
+          grep -qF 'log_info()' "$WORKER"
+          assert_no_staging
+          bash scripts/fix-graphics.sh --uninstall
+          test -L "$WORKER"
+          test "$(readlink "$WORKER")" = /tmp/worker-referent.sh
+          cmp /tmp/worker-referent.sh /tmp/s-worker.expected
+          test ! -e "$UNIT"
+          assert_no_staging
+          # S4: a fifo at the unit path is refused UPFRONT, before the
+          # worker backup/install, so no worker may appear either.
+          reset_s
+          mkfifo "$UNIT"
+          rc=0
+          bash scripts/fix-graphics.sh --install-service > /tmp/s-fifo.out 2>&1 || rc=$?
+          cat /tmp/s-fifo.out
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::S4 --install-service must fail on a fifo unit"
+            exit 1
+          fi
+          grep -qF 'Refusing to replace' /tmp/s-fifo.out
+          test -p "$UNIT"
+          test ! -e "$WORKER"
+          python3 -c '
+          import json, os, sys
+          p = "/var/lib/cros-enablement/install-manifest.json"
+          if not os.path.exists(p):
+              sys.exit(0)
+          try:
+              d = json.load(open(p))
+          except Exception:
+              print("::error::manifest must not be corrupt after S4 upfront refusal")
+              sys.exit(1)
+          bad = [r for r in d.get("records", []) if r.get("target") == "/etc/systemd/system/chell-cdclk-fix.service"]
+          if bad:
+              print(f"::error::S4 must not record the fifo unit: {bad}")
+              sys.exit(1)
+          '
+          assert_no_staging
+          # S5: masked (symlink to /dev/null) unit. Install replaces the
+          # mask link and captures a disabled/inactive baseline from the
+          # stub's masked is-enabled/is-active answers. Intentionally
+          # install-only: a real systemd keeps the unit masked in its own
+          # state after the disk link is replaced, while this stub derives
+          # enablement from disk, so uninstall assertions would diverge.
+          reset_s
+          ln -s /dev/null "$UNIT"
+          bash scripts/fix-graphics.sh --install-service
+          test -f "$UNIT"
+          test ! -L "$UNIT"
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          units = [r for r in d.get("records", []) if r.get("component") == "graphics" and r.get("target") == "/etc/systemd/system/chell-cdclk-fix.service"]
+          if len(units) != 1 or units[0].get("was_existing") is not True:
+              print(f"::error::S5 need exactly one unit record was_existing=true: {units}")
+              sys.exit(1)
+          svcs = [s for s in d.get("services", []) if s.get("component") == "graphics"]
+          if len(svcs) != 1 or svcs[0].get("was_enabled") is not False or svcs[0].get("was_active") is not False:
+              print(f"::error::S5 need exactly one service record false/false: {svcs}")
+              sys.exit(1)
+          '
+          assert_no_staging
+          rm -f "$UNIT"
 
   rollback-tests:
     name: Backup / Rollback Sandbox Tests
