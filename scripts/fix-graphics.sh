@@ -362,7 +362,7 @@ graphics_pending_regen_clear() {
     # Clear failure is a warning only, never fatal: the marker stays in
     # place, the caller still reports success, and a later run simply
     # re-runs regeneration idempotently before clearing again.
-    log_warn "Failed to clear pending GRUB/boot regeneration marker $pending_file; it will be retried (idempotent regeneration) on the next graphics install/uninstall run."
+    log_warn "Failed to clear pending GRUB/boot regeneration marker $pending_file; it will be retried (idempotent regeneration) on the next default graphics install/uninstall run."
     return 0
 }
 
@@ -390,7 +390,7 @@ graphics_regenerate_grub() {
         log_error "GRUB regeneration failed: 'grub-mkconfig -o /boot/grub/grub.cfg' exited nonzero."
     fi
     if [ "$attempted" = "1" ]; then
-        log_error "Bootloader configuration was edited/restored but NOT regenerated. Fix the GRUB error and regenerate manually (e.g. 'sudo update-grub'); pending regeneration is recorded and will be retried on the next graphics install/uninstall run."
+        log_error "Bootloader configuration was edited/restored but NOT regenerated. Fix the GRUB error and regenerate manually (e.g. 'sudo update-grub'); pending regeneration is recorded and will be retried on the next default graphics install/uninstall run."
         return 1
     fi
     log_warn "GRUB regeneration unsupported: neither update-grub nor grub-mkconfig found; regenerate the bootloader configuration manually if this system uses GRUB."
@@ -402,7 +402,7 @@ graphics_regenerate_initramfs() {
         if sudo update-initramfs -u; then
             return 0
         fi
-        log_error "Initramfs regeneration failed: 'update-initramfs -u' exited nonzero. The edited/restored configuration was NOT baked into the initramfs; fix the error and re-run 'sudo update-initramfs -u'; pending regeneration is recorded and will be retried on the next graphics install/uninstall run."
+        log_error "Initramfs regeneration failed: 'update-initramfs -u' exited nonzero. The edited/restored configuration was NOT baked into the initramfs; fix the error and re-run 'sudo update-initramfs -u'; pending regeneration is recorded and will be retried on the next default graphics install/uninstall run."
         return 1
     fi
     log_warn "Initramfs regeneration unsupported: update-initramfs not found; regenerate the initramfs manually if this system uses one."
@@ -1340,7 +1340,7 @@ if [ "$needs_regen" = "1" ]; then
             # by a retry (nomodeset already sed'ed away above).
             graphics_pending_regen_write || exit 1
             if ! sudo sed -i 's/ *nomodeset//g' "$GRUB_FILE"; then
-                log_error "Failed to remove nomodeset from $GRUB_FILE via sed; aborting. Pending regeneration is recorded and will be retried on the next graphics install/uninstall run."
+                log_error "Failed to remove nomodeset from $GRUB_FILE via sed; aborting. Pending regeneration is recorded and will be retried on the next default graphics install/uninstall run."
                 exit 1
             fi
             grep GRUB_CMDLINE_LINUX_DEFAULT "$GRUB_FILE" || true
@@ -1358,7 +1358,11 @@ if [ "$needs_regen" = "1" ]; then
                 log_success "GRUB/boot configuration regenerated (pending regeneration completed)."
             fi
         else
-            log_warn "GRUB file not found; cannot remove nomodeset from $GRUB_FILE"
+            if graphics_pending_regen_exists; then
+                log_warn "A pending regeneration from an earlier failed run is still recorded, but $GRUB_FILE is missing so the edited configuration cannot be regenerated from here; if this system uses GRUB, regenerate manually (e.g. 'sudo update-grub'). The pending-regeneration marker is retained."
+            else
+                log_warn "GRUB file not found; cannot remove nomodeset from $GRUB_FILE"
+            fi
         fi
     fi
 fi

@@ -910,7 +910,7 @@ RUN_OUT="$(MANIFEST_HAS_TARGET_RC=0 STUB_SUDO_FAIL_PATTERN='*grub*' STUB_STATE_D
 RUN_RC=$?
 assert_run_rc 1 "7a regen-fail uninstall run 1"
 assert_run_contains "NOT regenerated" "7a regen-fail uninstall run 1 recovery wording"
-assert_run_contains "pending regeneration is recorded" "7a regen-fail uninstall run 1 pending wording"
+assert_run_contains "pending regeneration is recorded and will be retried on the next default graphics install/uninstall run" "7a regen-fail uninstall run 1 pending wording"
 assert_rollback_called "7a regen-fail uninstall run 1"
 assert_stub_not_contains "rm -f" "7a regen-fail uninstall run 1 must not rm tracked files"
 assert_pending_marker_exists "7a regen-fail uninstall run 1"
