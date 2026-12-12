@@ -494,7 +494,7 @@ assert_run_not_contains "command not found" "custom-logger optimal --cycle-dpms-
 # ---------------------------------------------------------------------------
 
 reset_stub_log
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$NOBACKUP_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$NOBACKUP_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "no-backup --install-service"
 assert_run_contains "lib/backup.sh helpers unavailable" "no-backup --install-service"
@@ -510,7 +510,7 @@ assert_run_not_contains "command not found" "no-backup --uninstall"
 assert_stub_absent "no-backup --uninstall invoked stubbed sudo"
 
 reset_stub_log
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$NOBACKUP_BIN" 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$NOBACKUP_BIN" 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "no-backup default install"
 assert_run_contains "lib/backup.sh helpers unavailable" "no-backup default install"
@@ -1076,7 +1076,7 @@ reset_install_state() {
 #     install_autofix_service aborts before any backup/install
 #     mutation -- the stub log stays completely empty.
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "8.1 rc2 --install-service preflight abort"
 assert_run_contains "manifest corrupt/unreadable" "8.1 rc2 --install-service"
@@ -1090,7 +1090,7 @@ assert_stub_absent "8.1 rc2 --install-service must abort in preflight before any
 #     ends with both file records and the service record defaulting
 #     to was_enabled=false/was_active=false (stub defaults).
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "8.2 rc1 --install-service proceeds"
 assert_run_contains "Enabled chell-cdclk-fix.service" "8.2 rc1 --install-service success"
@@ -1129,7 +1129,7 @@ fi
 #     pre-existing unit in the real lib) must be logged BEFORE the
 #     unit-write sudo line, so state is captured pre-overwrite.
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "8.3 snapshot-ordering run"
 svc_line="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
@@ -1143,7 +1143,7 @@ fi
 # 8.4 Worker-install failure: aborts before the unit is written and
 #     before daemon-reload; no success claim.
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*install -Dm755*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*install -Dm755*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "8.4 worker-install failure aborts"
 assert_run_contains "Failed to install /usr/local/bin/chell-cdclk-fix.sh" "8.4 worker-install failure"
@@ -1154,7 +1154,7 @@ assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.4 no success after 
 # 8.5 Daemon-reload failure: unit write and service snapshot already
 #     happened, but enable must not run and no success is claimed.
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*daemon-reload*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*daemon-reload*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "8.5 daemon-reload failure aborts"
 assert_run_contains "systemctl daemon-reload failed" "8.5 daemon-reload failure"
@@ -1169,7 +1169,7 @@ assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.5 no success after 
 #     failure like the real lib, so the run aborts at the worker
 #     backup step -- before sudo install and daemon-reload.
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_ENTRY_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_ENTRY_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "8.6 add_entry failure aborts install"
 assert_run_contains "Failed to back up/record /usr/local/bin/chell-cdclk-fix.sh" "8.6 add_entry failure surfaces at backup step"
@@ -1182,7 +1182,7 @@ assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.6 no success after 
 #     the failure aborts before the unit write, daemon-reload and
 #     enable -- no success wording is printed.
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_SERVICE_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_SERVICE_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "8.7 snapshot-guard failure aborts install"
 assert_run_contains "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing" "8.7 snapshot-guard failure abort message"
@@ -1201,7 +1201,7 @@ assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.7 no enab
 #     worker and aborts honestly -- no unit write, daemon-reload,
 #     enable or success claim follows.
 reset_install_state
-RUN_OUT="$(CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 MANIFEST_HAS_TARGET_WORKER_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 MANIFEST_HAS_TARGET_WORKER_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "8.8 ensure-helper rc>1 (worker) aborts install"
 assert_run_contains "manifest corrupt/unreadable (manifest_has_target rc=2 for /usr/local/bin/chell-cdclk-fix.sh); aborting." "8.8 ensure-helper corrupt abort for worker path"

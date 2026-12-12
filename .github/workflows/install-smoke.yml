@@ -472,6 +472,7 @@ jobs:
           printf 'Hewlett-Packard\n' > /tmp/dmi-chell/sys_vendor
           printf 'Chell\n' > /tmp/dmi-chell/product_family
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           # Pre-existing worker/unit (#41): sentinel contents must be
           # backed up at install and restored (not deleted) at uninstall.
           printf 'CHELL-CDCLK-FIX SENTINEL #41 do-not-delete\n' > /tmp/sentinel-worker.expected
@@ -608,6 +609,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/fix-graphics.sh
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           bash scripts/fix-graphics.sh --install-service
           test -f /usr/local/bin/chell-cdclk-fix.sh
           test -f /etc/systemd/system/chell-cdclk-fix.service
@@ -644,6 +646,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/fix-graphics.sh
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           # Reinstall against the valid manifest restored by the step
           # above (idempotent keep-first-backup for the already-tracked
           # worker/unit); re-add the tracked GRUB record (backup from
@@ -721,6 +724,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/fix-graphics.sh
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           printf 'GRUB_CMDLINE_LINUX_DEFAULT="quiet nomodeset"\n' > /etc/default/grub
           rm -f /var/lib/cros-enablement/graphics-regen.pending
           rm -f /etc/modprobe.d/99-hp-chell-power.conf
@@ -772,6 +776,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/fix-graphics.sh
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           printf '%s\n' \
@@ -828,6 +833,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/fix-graphics.sh
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           printf '%s\n' \
@@ -878,6 +884,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/fix-graphics.sh
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           printf '%s\n' \
@@ -928,6 +935,7 @@ jobs:
           set -euo pipefail
           chmod +x scripts/fix-graphics.sh
           export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
           rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           printf '%s\n' \
