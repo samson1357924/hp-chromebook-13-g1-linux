@@ -26,7 +26,7 @@ chmod +x setup.sh
 | **Graphics fix (remove nomodeset)** | `./setup.sh --graphics` or `./scripts/fix-graphics.sh` |
 | **Hardware diagnostics** | `./setup.sh --check` |
 | **Dry-run preview** | `./setup.sh --all --dry-run` |
-| **Unverified hardware (gate #42)** | Mutating installs require exact Chell DMI and refuse otherwise (`--check`/`--uninstall` stay available); override deliberately with `./setup.sh --all --allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1` (keyboard-only on Lars/Glados needs no opt-in) |
+| **Unverified hardware (gate #42)** | Mutating installs require exact-tier Chell DMI (`product_name` Chell (any vendor); or HP-family vendor + `chromebook 13 g1` product sequence (incl. full `HP Chromebook 13 G1`; HP-family incl. prefix variants like HP Inc); or board Chell when product is empty/generic) and refuse otherwise; `--check`/`--uninstall` stay available. Override deliberately with `./setup.sh --all --allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 ./setup.sh --all`. Keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google Chell/Glados/Lars/Dratini/Hatch; HP/Hewlett-Packard Chell, `HP Chromebook 13 G1`, c640) — board/family-only Lars/Glados does not qualify. A `CROS_DMI_DIR` fixture counts as simulated and also needs opt-in for a real install; `--dry-run` preview is OK without it. |
 | **Uninstall & rollback** | `./setup.sh --uninstall` |
 
 ## 📝 After Install
