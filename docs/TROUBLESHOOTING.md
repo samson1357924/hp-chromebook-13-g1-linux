@@ -628,16 +628,18 @@ backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: nev
 if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
   sudo diff -u "$backup" "$entry" >&2
+  false
 else
   opt="$(sudo sed -n '/^options /p' "$backup")"
   if [ -z "$opt" ]; then
     echo "STOP: no options line in the backup - nothing restored." >&2
+    false
   else
     tmp="$(sudo mktemp "${entry}.XXXXXX")" &&
       sudo sed '/^options /d' "$entry" | sudo tee "$tmp" >/dev/null &&
       printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
       sudo chmod --reference="$entry" "$tmp" &&
-      sudo mv "$tmp" "$entry"
+      sudo mv "$tmp" "$entry" || { sudo rm -f "$tmp"; false; }
   fi
 fi
 grep -H '^options' "$entry"
@@ -729,7 +731,7 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     ```bash
     sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
     grep i915.enable_psr= /proc/cmdline || true
-    cat /sys/module/i915/parameters/enable_psr
+    sudo cat /sys/module/i915/parameters/enable_psr
     ```
 
     Record the `enable_psr` baseline from the sysfs read above: if it
@@ -737,30 +739,48 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     `boot.extraModprobeConfig` in `configuration.nix` instead of
     `/etc/modprobe.d` (see the canonical §9 note).
 
-    Back up an existing trial file if present (the `.bak.<timestamp>`
-    suffix is not `.conf`, so modprobe ignores the backup), then
-    create the trial file:
+    Create the trial file only if it does not exist yet and PSR is not
+    already off. This guard never overwrites an existing file or a
+    dangling symlink:
 
     ```bash
-    [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf "/etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.$(date +%Y%m%d%H%M%S)"
-    printf '%s\n' 'options i915 enable_psr=0' | sudo tee /etc/modprobe.d/99-hp-chell-psr-trial.conf
-    sudo chmod 0644 /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    trial=/etc/modprobe.d/99-hp-chell-psr-trial.conf
+    psr=/sys/module/i915/parameters/enable_psr
+    val="$(sudo cat "$psr" 2>/dev/null)"
+    if [ -e "$trial" ] || [ -L "$trial" ]; then
+      echo "STOP: $trial already exists - run the Restore block first if it is from an earlier trial, otherwise inspect or remove it by hand." >&2
+      false
+    elif [ ! -e "$psr" ]; then
+      echo "STOP: $psr is missing - is i915 loaded? Nothing written." >&2
+      false
+    elif [ "$val" = 0 ]; then
+      echo "STOP: enable_psr is already 0 - the trial adds nothing." >&2
+      false
+    elif [ -z "$val" ]; then
+      echo "STOP: could not read $psr - nothing written." >&2
+      false
+    elif [ "$val" != -1 ] && [ "$val" != 1 ] && [ "$val" != 2 ]; then
+      echo "STOP: unexpected enable_psr value '$val' - nothing written." >&2
+      false
+    else
+      printf '%s\n' 'options i915 enable_psr=0' | sudo tee "$trial" >/dev/null &&
+        sudo chmod 0644 "$trial"
+    fi
     ```
 
     Then run ONE final successful initramfs rebuild with your
     distro's generator AFTER placing the file (canonical §9 note;
-    Debian/Ubuntu example `sudo update-initramfs -u` below) and reboot
-    only if it succeeded:
+    Debian/Ubuntu example below). Reboot manually only if it
+    succeeded, then continue with the checks after reboot:
 
     ```bash
     sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
-    sudo systemctl reboot
     ```
 
     After reboot, verify the trial actually took effect:
 
     ```bash
-    cat /sys/module/i915/parameters/enable_psr
+    sudo cat /sys/module/i915/parameters/enable_psr
     grep i915.enable_psr= /proc/cmdline || true
     ```
 
@@ -771,20 +791,38 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     nothing about PSR — resolve that conflict first. Other i915
     parameters set by other files still apply.
 
-    **Restore:** remove the trial file, restore the
-    `.bak.<timestamp>` backup only if a backup was made and you want
-    the pre-trial file back (commented line below), then rebuild the
-    initramfs AGAIN after the removal (your distro's generator, per
-    §9) and reboot only if it succeeded, and verify sysfs returns to
-    the recorded baseline:
+    **Restore:** confirm the trial file still contains exactly what
+    this trial wrote, then remove it:
 
     ```bash
-    sudo rm /etc/modprobe.d/99-hp-chell-psr-trial.conf
-    # Only if a backup was made above and you want the pre-trial file back:
-    # sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.<timestamp> /etc/modprobe.d/99-hp-chell-psr-trial.conf
-    sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
-    sudo systemctl reboot
-    cat /sys/module/i915/parameters/enable_psr
+    trial=/etc/modprobe.d/99-hp-chell-psr-trial.conf
+    if [ "$(cat "$trial" 2>/dev/null)" = 'options i915 enable_psr=0' ]; then
+      sudo rm -f "$trial"
+    else
+      echo "STOP: $trial is not the file this trial created - inspect it by hand." >&2
+      false
+    fi
+    ```
+
+    Then rebuild the initramfs AGAIN (your distro's generator, per
+    §9). This block is safe to re-run on its own if the rebuild fails;
+    reboot manually only after it succeeded:
+
+    ```bash
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] && [ ! -L /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
+      sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    fi
+    ```
+
+    After reboot, compare with the baseline: the trial file must be
+    gone, the modprobe listing must match what you recorded at the
+    start, and sysfs must be back at the recorded value:
+
+    ```bash
+    sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
+    grep i915.enable_psr= /proc/cmdline || true
+    sudo cat /sys/module/i915/parameters/enable_psr
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then echo "trial file removed"; fi
     ```
 
     **Combined experiment (secondary, not an isolated PSR trial):**
@@ -792,20 +830,69 @@ distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     also sets FBC/DC and iwlwifi
     (`options iwlwifi power_save=1 uapsd_disable=0`), so any change
     cannot be attributed to PSR alone. If you try it wholesale, back
-    up the existing destination yourself first (same pattern; the
-    suffix is not `.conf`, so modprobe ignores the backup), because a
-    manual `install -D` is not manifest-tracked, so `--uninstall`
-    will not restore it:
+    up the existing destination first (the suffix is not `.conf`, so
+    modprobe ignores the backup): a manual `install -D` is not
+    manifest-tracked, so `--uninstall` will not restore it, and the
+    write below is skipped if the backup fails:
 
     ```bash
-    [ ! -e /etc/modprobe.d/99-hp-chell-power.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-power.conf "/etc/modprobe.d/99-hp-chell-power.conf.bak.$(date +%Y%m%d%H%M%S)"
-    sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf /etc/modprobe.d/99-hp-chell-power.conf
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    backup="$dest.bak.$(date +%Y%m%d%H%M%S).$$"   # note this path for the undo step
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      echo "STOP: $backup already exists - not overwriting it." >&2
+      false
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+      if sudo cp -a "$dest" "$backup"; then
+        sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf "$dest"
+      else
+        echo "STOP: backup failed - $dest left unchanged." >&2
+        false
+      fi
+    else
+      sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf "$dest"
+    fi
     ```
 
-    Then run the final rebuild per §9 and reboot only if it
-    succeeded. To undo: restore the backup (or remove the file if
-    none existed), rebuild the initramfs again, and reboot only if
-    that rebuild succeeded.
+    Then run the final rebuild per §9 (Debian/Ubuntu example below)
+    and reboot only if it succeeded:
+
+    ```bash
+    sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    ```
+
+    To undo, restore the recorded backup, rebuild the initramfs
+    again, and reboot only if that rebuild succeeded:
+
+    ```bash
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    backup="$dest.bak.<timestamp>.<pid>"   # the path noted at backup time
+    if [ -e "$backup" ]; then
+      sudo cp -a "$backup" "$dest" &&
+        sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    else
+      echo "STOP: $backup not found - not touching $dest." >&2
+      false
+    fi
+    ```
+
+    Only if no backup was made (the destination did not exist before
+    the experiment): remove the file this experiment installed. The
+    content check keeps you from deleting something else, and the
+    removal needs its own rebuild:
+
+    ```bash
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    if [ "$(cat "$dest" 2>/dev/null)" = "$(cat power/modprobe.d/99-hp-chell-power.conf)" ]; then
+      sudo rm -f "$dest" &&
+        sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    else
+      echo "STOP: $dest does not match the shipped conf - inspect it by hand." >&2
+      false
+    fi
+    ```
+
+    Then reboot only if the rebuild succeeded and re-run the baseline
+    i915 listing to verify.
 
     Note `./power/install-power.sh` additionally tries to
     install/enable `tlp` + `thermald` (supported families; see §9),

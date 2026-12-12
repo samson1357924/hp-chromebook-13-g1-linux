@@ -369,16 +369,18 @@ backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # 唯讀：絕�
 if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
   sudo diff -u "$backup" "$entry" >&2
+  false
 else
   opt="$(sudo sed -n '/^options /p' "$backup")"
   if [ -z "$opt" ]; then
     echo "STOP: no options line in the backup - nothing restored." >&2
+    false
   else
     tmp="$(sudo mktemp "${entry}.XXXXXX")" &&
       sudo sed '/^options /d' "$entry" | sudo tee "$tmp" >/dev/null &&
       printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
       sudo chmod --reference="$entry" "$tmp" &&
-      sudo mv "$tmp" "$entry"
+      sudo mv "$tmp" "$entry" || { sudo rm -f "$tmp"; false; }
   fi
 fi
 grep -H '^options' "$entry"
@@ -445,54 +447,136 @@ grep -H '^options' "$entry"
     ```bash
     sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
     grep i915.enable_psr= /proc/cmdline || true
-    cat /sys/module/i915/parameters/enable_psr
+    sudo cat /sys/module/i915/parameters/enable_psr
     ```
 
     記錄上方 sysfs 讀值得到的 `enable_psr` 基線：若它已經是 `0`，此試驗不會新增任何效果。在 NixOS 上，請改用 `configuration.nix` 中的 `boot.extraModprobeConfig`，不要使用 `/etc/modprobe.d`（見第 9 節正典說明）。
 
-    若試驗檔案已存在，請先備份（`.bak.<timestamp>` 後綴不是 `.conf`，因此 modprobe 會忽略該備份），再建立試驗檔案：
+    僅在試驗檔案尚不存在且 PSR 尚未關閉時建立試驗檔案。此防護絕不覆寫既有檔案或懸空符號連結：
 
     ```bash
-    [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf "/etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.$(date +%Y%m%d%H%M%S)"
-    printf '%s\n' 'options i915 enable_psr=0' | sudo tee /etc/modprobe.d/99-hp-chell-psr-trial.conf
-    sudo chmod 0644 /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    trial=/etc/modprobe.d/99-hp-chell-psr-trial.conf
+    psr=/sys/module/i915/parameters/enable_psr
+    val="$(sudo cat "$psr" 2>/dev/null)"
+    if [ -e "$trial" ] || [ -L "$trial" ]; then
+      echo "STOP: $trial already exists - run the Restore block first if it is from an earlier trial, otherwise inspect or remove it by hand." >&2
+      false
+    elif [ ! -e "$psr" ]; then
+      echo "STOP: $psr is missing - is i915 loaded? Nothing written." >&2
+      false
+    elif [ "$val" = 0 ]; then
+      echo "STOP: enable_psr is already 0 - the trial adds nothing." >&2
+      false
+    elif [ -z "$val" ]; then
+      echo "STOP: could not read $psr - nothing written." >&2
+      false
+    elif [ "$val" != -1 ] && [ "$val" != 1 ] && [ "$val" != 2 ]; then
+      echo "STOP: unexpected enable_psr value '$val' - nothing written." >&2
+      false
+    else
+      printf '%s\n' 'options i915 enable_psr=0' | sudo tee "$trial" >/dev/null &&
+        sudo chmod 0644 "$trial"
+    fi
     ```
 
-    然後在放入檔案**之後**，以你的發行版產生器執行**一次**最終成功的 initramfs 重建（第 9 節正典說明；下方為 Debian/Ubuntu 範例 `sudo update-initramfs -u`），並且僅在該重建成功時才重新開機：
+    然後在放入檔案**之後**，以你的發行版產生器執行**一次**最終成功的 initramfs 重建（第 9 節正典說明；下方為 Debian/Ubuntu 範例）。僅在該重建成功時才手動重新開機，然後繼續下方的重新開機後檢查：
 
     ```bash
     sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
-    sudo systemctl reboot
     ```
 
     重新開機後，請驗證試驗是否實際生效：
 
     ```bash
-    cat /sys/module/i915/parameters/enable_psr
+    sudo cat /sys/module/i915/parameters/enable_psr
     grep i915.enable_psr= /proc/cmdline || true
     ```
 
     sysfs 讀值預期為 `0`。此試驗不會改變 cmdline grep 的結果（它只設定 modprobe 選項）：cmdline 中的 `i915.enable_psr=` 值或排序較後的 modprobe 檔案可以覆寫試驗檔案，因此若 sysfs 不是 `0`，該結果無法說明 PSR 的效果——請先解決該衝突。其他檔案設定的其他 i915 參數仍會套用。
 
-    **還原：**移除試驗檔案，僅在已建立備份且你想還原試驗前的檔案時，才還原 `.bak.<timestamp>` 備份（見下方註解行），再在移除後**再次**重建 initramfs（依第 9 節使用你的發行版產生器），僅在該次重建成功時才重新開機，並驗證 sysfs 回到已記錄的基線：
+    **還原：**先確認試驗檔案內容仍是本試驗寫入的內容，再移除它：
 
     ```bash
-    sudo rm /etc/modprobe.d/99-hp-chell-psr-trial.conf
-    # 僅在上方已建立備份且你想還原試驗前的檔案時：
-    # sudo cp -a /etc/modprobe.d/99-hp-chell-psr-trial.conf.bak.<timestamp> /etc/modprobe.d/99-hp-chell-psr-trial.conf
+    trial=/etc/modprobe.d/99-hp-chell-psr-trial.conf
+    if [ "$(cat "$trial" 2>/dev/null)" = 'options i915 enable_psr=0' ]; then
+      sudo rm -f "$trial"
+    else
+      echo "STOP: $trial is not the file this trial created - inspect it by hand." >&2
+      false
+    fi
+    ```
+
+    然後**再次**重建 initramfs（依第 9 節使用你的發行版產生器）。若重建失敗，此區塊可單獨重跑；僅在重建成功後才手動重新開機：
+
+    ```bash
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] && [ ! -L /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
+      sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
+    fi
+    ```
+
+    重新開機後，請與基線比對：試驗檔案必須已移除、modprobe 清單必須與開頭記錄的一致，且 sysfs 必須回到已記錄的值：
+
+    ```bash
+    sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
+    grep i915.enable_psr= /proc/cmdline || true
+    sudo cat /sys/module/i915/parameters/enable_psr
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then echo "trial file removed"; fi
+    ```
+
+    **組合實驗（次要方式，不是隔離的 PSR 試驗）：**隨附設定仍可作為組合實驗使用——它另外設定 FBC/DC 與 iwlwifi（`options iwlwifi power_save=1 uapsd_disable=0`），因此任何變化都無法歸因於 PSR 本身。若要整份試用，請先備份既有的目的檔案（後綴不是 `.conf`，因此 modprobe 會忽略該備份）：手動 `install -D` 不在安裝清單的追蹤範圍內，所以 `--uninstall` 不會還原它，且備份失敗時下方不會寫入：
+
+    ```bash
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    backup="$dest.bak.$(date +%Y%m%d%H%M%S).$$"   # 記下此路徑供撤銷步驟使用
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      echo "STOP: $backup already exists - not overwriting it." >&2
+      false
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+      if sudo cp -a "$dest" "$backup"; then
+        sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf "$dest"
+      else
+        echo "STOP: backup failed - $dest left unchanged." >&2
+        false
+      fi
+    else
+      sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf "$dest"
+    fi
+    ```
+
+    然後依第 9 節執行最終重建（下方為 Debian/Ubuntu 範例），並且僅在重建成功時才重新開機：
+
+    ```bash
     sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
-    sudo systemctl reboot
-    cat /sys/module/i915/parameters/enable_psr
     ```
 
-    **組合實驗（次要方式，不是隔離的 PSR 試驗）：**隨附設定仍可作為組合實驗使用——它另外設定 FBC/DC 與 iwlwifi（`options iwlwifi power_save=1 uapsd_disable=0`），因此任何變化都無法歸因於 PSR 本身。若要整份試用，請先自行備份既有的目的檔案（模式相同；後綴不是 `.conf`，因此 modprobe 會忽略該備份），因為手動 `install -D` 不在安裝清單的追蹤範圍內，所以 `--uninstall` 不會還原它：
+    要撤銷：還原已記錄的備份、再次重建 initramfs，並且僅在該次重建成功時才重新開機：
 
     ```bash
-    [ ! -e /etc/modprobe.d/99-hp-chell-power.conf ] || sudo cp -a /etc/modprobe.d/99-hp-chell-power.conf "/etc/modprobe.d/99-hp-chell-power.conf.bak.$(date +%Y%m%d%H%M%S)"
-    sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf /etc/modprobe.d/99-hp-chell-power.conf
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    backup="$dest.bak.<timestamp>.<pid>"   # 備份時記下的路徑
+    if [ -e "$backup" ]; then
+      sudo cp -a "$backup" "$dest" &&
+        sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
+    else
+      echo "STOP: $backup not found - not touching $dest." >&2
+      false
+    fi
     ```
 
-    然後依第 9 節執行最終重建，並且僅在重建成功時才重新開機。要撤銷：還原備份（若當初不存在備份，則移除該檔案）、再次重建 initramfs，並且僅在該次重建成功時才重新開機。
+    僅在沒有備份時（目的檔案在實驗前不存在）：移除此實驗安裝的檔案。內容檢查可避免刪到其他檔案，且移除後需要自行重建：
+
+    ```bash
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    if [ "$(cat "$dest" 2>/dev/null)" = "$(cat power/modprobe.d/99-hp-chell-power.conf)" ]; then
+      sudo rm -f "$dest" &&
+        sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
+    else
+      echo "STOP: $dest does not match the shipped conf - inspect it by hand." >&2
+      false
+    fi
+    ```
+
+    然後僅在重建成功時才重新開機，並重跑基線 i915 清單以驗證。
 
     請注意 `./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。其 modprobe 部署**是**在安裝清單追蹤範圍內且有備份的。
 
