@@ -47,6 +47,8 @@ mkdir -p "$STUB_BIN"
 export FAKE_SYSTEMCTL_STATE_DIR="$SANDBOX/systemctl-state"
 export FAKE_SYSTEMCTL_LOG="$SANDBOX/systemctl-argv.log"
 export FAKE_SYSTEMCTL_ROOT="$SANDBOX/fakeroot"
+export FAKE_BACKUP_MODE_LOG="$SANDBOX/backup-parent-modes.log"
+: > "$FAKE_BACKUP_MODE_LOG"
 export FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
 export FAKE_SYSTEMCTL_FAIL=""
 export FAKE_SYSTEMCTL_SHOW_FAIL=0
@@ -62,6 +64,8 @@ export FAKE_SUDO_TEE_FAIL_TMP=0
 export FAKE_SUDO_PROBE_FAIL=0
 export FAKE_SUDO_READ_FAIL=0
 export FAKE_SUDO_READBACK_FAIL=0
+export FAKE_SUDO_RESTORE_FAIL=0
+export FAKE_SUDO_CHMOD_FAIL_TMP=0
 export FAKE_SUDO_TEE_MODE=ok
 export FAKE_SUDO_TEE_MODE_FILE="$SANDBOX/sudo-tee-mode"
 export FAKE_SUDO_TEE_LOG="$SANDBOX/sudo-tee.log"
@@ -437,6 +441,10 @@ case "$cmd" in
             esac
             idx=$((idx + 1))
         done
+        if [ "${FAKE_SUDO_CHMOD_FAIL_TMP:-0}" = "1" ] \
+            && [[ "${args[*]}" == *".c640-tmp."* ]]; then
+            exit 1
+        fi
         if [ "$remapped" = "1" ]; then
             exec "${args[@]}"
         fi
@@ -586,6 +594,10 @@ case "$cmd" in
     mv)
         # Remap EVERY fakeroot-prefixed arg (atomic temp src and dst
         # alike), then exec the real mv on the remapped paths.
+        if [ "${FAKE_SUDO_RESTORE_FAIL:-0}" = "1" ] \
+            && [[ "${2:-}" == "${FAKE_SYSTEMCTL_ROOT:-}"/etc/default/*.c640-backup.*/original ]]; then
+            exit 1
+        fi
         args=()
         for a in "$@"; do
             case "$a" in
@@ -608,9 +620,15 @@ case "$cmd" in
                     ;;
             esac
         done
+        case "${args[${#args[@]}-1]}" in
+            "${FAKE_SYSTEMCTL_ROOT:-}"/etc/default/*.c640-backup.*/original)
+                backup_parent="$(dirname "${args[${#args[@]}-1]}")"
+                stat -c '%a' "$backup_parent" >> "${FAKE_BACKUP_MODE_LOG:?}"
+                ;;
+        esac
         exec "${args[@]}"
         ;;
-    install | sed | grep | cat | test | rm)
+    install | sed | grep | cat | test | rm | rmdir)
         args=("$@")
         last_idx=$(( ${#args[@]} - 1 ))
         last="${args[$last_idx]}"
@@ -2872,7 +2890,7 @@ FAKE_SYSTEMCTL_FAIL=""
 # indented BATTERY_LIMIT=999 duplicate, a space-before-= 999
 # variant (accepted by systemd and the sleep hook), a stale
 # canonical line and mode 0600. After install: exactly one
-# canonical line, no 999, mode 0644, and the restarted daemon
+# canonical line, no 999, mode 0600, and the restarted daemon
 # snapshots 85.
 reset_installer_bat_ok
 reset_systemctl 1
@@ -2889,7 +2907,8 @@ assert_not_contains "999" "$(cat "$env_file" 2> /dev/null || true)" "installer E
 space_999_lines="$(grep -c -E 'BATTERY_LIMIT[[:space:]]*=999' "$env_file" 2> /dev/null || true)"
 assert_rc_eq 0 "$space_999_lines" "installer EnvFile seed: space-before-= 999 line stripped"
 mode_val="$(stat -c %a "$env_file" 2> /dev/null || true)"
-assert_rc_eq "644" "$mode_val" "installer EnvFile seed: mode normalized to 0644"
+assert_rc_eq "600" "$mode_val" "installer EnvFile seed: restrictive mode 0600 preserved"
+assert_contains "# c640 battery limit" "$(cat "$env_file" 2> /dev/null || true)" "installer EnvFile seed: safe comment preserved"
 assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer EnvFile seed: generation 2 after restart"
 if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
     ok
@@ -2934,7 +2953,7 @@ assert_envfile_reject() {
     else
         fail "$label: systemctl argv log must be unchanged (empty)"
     fi
-    tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 1 -name '*c640-tmp*' -print 2> /dev/null || true)"
+    tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 2 \( -name '*.c640-tmp.*' -o -name '*.c640-backup.*' \) -print 2> /dev/null || true)"
     if [ -z "$tmp_leftovers" ]; then
         ok
     else
@@ -2942,9 +2961,20 @@ assert_envfile_reject() {
     fi
 }
 
+assert_backup_parent_private() {
+    local label="$1" modes=""
+    modes="$(cat "$FAKE_BACKUP_MODE_LOG" 2> /dev/null || true)"
+    if [ -n "$modes" ] && ! grep -qvx '700' <<< "$modes"; then
+        ok
+    else
+        fail "$label: backup parent must be mode 700 during cp (modes: ${modes:-none})"
+    fi
+    : > "$FAKE_BACKUP_MODE_LOG"
+}
+
 assert_no_envfile_temps() {
     local leftovers=""
-    leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 1 \( -name '*c640-tmp.*' -o -name '*c640-backup.*' \) -print 2> /dev/null || true)"
+    leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 2 \( -name '*.c640-tmp.*' -o -name '*.c640-backup.*' \) -print 2> /dev/null || true)"
     if [ -z "$leftovers" ]; then
         ok
     else
@@ -2991,8 +3021,11 @@ assert_contains "R6 unrecognized line" "$RUN_OUT" "installer F2 I6 orphan line: 
 
 printf '%s\n' '# keep me' 'BATTERY_LIMIT=90' 'NOTE=hello' '  BATTERY_LIMIT=70' > "$SANDBOX/envfile-seed.bin"
 seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+chmod 0644 "$env_file"
 run_installer_battery 85
 assert_rc_eq 0 "$RUN_RC" "installer F2 I7 duplicates: rc"
+assert_backup_parent_private "installer F2 I7 duplicates"
+assert_no_envfile_temps "installer F2 I7 duplicates"
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer F2 I7 duplicates: success claim"
 canonical_lines="$(grep -c '^BATTERY_LIMIT=85$' "$env_file" 2> /dev/null || true)"
 assert_rc_eq 1 "$canonical_lines" "installer F2 I7 duplicates: exactly one canonical BATTERY_LIMIT=85 line"
@@ -3006,14 +3039,17 @@ else
     fail "installer F2 I7 duplicates: state/pct expected exactly 85"
 fi
 mode_val="$(stat -c %a "$env_file" 2> /dev/null || true)"
-assert_rc_eq "644" "$mode_val" "installer F2 I7 duplicates: mode normalized to 0644"
+assert_rc_eq "600" "$mode_val" "installer F2 I7 duplicates: mode normalized to 0600"
 assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I7 duplicates: generation 2 after restart"
 
-printf '%s\n' '# c640 battery limit' '; semi comment' '' 'OTHER_KEY=some value' '# BATTERY_LIMIT=90 old' '  BATTERY_LIMIT=999' 'BATTERY_LIMIT =999' > "$SANDBOX/envfile-seed.bin"
+printf '%s\n' '# c640 battery limit' '; semi comment' '' 'OTHER_KEY=some value' 'NOTE=https://host:8080/path' '# BATTERY_LIMIT=90 old' '  BATTERY_LIMIT=999' 'BATTERY_LIMIT =999' > "$SANDBOX/envfile-seed.bin"
 printf 'BATTERY_LIMIT=90' >> "$SANDBOX/envfile-seed.bin"
 seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+chmod 0644 "$env_file"
 run_installer_battery 85
 assert_rc_eq 0 "$RUN_RC" "installer F2 I8 preserved lines: rc"
+assert_backup_parent_private "installer F2 I8 preserved lines"
+assert_no_envfile_temps "installer F2 I8 preserved lines"
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer F2 I8 preserved lines: success claim"
 canonical_lines="$(grep -c '^BATTERY_LIMIT=85$' "$env_file" 2> /dev/null || true)"
 assert_rc_eq 1 "$canonical_lines" "installer F2 I8 preserved lines: exactly one canonical BATTERY_LIMIT=85 line"
@@ -3022,6 +3058,7 @@ assert_rc_eq 1 "$total_lines" "installer F2 I8 preserved lines: exactly one BATT
 assert_not_contains "999" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: 999 duplicates stripped"
 assert_line_exact "; semi comment" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: semicolon comment preserved"
 assert_line_exact "OTHER_KEY=some value" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: OTHER_KEY preserved verbatim"
+assert_line_exact "NOTE=https://host:8080/path" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: colon-bearing NOTE preserved exactly"
 assert_line_exact "# BATTERY_LIMIT=90 old" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: hash BATTERY_LIMIT comment preserved"
 blank_lines="$(grep -c '^$' "$env_file" 2> /dev/null || true)"
 if [ "${blank_lines:-0}" -ge 1 ]; then
@@ -3035,11 +3072,23 @@ else
     fail "installer F2 I8 preserved lines: state/pct expected exactly 85"
 fi
 mode_val="$(stat -c %a "$env_file" 2> /dev/null || true)"
-assert_rc_eq "644" "$mode_val" "installer F2 I8 preserved lines: mode normalized to 0644"
+assert_rc_eq "600" "$mode_val" "installer F2 I8 preserved lines: mode normalized to 0600"
 assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I8 preserved lines: generation 2 after restart"
+
+# Existing group-readable config is tightened to root-only 0600 while safe
+# assignments remain intact during atomic replacement.
+printf '%s\n' '# private policy' 'OTHER_KEY=preserve this value' 'BATTERY_LIMIT=90' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+chmod 0640 "$env_file"
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer F2 existing 0640: rc"
+assert_rc_eq "600" "$(stat -c %a "$env_file" 2> /dev/null || true)" "installer F2 existing 0640: mode tightened to 0600"
+assert_contains "# private policy" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 existing 0640: comment preserved"
+assert_contains "OTHER_KEY=preserve this value" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 existing 0640: unrelated assignment preserved"
 
 printf '%s\n' '# keep me' 'BATTERY_LIMIT=90' 'NOTE=hello' > "$SANDBOX/envfile-seed.bin"
 seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+chmod 0640 "$env_file"
 run_installer_battery_dryrun 85
 assert_rc_eq 0 "$RUN_RC" "installer F2 I9 dry-run valid: rc"
 if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then
@@ -3047,7 +3096,9 @@ if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then
 else
     fail "installer F2 I9 dry-run valid: EnvFile must be unmutated"
 fi
+assert_rc_eq "640" "$(stat -c %a "$env_file" 2> /dev/null || true)" "installer F2 I9 dry-run valid: mode remains 0640"
 assert_contains "atomic replace" "$RUN_OUT" "installer F2 I9 dry-run valid: atomic-write dry-run text"
+assert_contains "mode 0600" "$RUN_OUT" "installer F2 I9 dry-run valid: planned mode 0600"
 assert_contains "preserving safe lines" "$RUN_OUT" "installer F2 I9 dry-run valid: preserving safe lines dry-run text"
 assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "installer F2 I9 dry-run valid: no success banner"
 assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I9 dry-run valid: generation unchanged"
@@ -3070,6 +3121,7 @@ FAKE_SUDO_TEE_FAIL_TMP=1
 run_installer_battery 85
 FAKE_SUDO_TEE_FAIL_TMP=0
 assert_rc_nonzero "$RUN_RC" "installer F2 I10 tee-fail tmp: rc"
+assert_backup_parent_private "installer F2 I10 tee-fail tmp"
 assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "installer F2 I10 tee-fail tmp: no success banner"
 assert_contains "atomic temporary file could not be written" "$RUN_OUT" "installer F2 I10 tee-fail tmp: atomic temp write failure named"
 if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then
@@ -3083,12 +3135,25 @@ if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then
 else
     fail "installer F2 I10 tee-fail tmp: systemctl argv log must be unchanged (empty)"
 fi
-tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 1 -name '*c640-tmp*' -print 2> /dev/null || true)"
+tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 2 \( -name '*.c640-tmp.*' -o -name '*.c640-backup.*' \) -print 2> /dev/null || true)"
 if [ -z "${tmp_leftovers:-}" ]; then
     ok
 else
-    fail "installer F2 I10 tee-fail tmp: no .c640-tmp.* leftovers (found: $tmp_leftovers)"
+    fail "installer F2 I10 tee-fail tmp: no installer temp/backup leftovers (found: $tmp_leftovers)"
 fi
+
+# Temporary-file chmod failures must match the fully remapped fakeroot path,
+# preserve the original EnvFile, and clean both temp and backup artifacts.
+printf '%s\n' '# chmod failure original' 'BATTERY_LIMIT=90' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+FAKE_SUDO_CHMOD_FAIL_TMP=1
+run_installer_battery 85
+FAKE_SUDO_CHMOD_FAIL_TMP=0
+assert_rc_nonzero "$RUN_RC" "installer F2 temp chmod-fail: rc"
+assert_backup_parent_private "installer F2 temp chmod-fail"
+assert_contains "temporary-file mode could not be set" "$RUN_OUT" "installer F2 temp chmod-fail: diagnostic"
+if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then ok; else fail "installer F2 temp chmod-fail: EnvFile remains byte-identical"; fi
+assert_no_envfile_temps "installer F2 temp chmod-fail"
 
 printf 'BATTERY_LIMIT=90\nNOTE=a\x00b\n' > "$SANDBOX/envfile-seed.bin"
 seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
@@ -3141,22 +3206,62 @@ for nonregular_kind in symlink directory fifo; do
     assert_no_envfile_temps "installer F2 nonregular $nonregular_kind"
 done
 
+# A newly-created EnvironmentFile contains only the requested setting and
+# remains root-only (mktemp's 0600 default); it does not inherit a permissive
+# mode from the service unit or other installed files.
+reset_installer_bat_ok
+reset_systemctl 1
+env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+rm -f "$env_file"
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer F2 absent config: rc"
+assert_rc_eq "600" "$(stat -c %a "$env_file" 2> /dev/null || true)" "installer F2 absent config: new file mode 0600"
+assert_rc_eq "BATTERY_LIMIT=85" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 absent config: only canonical assignment written"
+
 # Verification failures after mv restore the exact prior bytes and mode,
 # or remove a newly-created file; neither path may start systemd.
 printf '# exact original\nBATTERY_LIMIT=90\n\n' > "$SANDBOX/envfile-seed.bin"
 seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
-chmod 0600 "$env_file"
+chmod 0640 "$env_file"
 cp -p "$env_file" "$SANDBOX/envfile-before.bin"
 FAKE_SUDO_READBACK_FAIL=1
 run_installer_battery 85
 FAKE_SUDO_READBACK_FAIL=0
 assert_rc_nonzero "$RUN_RC" "installer F2 readback failure existing: rc"
+assert_backup_parent_private "installer F2 readback failure existing"
 assert_contains "readback verification failed" "$RUN_OUT" "installer F2 readback failure existing: diagnostic"
 assert_contains "original bytes and mode restored" "$RUN_OUT" "installer F2 readback failure existing: restoration claimed"
 if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then ok; else fail "installer F2 readback failure existing: exact bytes restored"; fi
-assert_rc_eq "600" "$(stat -c %a "$env_file")" "installer F2 readback failure existing: original mode restored"
+assert_rc_eq "640" "$(stat -c %a "$env_file")" "installer F2 readback failure existing: original mode restored"
 if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 readback failure existing: systemctl log empty"; fi
 assert_no_envfile_temps "installer F2 readback failure existing"
+
+# A failed restore retains the exact backup location for manual recovery.
+printf '# recovery copy\nBATTERY_LIMIT=90\n' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+cp -p "$env_file" "$SANDBOX/envfile-before.bin"
+FAKE_SUDO_READBACK_FAIL=1
+FAKE_SUDO_RESTORE_FAIL=1
+run_installer_battery 85
+FAKE_SUDO_READBACK_FAIL=0
+FAKE_SUDO_RESTORE_FAIL=0
+assert_rc_nonzero "$RUN_RC" "installer F2 restore failure: rc"
+assert_backup_parent_private "installer F2 restore failure"
+recovery_path="$(sed -n 's/.*RECOVERY COPY retained at \([^;]*\);.*/\1/p' <<< "$RUN_OUT" | head -n 1)"
+case "$recovery_path" in
+    "$FAKE_SYSTEMCTL_ROOT"/etc/default/*.c640-backup.*/original)
+        if [ -f "$recovery_path" ]; then ok; else fail "installer F2 restore failure: reported recovery path exists ($recovery_path)"; fi
+        if cmp -s "$SANDBOX/envfile-before.bin" "$recovery_path"; then ok; else fail "installer F2 restore failure: retained recovery copy exact"; fi
+        recovery_dir="$(dirname "$recovery_path")"
+        if [ "$(stat -c %a "$recovery_dir" 2> /dev/null || true)" = "700" ]; then ok; else fail "installer F2 restore failure: retained recovery directory mode 700"; fi
+        recovery_tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 1 -name '*.c640-tmp.*' -print 2> /dev/null || true)"
+        if [ -z "$recovery_tmp_leftovers" ]; then ok; else fail "installer F2 restore failure: no temporary-file leftovers (found: $recovery_tmp_leftovers)"; fi
+        rm -rf "$recovery_dir"
+        ;;
+    *)
+        fail "installer F2 restore failure: reported recovery path must be inside fakeroot (got: ${recovery_path:-none})"
+        ;;
+esac
 
 reset_installer_bat_ok
 reset_systemctl 1
