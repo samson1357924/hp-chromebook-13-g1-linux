@@ -2271,7 +2271,7 @@ test_user_force_refresh_preserves_user() {
 # ---------------------------------------------------------------------------
 # 47. user service capture (#47): manifest_add_service_user records the
 #     target user, was_enabled/was_active captured via the owner bus
-#     (sudo -u <user> env XDG_RUNTIME_DIR=/run/user/<uid> systemctl
+#     (sudo -u <user> env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/<uid> systemctl
 #     --user ...), first record wins; a bus-unavailable capture records
 #     state_unknown; a malformed user argument is refused.
 #     Phase 1 (#70) adds 34 checks here: cat-race cross-check,
@@ -2442,7 +2442,7 @@ test_user_service_capture() {
     assert_contains "--user show-environment" "$(cat "$sandbox/systemctl.log")" "user capture probes bus reachability via show-environment"
     assert_contains "--user cat demo-user.service" "$(cat "$sandbox/systemctl.log")" "user capture runs systemctl --user cat"
     assert_contains "--user is-enabled demo-user.service" "$(cat "$sandbox/systemctl.log")" "user capture runs systemctl --user is-enabled"
-    assert_contains "-u alice env XDG_RUNTIME_DIR=/run/user/$alice_uid systemctl --user" "$(cat "$sandbox/sudo.log")" "user capture goes through sudo -u <user> env"
+    assert_contains "-u alice env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/$alice_uid systemctl --user" "$(cat "$sandbox/sudo.log")" "user capture goes through sudo -u <user> env"
 
     local svc
     svc="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"

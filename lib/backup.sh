@@ -310,7 +310,7 @@ manifest_add_service_user() {
     # install. Capture goes through the owner's bus with an explicit
     # runtime dir (sudo strips XDG_RUNTIME_DIR, so relying on the
     # caller's environment would talk to the wrong/no user manager):
-    #   sudo -u <user> env XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...
+    #   sudo -u <user> env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...
     # Bus reachability is probed directly (systemctl --user
     # show-environment rc) BEFORE probing the unit — never inferred
     # from error text, whose wording varies by systemd version/locale.
@@ -366,7 +366,7 @@ manifest_add_service_user() {
         unknown=1
         log_warn "Cannot determine UID for user '$user'; service state for $unit will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
     else
-        local -a user_systemctl=(sudo -u "$user" env "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user)
+        local -a user_systemctl=(sudo -u "$user" env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user)
         if command -v timeout > /dev/null 2>&1; then
             user_systemctl=(timeout --kill-after=2s 5s "${user_systemctl[@]}")
         fi
@@ -1354,7 +1354,7 @@ for svc in services:
                 service_failures += 1
                 restored_services.append(svc)
                 continue
-            prefix = ["sudo", "-u", svc_user, "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
+            prefix = ["sudo", "-u", svc_user, "env", "-u", "DBUS_SESSION_BUS_ADDRESS", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
             # Probe owner-bus reachability directly (rc only; error
             # text varies by systemd version/locale and is logged,
             # never classified on). A user record whose owner bus is

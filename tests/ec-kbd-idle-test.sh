@@ -166,6 +166,10 @@ exit 1
 EOF
 cat > "$SANDBOX/bin/id" << 'EOF'
 #!/bin/sh
+printf '%s\n' "$*" >> "$SANDBOX/id.log"
+if [ "${1:-}" = "-un" ]; then
+    printf '%s\n' "${STUB_ID_UN:-alice}"; exit 0
+fi
 if [ "${1:-}" = "-u" ]; then
     case "${2:-}" in
         alice)
@@ -229,11 +233,14 @@ reset_sandbox() {
     rm -f "$SANDBOX/bus-down"
     : > "$SANDBOX/systemctl.log"
     : > "$SANDBOX/sudo.log"
+    : > "$SANDBOX/id.log"
     : > "$SANDBOX/ec-control.log"
     : > "$ERROR_LOG"
     : > "$WARN_LOG"
     : > "$DRYRUN_LOG"
     FAKE_USER="alice"
+    STUB_ID_UN="alice"
+    export STUB_ID_UN
     DRY_RUN=0
 }
 
@@ -400,12 +407,14 @@ assert_not_contains "--user" "$SANDBOX/systemctl.log" "S5: root uninstall makes 
 assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S5: root uninstall runs no EC reset"
 
 # ---------------------------------------------------------------------------
-# Scenario 6: battery-full gating (E6) — tracked battery-limit unit
-# file -> battery-full runs (best-effort); fan-auto never runs
+# Scenario 6: battery-full gating (E6) — tracked and currently
+# enabled battery-limit unit file -> battery-full runs
+# (best-effort); fan-auto never runs
 # ---------------------------------------------------------------------------
 reset_sandbox
 printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
     "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+: > "$SANDBOX/state/system/enabled"
 
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall6.out" 2>&1
 rc=$?
@@ -425,7 +434,8 @@ DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable7.out" 2>&1
 rc=$?
 if [ "$rc" -ne 0 ]; then ok; else fail "S7: bus-unavailable enable must return nonzero (rc=$rc)"; fi
 assert_contains "logged in" "$ERROR_LOG" "S7: enable failure reports the logged-in/user-manager remedy"
-assert_contains "stays unknown" "$ERROR_LOG" "S7: remedy states a rerun will not recapture pre-install state"
+assert_contains "captured as unknown" "$ERROR_LOG" "S7: remedy states unknown-captured pre-install state remains unknown on rerun"
+assert_contains "if capture succeeded, rollback will restore it" "$ERROR_LOG" "S7: remedy states a known capture is restored by rollback"
 assert_contains "show-environment" "$SANDBOX/systemctl.log" "S7: capture probes the user bus via show-environment"
 if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then
     ok
@@ -437,6 +447,117 @@ svc_json="$(manifest_services)"
 if printf '%s' "$svc_json" | grep -qF '"state_unknown": true'; then ok; else fail "S7: bus-unavailable capture records state_unknown"; fi
 
 # ---------------------------------------------------------------------------
+# Scenario 8: explicit opt-in with resolved user root -> fails rc=1,
+# creates nothing. FAKE_USER and STUB_ID_UN agree on root, so this
+# simulates resolved-user=root on whichever preference branch the
+# runner's EUID selects (the id -un stub when EUID!=0, the
+# get_real_user stub when EUID=0) — it does not diverge the seams.
+# ---------------------------------------------------------------------------
+reset_sandbox
+FAKE_USER="root"
+STUB_ID_UN="root"
+export STUB_ID_UN
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable8.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S8: explicit enable as root fails rc=1"
+assert_contains "non-root" "$ERROR_LOG" "S8: root enable reports the non-root requirement"
+if [ ! -e "$ROOT_UNIT" ]; then ok; else fail "S8: root enable creates no user unit"; fi
+if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S8: root enable creates no helper script"; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 9: explicit opt-in with an invalid username -> fails rc=1
+# before any id -u/getent probe of that name, creates nothing
+# ---------------------------------------------------------------------------
+reset_sandbox
+FAKE_USER="bad user"
+STUB_ID_UN="bad user"
+export STUB_ID_UN
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable9.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S9: explicit enable with invalid username fails rc=1"
+assert_contains "Invalid username" "$ERROR_LOG" "S9: invalid username is reported"
+assert_not_contains "-u bad user" "$SANDBOX/id.log" "S9: invalid username rejected before the id -u probe"
+if [ ! -e "$ALICE_UNIT" ]; then ok; else fail "S9: invalid-username enable creates no user unit"; fi
+if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S9: invalid-username enable creates no helper script"; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 10a: divergent seams, non-root runner preference — EUID!=0
+# selects `id -un` (alice) over get_real_user (root), so the enable
+# succeeds for alice. Pins the EUID!=0 preference: always using
+# get_real_user would resolve root and fail rc=1. Assumes a non-root
+# runner (as in the CI lint job); under EUID=0 the installer uses
+# get_real_user by design and the EUID=0 branch stays inspect-only
+# under this suite.
+# ---------------------------------------------------------------------------
+reset_sandbox
+FAKE_USER="root"
+STUB_ID_UN="alice"
+export STUB_ID_UN
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable10a.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S10a: divergent seams (id -un=alice, get_real_user=root) enable succeeds for alice"
+if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then ok; else fail "S10a: divergent-seam enable installs unit+script for alice"; fi
+if [ -e "$SANDBOX/state/alice/enabled" ] && [ -e "$SANDBOX/state/alice/active" ]; then
+    ok
+else
+    fail "S10a: divergent-seam enable enables+starts the service for alice"
+fi
+svc_json="$(manifest_services)"
+if printf '%s' "$svc_json" | grep -qF '"was_enabled": false'; then ok; else fail "S10a: fresh capture records was_enabled=false (known absent, not unknown)"; fi
+if printf '%s' "$svc_json" | grep -qF 'state_unknown'; then fail "S10a: fresh capture must not record state_unknown"; else ok; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 10b: divergent seams, other direction — EUID!=0 selects
+# `id -un` (root) over get_real_user (alice), so the enable fails
+# rc=1 as root and installs nothing. Pins the preference the other
+# way: always using get_real_user would enable successfully for
+# alice. Same non-root-runner assumption as S10a.
+# ---------------------------------------------------------------------------
+reset_sandbox
+FAKE_USER="alice"
+STUB_ID_UN="root"
+export STUB_ID_UN
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable10b.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S10b: divergent seams (id -un=root, get_real_user=alice) enable fails rc=1"
+assert_contains "non-root" "$ERROR_LOG" "S10b: root-resolved enable reports the non-root requirement"
+if [ ! -e "$ALICE_UNIT" ]; then ok; else fail "S10b: root-resolved enable creates no user unit"; fi
+if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S10b: root-resolved enable creates no helper script"; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 11: unit source missing from both ec/systemd/user and
+# power/systemd/user -> rc=1 before any backup/install and before
+# the dry-run gate (no dry-run preview, nothing installed). Hiding
+# is via a sandbox copy tree: SCRIPT_DIR/ROOT_DIR are pointed at a
+# tree with no unit in either location but a helper script present,
+# then restored.
+# ---------------------------------------------------------------------------
+reset_sandbox
+MISSING_UNIT_TREE="$SANDBOX/missing-unit-tree"
+mkdir -p "$MISSING_UNIT_TREE/ec/systemd/user" "$MISSING_UNIT_TREE/power/systemd/user"
+cp "$REPO_ROOT/power/kbd-follow-idle.sh" "$MISSING_UNIT_TREE/power/kbd-follow-idle.sh"
+saved_script_dir="$SCRIPT_DIR"
+saved_root_dir="$ROOT_DIR"
+SCRIPT_DIR="$MISSING_UNIT_TREE/ec"
+ROOT_DIR="$MISSING_UNIT_TREE"
+
+DRY_RUN=1 enable_kbd_follow_idle > "$SANDBOX/enable11.out" 2>&1
+rc=$?
+SCRIPT_DIR="$saved_script_dir"
+ROOT_DIR="$saved_root_dir"
+DRY_RUN=0
+assert_eq "1" "$rc" "S11: dry-run with missing unit source fails rc=1"
+assert_contains "not found; refusing to enable kbd-follow-idle without it" "$ERROR_LOG" "S11: missing unit source is reported"
+if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S11: missing-unit enable installs no helper script"; fi
+if [ ! -e "$ALICE_UNIT" ]; then ok; else fail "S11: missing-unit enable installs no user unit"; fi
+assert_eq "NORECORD" "$(manifest_field "$ALICE_UNIT" user)" "S11: missing-unit enable records no backup/manifest entry"
+assert_eq "" "$(cat "$DRYRUN_LOG")" "S11: missing-unit check runs before the dry-run gate (no preview)"
+
+# ---------------------------------------------------------------------------
 # Wiring: tracking precedes overwrite; enable uses the explicit-bus
 # form and is not swallowed by || true / unconditional success
 # ---------------------------------------------------------------------------
@@ -446,11 +567,11 @@ import sys
 t = open(sys.argv[1]).read()
 errors = []
 seg = t[t.index("enable_kbd_follow_idle() {"):]
-if not seg.index('backup_file_manifest_aware "$unit_dst" "ec" 0 "$real_user"') < seg.index('cp "$src_dir/$unit_name" "$unit_dst"'):
-    errors.append("user unit backup is not before the overwrite copy")
-if not seg.index('manifest_add_service_user "$unit_name" "ec" "$real_user"') < seg.index('cp "$src_dir/$unit_name" "$unit_dst"'):
-    errors.append("user service capture is not before the overwrite copy")
-if 'env "XDG_RUNTIME_DIR=/run/user/$real_uid" systemctl --user' not in seg:
+if not seg.index('backup_file_manifest_aware "$unit_dst" "ec" 0 "$real_user"') < seg.index('sudo -u "$real_user" install -D -m 0644 "$src_dir/$unit_name" "$unit_dst"'):
+    errors.append("user unit backup is not before the overwrite install")
+if not seg.index('manifest_add_service_user "$unit_name" "ec" "$real_user"') < seg.index('sudo -u "$real_user" install -D -m 0644 "$src_dir/$unit_name" "$unit_dst"'):
+    errors.append("user service capture is not before the overwrite install")
+if 'env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$real_uid" systemctl --user' not in seg:
     errors.append("enable does not use the explicit XDG_RUNTIME_DIR user bus form")
 if '"${user_systemctl[@]}" enable --now "$unit_name"' not in seg:
     errors.append("enable --now invocation missing")
