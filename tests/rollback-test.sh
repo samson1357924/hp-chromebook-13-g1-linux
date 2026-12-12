@@ -52,6 +52,88 @@ assert_file_unchanged() {
     fi
 }
 
+# EXIT-trap hermeticity (cases 99-105): remove ONLY this suite's own
+# artifacts on the way out — the fixed sandboxes cases 99-101 create
+# under /tmp/rollback-test-user-*, this suite's files under a test
+# alice home and /root, the ghost/a-1 fixture files, and the mktemp
+# sandboxes cases 102-105 track in TEST_SANDBOXES. The ghost/a-1/carol
+# fixture files and the alice/ghost/a-1 home dirs are removed only
+# when the TEST_CREATED_* flags say this suite created them (set
+# after each case's pre-existing-file/dir guard passes), so a
+# pre-existing file or empty home dir a case skipped over survives
+# the trap. /home/alice is only ever rmdir'd (which fails harmlessly
+# while it still holds anything, e.g. skeleton dotfiles or real
+# content) — never rm -rf'd.
+TEST_SANDBOXES=()
+TEST_CREATED_ALSA_DIR=0
+TEST_CREATED_ALICE_DIR=0
+TEST_CREATED_A1_DIR=0
+TEST_CREATED_A1_FILE=0
+TEST_CREATED_CAROL=0
+TEST_CREATED_CAROL_DIR=0
+TEST_CREATED_CAROL_FILE=0
+TEST_CAROL_DIR_PREEXISTED=0
+TEST_CREATED_GHOST_DIR=0
+TEST_CREATED_GHOST_FILE=0
+TEST_ASOUND_SUITE_WRITTEN=0
+LAST_TEST_SANDBOX=""
+
+make_test_sandbox() {
+    # Creates a mktemp sandbox tracked for trap cleanup; the path is
+    # left in $LAST_TEST_SANDBOX. Must not be called in a subshell, or
+    # the tracked-dir entry would be lost.
+    LAST_TEST_SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/rollback-test-XXXXXX")"
+    TEST_SANDBOXES+=("$LAST_TEST_SANDBOX")
+    mkdir -p "$LAST_TEST_SANDBOX/backups" "$LAST_TEST_SANDBOX/manifest"
+}
+
+cleanup_test_artifacts() {
+    local d
+    for d in "${TEST_SANDBOXES[@]}"; do
+        if [ -n "$d" ]; then
+            rm -rf "$d" 2> /dev/null || true
+        fi
+    done
+    rm -rf /tmp/rollback-test-user-* 2> /dev/null || true
+    sudo rm -f /home/alice/cros-test48.conf /home/alice/cros-test48-*.conf /home/alice/shared48.conf 2> /dev/null || true
+    if [ "${TEST_CREATED_GHOST_FILE:-0}" = "1" ]; then
+        sudo rm -f /home/ghost999/g.conf 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_A1_FILE:-0}" = "1" ]; then
+        sudo rm -f /home/a-1/e.conf 2> /dev/null || true
+    fi
+    sudo rm -f /root/cros-test48-root.conf 2> /dev/null || true
+    if [ "${TEST_ASOUND_SUITE_WRITTEN:-0}" = "1" ] && [ -f /var/lib/alsa/asound.state ] \
+        && grep -qE 'cros-test47-marker|^CUSTOM-47|^ALSACTL-CREATED' /var/lib/alsa/asound.state 2> /dev/null; then
+        sudo rm -f /var/lib/alsa/asound.state 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_CAROL:-0}" = "1" ]; then
+        sudo userdel carol 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_CAROL_FILE:-0}" = "1" ]; then
+        sudo rm -f /var/home/carol/x.conf 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_CAROL_DIR:-0}" = "1" ]; then
+        sudo rm -rf /var/home/carol 2> /dev/null || true
+    elif [ "${TEST_CAROL_DIR_PREEXISTED:-0}" = "1" ] && [ "${TEST_CREATED_CAROL_FILE:-0}" = "1" ]; then
+        sudo rmdir /var/home/carol 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_ALSA_DIR:-0}" = "1" ]; then
+        sudo rmdir /var/lib/alsa 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_GHOST_DIR:-0}" = "1" ]; then
+        sudo rmdir /home/ghost999 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_A1_DIR:-0}" = "1" ]; then
+        sudo rmdir /home/a-1 2> /dev/null || true
+    fi
+    if [ "${TEST_CREATED_ALICE_DIR:-0}" = "1" ]; then
+        sudo rmdir /home/alice 2> /dev/null || true
+    fi
+}
+
+trap cleanup_test_artifacts EXIT
+
 manifest_shared_summary() {
     # $1=sandbox $2=target; prints "<components-json>|<component>|<was_existing>"
     # for the first record for $2, or NORECORD/NOMANIFEST. Legacy records
@@ -99,6 +181,67 @@ run_sandboxed_capture() {
     run_sandboxed "$sandbox" "$snippet" "${@:4}" > "$outfile" 2>&1 || rc=$?
     set -e
     echo "$rc"
+}
+
+# Like run_sandboxed, but the allowed prefixes additionally name the
+# sandbox's per-user hatch homes ($sandbox/home/<user>/) explicitly, so
+# user-scope writer/rollback checks accept targets there (case 105).
+run_hatch_sandboxed() {
+    local sandbox="$1"
+    shift
+    CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_ALLOWED_PREFIXES="$sandbox/home/alice/ $sandbox/home/bob/ $sandbox/home/carol/ /tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/" \
+        CROS_ENABLEMENT_INSTALLED_TESTS_PREFIXES="$sandbox/root/usr/libexec/installed-tests/ $sandbox/root/usr/share/installed-tests/" \
+        LOG_FILE="$sandbox/log.txt" \
+        bash -c "$1" _ "$REPO_ROOT" "$sandbox" "${@:2}"
+}
+
+run_hatch_sandboxed_capture() {
+    local sandbox="$1" outfile="$2" snippet="$3"
+    local rc=0
+    set +e
+    run_hatch_sandboxed "$sandbox" "$snippet" "${@:4}" > "$outfile" 2>&1 || rc=$?
+    set -e
+    echo "$rc"
+}
+
+# Like run_sandboxed, but CROS_ENABLEMENT_ALLOWED_PREFIXES is UNSET, so
+# only lib/backup.sh's built-in production defaults apply (case 102).
+run_sandboxed_no_allowed_prefixes() {
+    local sandbox="$1"
+    shift
+    env -u CROS_ENABLEMENT_ALLOWED_PREFIXES \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        LOG_FILE="$sandbox/log.txt" \
+        bash -c "$1" _ "$REPO_ROOT" "$sandbox" "${@:2}"
+}
+
+run_sandboxed_no_allowed_prefixes_capture() {
+    local sandbox="$1" outfile="$2" snippet="$3"
+    local rc=0
+    set +e
+    run_sandboxed_no_allowed_prefixes "$sandbox" "$snippet" "${@:4}" > "$outfile" 2>&1 || rc=$?
+    set -e
+    echo "$rc"
+}
+
+alice_home_has_non_test_content() {
+    # Returns 0 when /home/alice holds any entry that is neither this
+    # suite's cros-test48* artifacts nor the standard skeleton dotfiles
+    # a useradd-created test home starts with (.bashrc/.bash_logout/
+    # .profile) — i.e. a real user's home the suite must not touch.
+    # Fail closed: a failed find (rc!=0) also returns 0 ("has content"),
+    # so case 99 proceeds only on rc==0 with no non-test entries.
+    [ -d /home/alice ] || return 1
+    local entries="" find_rc=0
+    entries="$(sudo find /home/alice -mindepth 1 -maxdepth 1 -printf '%f\n' 2> /dev/null)" || find_rc=$?
+    if [ "$find_rc" -ne 0 ]; then
+        return 0
+    fi
+    printf '%s\n' "$entries" \
+        | grep -vxE 'cros-test48.*|\.bashrc|\.bash_logout|\.profile' | grep -q .
 }
 
 # ---------------------------------------------------------------------------
@@ -2343,7 +2486,7 @@ EOF
 #     succeeds); non-dict record -> rc=2; tracked but write fails ->
 #     rc=3; dry-run tracked -> rc=0 preview with the manifest
 #     byte-identical (dry-run untracked -> 1, corrupt-for-target -> 2);
-#     direct manifest_add_entry $6=1: untracked -> rc=3 byte-identical,
+#     direct manifest_add_entry $7=1: untracked -> rc=3 byte-identical,
 #     tracked -> rc=0 merged, absent manifest -> rc=3 with no file left;
 #     helper record-vanishes-in-window -> rc=1, no new record/backup
 # ---------------------------------------------------------------------------
@@ -2427,7 +2570,7 @@ EOF
     assert_eq "1" "$(grep -c 'simulated manifest write failure' "$sandbox/out.txt")" "helper tracked write failure: writer error logged exactly once"
     assert_eq "0" "$(grep -c 'Failed to register component' "$sandbox/out.txt" || true)" "helper tracked write failure: helper adds no duplicate Failed log line"
 
-    # direct manifest_add_entry with $6=1 (require-existing) on the
+    # direct manifest_add_entry with $7=1 (require-existing) on the
     # tracked sandbox above (owners ["audio", "graphics"]): an untracked
     # target must exit rc=3 exactly, leave the manifest byte-identical
     # and create no record; a tracked target merges as co-owner (rc=0)
@@ -2436,7 +2579,7 @@ EOF
 
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_entry "$2/etc/user.conf" "graphics" "0" "" "0" "1"
+        manifest_add_entry "$2/etc/user.conf" "graphics" "0" "" "0" "" "1"
     ')"
     assert_eq "3" "$rc" "direct require-existing untracked: returns rc=3"
     assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "direct require-existing untracked: manifest byte-identical"
@@ -2445,13 +2588,13 @@ EOF
 
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0" "1"
+        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0" "" "1"
     ')"
     assert_eq "0" "$rc" "direct require-existing tracked: returns rc=0"
     assert_eq '["audio", "graphics", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "direct require-existing tracked: co-owner merged"
     assert_eq "1" "$(manifest_record_count "$sandbox")" "direct require-existing tracked: record count unchanged"
 
-    # direct $6=1 with no manifest at all: rc=3 and NO file left behind
+    # direct $7=1 with no manifest at all: rc=3 and NO file left behind
     # (the skeleton tee is skipped; python exits before any write)
     sandbox="/tmp/rollback-test-require-absent"
     rm -rf "$sandbox"
@@ -2460,7 +2603,7 @@ EOF
 
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_entry "$2/etc/shared.conf" "graphics" "0" "" "0" "1"
+        manifest_add_entry "$2/etc/shared.conf" "graphics" "0" "" "0" "" "1"
     ')"
     assert_eq "3" "$rc" "direct require-existing absent manifest: returns rc=3"
     if [ ! -f "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "direct require-existing absent manifest: no manifest file must be created"; fi
@@ -3107,8 +3250,14 @@ test_audio_deploy_wireplumber_failure() {
     assert_eq "2" "$(grep -c 'Failed to back up' "$sandbox/out.txt")" "audio deploy_wireplumber failure mid-state: exactly 2 backup failures (AVS + suspend)"
     if [ ! -e "$sandbox/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then ok; else fail "audio deploy_wireplumber failure mid-state: AVS dst must be absent"; fi
     if [ ! -e "$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" ]; then ok; else fail "audio deploy_wireplumber failure mid-state: suspend dst must be absent"; fi
-    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf")" "audio deploy_wireplumber failure mid-state: AVS target has no record"
-    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf")" "audio deploy_wireplumber failure mid-state: suspend target has no record"
+    # Skeleton-less writers (#48) leave no manifest file at all when
+    # the write fails on an absent manifest, so NORECORD (empty
+    # skeleton present) and NOMANIFEST (no file) both mean no record.
+    local _summary_avs _summary_suspend
+    _summary_avs="$(manifest_shared_summary "$sandbox" "$sandbox/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf")"
+    _summary_suspend="$(manifest_shared_summary "$sandbox" "$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf")"
+    if [ "$_summary_avs" = "NORECORD" ] || [ "$_summary_avs" = "NOMANIFEST" ]; then ok; else fail "audio deploy_wireplumber failure mid-state: AVS target has no record (got: $_summary_avs)"; fi
+    if [ "$_summary_suspend" = "NORECORD" ] || [ "$_summary_suspend" = "NOMANIFEST" ]; then ok; else fail "audio deploy_wireplumber failure mid-state: suspend target has no record (got: $_summary_suspend)"; fi
 
     write_generic_sudo_stub "$sandbox"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet")"
@@ -3326,7 +3475,11 @@ test_graphics_real_deploy_aware_failure_pre_grub() {
     assert_not_contains "Removed nomodeset from GRUB" "$(cat "$sandbox/out.txt")" "deploy-branch aware failure: GRUB edit not reached"
     assert_file_unchanged "$sandbox/etc/default/grub" "$sandbox/grub.before" "deploy-branch aware failure: GRUB byte-identical (pre-GRUB abort)"
     if [ ! -e "$target" ]; then ok; else fail "deploy-branch aware failure: shared target must stay absent"; fi
-    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "deploy-branch aware failure: no record for the shared target"
+    # Skeleton-less writers (#48): NORECORD and NOMANIFEST both mean
+    # no record was created by the failed aware call.
+    local _summary_deploy
+    _summary_deploy="$(manifest_shared_summary "$sandbox" "$target")"
+    if [ "$_summary_deploy" = "NORECORD" ] || [ "$_summary_deploy" = "NOMANIFEST" ]; then ok; else fail "deploy-branch aware failure: no record for the shared target (got: $_summary_deploy)"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -5620,6 +5773,1021 @@ test_phase5_duplicate_grouping_legacy_nonshared() {
 }
 
 # ---------------------------------------------------------------------------
+# 99. user-scoped records (#48): a record with user=alice rolls back a
+#     target under /home/alice/ (recorded by the aware writer with the
+#     user field); a user=bob record for the same home, and a no-user
+#     (system) record for /home/alice/, stay out of scope and kept;
+#     a user=root record rolls back under /root/
+# ---------------------------------------------------------------------------
+test_user_scoped_records() {
+    # Hermeticity guard: a pre-existing /home/alice with non-test
+    # content is a real home on this host — refuse to run case 99
+    # against it rather than risk clobbering personal files.
+    if alice_home_has_non_test_content; then
+        fail "refusing to run case 99: /home/alice has non-test content"
+        return 0
+    fi
+    local created_alice=0
+    [ -d /home/alice ] || created_alice=1
+    if [ "$created_alice" = "1" ]; then
+        TEST_CREATED_ALICE_DIR=1
+    fi
+    sudo mkdir -p /home/alice
+
+    # alice record via the writer: user field recorded, rollback restores.
+    local sandbox="/tmp/rollback-test-user-alice"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    local target="/home/alice/cros-test48.conf"
+    sudo rm -f "$target"
+    printf 'ORIGINAL\n' | sudo tee "$target" > /dev/null
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" "audio" 0 "alice"
+    ' "$target"
+
+    local rec_user rec_backup
+    rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "alice" "$rec_user" "user-scoped: aware writer records the user field"
+    rec_backup="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "ORIGINAL" "$(cat "$rec_backup")" "user-scoped: recorded backup holds the original bytes"
+
+    printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "user-scoped: alice record under /home/alice/ is restored"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "user-scoped: alice record dropped after rollback"
+    # Ownership fallback: the target/backup above are root-owned
+    # (created via sudo tee + cp -a as root), so a root rollback must
+    # chown the restore to the record owner (uid AND gid). Assertable
+    # only with a real alice account; a root run without one is a
+    # broken fixture (CI creates alice) and fails hard instead of
+    # passing silently. The non-root path keeps the ok placeholder.
+    if [ "$(id -u)" = "0" ]; then
+        if id alice > /dev/null 2>&1; then
+            assert_eq "$(id -u alice)" "$(stat -c %u "$target")" "user-scoped: root-owned backup restored with the record owner uid"
+            assert_eq "$(id -g alice)" "$(stat -c %g "$target")" "user-scoped: root-owned backup restored with the record owner gid"
+        else
+            fail "user-scoped: root run requires a real alice account for the ownership assert (id alice failed)"
+        fi
+    else
+        ok
+    fi
+    sudo rm -f "$target"
+
+    # user=bob record targeting alice home: out of scope, wholly kept.
+    sandbox="/tmp/rollback-test-user-bob"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups/manual" "$sandbox/manifest"
+    target="/home/alice/cros-test48-bob.conf"
+    sudo rm -f "$target"
+    printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/bob.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/bob.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": "bob", "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "user=bob mismatch: rollback succeeds as an out-of-scope no-op"
+    assert_contains "SKIPPED OUT-OF-SCOPE TARGET" "$(cat "$sandbox/out.txt")" "user=bob mismatch: skip is reported"
+    assert_eq "CUSTOM" "$(cat "$target")" "user=bob mismatch: alice-home file untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "user=bob mismatch: record kept"
+    sudo rm -f "$target"
+
+    # No-user (system) record targeting /home/alice/: out of scope as before.
+    sandbox="/tmp/rollback-test-user-none"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups/manual" "$sandbox/manifest"
+    target="/home/alice/cros-test48-none.conf"
+    printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/none.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/none.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "no-user /home record: rollback succeeds as an out-of-scope no-op"
+    assert_contains "SKIPPED OUT-OF-SCOPE TARGET" "$(cat "$sandbox/out.txt")" "no-user /home record: skip is reported"
+    assert_eq "CUSTOM" "$(cat "$target")" "no-user /home record: file untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "no-user /home record: record kept"
+    sudo rm -f "$target"
+
+    # user=root record under /root/: in scope, restored.
+    sandbox="/tmp/rollback-test-user-root"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups/manual" "$sandbox/manifest"
+    target="/root/cros-test48-root.conf"
+    sudo rm -f "$target"
+    printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/root.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/root.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": "root", "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "user=root: record under /root/ is restored"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "user=root: record dropped after rollback"
+    sudo rm -f "$target"
+
+    if [ "$created_alice" = "1" ]; then
+        sudo rmdir /home/alice 2> /dev/null || true
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 100. malformed user (#48): writers refuse an invalid user argument
+#     before backing up or touching the manifest; a hand-written
+#     non-string user record fails per-record on rollback (sibling
+#     restored, bad record kept) and warns in the dry-run validator
+# ---------------------------------------------------------------------------
+test_user_malformed() {
+    local sandbox="/tmp/rollback-test-user-malformed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    echo "BAD-ORIGINAL" > "$sandbox/etc/bad.conf"
+
+    # Good sibling is a plain system record under the sandbox prefix.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/bad.conf" "demo" 0 "../evil"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "aware must refuse a malformed user argument (rc=$rc)"; fi
+    assert_contains "Invalid user" "$(cat "$sandbox/out.txt")" "malformed user argument is reported"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "malformed user: manifest untouched by aware"
+    assert_eq "0" "$(find "$sandbox/backups" -name bad.conf 2> /dev/null | wc -l)" "malformed user: no backup created for the refused record"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/bad.conf" "demo" "1" "" "" "9bad"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest_add_entry must refuse a malformed user argument (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "malformed user: manifest untouched by manifest_add_entry"
+
+    # Hand-written non-string user: per-record isolation on rollback.
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    echo "CUSTOMBAD" > "$sandbox/etc/bad.conf"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/bad.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+d["records"].append({"target": target, "component": "demo", "components": ["demo"], "user": 123, "was_existing": True, "backup_path": ""})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "malformed user record must fail the rollback run (rc=$rc)"; fi
+    assert_contains "user is not a valid username" "$(cat "$sandbox/out.txt")" "malformed user record is reported"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "malformed user: good sibling still restored"
+    assert_eq "CUSTOMBAD" "$(cat "$sandbox/etc/bad.conf")" "malformed user: bad record target left intact"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "only the malformed-user record remains"
+
+    # Dry-run validator mirrors the user check: warns, rc=0, no mutation.
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run malformed user: preview succeeds"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "dry-run malformed user: validator warns"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run malformed user: manifest untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 101. force refresh of a user-scoped record WITHOUT a user argument
+#     preserves the existing "user" scope (only a non-empty user
+#     re-scopes): the refreshed baseline restores under /home/<user>/
+# ---------------------------------------------------------------------------
+test_user_force_refresh_preserves_user() {
+    local created_alice=0
+    [ -d /home/alice ] || created_alice=1
+    if [ "$created_alice" = "1" ]; then
+        TEST_CREATED_ALICE_DIR=1
+    fi
+    sudo mkdir -p /home/alice
+
+    local sandbox="/tmp/rollback-test-user-force"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    local target="/home/alice/cros-test48-force.conf"
+    sudo rm -f "$target"
+    printf 'ORIGINAL\n' | sudo tee "$target" > /dev/null
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" "audio" 0 "alice"
+    ' "$target"
+
+    # Current file becomes the new baseline via a package-style
+    # revert; refresh WITHOUT a user argument must keep user=alice.
+    printf 'V2\n' | sudo tee "$target" > /dev/null
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" "audio" 1
+    ' "$target"
+
+    local rec_user rec_backup
+    rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "alice" "$rec_user" "force refresh without user: existing user scope preserved"
+    rec_backup="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "V2" "$(cat "$rec_backup")" "force refresh without user: baseline updated to V2"
+
+    printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "V2" "$(cat "$target")" "force refresh without user: rollback restores V2 under /home/alice/"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "force refresh without user: record dropped after rollback"
+    sudo rm -f "$target"
+
+    if [ "$created_alice" = "1" ]; then
+        sudo rmdir /home/alice 2> /dev/null || true
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 102. production default prefix: /var/lib/alsa/ is in lib/backup.sh's
+#     built-in allowed prefixes, so an audio record for asound.state
+#     rolls back with CROS_ENABLEMENT_ALLOWED_PREFIXES UNSET (only the
+#     backup/manifest dirs are sandboxed). Removing the default prefix
+#     from backup.sh must turn this case red.
+# ---------------------------------------------------------------------------
+test_production_default_alsa_prefix() {
+    local target="/var/lib/alsa/asound.state"
+    local marker="cros-test47-marker"
+    # Guard: a real alsactl state file (normal on a dev host) has no
+    # test marker — skip rather than touch it. The root CI container
+    # has no such file, so the fixture is created there.
+    if [ -e "$target" ] && ! grep -qxF "$marker" "$target" 2> /dev/null; then
+        echo "SKIP: case 102: $target exists without the $marker test marker; leaving the real file untouched"
+        ok
+        return 0
+    fi
+    if [ ! -d /var/lib/alsa ]; then
+        TEST_CREATED_ALSA_DIR=1
+    fi
+    if ! sudo mkdir -p /var/lib/alsa 2> /dev/null; then
+        echo "SKIP: case 102: /var/lib/alsa is not writable even via sudo"
+        ok
+        return 0
+    fi
+
+    # Phase 1: pre-existing asound.state is restored from its backup.
+    local sandbox
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/backups/manual"
+    # Trap cleanup gate: set before the suite tees anything (the
+    # marker file here, CUSTOM-47 and ALSACTL-CREATED below), so an
+    # abort in any window is still cleaned up — and only then.
+    TEST_ASOUND_SUITE_WRITTEN=1
+    printf '%s\nORIGINAL-47\n' "$marker" | sudo tee "$target" > /dev/null
+    printf '%s\nORIGINAL-47\n' "$marker" > "$sandbox/backups/manual/asound.state"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/asound.state" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    printf 'CUSTOM-47\n' | sudo tee "$target" > /dev/null
+
+    local rc
+    rc="$(run_sandboxed_no_allowed_prefixes_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "default prefix: rollback of /var/lib/alsa/asound.state succeeds with no allowed-prefixes override"
+    assert_contains "RESTORING PREVIOUS BACKUP" "$(cat "$sandbox/out.txt")" "default prefix: asound.state actually restored (not skipped out of scope)"
+    assert_eq "$(printf '%s\nORIGINAL-47' "$marker")" "$(cat "$target")" "default prefix: asound.state restored to the original bytes"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "default prefix: record dropped after rollback"
+
+    # Phase 2: was_existing=false variant — the alsactl-created file
+    # is removed on rollback.
+    sudo rm -f "$target"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "was_existing": False, "backup_path": ""}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    printf 'ALSACTL-CREATED\n' | sudo tee "$target" > /dev/null
+
+    rc="$(run_sandboxed_no_allowed_prefixes_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "default prefix: was_existing=false rollback succeeds with no allowed-prefixes override"
+    if [ ! -e "$target" ]; then
+        ok
+    else
+        fail "default prefix: alsactl-created asound.state removed on rollback"
+    fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "default prefix: was_existing=false record dropped after rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 103. pw_dir home vs fallback home: carol's pw_dir is /var/home/carol
+#     (not /home/carol), so only the pw_dir branch can scope her
+#     record; a record for the account-less ghost999 resolves via the
+#     KeyError fallback to /home/ghost999/
+# ---------------------------------------------------------------------------
+test_user_pw_dir_and_ghost_fallback() {
+    # carol subcase: distinguishable only when pw_dir != /home/<user>.
+    local target="/var/home/carol/x.conf"
+    local carol_proceed=0
+    # Recorded before any suite useradd/mkdir: cleanup below (and the
+    # trap) may rm -rf the dir only when the suite created it; a
+    # pre-existing dir loses only the suite's own x.conf (+ rmdir).
+    if [ -e /var/home/carol ]; then
+        TEST_CAROL_DIR_PREEXISTED=1
+    fi
+    if [ -e "$target" ]; then
+        echo "SKIP: case 103 carol: $target already exists"
+        ok
+    elif [ "$(id -u)" != "0" ]; then
+        echo "SKIP: case 103 carol: not running as root (useradd unavailable to the suite)"
+        ok
+    elif id carol > /dev/null 2>&1; then
+        if [ "$(getent passwd carol | cut -d: -f6)" = "/var/home/carol" ]; then
+            carol_proceed=1
+        else
+            echo "SKIP: case 103 carol: pre-existing carol home is not /var/home/carol"
+            ok
+        fi
+    elif ! command -v useradd > /dev/null 2>&1; then
+        echo "SKIP: case 103 carol: useradd unavailable"
+        ok
+    elif useradd -M -d /var/home/carol carol 2> /dev/null; then
+        TEST_CREATED_CAROL=1
+        carol_proceed=1
+    else
+        echo "SKIP: case 103 carol: useradd failed"
+        ok
+    fi
+
+    if [ "$carol_proceed" = "1" ]; then
+        local sandbox
+        make_test_sandbox
+        sandbox="$LAST_TEST_SANDBOX"
+        if [ "$TEST_CAROL_DIR_PREEXISTED" != "1" ]; then
+            TEST_CREATED_CAROL_DIR=1
+        fi
+        sudo mkdir -p /var/home/carol
+        TEST_CREATED_CAROL_FILE=1
+        printf 'ORIGINAL\n' | sudo tee "$target" > /dev/null
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$3" "audio" 0 "carol"
+        ' "$target"
+
+        local rec_user
+        rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+        assert_eq "carol" "$rec_user" "pw_dir home: aware writer records user=carol for the /var/home/carol target"
+
+        printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rollback_component "audio"
+        '
+        assert_eq "ORIGINAL" "$(cat "$target")" "pw_dir home: rollback restores under pw_dir /var/home/carol (the /home/carol fallback would not match)"
+        assert_eq "0" "$(manifest_record_count "$sandbox")" "pw_dir home: record dropped after rollback"
+        assert_eq "$(id -u carol)" "$(stat -c %u "$target")" "pw_dir home: restored file owned by the carol uid"
+        assert_eq "$(id -g carol)" "$(stat -c %g "$target")" "pw_dir home: restored file owned by the carol gid"
+
+        sudo rm -f "$target"
+        if [ "$TEST_CREATED_CAROL" = "1" ]; then
+            sudo userdel carol 2> /dev/null || true
+            TEST_CREATED_CAROL=0
+        fi
+        if [ "$TEST_CREATED_CAROL_DIR" = "1" ]; then
+            sudo rm -rf /var/home/carol 2> /dev/null || true
+        elif [ "$TEST_CAROL_DIR_PREEXISTED" = "1" ]; then
+            sudo rmdir /var/home/carol 2> /dev/null || true
+        fi
+    fi
+
+    # ghost999 subcase: no account, so scope resolution takes the
+    # KeyError fallback prefix /home/ghost999/.
+    target="/home/ghost999/g.conf"
+    if [ "$(id -u)" != "0" ]; then
+        echo "SKIP: case 103 ghost999: not running as root"
+        ok
+    elif id ghost999 > /dev/null 2>&1; then
+        echo "SKIP: case 103 ghost999: account unexpectedly exists (fallback untestable)"
+        ok
+    elif [ -e "$target" ]; then
+        echo "SKIP: case 103 ghost999: $target already exists"
+        ok
+    else
+        local gsandbox
+        make_test_sandbox
+        gsandbox="$LAST_TEST_SANDBOX"
+        mkdir -p "$gsandbox/backups/manual"
+        if [ ! -d /home/ghost999 ]; then
+            TEST_CREATED_GHOST_DIR=1
+        fi
+        sudo mkdir -p /home/ghost999
+        printf 'ORIGINAL\n' > "$gsandbox/backups/manual/g.conf"
+        TEST_CREATED_GHOST_FILE=1
+        printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+        sudo python3 - "$gsandbox/manifest/install-manifest.json" "$target" "$gsandbox/backups/manual/g.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": "ghost999", "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+        local rc
+        rc="$(run_sandboxed_capture "$gsandbox" "$gsandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "audio"
+        ')"
+        assert_eq "0" "$rc" "ghost user fallback: rollback of the user=ghost999 record succeeds via the /home/<user> fallback"
+        assert_eq "ORIGINAL" "$(cat "$target")" "ghost user fallback: /home/ghost999 target restored"
+        assert_eq "0" "$(manifest_record_count "$gsandbox")" "ghost user fallback: record dropped after rollback"
+
+        sudo rm -f "$target"
+        if [ "$TEST_CREATED_GHOST_DIR" = "1" ]; then
+            sudo rmdir /home/ghost999 2> /dev/null || true
+        fi
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 104. malformed-user extensions: manifest_has_target rc=2 readers, a
+#     hand-written rollback isolation table (string-invalid users),
+#     user="" normalisation to system, and the valid edge user a-1
+# ---------------------------------------------------------------------------
+test_malformed_user_extensions() {
+    local sandbox
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc"
+
+    local rc
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": "9bad", "was_existing": True, "backup_path": ""}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_target "$2/etc/demo.conf"
+    ')"
+    assert_eq "2" "$rc" "malformed user reader: manifest_has_target is rc=2 on a user=9bad-only manifest"
+    assert_contains '"user" is not a valid username' "$(cat "$sandbox/out.txt")" "malformed user reader: user=9bad reported as corrupt"
+
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": 123, "was_existing": True, "backup_path": ""}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_target "$2/etc/demo.conf"
+    ')"
+    assert_eq "2" "$rc" "malformed user reader: manifest_has_target is rc=2 on a user=123-only manifest"
+    assert_contains '"user" is not a valid username' "$(cat "$sandbox/out.txt")" "malformed user reader: user=123 reported as corrupt"
+
+    # Isolation table: string-invalid users fail per-record (target
+    # intact, record kept, overall rc=1); the good sibling listed
+    # after them is still restored.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'CUSTOM-9BAD\n' > "$sandbox/etc/bad9.conf"
+    printf 'CUSTOM-EVIL\n' > "$sandbox/etc/evil.conf"
+    printf 'CUSTOM-CAP\n' > "$sandbox/etc/cap.conf"
+    printf 'CUSTOM-GOOD\n' > "$sandbox/etc/good.conf"
+    printf 'ORIGINAL-GOOD\n' > "$sandbox/backups/manual/good.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+
+def rec(name, user, backup):
+    r = {"target": os.path.join(root, "etc", name), "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": backup}
+    if user is not None:
+        r["user"] = user
+    return r
+
+records = [
+    rec("bad9.conf", "9bad", ""),
+    rec("evil.conf", "../evil", ""),
+    rec("cap.conf", "Alice", ""),
+    rec("good.conf", None, os.path.join(root, "backups", "manual", "good.conf")),
+]
+d = {"version": "2.0", "records": records, "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "malformed user table: overall rollback rc=1 (per-record failures)"
+    assert_contains "user is not a valid username" "$(cat "$sandbox/out.txt")" "malformed user table: malformed users reported"
+    assert_eq "CUSTOM-9BAD" "$(cat "$sandbox/etc/bad9.conf")" "malformed user table: user=9bad target intact"
+    assert_eq "CUSTOM-EVIL" "$(cat "$sandbox/etc/evil.conf")" "malformed user table: user=../evil target intact"
+    assert_eq "CUSTOM-CAP" "$(cat "$sandbox/etc/cap.conf")" "malformed user table: user=Alice target intact"
+    assert_eq "ORIGINAL-GOOD" "$(cat "$sandbox/etc/good.conf")" "malformed user table: good sibling still restored"
+    local remaining_users
+    remaining_users="$(python3 -c 'import json,sys; print(json.dumps([r.get("user") for r in json.load(open(sys.argv[1]))["records"]]))' "$sandbox/manifest/install-manifest.json")"
+    assert_contains '"9bad"' "$remaining_users" "malformed user table: user=9bad record kept"
+    assert_contains '"../evil"' "$remaining_users" "malformed user table: user=../evil record kept"
+    assert_contains '"Alice"' "$remaining_users" "malformed user table: user=Alice record kept"
+    assert_eq "3" "$(manifest_record_count "$sandbox")" "malformed user table: only the three malformed records remain (good record dropped)"
+
+    # user="" normalisation: reads as a system record, so under the
+    # sandbox system prefix it restores and drops with rc=0.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'ORIGINAL-EMPTY\n' > "$sandbox/backups/manual/empty.conf"
+    printf 'CUSTOM-EMPTY\n' > "$sandbox/etc/empty.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/empty.conf" "$sandbox/backups/manual/empty.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": "", "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "empty user normalisation: user=\"\" record rolls back as system (rc=0)"
+    assert_eq "ORIGINAL-EMPTY" "$(cat "$sandbox/etc/empty.conf")" "empty user normalisation: system-scoped target restored"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "empty user normalisation: record dropped after rollback"
+
+    # Valid edge user a-1 (letter, then dash+digit): records and
+    # rolls back via the /home/<user> fallback home.
+    local atarget="/home/a-1/e.conf"
+    if [ "$(id -u)" != "0" ]; then
+        echo "SKIP: case 104 a-1: not running as root"
+        ok
+    elif [ -e "$atarget" ]; then
+        echo "SKIP: case 104 a-1: $atarget already exists"
+        ok
+    else
+        make_test_sandbox
+        sandbox="$LAST_TEST_SANDBOX"
+        if [ ! -d /home/a-1 ]; then
+            TEST_CREATED_A1_DIR=1
+        fi
+        sudo mkdir -p /home/a-1
+        TEST_CREATED_A1_FILE=1
+        printf 'ORIGINAL\n' | sudo tee "$atarget" > /dev/null
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$3" "audio" 0 "a-1"
+        ' "$atarget"
+
+        local rec_user
+        rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+        assert_eq "a-1" "$rec_user" "valid edge user: writer records user=a-1"
+
+        printf 'CUSTOM\n' | sudo tee "$atarget" > /dev/null
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rollback_component "audio"
+        '
+        assert_eq "ORIGINAL" "$(cat "$atarget")" "valid edge user: user=a-1 record restored under /home/a-1"
+        assert_eq "0" "$(manifest_record_count "$sandbox")" "valid edge user: record dropped after rollback"
+
+        sudo rm -f "$atarget"
+        if [ "$TEST_CREATED_A1_DIR" = "1" ]; then
+            sudo rmdir /home/a-1 2> /dev/null || true
+        fi
+    fi
+
+    # Dry-run validator scoping: per-record user/components checks
+    # apply only to records attributable to the target component
+    # (legacy component match OR components contains it, shared
+    # included); another component's malformed user record — and any
+    # groups[].user value, which real file rollback never consults —
+    # must not warn in the preview.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'CUSTOM-GOOD\n' > "$sandbox/etc/demo.conf"
+    printf 'ORIGINAL-GOOD\n' > "$sandbox/backups/manual/demo.conf"
+    printf 'CUSTOM-OTHER\n' > "$sandbox/etc/other.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": os.path.join(root, "backups", "manual", "demo.conf")},
+    {"target": os.path.join(root, "etc", "other.conf"), "component": "power", "components": ["power"], "user": "9bad", "was_existing": True, "backup_path": ""},
+]
+groups = [{"group": "plugdev", "user": "9bad", "component": "power", "was_member": False}]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": groups}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: preview rc=0 with another component's malformed user record"
+    if grep -qF "corrupt or unreadable" "$sandbox/out.txt"; then fail "dry validator scoping: other-component malformed user (and groups[].user) does not warn"; else ok; fi
+    assert_eq "CUSTOM-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: demo target unchanged by the preview"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry validator scoping: manifest untouched by the preview"
+
+    # The preview was accurate: a real demo rollback restores.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: real demo rollback succeeds after the clean preview"
+    assert_eq "ORIGINAL-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: good demo record restored"
+    assert_eq "CUSTOM-OTHER" "$(cat "$sandbox/etc/other.conf")" "dry validator scoping: other-component target untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "dry validator scoping: only the other-component record remains"
+
+    # Same-component malformed user record: warns as before.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'CUSTOM-GOOD\n' > "$sandbox/etc/demo.conf"
+    printf 'ORIGINAL-GOOD\n' > "$sandbox/backups/manual/demo.conf"
+    printf 'CUSTOM-BAD\n' > "$sandbox/etc/bad.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": os.path.join(root, "backups", "manual", "demo.conf")},
+    {"target": os.path.join(root, "etc", "bad.conf"), "component": "demo", "components": ["demo"], "user": "9bad", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: same-component malformed preview still rc=0"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "dry validator scoping: same-component malformed user warns"
+    assert_eq "CUSTOM-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: same-component preview leaves the good target unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry validator scoping: same-component preview leaves the manifest unchanged"
+
+    # Shared record attributable via components (legacy component is
+    # the other owner): malformed user still warns for demo.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual"
+    printf 'CUSTOM-GOOD\n' > "$sandbox/etc/demo.conf"
+    printf 'ORIGINAL-GOOD\n' > "$sandbox/backups/manual/demo.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": os.path.join(root, "backups", "manual", "demo.conf")},
+    {"target": os.path.join(root, "etc", "shared.conf"), "component": "power", "components": ["power", "demo"], "user": "9bad", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry validator scoping: shared malformed preview still rc=0"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "dry validator scoping: shared record attributable via components warns for demo"
+    assert_eq "CUSTOM-GOOD" "$(cat "$sandbox/etc/demo.conf")" "dry validator scoping: shared preview leaves the good target unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry validator scoping: shared preview leaves the manifest unchanged"
+
+    # Dry-run manifest_add_entry scope snippet mirrors the scoped
+    # real-writer validation: malformed "components" on an unrelated
+    # record must not mask a scope failure for the target being
+    # added (dry rc=1 SCOPE_FAIL, like the real writer), while a
+    # non-object record anywhere is INDETERMINATE (rc=0 with the
+    # skipped-scope warning; the real run aborts).
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    {"target": os.path.join(root, "etc", "other.conf"), "component": "power", "components": "bogus", "was_existing": True, "backup_path": ""},
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "audio", "components": ["audio"], "user": "alice", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    assert_eq "1" "$rc" "dry scope snippet scoping: other-target malformed components does not mask SCOPE_FAIL (dry rc=1)"
+    assert_contains "target is outside the effective user's home" "$(cat "$sandbox/out.txt")" "dry scope snippet scoping: SCOPE_FAIL warning reported"
+    if grep -qF "scope check skipped" "$sandbox/out.txt"; then fail "dry scope snippet scoping: other-target malformed components does not warn scope-check-skipped"; else ok; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry scope snippet scoping: manifest untouched by the dry SCOPE_FAIL"
+
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+records = [
+    "bogus-non-object",
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "audio", "components": ["audio"], "user": "alice", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    assert_eq "0" "$rc" "dry scope snippet non-object: preview stays rc=0 with a non-object record"
+    assert_contains "scope check skipped" "$(cat "$sandbox/out.txt")" "dry scope snippet non-object: skipped-scope warning reported"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry scope snippet non-object: manifest untouched by the preview"
+
+    # manifest_recorded_backup_path mirrors manifest_has_target
+    # scoping: "components" is validated only for the queried target
+    # (unrelated malformed components still returns the recorded
+    # path), while a non-object record anywhere is rc=2 corrupt.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+backup = os.path.join(root, "backups", "manual", "demo.conf")
+records = [
+    {"target": os.path.join(root, "etc", "other.conf"), "component": "power", "components": "bogus", "was_existing": True, "backup_path": ""},
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_recorded_backup_path "$2/etc/demo.conf"
+    ')"
+    assert_eq "0" "$rc" "recorded path scoping: rc=0 despite unrelated malformed components"
+    assert_contains "$sandbox/backups/manual/demo.conf" "$(cat "$sandbox/out.txt")" "recorded path scoping: recorded backup path returned despite unrelated malformed components"
+
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+backup = os.path.join(root, "backups", "manual", "demo.conf")
+records = [
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "audio", "components": "bogus", "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_recorded_backup_path "$2/etc/demo.conf"
+    ')"
+    assert_eq "2" "$rc" "recorded path scoping: rc=2 on malformed components for the queried target"
+    assert_contains '"components" is not a list of non-empty strings' "$(cat "$sandbox/out.txt")" "recorded path scoping: queried-target malformed components reported corrupt"
+
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/etc"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, os, sys
+mp, root = sys.argv[1], sys.argv[2]
+backup = os.path.join(root, "backups", "manual", "demo.conf")
+records = [
+    123,
+    {"target": os.path.join(root, "etc", "demo.conf"), "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_recorded_backup_path "$2/etc/demo.conf"
+    ')"
+    assert_eq "2" "$rc" "recorded path scoping: rc=2 on a non-object record anywhere"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "recorded path scoping: non-object record reported corrupt"
+}
+
+# ---------------------------------------------------------------------------
+# 105. user re-scope transitions, shared-by-user records, and user
+#     dry-run rollback: system->user upgrade, forced re-scope (accept
+#     and reject), components=[audio,power] with user=alice, and a
+#     DRY_RUN=1 preview that mutates nothing
+# ---------------------------------------------------------------------------
+test_user_rescope_shared_and_dry() {
+    local sandbox
+    local rc
+    local rec_user
+
+    #   (a) system -> user upgrade via the co-owner writer path.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/home/alice"
+    local target="$sandbox/home/alice/upgrade.conf"
+    printf 'ORIGINAL\n' > "$target"
+
+    run_hatch_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/home/alice/upgrade.conf" "audio"
+    '
+    rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "None" "$rec_user" "system-to-user upgrade: first writer records a system (no-user) record"
+
+    rc="$(run_hatch_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/home/alice/upgrade.conf" "audio" 0 "alice"
+    ')"
+    assert_eq "0" "$rc" "system-to-user upgrade: co-owner writer with user=alice succeeds"
+    assert_contains "upgraded to user-scoped" "$(cat "$sandbox/out.txt")" "system-to-user upgrade: upgrade warning reported"
+    rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "alice" "$rec_user" "system-to-user upgrade: record upgraded to user=alice"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "system-to-user upgrade: baseline fields preserved on upgrade"
+
+    printf 'CUSTOM\n' > "$target"
+    run_hatch_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "system-to-user upgrade: upgraded record rolls back under the hatch home"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "system-to-user upgrade: record dropped after rollback"
+
+    #   (b) forced re-scope via manifest_add_entry refresh.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/home/bob" "$sandbox/backups/manual"
+    target="$sandbox/home/bob/rescope.conf"
+    printf 'ORIGINAL\n' > "$target"
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/rescope.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/rescope.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": "alice", "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_hatch_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/home/bob/rescope.conf" "audio" "" "" "1" "bob"
+    ')"
+    assert_eq "0" "$rc" "force re-scope: force refresh with user=bob on a bob-home target succeeds"
+    assert_contains "overwrites existing user scope" "$(cat "$sandbox/out.txt")" "force re-scope: scope overwrite warning reported"
+    rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "bob" "$rec_user" "force re-scope: record user re-scoped to bob"
+
+    #   (b) rejection: forcing user=bob onto an alice-home target.
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    mkdir -p "$sandbox/home/alice" "$sandbox/backups/manual"
+    target="$sandbox/home/alice/rescope.conf"
+    printf 'ORIGINAL\n' > "$target"
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/rescope.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/rescope.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [{"target": target, "component": "audio", "components": ["audio"], "user": "alice", "was_existing": True, "backup_path": backup}], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_hatch_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/home/alice/rescope.conf" "audio" "" "" "1" "bob"
+    ')"
+    assert_eq "1" "$rc" "force re-scope rejection: force user=bob on an alice-home target fails (rc=1)"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "force re-scope rejection: manifest unchanged after the refused force refresh"
+
+    #   (c) shared-by-user: components=[audio, power], user=alice.
+    local created_alice=0
+    [ -d /home/alice ] || created_alice=1
+    if [ "$created_alice" = "1" ]; then
+        TEST_CREATED_ALICE_DIR=1
+    fi
+    sudo mkdir -p /home/alice
+    target="/home/alice/shared48.conf"
+
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    printf 'ORIGINAL\n' | sudo tee "$target" > /dev/null
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" "audio" 0 "alice"
+    ' "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" "power" 0 "alice"
+    ' "$target"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "shared user record: writer registers audio+power owners"
+    rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "alice" "$rec_user" "shared user record: record carries user=alice"
+
+    printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "shared user: releasing audio succeeds"
+    assert_eq "CUSTOM" "$(cat "$target")" "shared user: file kept (mutated content remains) while power still owns it"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "shared user: record remains with components=[power]"
+    rec_user="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0].get("user"))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "alice" "$rec_user" "shared user: remaining record keeps user=alice"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "shared user: last-owner rollback restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "shared user: record dropped after the last owner rolls back"
+    if [ "$(id -u)" = "0" ] && id alice > /dev/null 2>&1; then
+        assert_eq "$(id -u alice)" "$(stat -c %u "$target")" "shared user: restored file owned by the alice uid"
+        assert_eq "$(id -g alice)" "$(stat -c %g "$target")" "shared user: restored file owned by the alice gid"
+    else
+        ok
+    fi
+    sudo rm -f "$target"
+
+    #   (d) dry-run rollback of a user=alice record mutates nothing.
+    target="/home/alice/cros-test48-dry.conf"
+
+    make_test_sandbox
+    sandbox="$LAST_TEST_SANDBOX"
+    printf 'ORIGINAL\n' | sudo tee "$target" > /dev/null
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" "audio" 0 "alice"
+    ' "$target"
+    local rec_backup
+    rec_backup="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    cp "$rec_backup" "$sandbox/backup.before"
+    printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "user dry-run: dry rollback of the user=alice record succeeds as a preview"
+    assert_eq "CUSTOM" "$(cat "$target")" "user dry-run: target unchanged by the dry rollback"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "user dry-run: record kept after the dry rollback"
+    assert_file_unchanged "$rec_backup" "$sandbox/backup.before" "user dry-run: backup untouched by the dry rollback"
+
+    sudo rm -f "$target"
+    if [ "$created_alice" = "1" ]; then
+        sudo rmdir /home/alice 2> /dev/null || true
+    fi
+}
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -5720,6 +6888,13 @@ test_phase5_installed_at_preservation
 test_phase5_manifest_mode_preservation
 test_phase5_preview_duplicate_grouping
 test_phase5_duplicate_grouping_legacy_nonshared
+test_user_scoped_records
+test_user_malformed
+test_user_force_refresh_preserves_user
+test_production_default_alsa_prefix
+test_user_pw_dir_and_ghost_fallback
+test_malformed_user_extensions
+test_user_rescope_shared_and_dry
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

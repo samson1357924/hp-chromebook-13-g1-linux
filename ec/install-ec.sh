@@ -97,14 +97,37 @@ install_ec_tools() {
         if ! getent group plugdev > /dev/null 2>&1; then
             sudo groupadd plugdev 2> /dev/null || true
         fi
-        local real_user
+        local real_user was_member=1 plugdev_added=0
         real_user="$(get_real_user)"
         if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
             if id -u "$real_user" > /dev/null 2>&1; then
-                local was_member=0
+                was_member=0
                 id -nG "$real_user" 2> /dev/null | tr ' ' '\n' | grep -qx "plugdev" && was_member=1
-                sudo usermod -aG plugdev "$real_user" || true
-                manifest_add_group "plugdev" "$real_user" "ec" "$was_member"
+                # Record BEFORE usermod (was_member already
+                # snapshotted above): manifest_add_group validates
+                # the username format, so the old usermod-first
+                # order could abort under set -e after mutating
+                # membership for a valid-but-non-regex account,
+                # leaving it unrecorded. If recording fails, warn
+                # and skip the usermod so no unrecorded membership
+                # is ever created; the install continues. If the
+                # usermod then fails, warn and attempt cleanup via
+                # remove_group_membership (best-effort: with the
+                # udev rules just installed still referencing
+                # plugdev it keeps the group/record for a later
+                # uninstall rather than undoing a needed group).
+                local quoted_real_user=""
+                printf -v quoted_real_user '%q' "$real_user"
+                if manifest_add_group "plugdev" "$real_user" "ec" "$was_member"; then
+                    if sudo usermod -aG plugdev "$real_user"; then
+                        plugdev_added=1
+                    else
+                        log_warn "Failed to add user $quoted_real_user to plugdev group; attempting membership cleanup (continuing install)."
+                        remove_group_membership "plugdev" "$real_user" "ec" || true
+                    fi
+                else
+                    log_warn "Could not record plugdev membership for $quoted_real_user in install manifest; skipping group addition (continuing install)."
+                fi
             else
                 log_warn "User '$real_user' does not exist; skipping plugdev membership."
             fi
@@ -117,7 +140,7 @@ install_ec_tools() {
         # 0660 via plugdev + uaccess for leds; persistent after reboot via udev,
         # transient chmod for immediate use. Requires re-login for new group.
         log_success "Configured udev access for /dev/cros_ec and chromeos::kbd_backlight."
-        if [ -n "${real_user:-}" ] && [ "${was_member:-1}" = "0" ] 2> /dev/null; then
+        if [ -n "${real_user:-}" ] && [ "${plugdev_added:-0}" = "1" ] && [ "${was_member:-1}" = "0" ]; then
             log_warn "User '$real_user' added to plugdev; re-login or 'newgrp plugdev' required for kbd_backlight without sudo."
         fi
     fi

@@ -50,3 +50,6 @@ jobs:
 
       - name: Diagnose Audio Behavior (sandboxed, no root)
         run: bash tests/diagnose-audio-test.sh
+
+      - name: Audio Uninstall Rollback (sandboxed, no root)
+        run: bash tests/audio-uninstall-test.sh
