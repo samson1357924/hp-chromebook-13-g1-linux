@@ -158,6 +158,17 @@ FAKE_HOME="$SANDBOX/home/alice"
 get_real_user() { printf '%s\n' "$FAKE_USER"; }
 get_real_user_uid() { printf '%s\n' "1000"; }
 getent() { printf 'alice:x:1000:1000::%s:\n' "$FAKE_HOME"; }
+# The strict wpctl helpers resolve the sidecar owner's uid with
+# `id -u` and require /run/user/<uid> to exist; alice is fake, so map
+# her to the test runner's real uid (whose runtime dir exists) and
+# pass everything else through to the real id.
+id() {
+    if [ "${1:-}" = "-u" ] && [ "${2:-}" = "$FAKE_USER" ]; then
+        command id -u
+    else
+        command id "$@"
+    fi
+}
 
 UCM_DST="$SANDBOX/ucm"
 WP_DST="$SANDBOX/etc/wireplumber/wireplumber.conf.d"
@@ -354,9 +365,9 @@ absent_rc=$?
 assert_eq "0" "$absent_rc" "uninstall with an absent-before asound.state succeeds"
 if [ ! -e "$ASOUND_STATE" ]; then ok; else fail "uninstall removes the asound.state alsactl created"; fi
 if grep -qx "restore" "$SANDBOX/alsactl.log"; then
-    ok
+    fail "alsactl restore must be skipped when asound.state did not exist before install (rollback removed the file; nothing to reapply)"
 else
-    fail "alsactl restore still attempted (best effort) when the state file was removed"
+    ok
 fi
 assert_eq "0" "$(manifest_count)" "absent-state record dropped after uninstall"
 

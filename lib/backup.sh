@@ -51,10 +51,12 @@ MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 # absent/system, but round-trip writers may preserve a pre-existing
 # "" on an existing record; writers must omit the key entirely when
 # creating a record instead of writing an empty value.
-# Backup-path confinement: a recorded backup_path must realpath to a
-# path under the configured backup base (BACKUP_BASE_DIR), and the
-# no-recorded-path glob fallback in find_backup escapes the target
-# suffix and realpath-checks every match against that base; an escape
+# Backup-path confinement: recorded backup paths must lie in the
+# backup base: regular files by strict realpath; a final-component
+# symlink by its parent-resolved location (restore recreates the
+# link, never reads through it). The no-recorded-path glob fallback
+# in find_backup escapes the target suffix and realpath-checks every
+# match against that base; an escape
 # is a per-record rollback failure, never a restore from outside the
 # backup base. Test sandboxes may add
 # a <root>/home/<user>/ (or /root/) tree via
@@ -822,6 +824,28 @@ def _in_named_user_home(path_real, user):
                 return True
     return False
 
+def _scope_path(target):
+    # Scope-validation path, parent-resolved for ALL targets: parent
+    # components are fully resolved, the final component never is
+    # (validated at its LINK location, not its target — a dangling
+    # link to outside the home is a home-local entry rollback can
+    # remove/restore as a link) — EXCEPT a final "." or "..", which
+    # denotes a directory itself, not a link: it is fully resolved
+    # by realpath so e.g. "/home/alice/.." scopes as "/home", never
+    # as a fake child "/home/alice/.." passing the alice home
+    # prefix. For
+    # regular files this equals the full realpath (a bare filename
+    # has dirname "" -> ".", so realpath(".") is the cwd);
+    # target="/" scopes to "/" itself.
+    s = target.rstrip("/") or "/"
+    if s == "/":
+        return "/"
+    base = os.path.basename(s)
+    if base in (".", ".."):
+        return os.path.realpath(s)
+    parent = os.path.dirname(s) or "."
+    return os.path.join(os.path.realpath(parent), base)
+
 existing_user = None
 if os.path.exists(mp):
     try:
@@ -869,7 +893,7 @@ elif existing_user:
     eff_user = existing_user
 else:
     eff_user = rec_user or None
-if eff_user and not _in_named_user_home(os.path.realpath(target), eff_user):
+if eff_user and not _in_named_user_home(_scope_path(target), eff_user):
     print("SCOPE_FAIL")
 else:
     print("SCOPE_OK")
@@ -989,6 +1013,28 @@ def _in_named_user_home(path_real, user):
                 return True
     return False
 
+def _scope_path(target):
+    # Scope-validation path, parent-resolved for ALL targets: parent
+    # components are fully resolved, the final component never is
+    # (validated at its LINK location, not its target — a dangling
+    # link to outside the home is a home-local entry rollback can
+    # remove/restore as a link) — EXCEPT a final "." or "..", which
+    # denotes a directory itself, not a link: it is fully resolved
+    # by realpath so e.g. "/home/alice/.." scopes as "/home", never
+    # as a fake child "/home/alice/.." passing the alice home
+    # prefix. For
+    # regular files this equals the full realpath (a bare filename
+    # has dirname "" -> ".", so realpath(".") is the cwd);
+    # target="/" scopes to "/" itself.
+    s = target.rstrip("/") or "/"
+    if s == "/":
+        return "/"
+    base = os.path.basename(s)
+    if base in (".", ".."):
+        return os.path.realpath(s)
+    parent = os.path.dirname(s) or "."
+    return os.path.join(os.path.realpath(parent), base)
+
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(manifest_path):
     try:
@@ -1062,7 +1108,7 @@ elif existing_user:
     eff_user = existing_user
 else:
     eff_user = rec_user or None
-if eff_user and not _in_named_user_home(os.path.realpath(target), eff_user):
+if eff_user and not _in_named_user_home(_scope_path(target), eff_user):
     print(f"Error: target {target} is outside the home of user {eff_user!r}; refusing to record a user-scoped entry that rollback could never restore", file=sys.stderr)
     sys.exit(1)
 if existing_rec is not None:
@@ -1300,6 +1346,29 @@ def _prefix_contains(path, prefixes):
             return True
     return False
 
+def _target_scope_path(target):
+    # Parent-resolved scope path: parent components fully resolved,
+    # final component NEVER resolved (the link location if target
+    # is a symlink) — EXCEPT a final "." or "..", which denotes a
+    # directory itself, not a link: it is fully resolved by
+    # realpath so e.g. "/home/alice/.." scopes as "/home", never as
+    # a fake child "/home/alice/.." passing the alice home prefix
+    # (and bypassing
+    # PROTECTED_DIRS). A dangling/outside-pointing final symlink
+    # inside the scope is therefore in scope and rollback can
+    # restore/remove it as a link, while a parent component
+    # resolving outside the scope still fails. For regular files
+    # this equals the full realpath (a bare filename has dirname
+    # "" -> ".", so realpath(".") is the cwd). target="/" -> "/".
+    s = target.rstrip("/") or "/"
+    if s == "/":
+        return "/"
+    base = os.path.basename(s)
+    if base in (".", ".."):
+        return os.path.realpath(s)
+    parent = os.path.dirname(s) or "."
+    return os.path.join(os.path.realpath(parent), base)
+
 def _verify_parent_still_in_scope(target, expected_prefixes):
     # TOCTOU recheck: the realpathd parent of the target must still be
     # inside the scope established at record-validation time. A parent
@@ -1321,11 +1390,25 @@ def _verify_parent_still_in_scope(target, expected_prefixes):
     # copystat and each lchown-after-verify) can still redirect that
     # one syscall; lchown/copystat with follow_symlinks=False do not
     # follow a final symlink but do follow parent components.
+    # The recorded backup_path has the same residual class: its
+    # confinement is checked in the caller, then restore_backup
+    # reads/copies from it — a type swap of backup_path itself in
+    # that window (requiring write access to the backup base) can
+    # still redirect the copy; see the confinement check below.
     # Closing that fully needs dirfd/openat-style traversal anchored
     # at a verified parent directory fd.
     if expected_prefixes is None:
         return
-    parent_now = os.path.dirname(os.path.realpath(target)) or "/"
+    # Parent-resolved (NOT dirname(realpath(target))): the final
+    # component is never resolved, so a target that IS an
+    # outside-pointing symlink does not fail here — only a parent
+    # component swapped/resolving outside the scope does. Derived
+    # from the scope path itself: dirname(_target_scope_path(t)) is
+    # realpath(dirname(t)) for normal targets, while a final
+    # "."/".." target yields the parent OF its realpath (e.g.
+    # "/home/alice/.." -> parent "/"), which is correctly outside
+    # the user scope instead of the fake child of the home.
+    parent_now = os.path.dirname(_target_scope_path(target))
     if not _prefix_contains(parent_now, expected_prefixes):
         raise RuntimeError(f"target {target} parent {parent_now} is no longer within its expected scope (possible symlink swap); refusing to mutate")
 
@@ -1357,12 +1440,19 @@ def find_backup(rec, target):
     base_real = os.path.realpath(backup_base)
     pattern = os.path.join(backup_base, "*", glob.escape(target.lstrip("/")))
     # Strictly-under only (no match_real == base_real arm), matching
-    # the recorded-path check and _backup_path_is_confined: a
-    # final-component symlink backup pointing outside the base is
-    # intentionally rejected at all confinement sites (strict
-    # realpath), even though restore copies links as links --
-    # posture consistency trade-off; relative internal symlinks
-    # still fine (their realpath stays under the base).
+    # _backup_path_is_confined: a final-component symlink backup
+    # pointing outside the base is intentionally rejected at THIS
+    # glob-fallback site (strict realpath), even though restore
+    # copies links as links -- posture consistency trade-off.
+    # Relative dangling links and absolute links into the base CAN
+    # pass this strict check (their realpath stays under the base),
+    # as can relative internal symlinks; the fallback nevertheless
+    # stays strict for ALL matches because a glob match carries no
+    # recorded provenance tying it to the aware-writer cp -a link
+    # copy. (The recorded-path confinement check in the caller
+    # below instead confines a symlink backup by its
+    # parent-resolved location, since the aware writer records
+    # cp -a link copies there.)
     for match in sorted(glob.glob(pattern)):
         match_real = os.path.realpath(match)
         if match_real.startswith(base_real.rstrip("/") + "/"):
@@ -1511,7 +1601,9 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
     # walk are each multi-syscall windows (copy writes + copystat;
     # one lchown per walked entry), so a swap between a recheck and
     # any later syscall in the window can still redirect that one
-    # syscall. Full closure needs dirfd/openat-style traversal
+    # syscall. The backup_path confinement->copy window is the same
+    # residual class (a backup_path type swap there needs backup-base
+    # write access). Full closure needs dirfd/openat-style traversal
     # anchored at a verified parent directory fd.
     if os.geteuid() == 0:
         # TOCTOU recheck immediately before the ownership chown (top
@@ -1710,7 +1802,12 @@ for rec in records:
         # "user": "" reads as absent/system (see the header contract).
         if rec_user == "":
             rec_user = None
-        real = os.path.realpath(target)
+        # Parent-resolved scope path (final component never
+        # resolved): a target present as an outside-pointing
+        # symlink is a link inside the scope, restorable as a link
+        # or replaced as a link — never followed. Parent-symlink
+        # escapes still resolve outside and are refused below.
+        real = _target_scope_path(target)
         # Per-record scope: a user record is judged against its OWN
         # canonical user home; system records keep the allowed-prefix
         # logic. expected_prefixes threads that exact scope into
@@ -1758,14 +1855,37 @@ for rec in records:
             # $BACKUP_BASE_DIR from the bash caller, set from
             # CROS_ENABLEMENT_BACKUP_DIR in both production and the
             # test sandboxes, so it is reliably available here). An
-            # escape (recorded path or a symlink inside the base
-            # pointing out) is a per-record failure: warn, keep the
-            # record, siblings proceed. Records with no recorded
-            # path use the glob fallback in find_backup, which escapes
-            # the target suffix and realpath-checks every match
-            # against backup_base (skipping escapes).
+            # escape is a per-record failure: warn, keep the
+            # record, siblings proceed. Exception: a FINAL-component
+            # symlink backup inside the base pointing outside is
+            # confined by its parent-resolved location (restore
+            # recreates the link, never reads through it); a
+            # parent-symlink escape (a parent component of the
+            # recorded path resolving outside) still fails. Records
+            # with no recorded path use the glob fallback in
+            # find_backup, which escapes the target suffix and
+            # realpath-checks every match against backup_base
+            # (skipping escapes). Residual: this check and the
+            # later copy from backup_path are separate syscalls —
+            # a backup_path type swap in between (requiring write
+            # access to the backup base) is the same TOCTOU
+            # residual class as the parent rechecks.
             _base_real = os.path.realpath(backup_base)
-            _bp_real = os.path.realpath(recorded_backup)
+            # A recorded backup that IS a symlink (cp -a preserved
+            # the original link) is confined by its LOCATION
+            # (parent-resolved), not its target: restore copies
+            # links as links and never reads the target content.
+            # A dangling/absolute link to the original location
+            # typically realpaths outside the base, while relative
+            # dangling and absolute-into-base links can pass a
+            # strict realpath check (their realpath stays under
+            # the base) — either way the parent-resolved location
+            # is what is confined here. Regular backup files keep
+            # the strict full-realpath check.
+            if os.path.islink(recorded_backup) and os.path.basename(recorded_backup.rstrip("/")) not in (".", "..", ""):
+                _bp_real = os.path.join(os.path.realpath(os.path.dirname(recorded_backup)), os.path.basename(recorded_backup))
+            else:
+                _bp_real = os.path.realpath(recorded_backup)
             if not _bp_real.startswith(_base_real.rstrip("/") + "/"):
                 print(f"  [FAILED] {target}: recorded backup_path {recorded_backup} is outside backup base {backup_base}; keeping record.", file=sys.stderr)
                 remaining_records.append(rec)
