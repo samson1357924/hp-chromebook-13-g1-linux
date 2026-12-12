@@ -7,8 +7,9 @@
 執行 `bash setup.sh --uninstall` 會移除本專案安裝的元件。安裝器所變更的檔案
 均備份至 `/var/backups/cros-enablement/`，並以清單
 （`/var/lib/cros-enablement/install-manifest.json`）記錄。還原僅涵蓋
-清單中已記錄的檔案備份與 systemd 服務狀態，且以還原成功為限（詳見下方
-限制說明）；並非整機快照。
+清單中已記錄的檔案備份與 systemd 服務狀態；服務狀態還原採盡力而為
+（詳見下方限制說明），即使 `systemctl` 失敗記錄仍會被消耗，因此若服務
+未恢復請手動確認。並非整機快照。
 
 解除安裝前，請先檢查已記錄的內容：
 
@@ -49,14 +50,16 @@ bash setup.sh --uninstall
    剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
    `bash setup.sh --uninstall` 不會因圖形步驟失敗而失敗或回報錯誤。
 6. 從清單記錄的檔案備份還原，並還原安裝器曾修改的 systemd 服務啟用/運作
-   狀態（`thermald`、`tlp`、`c640-battery-limit.service` 等），同時移除安裝器
-   新增的 `plugdev` 成員資格（安裝前已存在的成員資格會被保留）。
+   狀態（`thermald`、`tlp`、`c640-battery-limit.service` 等）；服務狀態還原採
+   盡力而為，即使 `systemctl` 失敗記錄仍會被消耗，若服務未恢復請手動確認。
+   同時移除安裝器新增的 `plugdev` 成員資格（安裝前已存在的成員資格會被保留）。
 
    Rollback 僅還原清單中已記錄的檔案備份；通常重裝會保留最早記錄的備份，
    因此 rollback 還原專案介入前的版本。**例外：**在重新修補已變更的檔案前
    （例如 `alsa-ucm-conf` 或其他套件升級後、或套件/使用者已取代檔案的 audio
    UCM/PCM 檔案），安裝器會刷新該備份，rollback 改為還原刷新後較新的套件
-   版本。Rollback 僅涵蓋還原成功時的已記錄目標與已記錄服務狀態，並非
+   版本。Rollback 僅涵蓋已記錄的目標與服務狀態；服務狀態還原採盡力而為，
+   即使 `systemctl` 失敗記錄仍會被消耗，若服務未恢復請手動確認。它並非
    無條件的整機快照，未追蹤的副作用不在涵蓋範圍。關於 `plugdev`：僅移除
    呼叫者（`get_real_user`，優先採用 `SUDO_USER`）的成員資格，且僅限該使用者
    就是安裝時記錄的使用者、並由安裝器新增者；安裝前已存在的成員資格會被
@@ -114,12 +117,13 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # 你曾變更的同一個條目
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # 唯讀：絕不編輯
 token="nomodeset"   # 此還原唯一處理的參數
+op=remove           # 此還原僅撤銷修復，不會新增
 if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
   echo "STOP: cannot read $backup or $entry - nothing restored." >&2
   false
-elif [ "$(sudo grep -c '^options' "$backup")" -gt 1 ] ||
-     [ "$(sudo grep -c '^options' "$entry")" -gt 1 ]; then
-  echo "STOP: $backup or $entry has more than one options line - fix it by hand." >&2
+elif [ "$(sudo grep -c '^options ' "$backup" || true)" -ne 1 ] ||
+     [ "$(sudo grep -c '^options ' "$entry" || true)" -ne 1 ]; then
+  echo "STOP: $backup or $entry does not have exactly one options line - fix it by hand." >&2
   false
 elif [ -n "$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')" ]; then
   echo "STOP: $entry differs from the backup by more than the options line." >&2
@@ -131,18 +135,18 @@ else
   d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
                   <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
        | grep -E '^[+-][^+-]' || true)"
-  if [ "$d" = "-$token" ]; then
+  if [ "$d" = "-$token" ] && [ "$op" = remove ]; then
     sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"
-  elif [ "$d" = "+$token" ]; then
-    sudo sed -i '/^options /s/ *'"$token"'//' "$entry"
+  elif [ "$d" = "+$token" ] && [ "$op" = add ]; then
+    sudo sed -i -E '/^options /{s/(^| )'"$token"'( |$)/\1/; s/ +$//}' "$entry"
   elif [ -z "$d" ]; then
     echo "Nothing to undo for $token."
   else
-    echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+    echo "STOP: entry changed since the backup - reconcile by hand:" >&2
     printf '%s\n' "$d" >&2
     false
   fi &&
-    grep -H '^options' "$entry" &&
+    sudo grep -H '^options' "$entry" &&
     sudo bootctl list
 fi
 ```
@@ -167,8 +171,7 @@ UKI（Type #2 條目）的命令列內建於 `.efi` 映像：不要手動編輯�
 自己的記錄或發行版預設值重建參數、重新產生，並以 `sudo bootctl list` 與
 `cat /proc/cmdline` 驗證。
 
-完整解除安裝也會移除 logind drop-in，因此預期先前的 lid policy 恢復前，
-請重新開機。
+完整解除安裝也會移除 logind drop-in，因此請先重新開機，再預期先前的 lid policy 恢復。
 
 ---
 

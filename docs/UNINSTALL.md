@@ -6,8 +6,10 @@
 Files changed by the installers are backed up to
 `/var/backups/cros-enablement/` with a manifest (`install-manifest.json` in
 `/var/lib/cros-enablement/`). Rollback restores the recorded file backups
-and recorded systemd service states when restoration succeeds (see the
-qualified notes below); it is not a whole-system snapshot.
+and recorded systemd service states on a best-effort basis (see the
+qualified notes below); it is not a whole-system snapshot. Service-state
+records are consumed even if `systemctl` fails, so verify a service manually
+if it did not come back.
 
 Before uninstalling, inspect what is recorded:
 
@@ -66,7 +68,9 @@ Removes: (list order is not execution order)
    output: `bash setup.sh --uninstall` does not fail or report an error if the
    graphics step fails.
 6. Restores the recorded backups and recorded systemd service states
-   (`thermald`, `tlp`, `c640-battery-limit.service`, ...), and removes
+   (`thermald`, `tlp`, `c640-battery-limit.service`, ...) on a best-effort
+   basis (records are consumed even if `systemctl` fails, so verify a
+   service manually if it did not come back), and removes
    `plugdev` memberships the installer added (memberships that pre-existed
    are kept).
 
@@ -76,9 +80,11 @@ Removes: (list order is not execution order)
    (e.g. audio UCM/PCM files after an `alsa-ucm-conf` or other package
    upgrade, or a package-/user-replaced file) the installer refreshes that
    backup, so rollback then restores the refreshed, newer package version.
-   Rollback covers only the recorded targets and recorded service states
-   when restoration succeeds — it is not an unconditional whole-system
-   snapshot, and untracked side effects are not covered. For `plugdev`,
+   Rollback covers only the recorded targets and recorded service states;
+   service-state restoration is best effort: records are consumed even if
+   `systemctl` fails, so verify a service manually if it did not come back.
+   It is not an unconditional whole-system snapshot, and untracked side
+   effects are not covered. For `plugdev`,
    uninstall removes membership only for the invoking user
    (`get_real_user`, preferring `SUDO_USER`), and only if that user is the
    one recorded at install and the installer added the membership (a
@@ -141,12 +147,13 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # same entry you changed
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
 token="nomodeset"   # the only token this undo touches
+op=remove           # this restore only undoes the repair's removal
 if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
   echo "STOP: cannot read $backup or $entry - nothing restored." >&2
   false
-elif [ "$(sudo grep -c '^options' "$backup")" -gt 1 ] ||
-     [ "$(sudo grep -c '^options' "$entry")" -gt 1 ]; then
-  echo "STOP: $backup or $entry has more than one options line - fix it by hand." >&2
+elif [ "$(sudo grep -c '^options ' "$backup" || true)" -ne 1 ] ||
+     [ "$(sudo grep -c '^options ' "$entry" || true)" -ne 1 ]; then
+  echo "STOP: $backup or $entry does not have exactly one options line - fix it by hand." >&2
   false
 elif [ -n "$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')" ]; then
   echo "STOP: $entry differs from the backup by more than the options line." >&2
@@ -158,18 +165,18 @@ else
   d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
                   <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
        | grep -E '^[+-][^+-]' || true)"
-  if [ "$d" = "-$token" ]; then
+  if [ "$d" = "-$token" ] && [ "$op" = remove ]; then
     sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"
-  elif [ "$d" = "+$token" ]; then
-    sudo sed -i '/^options /s/ *'"$token"'//' "$entry"
+  elif [ "$d" = "+$token" ] && [ "$op" = add ]; then
+    sudo sed -i -E '/^options /{s/(^| )'"$token"'( |$)/\1/; s/ +$//}' "$entry"
   elif [ -z "$d" ]; then
     echo "Nothing to undo for $token."
   else
-    echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+    echo "STOP: entry changed since the backup - reconcile by hand:" >&2
     printf '%s\n' "$d" >&2
     false
   fi &&
-    grep -H '^options' "$entry" &&
+    sudo grep -H '^options' "$entry" &&
     sudo bootctl list
 fi
 ```

@@ -52,6 +52,7 @@ if sudo install -d -m 700 /var/backups/chell &&
   kernel="$(sudo grubby --default-kernel)" &&
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
     sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
@@ -224,8 +225,9 @@ are in the canonical §9 note below). After reboot, verify
   conflict), unique snapshot, validation
   before activation, current-invocation verification and full rollback. It
   installs the optional config as `/etc/keyd/chell.conf` and never replaces
-  `/etc/keyd/default.conf`; migration backs it up and removes only the Chell id
-  line.
+  `/etc/keyd/default.conf`; migration backs it up and edits only Chell's
+  ownership in `[ids]` (a single matching id line, or an ordered exclusion
+  while keeping broader ids), leaving all other ids and bindings intact.
 * **Behavior**: Search is Meta/Super immediately while held
   (`overload(meta, capslock)` + `[global] overload_tap_timeout=200`: tap →
   CapsLock, hold → Meta layer); a tap shorter than
@@ -413,14 +415,14 @@ are in the canonical §9 note below). After reboot, verify
      GRUB systems)** (append `pcie_aspm=force` to the `linux` line for
      that boot only); if it hangs, remove it there and boot normally. Only if a
      one-boot / one-sleep-cycle test actually helps, persist it via the
-     canonical note below (Fedora: resolve the exact kernel path once as
-     shown in the canonical note and use
-     `sudo grubby --update-kernel="$kernel" --args="pcie_aspm=force"`;
-     never `DEFAULT` or `ALL`;
+     canonical note below (Fedora: use the (b) ASPM experiment block,
+     which pins and records the exact kernel path for the documented
+     rollback; never `DEFAULT` or `ALL`;
      Debian/Ubuntu/openSUSE/Arch: add it to `GRUB_CMDLINE_LINUX_DEFAULT` in
      `/etc/default/grub`, then regenerate and rebuild per the note; NixOS:
-     add it to `boot.kernelParams`; systemd-boot: add it to the entry
-     `options` line), verify the active boot entry, reboot only if
+     add it to `boot.kernelParams`; systemd-boot: use the ASPM experiment
+     block in the systemd-boot section, which saves an `aspm-` backup),
+     verify the active boot entry, reboot only if
      generation and the initramfs rebuild both succeeded, and remeasure.
      Removal: undo only that token the same way (Fedora: the same
      recorded kernel path with `--remove-args="pcie_aspm=force"`; never
@@ -520,6 +522,7 @@ if sudo install -d -m 700 /var/backups/chell &&
   kernel="$(sudo grubby --default-kernel)" &&
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
     sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
@@ -541,8 +544,20 @@ sudo less /var/backups/chell/grubby-before.txt   # compare with the current entr
 sudo grubby --info=ALL | grep -E '^(kernel|args)='
 # Example for one entry that had nomodeset before (the exact kernel= path is required):
 kernel='/boot/vmlinuz-<version>'   # replace <version> with the exact kernel version
-sudo grubby --update-kernel="$kernel" --args="nomodeset" &&
-  sudo grubby --info="$kernel" | grep -E '^(kernel|args)='
+baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+  { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print; exit } }
+' /var/backups/chell/grubby-before.txt)"
+if [ -z "$baseline" ]; then
+  echo "STOP: $kernel is not in the saved baseline - not re-adding nomodeset." >&2
+  false
+elif ! printf '%s\n' "$baseline" | grep -E '^args=' | grep -qw nomodeset; then
+  echo "STOP: nomodeset was not in the baseline for $kernel - not re-adding it." >&2
+  false
+else
+  sudo grubby --update-kernel="$kernel" --args="nomodeset" &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset
+fi
 ```
 
 On Silverblue/CoreOS (rpm-ostree) the repair is
@@ -557,23 +572,24 @@ Do this **only** if the one-boot test in item 4 above **actually
 helped** and you accept that forcing ASPM may lock the system up;
 otherwise stop here. Keep at least one known-good entry untouched as a
 fallback, target only the entry you tested, and never use `DEFAULT` or
-`ALL` for this experiment. The block below resolves the exact kernel
-path once, records it in `/var/backups/chell/aspm-kernel.txt`, and
+`ALL` for this experiment. The block below pins the exact kernel path
+once (from the running kernel; paste the tested path instead if it
+differs), records it in `/var/backups/chell/aspm-kernel.txt`, and
 verifies that entry before and after the change:
 
 ```bash
 record=/var/backups/chell/aspm-kernel.txt
 sudo install -d -m 700 /var/backups/chell
-kernel="$(sudo grubby --default-kernel)"
+kernel="/boot/vmlinuz-$(uname -r)"   # or paste the exact kernel path you tested
 info="$(sudo grubby --info="$kernel" 2>/dev/null)"
-if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
+if ! sudo test -e "$kernel" || [ -z "$info" ]; then
   echo "STOP: cannot resolve the exact kernel entry." >&2
   false
 elif sudo test -e "$record"; then
   echo "STOP: $record exists - finish the previous ASPM rollback first:" >&2
   sudo cat "$record" >&2
   false
-elif printf '%s\n' "$info" | grep -qw pcie_aspm=force; then
+elif printf '%s\n' "$info" | grep -E '^args=' | grep -qw pcie_aspm=force; then
   echo "pcie_aspm=force is already on $kernel - not adding it twice." >&2
   false
 else
@@ -581,6 +597,7 @@ else
     printf '%s\n' "$info" | grep -E '^(kernel|args)=' &&
     sudo grubby --update-kernel="$kernel" --args="pcie_aspm=force" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw pcie_aspm=force &&
     sudo dracut --regenerate-all --force
 fi
 ```
@@ -603,6 +620,7 @@ if [ -z "$kernel" ] || ! sudo test -e "$kernel"; then
 else
   sudo grubby --update-kernel="$kernel" --remove-args="pcie_aspm=force" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw pcie_aspm=force &&
     sudo dracut --regenerate-all --force &&
     sudo rm -f "$record"
 fi
@@ -650,7 +668,7 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # Type #1 entry only
 sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entry" &&
-  grep -H '^options' "$entry"
+  sudo grep -H '^options' "$entry"
 ```
 
 Only if the saved copies prove **every** entry carries the token may
@@ -661,7 +679,7 @@ a failed backup aborts before any edit:
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entries"/*.conf &&
-  grep -H '^options' "$entries"/*.conf
+  sudo grep -H '^options' "$entries"/*.conf
 ```
 
 If an edit fails (for example an immutable entry), stop and restore
@@ -681,37 +699,46 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # same entry as above
 backup_name="$(basename "$entry")"   # §9 ASPM: backup_name="aspm-$(basename "$entry")"
 token="nomodeset"                   # §9 ASPM: token="pcie_aspm=force"
+op=remove                           # §9 ASPM: op=add
 backup="/var/backups/chell/systemd-boot/$backup_name"   # read-only: never edit it
 if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
-  echo "STOP: cannot read $backup or $entry - nothing restored." >&2
+  echo "STOP: cannot read $backup or $entry - nothing restored (after a completed ASPM rollback the backup is archived as $backup.done.*)." >&2
   false
 elif ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
   sudo diff -u "$backup" "$entry" >&2
   false
 else
-  old="$(sudo sed -n 's/^options //p' "$backup")"
-  cur="$(sudo sed -n 's/^options //p' "$entry")"
-  if [ "$(printf '%s\n' "$old" | wc -l)" -eq 1 ] && [ "$(printf '%s\n' "$cur" | wc -l)" -eq 1 ]; then
+  old_count="$(sudo grep -c '^options ' "$backup" || true)"
+  cur_count="$(sudo grep -c '^options ' "$entry" || true)"
+  if [ "${old_count:-0}" -eq 1 ] && [ "${cur_count:-0}" -eq 1 ]; then
+    old="$(sudo sed -n 's/^options //p' "$backup")"
+    cur="$(sudo sed -n 's/^options //p' "$entry")"
     d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
                     <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
          | grep -E '^[+-][^+-]' || true)"
-    if [ "$d" = "-$token" ]; then
+    if [ "$d" = "-$token" ] && [ "$op" = remove ]; then
       sudo sed -i '/^options /s/$/ '"$token"'/' "$entry" &&   # removed by the repair: put it back
-        grep -H '^options' "$entry"
-    elif [ "$d" = "+$token" ]; then
-      sudo sed -i '/^options /s/ *'"$token"'//' "$entry" &&   # added by the experiment: remove it
-        grep -H '^options' "$entry"
+        sudo grep -H '^options' "$entry"
+    elif [ "$d" = "+$token" ] && [ "$op" = add ]; then
+      sudo sed -i -E '/^options /{s/(^| )'"$token"'( |$)/\1/; s/ +$//}' "$entry" &&   # added by the experiment: remove it
+        sudo grep -H '^options' "$entry" &&
+        sudo mv "$backup" "$backup.done.$(date +%Y%m%d%H%M%S)"
     elif [ -z "$d" ]; then
-      echo "Nothing to undo for $token."
-      grep -H '^options' "$entry"
+      if [ "$op" = add ] && sudo grep -E '^options ' "$entry" | grep -qw "$token"; then
+        echo "STOP: $token is still in $entry but matches the backup - stale aspm- backup? reconcile by hand." >&2
+        false
+      else
+        echo "Nothing to undo for $token."
+        sudo grep -H '^options' "$entry"
+      fi
     else
-      echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+      echo "STOP: entry changed since the backup - reconcile by hand:" >&2
       printf '%s\n' "$d" >&2
       false
     fi
   else
-    echo "STOP: more than one options line in $backup or $entry - reconcile by hand." >&2
+    echo "STOP: $backup or $entry does not have exactly one options line - reconcile by hand." >&2
     false
   fi
 fi
@@ -731,24 +758,32 @@ the bootloader and initramfs.
 For the §9 experiment only (after the one-boot test helped), save a
 distinct pre-experiment copy first, then reuse the restore block above
 with the `aspm-` values (`backup_name="aspm-$(basename "$entry")"`,
-`token="pcie_aspm=force"`); never reuse the `nomodeset` backup:
+`token="pcie_aspm=force"`, `op=add`); never reuse the `nomodeset` backup:
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # the Type #1 entry you tested
 backup="/var/backups/chell/systemd-boot/aspm-$(basename "$entry")"
-if ! sudo cp -a -n "$entry" "$backup" || ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
-  echo "STOP: cannot read $backup or $entry - entry left unchanged." >&2
+opts="$(sudo grep -c '^options ' "$entry" 2>/dev/null || true)"
+if sudo test -e "$backup" || sudo test -L "$backup"; then
+  echo "STOP: $backup already exists - finish the previous ASPM rollback first." >&2
   false
-elif [ "$(sudo sed -n '/^options /p' "$entry" | wc -l)" -ne 1 ]; then
+elif ! sudo test -r "$entry"; then
+  echo "STOP: cannot read $entry - entry left unchanged." >&2
+  false
+elif sudo grep -E '^options ' "$entry" | grep -qw pcie_aspm=force; then
+  echo "STOP: pcie_aspm=force is already in $entry - not adding it twice." >&2
+  false
+elif [ "${opts:-0}" -ne 1 ]; then
   echo "STOP: $entry does not have exactly one options line - reconcile by hand." >&2
   false
-elif grep -qw pcie_aspm=force <(sudo sed -n '/^options /p' "$entry"); then
-  echo "STOP: pcie_aspm=force is already in $entry - not adding it twice." >&2
+elif ! sudo cp -a -n "$entry" "$backup" || ! sudo test -r "$backup"; then
+  echo "STOP: backup failed - entry left unchanged." >&2
   false
 else
   sudo sed -i '/^options /s/$/ pcie_aspm=force/' "$entry" &&
-    grep -H '^options' "$entry"
+    sudo grep -H '^options' "$entry" &&
+    sudo grep -E '^options ' "$entry" | grep -qw pcie_aspm=force
 fi
 ```
 
@@ -925,7 +960,7 @@ your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
     grep i915.enable_psr= /proc/cmdline || true
     sudo cat /sys/module/i915/parameters/enable_psr
-    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] && [ ! -L /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
       echo "trial file removed"
     else
       echo "STOP: trial file still present - the restore did not complete." >&2

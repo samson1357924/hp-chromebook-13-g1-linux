@@ -49,6 +49,7 @@ if sudo install -d -m 700 /var/backups/chell &&
   kernel="$(sudo grubby --default-kernel)" &&
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
     sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
@@ -89,7 +90,7 @@ fi
 * **解決方法**：執行本專案一鍵安裝指令：
 
   ```bash
-  sudo bash ./audio/install-audio.sh --install   # conf.d symlink + ,1/,2 -> ,0 + mixer + WirePlumber
+  sudo bash ./audio/install-audio.sh --install   # conf.d 符號連結 + ,1/,2 -> ,0 + mixer + WirePlumber
   bash ./audio/diagnose-audio.sh
   wpctl status                              # 應見 Built-in Speakers (SSM4567) + Internal Digital Mic (DMIC)
   speaker-test -D plughw:SSM4567,0 -c2 -l1   # 僅新編號
@@ -170,7 +171,7 @@ fi
 
 ### 6.1 想要 F1-F10、用 Search+Backspace 產生 Delete，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
-* **解決方法**：先安裝並套用 hwdb 頂排映射（`bash ./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只移除 Chell 的 id 行。
+* **解決方法**：先安裝並套用 hwdb 頂排映射（`bash ./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只編輯 `[ids]` 中 Chell 的擁有權（單一符合的 id 行，或以有序排除保留更廣泛的 id），其他 id 與綁定皆保持不變。
 * **行為**：按住 Search 時會立即作為 Meta/Super（`overload(meta, capslock)` + `[global] overload_tap_timeout=200`：輕觸 → CapsLock、按住 → Meta 層）；短於 200 ms 且按住 Search 期間未按其他鍵的輕觸才送出 CapsLock（≥200 ms 或期間按過其他鍵則不會）。Search+頂排無論放開順序都會產生 F1-F10；單按頂排鍵則保留其多媒體/動作鍵。在同一 `[meta:M]` 層中，按住 Search/Meta + Backspace → `Delete`（此綁定在 `cros.conf` 中預設啟用）；單按 Backspace 仍為 Backspace。
 * **選用的左側 Alt+Backspace → `Delete`（預設未啟用）**：絕不直接編輯 `/etc/keyd/` 下的生效中檔案，也絕不將 repo 的 `cros.conf` 複製覆寫至既有或已客製化的設定。請只依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md)（中文版：`keyboard/README.zh-TW.md`）的自包含「更新既有安裝」小節操作：它只暫存並驗證單一擁有者設定，只啟用該檔案；配對存在時取消兩行註解，配對缺失時依小節所述新增或合併 `[alt:A]` 區塊（本機 `backspace` 綁定衝突時停止）；它保留已記錄的服務狀態（已停止或 disabled 的服務不會僅因更新而被 enable 或啟動，即時驗證延至下次啟動時依當時的服務狀態判斷：active 則驗證、仍 inactive 則延後、`failed`／未知或原 active 現已停止則失敗並還原）、驗證新的現行 invocation 仍匹配同一擁有者，並在出錯時只還原該擁有者。不要以安裝或遷移的啟用／還原步驟替代它；還原經由同一小節進行。它可與 Search 綁定共存，右側 Alt／AltGr（`rightalt`／`altgr`）維持不變。取捨：左側 Alt+Backspace 在終端機中通常是刪除前一個字，因此啟用後會在內建鍵盤上全系統取代該行為。
 * `k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分。USB/藍牙外接鍵盤有不同 id，會保有自己的設定；任何宣稱 `0001:0001` 的其他 AT 鍵盤（例如 PS/2、uinput）也會符合。
@@ -214,11 +215,11 @@ fi
 
      `c640-ec-control status` 不會印出充電電流，不要在那裡找。接上 AC 且電量達上限時，`charge_behaviour` 應顯示 `[inhibit-charge]`（使用電池時它會重置為 `auto`／`normal`）。執行為盡力而為，且兩個通道各自獨立、失敗時靜默略過：`charge_behaviour` 檔案不存在、sysfs 寫入失敗，或 `ectool` 缺失／失敗時都會被靜默略過——一個通道不可用時，另一通道可能仍有效。若檔案不存在，或在 AC 且達上限時未顯示 `[inhibit-charge]`，請勿假定上限已執行。另注意 `battery-limit`／`battery-eval` 只是一次性評估目前的 AC／電量狀態，不會持續監控，且執行中的守護程式會在下一輪覆寫其結果。
 
-### 9. 蓋上盒蓋睡眠一整夜耗電過多 (超過 5~8%)
+### 9. 闔上上蓋睡眠一整夜耗電過多 (超過 5~8%)
 
 * **背景**：Chell 暴露 `[s2idle] deep`（s2idle 為預設、deep 可用），但**沒有硬體 S0ix** Modern Standby——詳見 [power-and-suspend.md](deep-dive/power-and-suspend.md)。不要假設根因保證是 Package C10 (SLP_S0#)，也不要假設 ASPM 就是故障：先量測，再逐項更改。
 
-  1. **先診斷**——記錄基線耗電（以相當時長的蓋上盒蓋期間前後的電池 % 為準），再檢查：
+  1. **先診斷**——記錄基線耗電（以相當時長的闔上上蓋期間前後的電池 % 為準），再檢查：
 
      ```bash
      bash ./scripts/check-s0ix.sh
@@ -241,7 +242,7 @@ fi
 
   3. **確認省電守護程式已啟用**：`bash ./setup.sh --power` 在 Debian/Fedora/Arch/openSUSE 家族會嘗試安裝 `thermald`＋`tlp` 並以 `--now` 啟用（啟用失敗會被忽略）；在 NixOS／不支援的發行版上不會安裝套件（請以宣告式或手動方式安裝），但設定檔仍會部署。請以 `systemctl is-active thermald tlp` 驗證——`bash ./power/install-power.sh --check` 只會警告 `thermald` 未啟動，不會回報 `tlp` 或 `power-profiles-daemon` 未啟動。請使用 `power-profiles-daemon` **或** TLP，不要同時使用兩者。
 
-  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才依下方正典說明持久寫入（Fedora：依正典說明先解析一次確切的 kernel 路徑，並使用 `sudo grubby --update-kernel="$kernel" --args="pcie_aspm=force"`；絕不使用 `DEFAULT` 或 `ALL`；Debian/Ubuntu/openSUSE/Arch：將它加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再依說明重新產生並重建；NixOS：加入 `boot.kernelParams`；systemd-boot：加入該條目的 `options` 行），並驗證實際啟動條目，僅在設定產生與 initramfs 重建都成功時才重新開機，並重新量測。移除：以相同方式只撤銷該參數（Fedora：以同一個已記錄的 kernel 路徑搭配 `--remove-args="pcie_aspm=force"`；絕不使用 `DEFAULT`），重新產生並重建，僅在兩者都成功時才重新開機，並重新量測。每種情況都請量測變更前後差異。
+  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才依下方正典說明持久寫入（Fedora：請使用（b）ASPM 實驗區塊，它會固定並記錄確切 kernel 路徑供正典還原使用；絕不使用 `DEFAULT` 或 `ALL`；Debian/Ubuntu/openSUSE/Arch：將它加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再依說明重新產生並重建；NixOS：加入 `boot.kernelParams`；systemd-boot：請使用 systemd-boot 章節中的 ASPM 實驗區塊，它會儲存 `aspm-` 備份），並驗證實際啟動條目，僅在設定產生與 initramfs 重建都成功時才重新開機，並重新量測。移除：以相同方式只撤銷該參數（Fedora：以同一個已記錄的 kernel 路徑搭配 `--remove-args="pcie_aspm=force"`；絕不使用 `DEFAULT`），重新產生並重建，僅在兩者都成功時才重新開機，並重新量測。每種情況都請量測變更前後差異。
 
 **發行版開機設定說明（正典）：本第 9 節說明為正典程序；快速上手指南第 1 步、上方第 2 節與下方第 11 節的簡短形式，以及 [UNINSTALL.md](UNINSTALL.md)，皆連結至此處。**
 
@@ -302,6 +303,7 @@ if sudo install -d -m 700 /var/backups/chell &&
   kernel="$(sudo grubby --default-kernel)" &&
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
     sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
@@ -316,29 +318,41 @@ sudo less /var/backups/chell/grubby-before.txt   # 與目前條目比對
 sudo grubby --info=ALL | grep -E '^(kernel|args)='
 # 以下為原本有 nomodeset 的單一條目範例（必須使用其確切 kernel= 路徑）：
 kernel='/boot/vmlinuz-<version>'   # 請將 <version> 換成確切的 kernel 版本
-sudo grubby --update-kernel="$kernel" --args="nomodeset" &&
-  sudo grubby --info="$kernel" | grep -E '^(kernel|args)='
+baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+  { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print; exit } }
+' /var/backups/chell/grubby-before.txt)"
+if [ -z "$baseline" ]; then
+  echo "STOP: $kernel is not in the saved baseline - not re-adding nomodeset." >&2
+  false
+elif ! printf '%s\n' "$baseline" | grep -E '^args=' | grep -qw nomodeset; then
+  echo "STOP: nomodeset was not in the baseline for $kernel - not re-adding it." >&2
+  false
+else
+  sudo grubby --update-kernel="$kernel" --args="nomodeset" &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset
+fi
 ```
 
 在 Silverblue/CoreOS（rpm-ostree）上，修復方式為 `sudo rpm-ostree kargs --delete=nomodeset`；僅在 kargs 變更成功時才重新開機，並以 `rpm-ostree kargs` 與 `cat /proc/cmdline` 確認。
 
 **（b）選用的 ASPM 實驗**——僅在成功完成一次開機測試後，並通過此決策關卡：
 
-僅在上述第 4 項的一次開機測試**確實有幫助**、且你接受強制 ASPM 可能導致系統鎖死時才進行；否則請在此停止。請保留至少一個未動過的已知良好條目作為後備，只鎖定你測試過的條目，且此實驗絕不使用 `DEFAULT` 或 `ALL`。下方區塊會解析一次確切 kernel 路徑、將其記錄於 `/var/backups/chell/aspm-kernel.txt`，並在變更前後驗證該條目：
+僅在上述第 4 項的一次開機測試**確實有幫助**、且你接受強制 ASPM 可能導致系統鎖死時才進行；否則請在此停止。請保留至少一個未動過的已知良好條目作為後備，只鎖定你測試過的條目，且此實驗絕不使用 `DEFAULT` 或 `ALL`。下方區塊會固定一次確切 kernel 路徑（取自執行中的 kernel；若不同請改貼你測試的路徑）、將其記錄於 `/var/backups/chell/aspm-kernel.txt`，並在變更前後驗證該條目：
 
 ```bash
 record=/var/backups/chell/aspm-kernel.txt
 sudo install -d -m 700 /var/backups/chell
-kernel="$(sudo grubby --default-kernel)"
+kernel="/boot/vmlinuz-$(uname -r)"   # 或改貼你測試過的確切 kernel 路徑
 info="$(sudo grubby --info="$kernel" 2>/dev/null)"
-if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
+if ! sudo test -e "$kernel" || [ -z "$info" ]; then
   echo "STOP: cannot resolve the exact kernel entry." >&2
   false
 elif sudo test -e "$record"; then
   echo "STOP: $record exists - finish the previous ASPM rollback first:" >&2
   sudo cat "$record" >&2
   false
-elif printf '%s\n' "$info" | grep -qw pcie_aspm=force; then
+elif printf '%s\n' "$info" | grep -E '^args=' | grep -qw pcie_aspm=force; then
   echo "pcie_aspm=force is already on $kernel - not adding it twice." >&2
   false
 else
@@ -346,6 +360,7 @@ else
     printf '%s\n' "$info" | grep -E '^(kernel|args)=' &&
     sudo grubby --update-kernel="$kernel" --args="pcie_aspm=force" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw pcie_aspm=force &&
     sudo dracut --regenerate-all --force
 fi
 ```
@@ -363,6 +378,7 @@ if [ -z "$kernel" ] || ! sudo test -e "$kernel"; then
 else
   sudo grubby --update-kernel="$kernel" --remove-args="pcie_aspm=force" &&
     sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw pcie_aspm=force &&
     sudo dracut --regenerate-all --force &&
     sudo rm -f "$record"
 fi
@@ -387,7 +403,7 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # 僅限 Type #1 條目
 sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entry" &&
-  grep -H '^options' "$entry"
+  sudo grep -H '^options' "$entry"
 ```
 
 僅在已儲存的副本證明**每個**條目都帶有該參數時，才可將相同編輯套用至所有 Type #1 條目；請先全部複製，讓備份失敗時在任何編輯之前中止：
@@ -396,7 +412,7 @@ sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entries"/*.conf &&
-  grep -H '^options' "$entries"/*.conf
+  sudo grep -H '^options' "$entries"/*.conf
 ```
 
 若編輯失敗（例如條目不可變更），請先停止，並僅還原已改動條目的 `options` 行（作法同下方還原區塊：先 diff），再繼續。
@@ -408,37 +424,46 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # 與上方相同的條目
 backup_name="$(basename "$entry")"   # 第 9 節 ASPM：backup_name="aspm-$(basename "$entry")"
 token="nomodeset"                   # 第 9 節 ASPM：token="pcie_aspm=force"
+op=remove                           # 第 9 節 ASPM：op=add
 backup="/var/backups/chell/systemd-boot/$backup_name"   # 唯讀：絕不編輯
 if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
-  echo "STOP: cannot read $backup or $entry - nothing restored." >&2
+  echo "STOP: cannot read $backup or $entry - nothing restored (after a completed ASPM rollback the backup is archived as $backup.done.*)." >&2
   false
 elif ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
   sudo diff -u "$backup" "$entry" >&2
   false
 else
-  old="$(sudo sed -n 's/^options //p' "$backup")"
-  cur="$(sudo sed -n 's/^options //p' "$entry")"
-  if [ "$(printf '%s\n' "$old" | wc -l)" -eq 1 ] && [ "$(printf '%s\n' "$cur" | wc -l)" -eq 1 ]; then
+  old_count="$(sudo grep -c '^options ' "$backup" || true)"
+  cur_count="$(sudo grep -c '^options ' "$entry" || true)"
+  if [ "${old_count:-0}" -eq 1 ] && [ "${cur_count:-0}" -eq 1 ]; then
+    old="$(sudo sed -n 's/^options //p' "$backup")"
+    cur="$(sudo sed -n 's/^options //p' "$entry")"
     d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
                     <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
          | grep -E '^[+-][^+-]' || true)"
-    if [ "$d" = "-$token" ]; then
+    if [ "$d" = "-$token" ] && [ "$op" = remove ]; then
       sudo sed -i '/^options /s/$/ '"$token"'/' "$entry" &&   # 修復時移除的：放回去
-        grep -H '^options' "$entry"
-    elif [ "$d" = "+$token" ]; then
-      sudo sed -i '/^options /s/ *'"$token"'//' "$entry" &&   # 實驗時加入的：移除
-        grep -H '^options' "$entry"
+        sudo grep -H '^options' "$entry"
+    elif [ "$d" = "+$token" ] && [ "$op" = add ]; then
+      sudo sed -i -E '/^options /{s/(^| )'"$token"'( |$)/\1/; s/ +$//}' "$entry" &&   # 實驗時加入的：移除
+        sudo grep -H '^options' "$entry" &&
+        sudo mv "$backup" "$backup.done.$(date +%Y%m%d%H%M%S)"
     elif [ -z "$d" ]; then
-      echo "Nothing to undo for $token."
-      grep -H '^options' "$entry"
+      if [ "$op" = add ] && sudo grep -E '^options ' "$entry" | grep -qw "$token"; then
+        echo "STOP: $token is still in $entry but matches the backup - stale aspm- backup? reconcile by hand." >&2
+        false
+      else
+        echo "Nothing to undo for $token."
+        sudo grep -H '^options' "$entry"
+      fi
     else
-      echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+      echo "STOP: entry changed since the backup - reconcile by hand:" >&2
       printf '%s\n' "$d" >&2
       false
     fi
   else
-    echo "STOP: more than one options line in $backup or $entry - reconcile by hand." >&2
+    echo "STOP: $backup or $entry does not have exactly one options line - reconcile by hand." >&2
     false
   fi
 fi
@@ -448,30 +473,38 @@ fi
 
 此逐條目還原並不涵蓋共用的預設命令列：若你自己執行過 `--update-kernel=ALL`，它可能也已改動 `/etc/kernel/cmdline`（Fedora/BLS）或 `/etc/default/grub` 中的 `GRUB_CMDLINE_LINUX`（Debian/GRUB）。請以你自己的變更前記錄比對，若已變更則還原（修復程序會留下只寫入一次的 `/etc/default/grub.bak.*` 備份），之後重新產生開機載入程式與 initramfs。
 
-僅第 9 節實驗（在一次開機測試有幫助後）可進行：請先儲存一份獨立的實驗前副本，再以上方的 `aspm-` 值重複使用該還原區塊（`backup_name="aspm-$(basename "$entry")"`、`token="pcie_aspm=force"`）；絕不重複使用 `nomodeset` 的備份：
+僅第 9 節實驗（在一次開機測試有幫助後）可進行：請先儲存一份獨立的實驗前副本，再以上方的 `aspm-` 值重複使用該還原區塊（`backup_name="aspm-$(basename "$entry")"`、`token="pcie_aspm=force"`、`op=add`）；絕不重複使用 `nomodeset` 的備份：
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # 你測試過的 Type #1 條目
 backup="/var/backups/chell/systemd-boot/aspm-$(basename "$entry")"
-if ! sudo cp -a -n "$entry" "$backup" || ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
-  echo "STOP: cannot read $backup or $entry - entry left unchanged." >&2
+opts="$(sudo grep -c '^options ' "$entry" 2>/dev/null || true)"
+if sudo test -e "$backup" || sudo test -L "$backup"; then
+  echo "STOP: $backup already exists - finish the previous ASPM rollback first." >&2
   false
-elif [ "$(sudo sed -n '/^options /p' "$entry" | wc -l)" -ne 1 ]; then
+elif ! sudo test -r "$entry"; then
+  echo "STOP: cannot read $entry - entry left unchanged." >&2
+  false
+elif sudo grep -E '^options ' "$entry" | grep -qw pcie_aspm=force; then
+  echo "STOP: pcie_aspm=force is already in $entry - not adding it twice." >&2
+  false
+elif [ "${opts:-0}" -ne 1 ]; then
   echo "STOP: $entry does not have exactly one options line - reconcile by hand." >&2
   false
-elif grep -qw pcie_aspm=force <(sudo sed -n '/^options /p' "$entry"); then
-  echo "STOP: pcie_aspm=force is already in $entry - not adding it twice." >&2
+elif ! sudo cp -a -n "$entry" "$backup" || ! sudo test -r "$backup"; then
+  echo "STOP: backup failed - entry left unchanged." >&2
   false
 else
   sudo sed -i '/^options /s/$/ pcie_aspm=force/' "$entry" &&
-    grep -H '^options' "$entry"
+    sudo grep -H '^options' "$entry" &&
+    sudo grep -E '^options ' "$entry" | grep -qw pcie_aspm=force
 fi
 ```
 
 若 `bootctl` 無法回報開機路徑且 ESP 位於 `/efi` 或 `/boot/efi`，請改用該前綴取代 `/boot` 後備值。再執行你的發行版 initramfs 產生器（例如 `sudo update-initramfs -u`、`sudo dracut --regenerate-all --force` 或 `sudo mkinitcpio -P`）。
 
-### 10. 蓋上盒蓋時筆電不會進入睡眠
+### 10. 闔上上蓋時筆電不會進入睡眠
 
 * **解決方法**：確認 `/etc/systemd/logind.conf.d/99-hp-chell-lid.conf`
   （由 `bash ./power/install-power.sh` 安裝）或 `/etc/systemd/logind.conf` 中設定：
@@ -486,8 +519,7 @@ fi
 
   隨附的 drop-in 也另外設定了 `HandleLidSwitchDocked=ignore` 與 `LidSwitchIgnoreInhibited=yes`（即上方最後兩行）。在 NixOS 上，請在 `configuration.nix` 設定 `services.logind` 的 `lidSwitch` 並 rebuild／重新開機，不要編輯產生的 `/etc` 檔案。
 
-  > **⚠️ 修改 logind 設定後請「重新開機」，不要執行 `systemctl restart
-  > systemd-logind`**：
+  > **修改 logind 設定後請「重新開機」，不要執行 `systemctl restart systemd-logind`**：
   > 在桌面 session 進行中重啟 `systemd-logind` 會**登出所有已登入使用者**
   > （session leader 在 deserialization 時遺失，導致整個 GNOME session 崩潰，
   > 甚至看起來像系統當機）。新設定只在下次開機時生效，所以請重新開機（請先存檔）。登出桌面再登入並**不足夠**：它不會重啟系統的 `systemd-logind`。
@@ -496,16 +528,16 @@ fi
   # 不要這樣做：
   # sudo systemctl restart systemd-logind
 
-  # 請這樣做——重新開機後蓋上盒蓋規則即生效：
+  # 請這樣做——重新開機後闔上上蓋規則即生效：
   sudo systemctl reboot
   ```
 
   *（2026-08-18 實測：重啟 systemd-logind 在 HP Chromebook 13 G1 上引發完整登出風暴，
   外觀上如同系統當機。）*
 
-### 11. 打開盒蓋喚醒後螢幕全黑（需按鍵/點擊才亮）
+### 11. 打開上蓋喚醒後螢幕全黑（需按鍵/點擊才亮）
 
-* **症狀**：蓋上盒蓋進入睡眠（睡眠模式 `[s2idle] deep`；s2idle 為預設、deep 可用）後打開盒蓋，系統已喚醒（`PM: suspend exit`）
+* **症狀**：闔上上蓋進入睡眠（睡眠模式 `[s2idle] deep`；s2idle 為預設、deep 可用）後打開上蓋，系統已喚醒（`PM: suspend exit`）
   但面板**全黑**，直到按鍵或點擊才亮。不是當機——輸入可正常抵達鎖定畫面。
 * **根因（2026-08-18 兩個候選機制）**：
   1. **GNOME 使用者層再次黑畫面**（最可能，符合「按鍵即恢復」特徵）：
@@ -603,7 +635,7 @@ fi
     sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
     grep i915.enable_psr= /proc/cmdline || true
     sudo cat /sys/module/i915/parameters/enable_psr
-    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] && [ ! -L /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
       echo "trial file removed"
     else
       echo "STOP: trial file still present - the restore did not complete." >&2
@@ -666,15 +698,15 @@ fi
 
     然後僅在重建成功時才重新開機，並重跑基線 i915 清單以驗證。
 
-    請注意 `bash ./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、盒蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。其 modprobe 部署**是**在安裝清單追蹤範圍內且有備份的。
+    請注意 `bash ./power/install-power.sh` 還會另外嘗試安裝／啟用 `tlp`＋`thermald`（支援的發行版；見 §9）、部署 TLP 設定、上蓋 drop-in 與 WirePlumber anti-pop 規則——它改動許多變數，因此不是隔離的 PSR 試驗。其 modprobe 部署**是**在安裝清單追蹤範圍內且有備份的。
 
     !!! note
         隨附的 `99-hp-chell-power.conf` 只是省略了上游已移除（>= 7.0）的
         `iwlwifi d0i3_disable` 選項——請勿重新加入。安裝器在所有 kernel 上都原封不動複製該檔，沒有依 kernel 條件移除的邏輯（見該檔註解標頭）。
 * **若 `enable_psr=0` 後面板仍黑**：在 `/etc/environment` 試
   `MUTTER_DEBUG_FORCE_KMS_MODE=simple`（隔離 atomic-KMS resume 路徑，見
-  drm/i915/kernel#16825），或用 `busctl monitor` 監看
-  `org.gnome.SettingsDaemon.Power` 是否有 resume 後再度關閉螢幕的事件
+  drm/i915/kernel#16825），或用 `busctl monitor org.gnome.SettingsDaemon.Power` 監看
+  是否有 resume 後再度關閉螢幕的事件
   （可證實使用者層再黑畫面假說）。回報至 GNOME/mutter#4111。
 
 ---
