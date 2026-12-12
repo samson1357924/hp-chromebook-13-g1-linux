@@ -54,6 +54,10 @@ export FAKE_ECTOOL_MODE=ok
 export FAKE_ECTOOL_MODE_FILE="$SANDBOX/ectool-mode"
 export FAKE_EC_CONTROL_BIN="$REPO_ROOT/scripts/c640-ec-control.sh"
 export FAKE_SUDO_TEE_FAIL=0
+export FAKE_SUDO_TEE_FAIL_TMP=0
+export FAKE_SUDO_PROBE_FAIL=0
+export FAKE_SUDO_READ_FAIL=0
+export FAKE_SUDO_READBACK_FAIL=0
 export FAKE_SUDO_TEE_MODE=ok
 export FAKE_SUDO_TEE_MODE_FILE="$SANDBOX/sudo-tee-mode"
 export FAKE_SUDO_TEE_LOG="$SANDBOX/sudo-tee.log"
@@ -174,9 +178,54 @@ for a in "$@"; do
     esac
 done
 snapshot_pct() {
-    local f="$root/etc/default/c640-battery-limit" v=""
+    local f="$root/etc/default/c640-battery-limit" v="" line="" t="" key="" val="" vlen=0
     if [ -n "$root" ] && [ -f "$f" ]; then
-        v=$(grep '^BATTERY_LIMIT=' "$f" 2> /dev/null | tail -n 1 | cut -d= -f2- || true)
+        # Accepted-subset extractor (F2): subset-faithful, not a full
+        # systemd EnvironmentFile parser. CR-strip, ltrim, skip
+        # blank/# and ; comment lines, split on first '=', trim the
+        # key and value (spaces/tabs), strip one whole-value quote
+        # pair for BATTERY_LIMIT, last assignment wins.
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            t="$line"
+            while [[ "$t" == [[:blank:]]* ]]; do
+                t="${t:1}"
+            done
+            case "$t" in
+                '' | '#'*) continue ;;
+                ';'*) continue ;;
+            esac
+            case "$t" in
+                *'='*) ;;
+                *) continue ;;
+            esac
+            key="${t%%=*}"
+            val="${t#*=}"
+            while [[ "$key" == [[:blank:]]* ]]; do
+                key="${key:1}"
+            done
+            while [[ "$key" == *[[:blank:]] ]]; do
+                key="${key%?}"
+            done
+            [ "$key" = "BATTERY_LIMIT" ] || continue
+            while [[ "$val" == [[:blank:]]* ]]; do
+                val="${val:1}"
+            done
+            while [[ "$val" == *[[:blank:]] ]]; do
+                val="${val%?}"
+            done
+            if [ "${#val}" -ge 2 ]; then
+                case "${val:0:1}" in
+                    '"' | "'")
+                        if [ "${val: -1:1}" = "${val:0:1}" ]; then
+                            vlen=$((${#val} - 2))
+                            val="${val:1:vlen}"
+                        fi
+                        ;;
+                esac
+            fi
+            v="$val"
+        done < "$f"
     fi
     # Empty/missing EnvFile snapshots the default limit (90).
     printf '%s\n' "${v:-90}" > "$state/pct"
@@ -293,11 +342,13 @@ cat > "$STUB_BIN/sudo" << 'EOF'
 # cros_charge-control cached-current_behaviour trap; brightness
 # only special-cases silent-ignore), or silent-ignore (exit 0,
 # display + truth unchanged; brightness likewise consumes stdin
-# and writes nothing). install/sed/cp/tee/mkdir/grep/cat/test/rm
-# targets under /etc, /usr/local or /usr/lib are remapped into
-# $FAKE_SYSTEMCTL_ROOT (hermetic installer runs, incl. EnvFile
-# readback via sudo grep; tee remaps every such arg, other tools
-# only the last arg as before); chmod on such targets execs the
+# and writes nothing). FAKE_SUDO_TEE_FAIL_TMP=1 instead makes only
+# tee writes to an atomic `.c640-tmp.` installer temp file fail
+# (stdin drained, exit 1, before any write). install/sed/cp/tee/mv/
+# mkdir/grep/cat/test/rm targets under /etc, /usr/local or /usr/lib
+# are remapped into $FAKE_SYSTEMCTL_ROOT (hermetic installer runs,
+# incl. EnvFile readback via sudo grep; tee/mv remap every such arg,
+# other tools only the last arg as before); chmod on such targets execs the
 # real chmod on the remapped path (other targets stay no-ops for
 # host safety); account/udev tools are no-ops; python3 and ectool
 # exec for real (ectool resolves to the PATH stub).
@@ -348,6 +399,11 @@ case "$cmd" in
                     remapped=1
                     ;;
             esac
+            case "${args[$idx]}" in
+                "${FAKE_SYSTEMCTL_ROOT:-/nonexistent}/"*)
+                    remapped=1
+                    ;;
+            esac
             idx=$((idx + 1))
         done
         if [ "$remapped" = "1" ]; then
@@ -363,6 +419,14 @@ case "$cmd" in
         for a in "$@"; do
             target="$a"
         done
+        case "$target" in
+            *'.c640-tmp.'*)
+                if [ "${FAKE_SUDO_TEE_FAIL_TMP:-0}" = "1" ]; then
+                    cat > /dev/null 2> /dev/null || true
+                    exit 1
+                fi
+                ;;
+        esac
         if [ "${FAKE_SUDO_TEE_FAIL:-0}" = "1" ]; then
             cat > /dev/null 2> /dev/null || true
             exit 1
@@ -488,7 +552,34 @@ case "$cmd" in
         done
         exec "${args[@]}"
         ;;
-    install | sed | cp | grep | cat | test | rm)
+    mv)
+        # Remap EVERY fakeroot-prefixed arg (atomic temp src and dst
+        # alike), then exec the real mv on the remapped paths.
+        args=()
+        for a in "$@"; do
+            case "$a" in
+                /etc/* | /usr/local/* | /usr/lib/*)
+                    args+=("${FAKE_SYSTEMCTL_ROOT:-}$a")
+                    ;;
+                *)
+                    args+=("$a")
+                    ;;
+            esac
+        done
+        exec "${args[@]}"
+        ;;
+    cp)
+        args=("$@")
+        for idx in "${!args[@]}"; do
+            case "${args[$idx]}" in
+                /etc/* | /usr/local/* | /usr/lib/*)
+                    args[$idx]="${FAKE_SYSTEMCTL_ROOT:-}${args[$idx]}"
+                    ;;
+            esac
+        done
+        exec "${args[@]}"
+        ;;
+    install | sed | grep | cat | test | rm)
         args=("$@")
         last_idx=$(( ${#args[@]} - 1 ))
         last="${args[$last_idx]}"
@@ -515,7 +606,44 @@ case "$cmd" in
         exec mkdir "${args[@]}"
         ;;
     python3 | */python3)
-        exec "$@"
+        args=("$@")
+        for idx in "${!args[@]}"; do
+            case "${args[$idx]}" in
+                /etc/* | /usr/local/* | /usr/lib/*)
+                    args[$idx]="${FAKE_SYSTEMCTL_ROOT:-}${args[$idx]}"
+                    ;;
+            esac
+        done
+        case "${args[*]}" in
+            *"ERROR:read failed"*)
+                if [ "${FAKE_SUDO_READ_FAIL:-0}" = "1" ]; then
+                    echo "fake privileged file read failure" >&2
+                    exit 43
+                fi
+                ;;
+            *"ERROR:readback failed"*)
+                if [ "${FAKE_SUDO_READBACK_FAIL:-0}" = "1" ]; then
+                    echo "fake privileged readback failure" >&2
+                    exit 42
+                fi
+                ;;
+        esac
+        if [ "${FAKE_SUDO_PROBE_FAIL:-0}" = "1" ] && [[ "${args[*]}" == *"FileNotFoundError"* ]]; then
+            echo "fake privileged probe failure" >&2
+            exit 41
+        fi
+        exec "${args[@]}"
+        ;;
+    mktemp)
+        args=("$@")
+        for idx in "${!args[@]}"; do
+            case "${args[$idx]}" in
+                /etc/* | /usr/local/* | /usr/lib/*)
+                    args[$idx]="${FAKE_SYSTEMCTL_ROOT:-}${args[$idx]}"
+                    ;;
+            esac
+        done
+        exec "${args[@]}"
         ;;
     ectool | */ectool)
         exec "$@"
@@ -524,7 +652,7 @@ case "$cmd" in
         # Deny-by-default allowlist (C-11): any sudo command not
         # dispatched above is refused loudly instead of exec'ing
         # for real on the host. Final allowlist: systemctl, tee,
-        # sed, grep, cat, test, rm, chmod, install, cp, mkdir,
+        # sed, grep, cat, test, rm, mv, chmod, install, cp, mkdir,
         # groupadd, usermod, gpasswd, udevadm, python3, ectool
         # (bare or */ectool), and /usr/local/bin/c640-ec-control.
         printf 'fake sudo denied: %s\n' "$*" >> "${FAKE_SUDO_LOG:-/dev/null}" 2> /dev/null || true
@@ -565,6 +693,10 @@ reset_bat() {
     FAKE_ECTOOL_MODE=ok
     FAKE_ECTOOL_DELAY=0
     FAKE_SUDO_TEE_FAIL=0
+    FAKE_SUDO_TEE_FAIL_TMP=0
+    FAKE_SUDO_PROBE_FAIL=0
+    FAKE_SUDO_READ_FAIL=0
+    FAKE_SUDO_READBACK_FAIL=0
     FAKE_SUDO_TEE_MODE=ok
     C640_ECTOOL_BIN="$STUB_BIN/ectool"
     C640_ALLOW_SEAMS=1
@@ -784,6 +916,14 @@ run_installer_battery() {
     # CLI cases) to reach the installer mechanics under test.
     RUN_RC=0
     RUN_OUT="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit "$1" 2>&1)" || RUN_RC=$?
+}
+
+run_installer_battery_dryrun() {
+    # $1=pct. DRY_RUN=1 variant of run_installer_battery (F2 I9): the
+    # installer must still validate the EnvFile (read-only via fake
+    # sudo) and refuse exotic constructs, while never mutating it.
+    RUN_RC=0
+    RUN_OUT="$(DRY_RUN=1 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit "$1" 2>&1)" || RUN_RC=$?
 }
 
 # ---------------------------------------------------------------------------
@@ -2490,6 +2630,280 @@ if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; the
 else
     fail "installer EnvFile seed: state/pct expected exactly 85"
 fi
+
+# F2 (R2) installer EnvFile fixtures: exotic constructs are refused
+# byte-identical (I1-I6, I9 dry-run invalid, I11), duplicates/safe
+# lines are accepted and preserved (I7/I8), dry-run validates without
+# mutating (I9), and an atomic temp-write failure leaves the original
+# intact (I10).
+seed_envfile_fixture() {
+    # $1=seed file with exact bytes. Resets installer/systemctl state
+    # (active daemon, gen 1), installs the seed as the fakeroot
+    # EnvFile and snapshots it for byte-identical comparison.
+    reset_installer_bat_ok
+    reset_systemctl 1
+    env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+    cp "$1" "$env_file"
+    cp "$env_file" "$SANDBOX/envfile-before.bin"
+}
+
+assert_envfile_reject() {
+    # $1=label. Shared F2 reject contract (RUN_RC/RUN_OUT already set):
+    # rc!=0, no success banner, refusal wording, EnvFile byte-identical,
+    # systemctl argv/gen unchanged (gen 1 from the active seed, empty
+    # argv log), and no atomic temp leftovers in fakeroot /etc/default.
+    local label="$1" tmp_leftovers=""
+    assert_rc_nonzero "$RUN_RC" "$label: rc"
+    assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "$label: no success banner"
+    assert_contains "Refusing to edit" "$RUN_OUT" "$label: refusal wording"
+    assert_contains "unsupported EnvironmentFile construct" "$RUN_OUT" "$label: unsupported construct wording"
+    if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then
+        ok
+    else
+        fail "$label: EnvFile must be byte-identical (not modified)"
+    fi
+    assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "$label: systemctl generation unchanged"
+    if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then
+        ok
+    else
+        fail "$label: systemctl argv log must be unchanged (empty)"
+    fi
+    tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 1 -name '*c640-tmp*' -print 2> /dev/null || true)"
+    if [ -z "$tmp_leftovers" ]; then
+        ok
+    else
+        fail "$label: no .c640-tmp.* leftovers (found: $tmp_leftovers)"
+    fi
+}
+
+assert_no_envfile_temps() {
+    local leftovers=""
+    leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 1 \( -name '*c640-tmp.*' -o -name '*c640-backup.*' \) -print 2> /dev/null || true)"
+    if [ -z "$leftovers" ]; then
+        ok
+    else
+        fail "$1: no installer temp/backup leftovers (found: $leftovers)"
+    fi
+}
+
+printf '%s\n' 'BATTERY_LIMIT=8\' '5' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_envfile_reject "installer F2 I1 continuation"
+assert_contains "R1 trailing backslash" "$RUN_OUT" "installer F2 I1 continuation: R1 reason named"
+
+printf '%s\n' 'NOTE="start' 'BATTERY_LIMIT=90' 'end"' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_envfile_reject "installer F2 I2 multiline DQ"
+assert_contains "R3 unterminated quoted value" "$RUN_OUT" "installer F2 I2 multiline DQ: R3 reason named"
+assert_contains 'NOTE="start' "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I2 multiline DQ: NOTE line intact"
+
+printf '%s\n' 'BATTERY_LIMIT=90' 'NOTE="abc' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_envfile_reject "installer F2 I3 unterminated DQ"
+assert_contains "R3 unterminated quoted value" "$RUN_OUT" "installer F2 I3 unterminated DQ: R3 reason named"
+
+printf '%s\n' 'BATTERY_LIMIT=90' "NOTE='abc" > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_envfile_reject "installer F2 I4 unterminated SQ"
+assert_contains "R3 unterminated quoted value" "$RUN_OUT" "installer F2 I4 unterminated SQ: R3 reason named"
+
+printf '%s\n' 'BATTERY_LIMIT=90' 'NOTE="x"y' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_envfile_reject "installer F2 I5 junk-after-quote"
+assert_contains "R4 junk after closing quote" "$RUN_OUT" "installer F2 I5 junk-after-quote: R4 reason named"
+
+printf '%s\n' 'BATTERY_LIMIT=90' '5' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_envfile_reject "installer F2 I6 orphan line"
+assert_contains "R6 unrecognized line" "$RUN_OUT" "installer F2 I6 orphan line: R6 reason named"
+
+printf '%s\n' '# keep me' 'BATTERY_LIMIT=90' 'NOTE=hello' '  BATTERY_LIMIT=70' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer F2 I7 duplicates: rc"
+assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer F2 I7 duplicates: success claim"
+canonical_lines="$(grep -c '^BATTERY_LIMIT=85$' "$env_file" 2> /dev/null || true)"
+assert_rc_eq 1 "$canonical_lines" "installer F2 I7 duplicates: exactly one canonical BATTERY_LIMIT=85 line"
+total_lines="$(grep -c -E '^[[:space:]]*BATTERY_LIMIT[[:space:]]*=' "$env_file" 2> /dev/null || true)"
+assert_rc_eq 1 "$total_lines" "installer F2 I7 duplicates: exactly one BATTERY_LIMIT line total"
+assert_line_exact "# keep me" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I7 duplicates: comment preserved"
+assert_line_exact "NOTE=hello" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I7 duplicates: NOTE preserved"
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer F2 I7 duplicates: state/pct expected exactly 85"
+fi
+mode_val="$(stat -c %a "$env_file" 2> /dev/null || true)"
+assert_rc_eq "644" "$mode_val" "installer F2 I7 duplicates: mode normalized to 0644"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I7 duplicates: generation 2 after restart"
+
+printf '%s\n' '# c640 battery limit' '; semi comment' '' 'OTHER_KEY=some value' '# BATTERY_LIMIT=90 old' '  BATTERY_LIMIT=999' 'BATTERY_LIMIT =999' > "$SANDBOX/envfile-seed.bin"
+printf 'BATTERY_LIMIT=90' >> "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer F2 I8 preserved lines: rc"
+assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer F2 I8 preserved lines: success claim"
+canonical_lines="$(grep -c '^BATTERY_LIMIT=85$' "$env_file" 2> /dev/null || true)"
+assert_rc_eq 1 "$canonical_lines" "installer F2 I8 preserved lines: exactly one canonical BATTERY_LIMIT=85 line"
+total_lines="$(grep -c -E '^[[:space:]]*BATTERY_LIMIT[[:space:]]*=' "$env_file" 2> /dev/null || true)"
+assert_rc_eq 1 "$total_lines" "installer F2 I8 preserved lines: exactly one BATTERY_LIMIT line total"
+assert_not_contains "999" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: 999 duplicates stripped"
+assert_line_exact "; semi comment" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: semicolon comment preserved"
+assert_line_exact "OTHER_KEY=some value" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: OTHER_KEY preserved verbatim"
+assert_line_exact "# BATTERY_LIMIT=90 old" "$(cat "$env_file" 2> /dev/null || true)" "installer F2 I8 preserved lines: hash BATTERY_LIMIT comment preserved"
+blank_lines="$(grep -c '^$' "$env_file" 2> /dev/null || true)"
+if [ "${blank_lines:-0}" -ge 1 ]; then
+    ok
+else
+    fail "installer F2 I8 preserved lines: blank line preserved"
+fi
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer F2 I8 preserved lines: state/pct expected exactly 85"
+fi
+mode_val="$(stat -c %a "$env_file" 2> /dev/null || true)"
+assert_rc_eq "644" "$mode_val" "installer F2 I8 preserved lines: mode normalized to 0644"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I8 preserved lines: generation 2 after restart"
+
+printf '%s\n' '# keep me' 'BATTERY_LIMIT=90' 'NOTE=hello' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery_dryrun 85
+assert_rc_eq 0 "$RUN_RC" "installer F2 I9 dry-run valid: rc"
+if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then
+    ok
+else
+    fail "installer F2 I9 dry-run valid: EnvFile must be unmutated"
+fi
+assert_contains "atomic replace" "$RUN_OUT" "installer F2 I9 dry-run valid: atomic-write dry-run text"
+assert_contains "preserving safe lines" "$RUN_OUT" "installer F2 I9 dry-run valid: preserving safe lines dry-run text"
+assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "installer F2 I9 dry-run valid: no success banner"
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I9 dry-run valid: generation unchanged"
+if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then
+    ok
+else
+    fail "installer F2 I9 dry-run valid: systemctl argv log must be empty"
+fi
+assert_no_envfile_temps "installer F2 I9 dry-run valid"
+
+printf '%s\n' 'BATTERY_LIMIT=8\' '5' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery_dryrun 85
+assert_envfile_reject "installer F2 I9 dry-run invalid continuation"
+assert_contains "R1 trailing backslash" "$RUN_OUT" "installer F2 I9 dry-run invalid continuation: R1 reason named"
+
+printf '%s\n' '# keep me' 'BATTERY_LIMIT=90' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+FAKE_SUDO_TEE_FAIL_TMP=1
+run_installer_battery 85
+FAKE_SUDO_TEE_FAIL_TMP=0
+assert_rc_nonzero "$RUN_RC" "installer F2 I10 tee-fail tmp: rc"
+assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "installer F2 I10 tee-fail tmp: no success banner"
+assert_contains "atomic temporary file could not be written" "$RUN_OUT" "installer F2 I10 tee-fail tmp: atomic temp write failure named"
+if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then
+    ok
+else
+    fail "installer F2 I10 tee-fail tmp: EnvFile must be byte-identical (original intact)"
+fi
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I10 tee-fail tmp: systemctl generation unchanged"
+if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then
+    ok
+else
+    fail "installer F2 I10 tee-fail tmp: systemctl argv log must be unchanged (empty)"
+fi
+tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 1 -name '*c640-tmp*' -print 2> /dev/null || true)"
+if [ -z "${tmp_leftovers:-}" ]; then
+    ok
+else
+    fail "installer F2 I10 tee-fail tmp: no .c640-tmp.* leftovers (found: $tmp_leftovers)"
+fi
+
+printf 'BATTERY_LIMIT=90\nNOTE=a\x00b\n' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+run_installer_battery 85
+assert_envfile_reject "installer F2 I11 NUL byte"
+assert_contains "NUL byte" "$RUN_OUT" "installer F2 I11 NUL byte: NUL reason named"
+
+# Probe/read errors must not be mistaken for an absent optional file.
+printf '%s\n' 'BATTERY_LIMIT=90' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+FAKE_SUDO_PROBE_FAIL=1
+run_installer_battery 85
+FAKE_SUDO_PROBE_FAIL=0
+assert_envfile_reject "installer F2 failed presence probe"
+assert_contains "fake privileged probe failure" "$RUN_OUT" "installer F2 failed presence probe: diagnostic"
+
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+FAKE_SUDO_READ_FAIL=1
+run_installer_battery 85
+FAKE_SUDO_READ_FAIL=0
+assert_envfile_reject "installer F2 failed file read"
+assert_contains "fake privileged file read failure" "$RUN_OUT" "installer F2 failed file read: diagnostic"
+
+# Symlink, directory and FIFO are rejected before any read (FIFO must
+# never block). Each refusal leaves systemctl untouched and no temps.
+for nonregular_kind in symlink directory fifo; do
+    reset_installer_bat_ok
+    reset_systemctl 1
+    env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+    case "$nonregular_kind" in
+        symlink)
+            rm -f "$env_file"
+            printf 'BATTERY_LIMIT=90\n' > "$SANDBOX/nonregular-target"
+            ln -s "$SANDBOX/nonregular-target" "$env_file"
+            ;;
+        directory)
+            rm -f "$env_file"
+            mkdir "$env_file"
+            ;;
+        fifo)
+            rm -f "$env_file"
+            mkfifo "$env_file"
+            ;;
+    esac
+    run_installer_battery 85
+    assert_rc_nonzero "$RUN_RC" "installer F2 nonregular $nonregular_kind: rc"
+    assert_contains "not a regular file" "$RUN_OUT" "installer F2 nonregular $nonregular_kind: explicit type diagnostic"
+    assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "installer F2 nonregular $nonregular_kind: no success banner"
+    if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 nonregular $nonregular_kind: systemctl log empty"; fi
+    assert_no_envfile_temps "installer F2 nonregular $nonregular_kind"
+done
+
+# Verification failures after mv restore the exact prior bytes and mode,
+# or remove a newly-created file; neither path may start systemd.
+printf '# exact original\nBATTERY_LIMIT=90\n\n' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+chmod 0600 "$env_file"
+cp -p "$env_file" "$SANDBOX/envfile-before.bin"
+FAKE_SUDO_READBACK_FAIL=1
+run_installer_battery 85
+FAKE_SUDO_READBACK_FAIL=0
+assert_rc_nonzero "$RUN_RC" "installer F2 readback failure existing: rc"
+assert_contains "readback verification failed" "$RUN_OUT" "installer F2 readback failure existing: diagnostic"
+assert_contains "original bytes and mode restored" "$RUN_OUT" "installer F2 readback failure existing: restoration claimed"
+if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then ok; else fail "installer F2 readback failure existing: exact bytes restored"; fi
+assert_rc_eq "600" "$(stat -c %a "$env_file")" "installer F2 readback failure existing: original mode restored"
+if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 readback failure existing: systemctl log empty"; fi
+assert_no_envfile_temps "installer F2 readback failure existing"
+
+reset_installer_bat_ok
+reset_systemctl 1
+env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+rm -f "$env_file"
+FAKE_SUDO_READBACK_FAIL=1
+run_installer_battery 85
+FAKE_SUDO_READBACK_FAIL=0
+assert_rc_nonzero "$RUN_RC" "installer F2 readback failure absent: rc"
+assert_contains "original bytes and mode restored" "$RUN_OUT" "installer F2 readback failure absent: absence restored"
+if [ ! -e "$env_file" ]; then ok; else fail "installer F2 readback failure absent: newly created file removed"; fi
+if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 readback failure absent: systemctl log empty"; fi
+assert_no_envfile_temps "installer F2 readback failure absent"
 
 # Missing sources: a copied ec+lib tree minus systemd sources must
 # refuse before any config mutation (install_ec_tools may run, the
