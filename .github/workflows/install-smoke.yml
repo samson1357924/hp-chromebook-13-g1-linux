@@ -13,7 +13,8 @@ on:
       - 'tests/**'
       - '.github/workflows/install-smoke.yml'
   pull_request:
-    branches: [ main, master ]
+    # feat/syscheck-tier-gating-42 drops when #57/#64 retarget to main.
+    branches: [ main, master, feat/syscheck-tier-gating-42 ]
     paths:
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
@@ -48,7 +49,7 @@ jobs:
       - name: Prepare Minimal Container Environment
         run: |
           apt-get update -y
-          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3
+          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3 systemd
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,13 +68,25 @@ jobs:
           #!/bin/bash
           state=/tmp/c640-fake-systemctl-state
           mkdir -p "$state"
+          printf 'systemctl %s\n' "$*" >> "$state/argv.log"
           cmd=""
+          unit=""
           for a in "$@"; do
             case "$a" in
               -*) ;;
-              *) if [ -z "$cmd" ]; then cmd="$a"; fi ;;
+              *)
+                if [ -z "$cmd" ]; then
+                  cmd="$a"
+                elif [ -z "$unit" ]; then
+                  unit="$a"
+                fi
+                ;;
             esac
           done
+          # Allowed verbs are exactly those used by ec/install-ec.sh
+          # and lib/backup.sh (incl. its rollback subprocess calls):
+          # enable, disable, start, stop, restart, is-active,
+          # is-enabled, cat, daemon-reload. Anything else fails.
           case "$cmd" in
             daemon-reload) exit 0 ;;
             is-active) [ -e "$state/active" ] ;;
@@ -81,12 +94,29 @@ jobs:
             enable) touch "$state/enabled"; case " $* " in *" --now "*) touch "$state/active" ;; esac; exit 0 ;;
             restart|start) touch "$state/active"; exit 0 ;;
             stop) rm -f "$state/active"; exit 0 ;;
-            disable) rm -f "$state/active" "$state/enabled"; exit 0 ;;
-            is-system-running|is-failed) exit 1 ;;
-            *) exit 0 ;;
+            disable)
+              rm -f "$state/enabled"
+              case " $* " in *" --now "*) rm -f "$state/active" ;; esac
+              exit 0
+              ;;
+            cat)
+              u="$unit"
+              case "$u" in
+                *.service) ;;
+                *) u="$u.service" ;;
+              esac
+              f="/etc/systemd/system/$u"
+              if [ -f "$f" ]; then
+                cat "$f"
+                exit 0
+              fi
+              exit 1
+              ;;
+            *) exit 1 ;;
           esac
           STUBEOF
           chmod +x /usr/local/bin/systemctl
+          bash -n /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/ectool
@@ -151,6 +181,24 @@ jobs:
             exit 1
           fi
           DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit --allow-unverified
+          # First enable must leave the unit enabled AND active in
+          # the stub state, and the installed unit must verify.
+          systemctl is-enabled c640-battery-limit.service
+          systemctl is-active c640-battery-limit.service
+          systemd-analyze verify /etc/systemd/system/c640-battery-limit.service
+          # Second run (unit already active from the first enable,
+          # the pre-seeded steady state): the new limit must restart
+          # the running daemon exactly once. argv.log is truncated
+          # first so only this run's invocations are counted.
+          : > /tmp/c640-fake-systemctl-state/argv.log
+          DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit 85 --allow-unverified
+          restart_lines="$(grep -c '^systemctl restart ' /tmp/c640-fake-systemctl-state/argv.log || true)"
+          if [ "$restart_lines" != "1" ]; then
+            echo "::error::expected exactly one systemctl restart on second enable-battery-limit run, got $restart_lines (argv.log: $(cat /tmp/c640-fake-systemctl-state/argv.log))"
+            exit 1
+          fi
+          grep -qxF 'BATTERY_LIMIT=85' /etc/default/c640-battery-limit
+          grep -qF 'ExecStop=-/usr/local/bin/c640-ec-control battery-full' /etc/systemd/system/c640-battery-limit.service
 
       - name: "Assert Installed Layout Is Self-Sufficient (regression: missing libs)"
         run: |
@@ -201,6 +249,8 @@ jobs:
           test ! -e /etc/systemd/system/c640-battery-limit.service
           test ! -e /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
           test ! -e /etc/udev/rules.d/60-cros-ec.rules
+          # stub enabled state must be gone after uninstall
+          test ! -e /tmp/c640-fake-systemctl-state/enabled
           # installer-created plugdev membership must be removed
           if id -nG smoketest | tr ' ' '\n' | grep -qx plugdev; then
             echo "::error::plugdev membership created by installer was not removed"

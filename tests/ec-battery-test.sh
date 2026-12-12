@@ -30,7 +30,7 @@ DAEMON_PID=""
 cleanup_sandbox() {
     if [ -n "${DAEMON_PID:-}" ]; then
         kill "$DAEMON_PID" 2> /dev/null || true
-        wait "$DAEMON_PID" 2> /dev/null || true
+        wait_bounded "$DAEMON_PID" 10 || true
     fi
     rm -rf "$SANDBOX"
 }
@@ -57,6 +57,7 @@ export FAKE_SUDO_TEE_FAIL=0
 export FAKE_SUDO_TEE_MODE=ok
 export FAKE_SUDO_TEE_MODE_FILE="$SANDBOX/sudo-tee-mode"
 export FAKE_SUDO_TEE_LOG="$SANDBOX/sudo-tee.log"
+export FAKE_SUDO_LOG="$SANDBOX/sudo.log"
 export C640_ECTOOL_BIN="$STUB_BIN/ectool"
 # Stage5 seam gate: the harness opts into the C640_* test seams
 # globally; run_control/start_daemon/run_installer also set it
@@ -279,20 +280,44 @@ chmod +x "$STUB_BIN/systemctl"
 
 cat > "$STUB_BIN/sudo" << 'EOF'
 #!/usr/bin/env bash
-# Fake sudo: systemctl goes to the stateful fake; tee to a fake
-# charge_behaviour simulates kernel sysfs semantics (writing a value
-# moves the brackets, preserving the supported list) and can be made
-# to fail with FAKE_SUDO_TEE_FAIL=1; FAKE_SUDO_TEE_MODE (or the
-# FAKE_SUDO_TEE_MODE_FILE override) selects ok (display + .truth
-# sidecar both move, exit 0), cache-fail (display moves, truth stays,
-# exit 1 -- the cros_charge-control cached-current_behaviour trap),
-# or silent-ignore (exit 0, display + truth unchanged);
-# install/sed/cp/tee/mkdir/grep/test/rm targets under /etc,
-# /usr/local or /usr/lib are remapped into $FAKE_SYSTEMCTL_ROOT
-# (hermetic installer runs, incl. EnvFile readback via sudo grep);
-# chmod on such targets execs the real chmod on the remapped path
-# (other targets stay no-ops for host safety); account/udev tools
-# are no-ops; everything else execs for real.
+# Fake sudo: leading `sudo -u user`/`-uuser` options are stripped,
+# then dispatch is deny-by-default against an allowlist (exit 99,
+# logged to $FAKE_SUDO_LOG, for anything not listed; see the
+# default branch below for the final list). systemctl goes to the
+# stateful fake; tee to a fake charge_behaviour simulates kernel
+# sysfs semantics (writing a value moves the brackets, preserving
+# the supported list) and tee to a fake brightness writes the raw
+# value; FAKE_SUDO_TEE_MODE (or the FAKE_SUDO_TEE_MODE_FILE
+# override) selects ok (display + .truth sidecar both move, exit 0),
+# cache-fail (display moves, truth stays, exit 1 -- the
+# cros_charge-control cached-current_behaviour trap; brightness
+# only special-cases silent-ignore), or silent-ignore (exit 0,
+# display + truth unchanged; brightness likewise consumes stdin
+# and writes nothing). install/sed/cp/tee/mkdir/grep/cat/test/rm
+# targets under /etc, /usr/local or /usr/lib are remapped into
+# $FAKE_SYSTEMCTL_ROOT (hermetic installer runs, incl. EnvFile
+# readback via sudo grep; tee remaps every such arg, other tools
+# only the last arg as before); chmod on such targets execs the
+# real chmod on the remapped path (other targets stay no-ops for
+# host safety); account/udev tools are no-ops; python3 and ectool
+# exec for real (ectool resolves to the PATH stub).
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -u)
+            if [ "$#" -ge 2 ]; then
+                shift 2
+            else
+                shift
+            fi
+            ;;
+        -u?*)
+            shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
 cmd="${1:-}"
 case "$cmd" in
     /usr/local/bin/c640-ec-control)
@@ -414,18 +439,56 @@ case "$cmd" in
                 printf '%s\n' "$want"
                 exit 0
                 ;;
-        esac
-        args=("$@")
-        last_idx=$(( ${#args[@]} - 1 ))
-        last="${args[$last_idx]}"
-        case "$last" in
-            /etc/* | /usr/local/* | /usr/lib/*)
-                args[$last_idx]="${FAKE_SYSTEMCTL_ROOT:-}$last"
+            */brightness)
+                IFS= read -r want || true
+                if [ -z "${want:-}" ]; then
+                    exit 1
+                fi
+                printf 'tee brightness %s\n' "$want" >> "${FAKE_SUDO_TEE_LOG:-/dev/null}" 2> /dev/null || true
+                # Hermeticity guard, as for charge_behaviour: only
+                # sandbox targets (under $C640_KBLIGHT_DIR) are
+                # simulated; anything else is consumed as a no-op
+                # success without touching the real file.
+                case "$target" in
+                    "${C640_KBLIGHT_DIR:-/nonexistent-c640-kblight}"/*) ;;
+                    *)
+                        printf '%s\n' "$want"
+                        exit 0
+                        ;;
+                esac
+                tee_mode="${FAKE_SUDO_TEE_MODE:-ok}"
+                if [ -n "${FAKE_SUDO_TEE_MODE_FILE:-}" ] && [ -f "$FAKE_SUDO_TEE_MODE_FILE" ]; then
+                    tee_mode=$(cat "$FAKE_SUDO_TEE_MODE_FILE" 2> /dev/null || echo "$tee_mode")
+                fi
+                case "$tee_mode" in
+                    silent-ignore)
+                        printf '%s\n' "$want"
+                        exit 0
+                        ;;
+                esac
+                chmod u+w "$target" 2> /dev/null || true
+                printf '%s\n' "$want" > "$target" || exit 1
+                chmod 444 "$target" 2> /dev/null || true
+                printf '%s\n' "$want"
+                exit 0
                 ;;
         esac
+        # Generic tee: remap EVERY fakeroot-prefixed arg (options
+        # such as -a pass through untouched), then exec real tee.
+        args=()
+        for a in "$@"; do
+            case "$a" in
+                /etc/* | /usr/local/* | /usr/lib/*)
+                    args+=("${FAKE_SYSTEMCTL_ROOT:-}$a")
+                    ;;
+                *)
+                    args+=("$a")
+                    ;;
+            esac
+        done
         exec "${args[@]}"
         ;;
-    install | sed | cp | grep | test | rm)
+    install | sed | cp | grep | cat | test | rm)
         args=("$@")
         last_idx=$(( ${#args[@]} - 1 ))
         last="${args[$last_idx]}"
@@ -450,12 +513,36 @@ case "$cmd" in
         done
         exec mkdir "${args[@]}"
         ;;
-    *)
+    python3 | */python3)
         exec "$@"
+        ;;
+    ectool | */ectool)
+        exec "$@"
+        ;;
+    *)
+        # Deny-by-default allowlist (C-11): any sudo command not
+        # dispatched above is refused loudly instead of exec'ing
+        # for real on the host. Final allowlist: systemctl, tee,
+        # sed, grep, cat, test, rm, chmod, install, cp, mkdir,
+        # groupadd, usermod, gpasswd, udevadm, python3, ectool
+        # (bare or */ectool), and /usr/local/bin/c640-ec-control.
+        printf 'fake sudo denied: %s\n' "$*" >> "${FAKE_SUDO_LOG:-/dev/null}" 2> /dev/null || true
+        echo "fake sudo: denied not-allowlisted command: $*" >&2
+        exit 99
         ;;
 esac
 EOF
 chmod +x "$STUB_BIN/sudo"
+
+# D6: generated stubs must at least parse; fail early and loudly
+# here rather than as a cascade of confusing case failures.
+for stub_path in "$STUB_BIN/ectool" "$STUB_BIN/systemctl" "$STUB_BIN/sudo"; do
+    if bash -n "$stub_path" 2> "$SANDBOX/stub-syntax.err"; then
+        ok
+    else
+        fail "generated stub syntax check: $stub_path ($(cat "$SANDBOX/stub-syntax.err" 2> /dev/null || true))"
+    fi
+done
 
 # ---------------------------------------------------------------------------
 # Fixture helpers
@@ -599,11 +686,34 @@ wait_for_grep() {
     return 1
 }
 
+wait_bounded() {
+    # $1=pid $2=secs. Polls every 0.1s for the process to exit,
+    # KILLs it once the deadline passes, and returns the wait
+    # status (137 after KILL) so callers keep their rc semantics.
+    # Bounds stop_daemon and the EXIT-trap cleanup: a daemon that
+    # ignored TERM can no longer hang the harness forever.
+    local pid="$1"
+    local secs="${2:-10}"
+    local polls=0
+    local max_polls=$((secs * 10))
+    local rc=0
+    while kill -0 "$pid" 2> /dev/null; do
+        if [ "$polls" -ge "$max_polls" ]; then
+            kill -KILL "$pid" 2> /dev/null || true
+            break
+        fi
+        polls=$((polls + 1))
+        sleep 0.1
+    done
+    wait "$pid" 2> /dev/null || rc=$?
+    return "$rc"
+}
+
 stop_daemon() {
     RUN_RC=0
     if [ -n "$DAEMON_PID" ]; then
         kill -TERM "$DAEMON_PID" 2> /dev/null || true
-        wait "$DAEMON_PID" || RUN_RC=$?
+        wait_bounded "$DAEMON_PID" 10 || RUN_RC=$?
         DAEMON_PID=""
     fi
 }
@@ -613,7 +723,12 @@ reset_systemctl() {
     # Explicit: $1=enabled(1/0) $2=active(1/0) seeds any combination
     # (e.g. "0 1" active-but-disabled, "1 0" enabled-but-inactive).
     # Gen semantics: active-seeded => gen 1 with the snapshot taken
-    # from the seeded EnvFile; otherwise gen 0.
+    # from the seeded EnvFile; otherwise gen 0. Manifest/backup
+    # state is also cleared here (C-11) so installer cases cannot
+    # leak records into each other; no case depends on manifest
+    # persistence across a reset (each installer case resets,
+    # then seeds/runs once; the corrupt-manifest case seeds its
+    # manifest after this reset).
     local seeded_enabled=0 seeded_active=0 seeded_pct=""
     if [ "$#" -ge 2 ]; then
         seeded_enabled="$1"
@@ -622,8 +737,8 @@ reset_systemctl() {
         seeded_enabled=1
         seeded_active=1
     fi
-    rm -rf "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT"
-    mkdir -p "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT/etc/default"
+    rm -rf "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT" "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+    mkdir -p "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT/etc/default" "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
     printf 'BATTERY_LIMIT=90\n' > "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
     seeded_pct=$(grep '^BATTERY_LIMIT=' "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null | tail -n 1 | cut -d= -f2- || true)
     printf '%s\n' "${seeded_pct:-90}" > "$FAKE_SYSTEMCTL_STATE_DIR/pct"
@@ -657,12 +772,17 @@ printf 'Chell\n' > "$DMI_DIR/product_family"
 export CROS_DMI_DIR="$DMI_DIR"
 
 run_installer_battery() {
-    # $1=pct. C640_ALLOW_SEAMS=1 is explicit here so the installer's
-    # advisory battery-eval (via the fake-sudo intercept) inherits
-    # the harness seams even if the parent export were ever lost;
-    # direct installer invocations below inherit the global export.
+    # $1=pct. Every C640_* seam (plus the manifest dir) is set
+    # explicitly inline here (C-11), so the installer and its
+    # advisory battery-eval (via the fake-sudo intercept) run
+    # against the sandbox fixtures without relying on any leaked
+    # exports from reset_installer_bat_ok. The CROS_DMI_DIR fixture
+    # above is a SIMULATED source, which the #42 mutation gate refuses
+    # for real runs, so pin the explicit opt-in (DRY_RUN=0 +
+    # CROS_ENABLEMENT_ALLOW_UNVERIFIED=1, as in syscheck-gating-test.sh
+    # CLI cases) to reach the installer mechanics under test.
     RUN_RC=0
-    RUN_OUT="$(C640_ALLOW_SEAMS=1 PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit "$1" 2>&1)" || RUN_RC=$?
+    RUN_OUT="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit "$1" 2>&1)" || RUN_RC=$?
 }
 
 # ---------------------------------------------------------------------------
@@ -1533,12 +1653,21 @@ FAKE_ECTOOL_MODE=ok
 run_control fan-silent
 assert_rc_eq 0 "$RUN_RC" "fan-silent ectool ok: rc"
 assert_contains "Fan set to 0% duty" "$RUN_OUT" "fan-silent ectool ok: success claim"
+assert_contains "fanduty 0" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "fan-silent ectool ok: fanduty 0 argv"
 
 reset_bat
 C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
 run_control fan-auto
 assert_rc_nonzero "$RUN_RC" "fan-auto missing ectool: rc"
 assert_not_contains "Automatic EC fan control restored" "$RUN_OUT" "fan-auto missing ectool: no success claim"
+
+reset_bat
+FAKE_ECTOOL_MODE=fail
+run_control fan-auto
+assert_rc_eq 1 "$RUN_RC" "fan-auto ectool fail: rc1"
+assert_contains "Automatic fan control not restored: ectool autofanctrl failed" "$RUN_OUT" "fan-auto ectool fail: error text"
+assert_not_contains "Automatic EC fan control restored." "$RUN_OUT" "fan-auto ectool fail: no success claim"
+assert_contains "autofanctrl" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "fan-auto ectool fail: autofanctrl argv attempted"
 
 reset_bat
 FAKE_ECTOOL_MODE=fail
@@ -1550,6 +1679,7 @@ reset_bat
 FAKE_ECTOOL_MODE=ok
 run_control fan-speed 3000
 assert_rc_eq 0 "$RUN_RC" "fan-speed ectool ok: rc"
+assert_contains "Fan target speed set to 3000 RPM." "$RUN_OUT" "fan-speed ectool ok: success text"
 
 reset_bat
 run_control fan-speed 0
@@ -1571,6 +1701,7 @@ FAKE_ECTOOL_MODE=ok
 run_control kblight 50
 assert_rc_eq 0 "$RUN_RC" "kblight ectool ok: rc"
 assert_contains "via ectool" "$RUN_OUT" "kblight ectool ok: success claim"
+assert_contains "pwmsetkblight 50" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "kblight ectool ok: pwmsetkblight 50 argv"
 
 reset_bat
 mkdir -p "$KBLIGHT_DIR_FIX"
@@ -1602,6 +1733,42 @@ run_control kblight 50
 assert_rc_nonzero "$RUN_RC" "kblight sysfs write fail: rc"
 assert_not_contains "Keyboard backlight set to" "$RUN_OUT" "kblight sysfs write fail: no success claim"
 
+# kblight sysfs write through fake sudo tee (ok): brightness is
+# chmod 444 so the control must go through sudo tee; 50% of 255
+# is 127 and the readback must confirm it.
+reset_bat
+mkdir -p "$KBLIGHT_DIR_FIX"
+printf '0\n' > "$KBLIGHT_DIR_FIX/brightness"
+printf '255\n' > "$KBLIGHT_DIR_FIX/max_brightness"
+chmod 444 "$KBLIGHT_DIR_FIX/brightness"
+FAKE_SUDO_TEE_MODE=ok
+run_control kblight 50
+assert_rc_eq 0 "$RUN_RC" "kblight sudo-tee ok: rc"
+assert_contains "Keyboard backlight set to 50% (127/255)" "$RUN_OUT" "kblight sudo-tee ok: success claim with readback value"
+if [ "$(cat "$KBLIGHT_DIR_FIX/brightness")" = "127" ]; then
+    ok
+else
+    fail "kblight sudo-tee ok: brightness file expected 127, got '$(cat "$KBLIGHT_DIR_FIX/brightness")'"
+fi
+
+# kblight sudo-tee silent-ignore: tee exits 0 but writes nothing,
+# so the readback (0) differs from the written value (127).
+reset_bat
+mkdir -p "$KBLIGHT_DIR_FIX"
+printf '0\n' > "$KBLIGHT_DIR_FIX/brightness"
+printf '255\n' > "$KBLIGHT_DIR_FIX/max_brightness"
+chmod 444 "$KBLIGHT_DIR_FIX/brightness"
+FAKE_SUDO_TEE_MODE=silent-ignore
+run_control kblight 50
+assert_rc_eq 1 "$RUN_RC" "kblight sudo-tee silent-ignore: rc1 readback mismatch"
+assert_contains "not confirmed: sysfs readback '0' != '127'" "$RUN_OUT" "kblight sudo-tee silent-ignore: readback error"
+assert_not_contains "Keyboard backlight set to" "$RUN_OUT" "kblight sudo-tee silent-ignore: no success claim"
+if [ "$(cat "$KBLIGHT_DIR_FIX/brightness")" = "0" ]; then
+    ok
+else
+    fail "kblight sudo-tee silent-ignore: brightness file expected 0 (unchanged), got '$(cat "$KBLIGHT_DIR_FIX/brightness")'"
+fi
+
 reset_bat
 run_control kblight 101
 assert_rc_nonzero "$RUN_RC" "kblight 101 rejected"
@@ -1616,7 +1783,7 @@ set_cap 87
 set_behaviour "[auto] inhibit-charge force-discharge"
 FAKE_ECTOOL_MODE=fail
 start_daemon 85 1 "$SANDBOX/daemon-a.out"
-sleep 3
+wait_for_grep "auto [inhibit-charge] force-discharge" "$BAT_DIR/charge_behaviour" 10 || true
 assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "daemon 85 cap87: inhibit-charge applied while running"
 stop_daemon
 assert_rc_eq 0 "$RUN_RC" "daemon 85: TERM trap exits 0"
@@ -1628,7 +1795,7 @@ set_cap 87
 set_behaviour "[inhibit-charge] auto force-discharge"
 FAKE_ECTOOL_MODE=fail
 start_daemon 90 1 "$SANDBOX/daemon-b.out"
-sleep 3
+wait_for_grep "inhibit-charge [auto] force-discharge" "$BAT_DIR/charge_behaviour" 10 || true
 assert_contains "inhibit-charge [auto] force-discharge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "daemon 90 cap87: auto applied while running"
 stop_daemon
 assert_rc_eq 0 "$RUN_RC" "daemon 90: TERM trap exits 0"
@@ -1640,17 +1807,17 @@ reset_bat
 rm -rf "$BAT_DIR"
 C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
 start_daemon 85 1 "$SANDBOX/daemon-c.out"
-sleep 5
+wait_for_grep "Battery charge control failing" "$SANDBOX/daemon-c.out" 10 || true
 if kill -0 "$DAEMON_PID" 2> /dev/null; then
     ok
 else
-    fail "failing daemon: process should still be alive after ~5 iterations"
+    fail "failing daemon: process should still be alive once failing iterations begin"
 fi
 fail_lines="$(grep -c 'Battery charge control failing' "$SANDBOX/daemon-c.out" 2> /dev/null || true)"
 if [ "${fail_lines:-0}" -ge 1 ] && [ "${fail_lines:-0}" -le 2 ]; then
     ok
 else
-    fail "failing daemon: expected 1-2 rate-limited failure lines over ~5 iterations, got '${fail_lines:-0}'"
+    fail "failing daemon: expected 1-2 rate-limited failure lines, got '${fail_lines:-0}'"
 fi
 warn_lines="$(grep -c 'ectool binary not found' "$SANDBOX/daemon-c.out" 2> /dev/null || true)"
 assert_rc_eq 1 "${warn_lines:-0}" "failing daemon: missing-ectool warning emitted exactly once per missing episode"
@@ -1664,12 +1831,15 @@ set_cap 50
 set_behaviour "[auto] inhibit-charge"
 printf 'fail\n' > "$FAKE_ECTOOL_MODE_FILE"
 start_daemon 85 1 "$SANDBOX/daemon-degraded.out"
-sleep 3
+wait_for_grep "Battery charge control degraded" "$SANDBOX/daemon-degraded.out" 10 || true
+wait_for_grep "chargecontrol normal" "$FAKE_ECTOOL_LOG" 10 3 || true
 degraded_lines="$(grep -c 'Battery charge control degraded' "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)"
 assert_rc_eq 1 "${degraded_lines:-0}" "degraded daemon: exactly 1 degraded line over >=3 iterations"
 assert_contains "ectool chargecontrol normal failed" "$(cat "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)" "degraded daemon: degraded reason names the failing backend"
 printf 'ok\n' > "$FAKE_ECTOOL_MODE_FILE"
-sleep 3
+ectool_calls_before="$(grep -c -F 'chargecontrol normal' "$FAKE_ECTOOL_LOG" 2> /dev/null || true)"
+wait_for_grep "fully confirmed again" "$SANDBOX/daemon-degraded.out" 10 || true
+wait_for_grep "chargecontrol normal" "$FAKE_ECTOOL_LOG" 10 $((${ectool_calls_before:-0} + 2)) || true
 recovery_lines="$(grep -c 'fully confirmed again' "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)"
 assert_rc_eq 1 "${recovery_lines:-0}" "degraded daemon: exactly 1 recovery line after ectool recovers"
 degraded_lines="$(grep -c 'Battery charge control degraded' "$SANDBOX/daemon-degraded.out" 2> /dev/null || true)"
@@ -1683,7 +1853,13 @@ set_cap 50
 set_behaviour "[auto] inhibit-charge"
 FAKE_ECTOOL_MODE=ok
 start_daemon 85 30 "$SANDBOX/daemon-d.out"
-sleep 1
+# Immediate-eval pin: the first evaluation must land well before
+# the first 30s sleep elapses (ectool log within ~2s of start).
+if wait_for_grep "chargecontrol normal" "$FAKE_ECTOOL_LOG" 2; then
+    ok
+else
+    fail "daemon 30s interval: first eval applied immediately (before first sleep)"
+fi
 t0="$(date +%s)"
 stop_daemon
 elapsed=$(($(date +%s) - t0))
@@ -1702,7 +1878,7 @@ for bad_interval in 0 -1 abc 999999999999999999999 3601; do
     set_behaviour "[auto] inhibit-charge"
     FAKE_ECTOOL_MODE=ok
     start_daemon 85 "$bad_interval" "$SANDBOX/daemon-interval.out"
-    sleep 1
+    wait_for_grep "interval: 30s" "$SANDBOX/daemon-interval.out" 10 || true
     stop_daemon
     assert_contains "interval: 30s" "$(cat "$SANDBOX/daemon-interval.out" 2> /dev/null || true)" "daemon interval '$bad_interval' rejected -> default 30s"
 done
@@ -1712,7 +1888,7 @@ set_cap 50
 set_behaviour "[auto] inhibit-charge"
 FAKE_ECTOOL_MODE=ok
 start_daemon 85 3600 "$SANDBOX/daemon-interval-ok.out"
-sleep 1
+wait_for_grep "interval: 3600s" "$SANDBOX/daemon-interval-ok.out" 10 || true
 stop_daemon
 assert_contains "interval: 3600s" "$(cat "$SANDBOX/daemon-interval-ok.out" 2> /dev/null || true)" "daemon interval 3600 accepted"
 
@@ -1834,6 +2010,27 @@ stop_daemon
 assert_rc_eq 0 "$RUN_RC" "stage5 stable-degraded: TERM exits 0"
 degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-stable.out" 2> /dev/null || true)"
 assert_rc_eq 2 "${degraded_count:-0}" "stage5 stable-degraded: exactly 2 degraded lines (entry + streak 10)"
+
+# Every-10th failing re-log (C-13): both backends fail (sysfs
+# absent + ectool rc fail) at a 1s interval. The transition line
+# is failure #1; the next line is failure #10 (~10s in, deadline
+# 25s), after which the daemon is stopped promptly so no third
+# line (failure #20) can appear.
+reset_bat
+rm -rf "$BAT_DIR"
+FAKE_ECTOOL_MODE=fail
+start_daemon 85 1 "$SANDBOX/daemon-stage6-fail10.out"
+if wait_for_grep "Battery charge control failing" "$SANDBOX/daemon-stage6-fail10.out" 25 2; then
+    ok
+else
+    fail "stage6 fail10: second failing line by failure #10"
+fi
+second_failing_line="$(grep -F 'Battery charge control failing' "$SANDBOX/daemon-stage6-fail10.out" 2> /dev/null | sed -n '2p')"
+assert_contains "failure #10" "$second_failing_line" "stage6 fail10: second failing line is failure #10"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "stage6 fail10: TERM exits 0"
+failing_count="$(grep -c -F 'Battery charge control failing' "$SANDBOX/daemon-stage6-fail10.out" 2> /dev/null || true)"
+assert_rc_eq 2 "${failing_count:-0}" "stage6 fail10: exactly 2 failing lines (entry + failure #10)"
 
 # Late ectool: a missing seam ectool is re-probed every iteration,
 # so creating the stub mid-run is picked up (found line + FULL
@@ -1974,15 +2171,19 @@ export C640_ALLOW_SEAMS=1
 # ---------------------------------------------------------------------------
 
 # The installer's advisory battery-eval must run against the fake BAT0 /
-# ectool (via exported seams + the fake-sudo intercept), never the host.
+# ectool (via the explicit inline seams in run_installer_battery +
+# the fake-sudo intercept), never the host. reset_installer_bat_ok
+# keeps only plain (unexported) C640_* assignments for helpers
+# that read $BAT_DIR & friends in this shell; nothing leaks into
+# installer child processes, which set every seam explicitly.
 reset_installer_bat_ok() {
     reset_bat
     set_cap 50
     set_behaviour "[auto] inhibit-charge"
     FAKE_ECTOOL_MODE=ok
-    export C640_BAT0_DIR="$BAT_DIR"
-    export C640_AC_DIR="$AC_DIR_FIX"
-    export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+    C640_BAT0_DIR="$BAT_DIR"
+    C640_AC_DIR="$AC_DIR_FIX"
+    C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
 }
 
 reset_installer_bat_ok
@@ -2038,9 +2239,6 @@ assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_
 reset_bat
 rm -rf "$BAT_DIR"
 FAKE_ECTOOL_MODE=fail
-export C640_BAT0_DIR="$BAT_DIR"
-export C640_AC_DIR="$AC_DIR_FIX"
-export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
 reset_systemctl 1
 run_installer_battery 85
 assert_rc_eq 0 "$RUN_RC" "installer advisory-eval fail: rc stays 0"
@@ -2075,7 +2273,7 @@ FAKE_SYSTEMCTL_FAIL=""
 
 # D8: --help for --battery-limit must not claim "next enable" only.
 RUN_RC=0
-RUN_OUT="$(bash "$REPO_ROOT/ec/install-ec.sh" --help 2>&1)" || RUN_RC=$?
+RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" bash "$REPO_ROOT/ec/install-ec.sh" --help 2>&1)" || RUN_RC=$?
 assert_rc_eq 0 "$RUN_RC" "installer --help (Stage3): rc"
 assert_contains "implies --enable-battery-limit: enables service, or restarts running daemon with new limit" "$RUN_OUT" "installer --help (Stage3): --battery-limit implies enable/restart"
 assert_not_contains "for next enable" "$RUN_OUT" "installer --help (Stage3): no next-enable wording"
@@ -2221,7 +2419,7 @@ rm -rf "$missing_tree/ec/systemd"
 cp -a "$REPO_ROOT/lib/." "$missing_tree/lib/"
 cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$missing_tree/scripts/"
 RUN_RC=0
-RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='' bash "$missing_tree/ec/install-ec.sh" --enable-battery-limit 85 2>&1)" || RUN_RC=$?
+RUN_OUT="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='' bash "$missing_tree/ec/install-ec.sh" --enable-battery-limit 85 2>&1)" || RUN_RC=$?
 assert_rc_nonzero "$RUN_RC" "installer missing-src: rc"
 assert_contains "not found; refusing partial install" "$RUN_OUT" "installer missing-src: preflight refusal"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer missing-src: no success claim"
@@ -2271,7 +2469,7 @@ else
     fail "installer huge --enable-battery-limit: EnvFile must be untouched"
 fi
 RUN_RC=0
-RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='' bash "$REPO_ROOT/ec/install-ec.sh" --battery-limit 99999999999999999999 2>&1)" || RUN_RC=$?
+RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='' bash "$REPO_ROOT/ec/install-ec.sh" --battery-limit 99999999999999999999 2>&1)" || RUN_RC=$?
 assert_rc_eq 1 "$RUN_RC" "installer huge --battery-limit: rc1"
 assert_contains "--battery-limit must be 20-95" "$RUN_OUT" "installer huge --battery-limit: range error"
 assert_not_contains "Unknown option:" "$RUN_OUT" "installer huge --battery-limit: no unknown-option fall-through"
@@ -2289,32 +2487,36 @@ assert_rc_eq 0 "$RUN_RC" "installer --enable-battery-limit 085: rc0 normalized"
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer 085: success banner uses normalized 85"
 assert_contains "BATTERY_LIMIT=85" "$(cat "$env_file" 2> /dev/null || true)" "installer 085: EnvFile uses normalized 85"
 
-# B-N9 uninstall honesty. Hermeticity: reset_installer_bat_ok exports
-# the C640_* seams; in this harness env /usr/local/bin/c640-ec-control
+# B-N9 uninstall honesty. Hermeticity: the direct invocations
+# below set every C640_* seam (and the manifest dir) explicitly
+# inline, and reset_systemctl clears the sandbox manifest/backup
+# dirs before each case (the corrupt-manifest case seeds its
+# manifest after that reset) so rollback_component cannot touch
+# host paths. In this harness env /usr/local/bin/c640-ec-control
 # EXISTS (an older host build predating those seams, which hardcodes
 # /sys/... paths — the fake-sudo tee guard above turns its
 # charge_behaviour writes into no-ops, and its ectool calls resolve
 # to the PATH stub), while in other envs the [ -x ] check simply
-# skips the block; either way the block is `|| true` in prod. The
-# sandbox manifest/backup dirs are cleared so rollback_component
-# cannot touch host paths, and fake sudo remaps the rm of
-# /usr/local/bin/kbd-follow-idle.sh into the fakeroot. The plain
-# `rm -f "$user_sd"` of the kbd user service is NOT remapped, so the
-# uninstall cases pin SUDO_USER=c640-nonexistent-test-user: get_real_user
+# skips the block; either way the block is `|| true` in prod. Fake
+# sudo remaps the rm of /usr/local/bin/kbd-follow-idle.sh into the
+# fakeroot. The plain `rm -f "$user_sd"` of the kbd user service is
+# NOT remapped, so the uninstall cases pin
+# SUDO_USER=c640-nonexistent-test-user: get_real_user
 # (lib/distro.sh) prefers a non-root $SUDO_USER over $USER, and getent
 # passwd for that nonexistent user is empty (rc 2), so $user_sd is
-# /.config/systemd/user/kbd-backlight-follow-idle.service (absent). The
-# sudo -u "$real_user" systemctl --user calls go through fake sudo and
-# fail harmlessly (exec -u rc 2, || true), and remove_group_membership
-# returns 0 with no sandbox manifest. USER stays set to the host user
-# on purpose, proving SUDO_USER precedence keeps the host home away.
+# /.config/systemd/user/kbd-backlight-follow-idle.service (absent).
+# The sudo -u "$real_user" systemctl --user calls have their -u
+# option stripped by fake sudo and reach the fake systemctl with
+# the --user flag (first-nonflag verb parsing; the disable-fail
+# injection also fails those calls, harmlessly under || true), and
+# remove_group_membership returns 0 with no sandbox manifest. USER
+# stays set to the host user on purpose, proving SUDO_USER
+# precedence keeps the host home away.
 reset_installer_bat_ok
 reset_systemctl 1
-rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
-mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
 FAKE_SYSTEMCTL_FAIL=disable
 RUN_RC=0
-RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall disable-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail: honest partial-removal error"
@@ -2325,11 +2527,9 @@ assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail: 
 # set -e exit): the honest partial-removal guidance still prints.
 reset_installer_bat_ok
 reset_systemctl 1
-rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
-mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
 FAKE_SYSTEMCTL_FAIL=daemon-reload
 RUN_RC=0
-RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall daemon-reload-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall daemon-reload-fail: honest partial-removal error"
@@ -2340,11 +2540,9 @@ assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall daemon-reload-
 # captured the same way and still reaches the partial-removal message.
 reset_installer_bat_ok
 reset_systemctl 1
-rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
-mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
 printf 'not json\n' > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
 RUN_RC=0
-RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
 assert_rc_nonzero "$RUN_RC" "uninstall rollback-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall rollback-fail: honest partial-removal error"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall rollback-fail: no clean removed claim"
@@ -2352,10 +2550,8 @@ assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall rollback-fail:
 # Successful uninstall keeps the clean success claim.
 reset_installer_bat_ok
 reset_systemctl 1
-rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
-mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
 RUN_RC=0
-RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
 assert_rc_eq 0 "$RUN_RC" "uninstall success: rc"
 assert_contains "EC utilities removed." "$RUN_OUT" "uninstall success: clean removed claim preserved"
 if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then

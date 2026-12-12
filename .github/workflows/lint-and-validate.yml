@@ -4,7 +4,8 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
-    branches: [ main, master ]
+    # feat/syscheck-tier-gating-42 drops when #57/#64 retarget to main.
+    branches: [ main, master, feat/syscheck-tier-gating-42 ]
   workflow_dispatch:
 
 concurrency:
@@ -56,6 +57,10 @@ jobs:
       - name: Run Syscheck Gating Test
         run: env -u DRY_RUN -u CROS_ENABLEMENT_ALLOW_UNVERIFIED -u CROS_DMI_DIR bash tests/syscheck-gating-test.sh
 
+      - name: Run EC Battery Test
+        timeout-minutes: 15
+        run: bash tests/ec-battery-test.sh
+
   python-bot-tests:
     name: GitHub AI Bot Unit Tests
     runs-on: ubuntu-latest
@@ -68,9 +73,6 @@ jobs:
           python-version: "3.12"
       - name: Run Bot Unit Tests
         run: PYTHONPATH=github_bot/src python3 -m unittest discover -s github_bot/tests -v
-
-      - name: Run EC Battery Test
-        run: bash tests/ec-battery-test.sh
 
   hardware-configs:
     name: Validate hwdb, udev & keyd
