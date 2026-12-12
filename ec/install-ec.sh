@@ -35,6 +35,155 @@ battery_pct_normalize() {
     printf '%s\n' "$norm"
 }
 
+# EnvironmentFile classifier for the dedicated c640-battery-limit file
+# (F2, Option A: single-line subset only). Input is $ENVFILE_CONTENT
+# (read by the caller via sudo cat; bash command substitution strips
+# trailing newlines and cannot carry NUL bytes, so callers pre-check
+# NULs by byte count before classifying). Outputs are globals, reset
+# on entry:
+#   ENVFILE_REJECT    "" or "line N: <reason>" for the first reject
+#   ENVFILE_PRESERVED safe lines, each LF-terminated and CR-stripped,
+#                     in original order/content (BATTERY_LIMIT lines
+#                     are never preserved)
+#   ENVFILE_VALUE     last BATTERY_LIMIT extracted value ("" if none)
+#   ENVFILE_COUNT     number of BATTERY_LIMIT assignments seen
+# Anything outside the accepted single-line subset is rejected rather
+# than edited in place, so systemd's continuation/quoting rules can
+# never silently diverge from an installer edit. Rules: R1 trailing
+# backslash on any line, R2 BOM prefix, R3 unterminated quote at value
+# start, R4 junk after the closing quote, R5 backslash/quote escapes
+# in a BATTERY_LIMIT value, R6 unrecognized line or invalid key.
+envfile_classify() {
+    local line="" trimmed="" key="" value_raw="" v="" inner="" tail=""
+    local bom=$'\xef\xbb\xbf'
+    local lineno=0 close=-1 i=0 qlen=0 inner_len=0 tail_offset=0 quoted=0
+    local quote_char="" c=""
+    ENVFILE_REJECT=""
+    ENVFILE_PRESERVED=""
+    ENVFILE_VALUE=""
+    ENVFILE_COUNT=0
+    while IFS= read -r line || [ -n "$line" ]; do
+        lineno=$((lineno + 1))
+        # Strip ONE trailing CR (CRLF files).
+        line="${line%$'\r'}"
+        if [[ "$line" == "$bom"* ]]; then
+            ENVFILE_REJECT="line $lineno: R2 BOM prefix not supported"
+            break
+        fi
+        # R1: a trailing backslash (post-CR-strip) on ANY line would be
+        # a systemd line continuation, which this subset does not model.
+        if [[ "$line" == *\\ ]]; then
+            ENVFILE_REJECT="line $lineno: R1 trailing backslash (line continuation) not supported"
+            break
+        fi
+        trimmed="$line"
+        while [[ "$trimmed" == [[:blank:]]* ]]; do
+            trimmed="${trimmed:1}"
+        done
+        if [ -z "$trimmed" ]; then
+            ENVFILE_PRESERVED="${ENVFILE_PRESERVED}${line}"$'\n'
+            continue
+        fi
+        case "$trimmed" in
+            '#'*)
+                ENVFILE_PRESERVED="${ENVFILE_PRESERVED}${line}"$'\n'
+                continue
+                ;;
+            ';'*)
+                ENVFILE_PRESERVED="${ENVFILE_PRESERVED}${line}"$'\n'
+                continue
+                ;;
+        esac
+        case "$trimmed" in
+            *'='*) ;;
+            *)
+                ENVFILE_REJECT="line $lineno: R6 unrecognized line (no '=') not supported"
+                break
+                ;;
+        esac
+        key="${trimmed%%=*}"
+        value_raw="${trimmed#*=}"
+        while [[ "$key" == [[:blank:]]* ]]; do
+            key="${key:1}"
+        done
+        while [[ "$key" == *[[:blank:]] ]]; do
+            key="${key%?}"
+        done
+        if ! [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            ENVFILE_REJECT="line $lineno: R6 invalid key not supported"
+            break
+        fi
+        v="$value_raw"
+        while [[ "$v" == [[:blank:]]* ]]; do
+            v="${v:1}"
+        done
+        inner=""
+        quoted=0
+        if [ -n "$v" ]; then
+            case "${v:0:1}" in
+                '"' | "'")
+                    quoted=1
+                    quote_char="${v:0:1}"
+                    close=-1
+                    qlen="${#v}"
+                    for ((i = 1; i < qlen; i++)); do
+                        c="${v:i:1}"
+                        if [ "$quote_char" = '"' ] && [ "$c" = '\' ]; then
+                            i=$((i + 1))
+                            continue
+                        fi
+                        if [ "$c" = "$quote_char" ]; then
+                            close=$i
+                            break
+                        fi
+                    done
+                    if [ "$close" -lt 0 ]; then
+                        ENVFILE_REJECT="line $lineno: R3 unterminated quoted value not supported"
+                        break
+                    fi
+                    inner_len=$((close - 1))
+                    inner="${v:1:inner_len}"
+                    tail_offset=$((close + 1))
+                    tail="${v:tail_offset}"
+                    while [[ "$tail" == [[:blank:]]* ]]; do
+                        tail="${tail:1}"
+                    done
+                    while [[ "$tail" == *[[:blank:]] ]]; do
+                        tail="${tail%?}"
+                    done
+                    if [ -n "$tail" ]; then
+                        ENVFILE_REJECT="line $lineno: R4 junk after closing quote not supported"
+                        break
+                    fi
+                    ;;
+                *)
+                    inner="$v"
+                    while [[ "$inner" == *[[:blank:]] ]]; do
+                        inner="${inner%?}"
+                    done
+                    ;;
+            esac
+        fi
+        if [ "$key" = "BATTERY_LIMIT" ]; then
+            if [ "$quoted" = "1" ]; then
+                if [[ "$inner" == *\\* ]]; then
+                    ENVFILE_REJECT="line $lineno: R5 backslash in quoted BATTERY_LIMIT value not supported"
+                    break
+                fi
+            else
+                if [[ "$inner" == *\\* ]] || [[ "$inner" == *\"* ]] || [[ "$inner" == *"'"* ]]; then
+                    ENVFILE_REJECT="line $lineno: R5 backslash or quote in unquoted BATTERY_LIMIT value not supported"
+                    break
+                fi
+            fi
+            ENVFILE_VALUE="$inner"
+            ENVFILE_COUNT=$((ENVFILE_COUNT + 1))
+        else
+            ENVFILE_PRESERVED="${ENVFILE_PRESERVED}${line}"$'\n'
+        fi
+    done < <(printf '%s' "${ENVFILE_CONTENT:-}")
+}
+
 show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
@@ -181,6 +330,13 @@ enable_battery_service() {
     local default_file="/etc/default/c640-battery-limit"
     local canonical_count=""
     local total_count=""
+    local envfile_tmp=""
+    local envfile_backup=""
+    local envfile_new_content=""
+    local envfile_readback_norm=""
+    local envfile_snapshot=""
+    local envfile_existed=0
+    local envfile_restore_path=""
     local verify_ok=1
     local advisory_ok=1
     local success_suffix=""
@@ -193,6 +349,65 @@ enable_battery_service() {
     fi
     if [ ! -f "$sleep_src" ]; then
         log_error "Sleep hook $sleep_src not found; refusing partial install"
+        return 1
+    fi
+
+    # EnvironmentFile validation BEFORE any backup/install mutation in
+    # this step (also under DRY_RUN; these reads are read-only): exotic
+    # constructs (continuation, multiline/unterminated quotes, symlink,
+    # NUL byte) are refused untouched instead of being edited in place.
+    # Safe lines are collected for the atomic rewrite below; an absent
+    # file needs no validation (preserved stays empty, count stays 0).
+    ENVFILE_CONTENT=""
+    ENVFILE_REJECT=""
+    ENVFILE_PRESERVED=""
+    ENVFILE_VALUE=""
+    ENVFILE_COUNT=0
+    # A single privileged lstat/open snapshot distinguishes absence from
+    # errors, rejects symlinks/non-regular files before reading, and
+    # validates bytes/UTF-8. A final sentinel preserves trailing blank
+    # lines through command substitution.
+    if ! envfile_snapshot="$(sudo python3 -c '
+import os, stat, sys
+p = sys.argv[1]
+try:
+    st = os.lstat(p)
+except FileNotFoundError:
+    print("ABSENT")
+    raise SystemExit(0)
+if not stat.S_ISREG(st.st_mode):
+    print("ERROR:target is not a regular file")
+    raise SystemExit(3)
+try:
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        data = f.read()
+except OSError as e:
+    print("ERROR:read failed: " + str(e))
+    raise SystemExit(4)
+if b"\0" in data:
+    print("ERROR:NUL byte present")
+    raise SystemExit(5)
+try:
+    data.decode("utf-8", errors="strict")
+except UnicodeDecodeError as e:
+    print("ERROR:invalid UTF-8: " + str(e))
+    raise SystemExit(6)
+sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
+' "$default_file")"; then
+        ENVFILE_REJECT="privileged probe/read failed: ${envfile_snapshot:-no diagnostic}"
+    elif [ "$envfile_snapshot" = "ABSENT" ]; then
+        envfile_existed=0
+    elif [[ "$envfile_snapshot" == PRESENT:*$'\001' ]]; then
+        envfile_existed=1
+        ENVFILE_CONTENT="${envfile_snapshot#PRESENT:}"
+        ENVFILE_CONTENT="${ENVFILE_CONTENT%$'\001'}"
+        envfile_classify
+    else
+        ENVFILE_REJECT="privileged probe returned invalid result"
+    fi
+    if [ -n "$ENVFILE_REJECT" ]; then
+        log_error "Refusing to edit $default_file: unsupported EnvironmentFile construct or probe failure ($ENVFILE_REJECT); battery protection was not enabled and the file was not modified. Resolve the reported access/type/content problem, then re-run ./ec/install-ec.sh --enable-battery-limit $pct. Symlink targets are not modified."
         return 1
     fi
 
@@ -212,37 +427,118 @@ enable_battery_service() {
     backup_file_manifest_aware "$default_file" "ec"
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Deploy and enable $srv_dst with BATTERY_LIMIT=$pct"
-        log_dryrun "Write BATTERY_LIMIT=$pct to $default_file"
+        log_dryrun "Write BATTERY_LIMIT=$pct to $default_file via atomic replace (temp file + chmod 0644 + mv), preserving safe lines and dropping existing BATTERY_LIMIT lines"
     else
         if ! sudo install -D -m 0644 "$srv_src" "$srv_dst"; then
             log_error "Battery service unit not installed to $srv_dst; partial install — re-run installer or manually: sudo install -D -m 0644 $srv_src $srv_dst"
             return 1
         fi
-        # Normalize the EnvFile: strip EVERY existing BATTERY_LIMIT
-        # line (including indented/duplicated ones the old ^-anchored
-        # sed missed), then append exactly one canonical line. The
-        # leading newline kills glue onto a last line that lacks a
-        # trailing newline. Readback goes through sudo grep so this
-        # also works when sudo remaps the path (test harness).
-        if sudo test -f "$default_file"; then
-            if ! sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT[[:space:]]*=/d' "$default_file"; then
-                log_error "BATTERY_LIMIT=$pct not written to $default_file (existing entries could not be removed); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT[[:space:]]*=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file"
+        # Atomic same-directory replace (F2): the new content is the
+        # validated preserved safe lines plus exactly one canonical
+        # BATTERY_LIMIT line, written to a temp file in the same
+        # directory, chmodded, then mv'd over the target. No in-place
+        # sed/append ever touches exotic content, and a failure before
+        # the mv leaves the original file untouched.
+        envfile_new_content="${ENVFILE_PRESERVED}BATTERY_LIMIT=${pct}"$'\n'
+        if ! envfile_tmp="$(sudo mktemp "${default_file}.c640-tmp.XXXXXX")"; then
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: could not create a secure same-directory temporary file; original file was not modified."
+            return 1
+        fi
+        if [ "$envfile_existed" = "1" ]; then
+            if ! envfile_backup="$(sudo mktemp "${default_file}.c640-backup.XXXXXX")" \
+                || ! sudo cp -p "$default_file" "$envfile_backup"; then
+                [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+                [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
+                log_error "BATTERY_LIMIT=$pct not written to $default_file: could not preserve the original file and mode; original was not modified."
                 return 1
             fi
         fi
-        if ! printf '\nBATTERY_LIMIT=%s\n' "$pct" | sudo tee -a "$default_file" > /dev/null; then
-            log_error "BATTERY_LIMIT=$pct not written to $default_file; partial install — re-run installer or manually: printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file"
+        if ! printf '%s' "$envfile_new_content" | sudo tee "$envfile_tmp" > /dev/null; then
+            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: the atomic temporary file could not be written; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
-        if ! sudo chmod 0644 "$default_file"; then
-            log_error "BATTERY_LIMIT=$pct written to $default_file but mode could not be set to 0644; partial install — re-run installer or manually: sudo chmod 0644 $default_file"
+        if ! sudo chmod 0644 "$envfile_tmp"; then
+            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: temporary-file mode could not be set to 0644; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
+        fi
+        if ! sudo mv "$envfile_tmp" "$default_file"; then
+            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            [ -n "$envfile_backup" ] && sudo rm -f "$envfile_backup" 2> /dev/null || true
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: atomic replacement failed; the original file was not modified. Resolve the filesystem error and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
+            return 1
+        fi
+        # Readback: strict re-classification of the replaced file (no
+        # reject, exactly one BATTERY_LIMIT, normalized value == pct)
+        # plus redundant grep counts. Readback goes through sudo so
+        # this also works when sudo remaps the path (test harness).
+        ENVFILE_REJECT=""
+        if ! envfile_snapshot="$(sudo python3 -c '
+import os, stat, sys
+p = sys.argv[1]
+try:
+    st = os.lstat(p)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("target is not a regular file")
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(fd, "rb") as f:
+        data = f.read()
+    if b"\0" in data:
+        raise OSError("NUL byte present")
+    data.decode("utf-8", errors="strict")
+except (OSError, UnicodeDecodeError) as e:
+    print("ERROR:readback failed: " + str(e))
+    raise SystemExit(4)
+sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
+' "$default_file")"; then
+            ENVFILE_REJECT="readback probe/read failed: ${envfile_snapshot:-no diagnostic}"
+        elif [[ "$envfile_snapshot" == PRESENT:*$'\001' ]]; then
+            ENVFILE_CONTENT="${envfile_snapshot#PRESENT:}"
+            ENVFILE_CONTENT="${ENVFILE_CONTENT%$'\001'}"
+            envfile_classify
+        else
+            ENVFILE_REJECT="readback returned invalid result"
+        fi
+        envfile_readback_norm=""
+        if [ -z "$ENVFILE_REJECT" ] && [ "$ENVFILE_COUNT" = "1" ]; then
+            envfile_readback_norm="$(battery_pct_normalize "$ENVFILE_VALUE" 2> /dev/null || true)"
         fi
         canonical_count="$(sudo grep -c -E "^BATTERY_LIMIT=${pct}$" "$default_file" 2> /dev/null || true)"
         total_count="$(sudo grep -c -E '^[[:space:]]*BATTERY_LIMIT[[:space:]]*=' "$default_file" 2> /dev/null || true)"
-        if [ "$canonical_count" != "1" ] || [ "$total_count" != "1" ]; then
-            log_error "BATTERY_LIMIT=$pct written to $default_file but readback found canonical=$canonical_count total=$total_count (expected 1/1); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT[[:space:]]*=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file && sudo chmod 0644 $default_file"
+        if [ -n "$ENVFILE_REJECT" ] || [ "$ENVFILE_COUNT" != "1" ] || [ "$envfile_readback_norm" != "$pct" ] || [ "$canonical_count" != "1" ] || [ "$total_count" != "1" ]; then
+            local restored=0
+            if [ "$envfile_existed" = "1" ]; then
+                if sudo mv "$envfile_backup" "$default_file"; then
+                    restored=1
+                else
+                    envfile_restore_path="$envfile_backup"
+                fi
+            elif sudo rm -f "$default_file"; then
+                restored=1
+            else
+                envfile_restore_path="could not remove newly-created file; no original backup exists"
+            fi
+            if [ "$restored" = "1" ]; then
+                if [ -n "$envfile_backup" ] && [ -e "$envfile_backup" ]; then
+                    sudo rm -f "$envfile_backup" 2> /dev/null || true
+                fi
+                envfile_restore_path="original bytes and mode restored"
+            else
+                if [ "$envfile_existed" = "1" ]; then
+                    envfile_restore_path="RECOVERY COPY retained at $envfile_backup; restore it to $default_file"
+                fi
+            fi
+            if [ -n "$envfile_tmp" ] && [ -e "$envfile_tmp" ]; then
+                sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            fi
+            log_error "BATTERY_LIMIT=$pct written to $default_file but readback verification failed (reject='${ENVFILE_REJECT:-}' count=${ENVFILE_COUNT:-} normalized='${envfile_readback_norm:-}' canonical=$canonical_count total=$total_count); battery protection was not enabled; $envfile_restore_path. Check and repair the file, then rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
+        fi
+        if [ -n "$envfile_backup" ] && [ -e "$envfile_backup" ]; then
+            sudo rm -f "$envfile_backup" 2> /dev/null || true
         fi
         # Record pre-install service state BEFORE enabling: the
         # manifest is first-record-wins, so was_enabled/was_active
