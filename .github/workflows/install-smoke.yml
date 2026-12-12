@@ -7,6 +7,7 @@ on:
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
       - 'scripts/backup-restore.sh'
+      - 'scripts/fix-graphics.sh'
       - 'lib/**'
       - 'setup.sh'
       - 'tests/**'
@@ -17,6 +18,7 @@ on:
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
       - 'scripts/backup-restore.sh'
+      - 'scripts/fix-graphics.sh'
       - 'lib/**'
       - 'setup.sh'
       - 'tests/**'
@@ -76,10 +78,54 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
+          # Exact-Chell DMI fixture (#42), but CROS_DMI_DIR is a simulated
+          # source, so the fixture alone must NOT authorise a real install:
+          # the gate refuses it as unverified hardware. This step runs in a
+          # disposable container with stubbed tools (systemctl/udevadm/
+          # ectool) and tests only the install mechanics, not the
+          # real-hardware gate; the exact-positive gate on a real source
+          # is covered by the unit tests with a stubbed-real-source
+          # override (tests/syscheck-gating-test.sh). The fixture-only run
+          # below must fail with its sentinel intact, then the same install
+          # proceeds only via the explicit --allow-unverified opt-in.
+          dmi_chell="$(mktemp -d)"
+          printf 'Chell\n' > "$dmi_chell/board_name"
+          printf 'HP Chromebook 13 G1\n' > "$dmi_chell/product_name"
+          printf 'Hewlett-Packard\n' > "$dmi_chell/sys_vendor"
+          printf 'Chell\n' > "$dmi_chell/product_family"
+          export CROS_DMI_DIR="$dmi_chell"
+          printf 'c640-ec-control SENTINEL simulated-gate\n' > "$dmi_chell/sentinel.expected"
+          cp "$dmi_chell/sentinel.expected" /usr/local/bin/c640-ec-control
+          chmod +x /usr/local/bin/c640-ec-control
           # Non-root USER exercises the plugdev was_member snapshot path.
           useradd -m smoketest
-          USER=smoketest bash ec/install-ec.sh --install
-          USER=smoketest bash ec/install-ec.sh --enable-battery-limit
+          if ! blocked_out="$(USER=smoketest DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 bash ec/install-ec.sh --install 2>&1)"; then
+            printf '%s\n' "$blocked_out"
+          else
+            printf '%s\n' "$blocked_out"
+            echo "::error::ec --install must fail on simulated fixture DMI without --allow-unverified"
+            exit 1
+          fi
+          if ! printf '%s' "$blocked_out" | grep -qF "SIMULATED"; then
+            echo "::error::blocked simulated ec --install output must mention 'SIMULATED'"
+            exit 1
+          fi
+          cmp "$dmi_chell/sentinel.expected" /usr/local/bin/c640-ec-control
+          # Sentinel has proven the simulated gate refuses without touching
+          # the target; remove it so the opt-in install does not back it up
+          # and rollback does not restore it (uninstall step asserts absence).
+          rm -f /usr/local/bin/c640-ec-control
+          install_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --install --allow-unverified 2>&1)"
+          printf '%s\n' "$install_out"
+          if ! printf '%s' "$install_out" | grep -qF "SIMULATED"; then
+            echo "::error::opted-in ec --install output must mention 'SIMULATED'"
+            exit 1
+          fi
+          if ! printf '%s' "$install_out" | grep -qF "unverified"; then
+            echo "::error::opted-in ec --install output must mention 'unverified'"
+            exit 1
+          fi
+          DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit --allow-unverified
 
       - name: "Assert Installed Layout Is Self-Sufficient (regression: missing libs)"
         run: |
@@ -144,6 +190,132 @@ jobs:
                   print(f"::error::manifest {key} not empty after uninstall: {d[key]}")
                   sys.exit(1)
           '
+
+      - name: Negative Gate - Unrelated DMI Blocks EC Install (#42)
+        run: |
+          set -euo pipefail
+          chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
+          # Unrelated QEMU DMI fixture: the install must be refused by the
+          # mutation gate (no opt-in), its output must say why (tier:
+          # unrelated), and it must not mutate any target. A sentinel is
+          # pre-created at the install target so this is non-vacuous: a
+          # gate regression overwriting the binary would fail the cmp.
+          # (Step stays after the uninstall round-trip above.)
+          # Negative runs are hermetic: DRY_RUN=0 and
+          # CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 are pinned explicitly so an
+          # ambient environment cannot turn a refusal probe into a preview
+          # or an opted-in install. This step runs in a disposable root
+          # container with stubbed systemctl/udevadm/ectool, so the real
+          # target paths below (/usr/local/..., /etc/...) are safe here
+          # only and must never be reused on a real host.
+          dmi_unrelated="$(mktemp -d)"
+          printf 'QEMU\n' > "$dmi_unrelated/board_name"
+          printf 'Standard PC (i440FX + PIIX, 1996)\n' > "$dmi_unrelated/product_name"
+          printf 'QEMU\n' > "$dmi_unrelated/sys_vendor"
+          printf 'Standard PC\n' > "$dmi_unrelated/product_family"
+          printf 'c640-ec-control SENTINEL #42 do-not-overwrite\n' > "$dmi_unrelated/sentinel.expected"
+          printf '60-cros-ec.rules SENTINEL #42 do-not-overwrite\n' > "$dmi_unrelated/udev.expected"
+          cp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
+          chmod +x /usr/local/bin/c640-ec-control
+          mkdir -p /etc/udev/rules.d
+          cp "$dmi_unrelated/udev.expected" /etc/udev/rules.d/60-cros-ec.rules
+          # The battery service, runtime libs and graphics service must be
+          # absent going in: the uninstall round-trip above removed the EC
+          # ones, and a blocked install must not recreate any of them.
+          # Remove any residue here (disposable container only) so the
+          # absence asserts below are not vacuous if an earlier step left
+          # files behind.
+          rm -f /etc/systemd/system/c640-battery-limit.service
+          rm -rf -- /usr/local/lib/c640-ec
+          rm -f /etc/udev/rules.d/61-chromeos-kbd-backlight.rules
+          rm -f /etc/systemd/system/chell-cdclk-fix.service
+          if ec_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 CROS_DMI_DIR="$dmi_unrelated" USER=smoketest bash ec/install-ec.sh --install 2>&1)"; then
+            echo "::error::ec --install must fail on unrelated DMI without --allow-unverified"
+            exit 1
+          fi
+          printf '%s\n' "$ec_out"
+          if ! printf '%s' "$ec_out" | grep -qF "tier: unrelated"; then
+            echo "::error::blocked ec --install output must mention 'tier: unrelated'"
+            exit 1
+          fi
+          cmp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
+          cmp "$dmi_unrelated/udev.expected" /etc/udev/rules.d/60-cros-ec.rules
+          test ! -e /usr/local/lib/c640-ec
+          test ! -e /usr/local/lib/c640-ec/logger.sh
+          test ! -e /usr/local/lib/c640-ec/syscheck.sh
+          test ! -e /etc/udev/rules.d/61-chromeos-kbd-backlight.rules
+          test ! -e /etc/systemd/system/c640-battery-limit.service
+          if id -nG smoketest | tr ' ' '\n' | grep -qx plugdev; then
+            echo "::error::blocked ec --install must not grant plugdev membership to smoketest"
+            exit 1
+          fi
+          # These EC sub-probes prove end-to-end CLI refusal for the
+          # battery-limit and kbd-follow-idle entry points (the top-level
+          # install dispatch gates first), with the sentinels intact and
+          # no battery service created. Isolated sub-gate coverage
+          # (calling the sub-installers directly) is tests §7g.
+          if ec_batt_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 CROS_DMI_DIR="$dmi_unrelated" USER=smoketest bash ec/install-ec.sh --enable-battery-limit 2>&1)"; then
+            echo "::error::ec --enable-battery-limit must fail on unrelated DMI without --allow-unverified"
+            exit 1
+          fi
+          printf '%s\n' "$ec_batt_out"
+          if ! printf '%s' "$ec_batt_out" | grep -qF "tier: unrelated"; then
+            echo "::error::blocked ec --enable-battery-limit output must mention 'tier: unrelated'"
+            exit 1
+          fi
+          cmp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
+          cmp "$dmi_unrelated/udev.expected" /etc/udev/rules.d/60-cros-ec.rules
+          test ! -e /etc/systemd/system/c640-battery-limit.service
+          if ec_kbd_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 CROS_DMI_DIR="$dmi_unrelated" USER=smoketest bash ec/install-ec.sh --enable-kbd-follow-idle 2>&1)"; then
+            echo "::error::ec --enable-kbd-follow-idle must fail on unrelated DMI without --allow-unverified"
+            exit 1
+          fi
+          printf '%s\n' "$ec_kbd_out"
+          if ! printf '%s' "$ec_kbd_out" | grep -qF "tier: unrelated"; then
+            echo "::error::blocked ec --enable-kbd-follow-idle output must mention 'tier: unrelated'"
+            exit 1
+          fi
+          cmp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
+          cmp "$dmi_unrelated/udev.expected" /etc/udev/rules.d/60-cros-ec.rules
+          test ! -e /etc/systemd/system/c640-battery-limit.service
+          # Graphics --install-service shares the #42 gate. Safe in this
+          # job only: the container is disposable/root and systemctl is
+          # stubbed (see the Stub Boot-Time Tools step), so even a gate
+          # regression would only write inside the container; the service
+          # file was removed above so its absence after the blocked run
+          # is non-vacuous.
+          if gfx_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 CROS_DMI_DIR="$dmi_unrelated" bash scripts/fix-graphics.sh --install-service 2>&1)"; then
+            echo "::error::graphics --install-service must fail on unrelated DMI without --allow-unverified"
+            exit 1
+          fi
+          printf '%s\n' "$gfx_out"
+          if ! printf '%s' "$gfx_out" | grep -qF "tier: unrelated"; then
+            echo "::error::blocked graphics --install-service output must mention 'tier: unrelated'"
+            exit 1
+          fi
+          test ! -e /etc/systemd/system/chell-cdclk-fix.service
+          cmp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
+          # setup.sh preflight must refuse --all before make_executable
+          # chmods any sub-installer. Compare the keyboard installer mode
+          # before/after rather than asserting an absolute mode, so the
+          # check survives checkout-mode differences (git mode is 0644):
+          # a gate regression would run make_executable and raise it.
+          mode_before="$(stat -c '%a' keyboard/install-keyboard.sh)"
+          if setup_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 CROS_DMI_DIR="$dmi_unrelated" bash setup.sh --all 2>&1)"; then
+            echo "::error::setup.sh --all must fail on unrelated DMI without --allow-unverified"
+            exit 1
+          fi
+          printf '%s\n' "$setup_out"
+          if ! printf '%s' "$setup_out" | grep -qF "tier: unrelated"; then
+            echo "::error::blocked setup.sh --all output must mention 'tier: unrelated'"
+            exit 1
+          fi
+          mode_after="$(stat -c '%a' keyboard/install-keyboard.sh)"
+          if [ "$mode_before" != "$mode_after" ]; then
+            echo "::error::blocked setup.sh --all changed keyboard/install-keyboard.sh mode ($mode_before -> $mode_after)"
+            exit 1
+          fi
+          cmp "$dmi_unrelated/sentinel.expected" /usr/local/bin/c640-ec-control
 
   rollback-tests:
     name: Backup / Rollback Sandbox Tests

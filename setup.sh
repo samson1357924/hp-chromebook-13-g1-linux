@@ -13,7 +13,10 @@ source "$SCRIPT_DIR/lib/distro.sh"
 # shellcheck source=lib/backup.sh
 source "$ROOT_DIR/lib/backup.sh"
 # shellcheck source=lib/syscheck.sh
-source "$SCRIPT_DIR/lib/syscheck.sh"
+# Tolerant source: --help/--check must keep working in incomplete checkouts
+# missing lib/syscheck.sh. Mutating modes still fail closed via the type -t
+# guard in the preflight below; diagnostic paths call syscheck with || true.
+source "$SCRIPT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 show_banner() {
     echo -e "${CLR_CYAN}${CLR_BOLD}"
@@ -26,10 +29,15 @@ show_banner() {
 
 show_menu() {
     show_banner
+    local board_name
+    board_name="$(cat "${CROS_DMI_DIR:-/sys/class/dmi/id}/board_name" 2> /dev/null | tr -d '\r\n')"
+    if [ -z "$board_name" ]; then
+        board_name="Unknown"
+    fi
     echo "Detected Environment:"
     echo "  - OS:      $DISTRO_NAME ($DISTRO_FAMILY)"
     echo "  - Kernel:  $(uname -r)"
-    echo "  - Board:   $(cat /sys/class/dmi/id/board_name 2> /dev/null || echo chell)"
+    echo "  - Board:   $board_name"
     echo "  - User:    $(get_real_user)"
     echo ""
     echo "Select action to perform:"
@@ -60,6 +68,9 @@ show_help() {
     echo "  --sysreport          Generate sysreport archive"
     echo "  --uninstall          Uninstall and restore configs"
     echo "  --dry-run, -n        Preview without modifying system"
+    echo "  --allow-unverified   Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
+    echo "                       Keyboard-only needs no opt-in only when vendor+product match a shipped hwdb rule;"
+    echo "                       --all --allow-unverified unlocks all components."
     echo "  --help, -h           Show help"
     echo ""
 }
@@ -99,7 +110,7 @@ run_graphics() {
 
 run_graphics_uninstall() {
     make_executable "$SCRIPT_DIR/scripts/fix-graphics.sh"
-    "$SCRIPT_DIR/scripts/fix-graphics.sh" --uninstall || true
+    "$SCRIPT_DIR/scripts/fix-graphics.sh" --uninstall
 }
 
 run_check() {
@@ -175,6 +186,10 @@ while [ $# -gt 0 ]; do
             export DRY_RUN=1
             shift
             ;;
+        --allow-unverified)
+            export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+            shift
+            ;;
         --help | -h)
             show_help
             exit 0
@@ -210,6 +225,27 @@ if [ -z "$MODE" ]; then
             ;;
     esac
 fi
+
+# Mutation gate preflight (#42): fail fast once, before any module runs, for
+# mutating modes (--all / single-module install). --check, --uninstall and
+# --sysreport are unaffected; --dry-run only warns (DRY_RUN export above).
+# The keyboard-only mode uses the keyboard hwdb pair exception (no opt-in
+# only when vendor+product match a shipped hwdb rule); every other mutating
+# mode is exact-only.
+# Individual installers re-check their own gate as defense in depth.
+case "$MODE" in
+    all | audio | keyboard | power | ec | graphics)
+        if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+            log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+            exit 1
+        fi
+        if [ "$MODE" = "keyboard" ]; then
+            syscheck_require_mutation_allowed keyboard allow-keyboard-hwdb || exit 1
+        else
+            syscheck_require_mutation_allowed "setup:$MODE" || exit 1
+        fi
+        ;;
+esac
 
 case "$MODE" in
     all)
