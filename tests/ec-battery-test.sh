@@ -58,6 +58,12 @@ export FAKE_SUDO_TEE_MODE=ok
 export FAKE_SUDO_TEE_MODE_FILE="$SANDBOX/sudo-tee-mode"
 export FAKE_SUDO_TEE_LOG="$SANDBOX/sudo-tee.log"
 export C640_ECTOOL_BIN="$STUB_BIN/ectool"
+# Stage5 seam gate: the harness opts into the C640_* test seams
+# globally; run_control/start_daemon/run_installer also set it
+# explicitly, and only the explicit no-allow variants unset it in
+# their own subshells.
+export C640_ALLOW_SEAMS=1
+export FAKE_ECTOOL_DELAY=0
 
 PASS=0
 FAIL=0
@@ -123,6 +129,9 @@ assert_line_exact() {
 cat > "$STUB_BIN/ectool" << 'EOF'
 #!/usr/bin/env bash
 printf 'ectool %s\n' "$*" >> "${FAKE_ECTOOL_LOG:-/dev/null}"
+if [ "${FAKE_ECTOOL_DELAY:-0}" != "0" ]; then
+    sleep "${FAKE_ECTOOL_DELAY}"
+fi
 mode="${FAKE_ECTOOL_MODE:-ok}"
 if [ -n "${FAKE_ECTOOL_MODE_FILE:-}" ] && [ -f "$FAKE_ECTOOL_MODE_FILE" ]; then
     mode=$(cat "$FAKE_ECTOOL_MODE_FILE" 2> /dev/null || echo "$mode")
@@ -466,9 +475,11 @@ reset_bat() {
     mkdir -p "$BAT_DIR" "$AC_DIR_FIX/AC"
     printf '1\n' > "$AC_DIR_FIX/AC/online"
     FAKE_ECTOOL_MODE=ok
+    FAKE_ECTOOL_DELAY=0
     FAKE_SUDO_TEE_FAIL=0
     FAKE_SUDO_TEE_MODE=ok
     C640_ECTOOL_BIN="$STUB_BIN/ectool"
+    C640_ALLOW_SEAMS=1
 }
 
 set_cap() {
@@ -512,6 +523,22 @@ run_control() {
         export C640_BAT0_DIR="$BAT_DIR"
         export C640_AC_DIR="$AC_DIR_FIX"
         export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        export C640_ALLOW_SEAMS=1
+        bash "$REPO_ROOT/scripts/c640-ec-control.sh" "$@"
+    ) > "$SANDBOX/run.out" 2>&1 || RUN_RC=$?
+    RUN_OUT="$(cat "$SANDBOX/run.out" 2> /dev/null || true)"
+}
+
+run_control_no_allow() {
+    # Seam-gate variant: C640_ALLOW_SEAMS is unset in this subshell
+    # only (the harness-global export in the parent is untouched).
+    RUN_RC=0
+    (
+        export PATH="$STUB_BIN:$PATH"
+        export C640_BAT0_DIR="$BAT_DIR"
+        export C640_AC_DIR="$AC_DIR_FIX"
+        export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        unset C640_ALLOW_SEAMS
         bash "$REPO_ROOT/scripts/c640-ec-control.sh" "$@"
     ) > "$SANDBOX/run.out" 2>&1 || RUN_RC=$?
     RUN_OUT="$(cat "$SANDBOX/run.out" 2> /dev/null || true)"
@@ -525,10 +552,51 @@ start_daemon() {
         export C640_BAT0_DIR="$BAT_DIR"
         export C640_AC_DIR="$AC_DIR_FIX"
         export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        export C640_ALLOW_SEAMS=1
         export C640_DAEMON_INTERVAL_S="$2"
         exec bash "$REPO_ROOT/scripts/c640-ec-control.sh" battery-daemon "$1"
     ) > "$3" 2>&1 &
     DAEMON_PID=$!
+}
+
+start_daemon_no_allow() {
+    # $1=pct $2=interval_s $3=output file. The interval env is set
+    # but must be ignored because C640_ALLOW_SEAMS is unset here.
+    DAEMON_PID=""
+    (
+        export PATH="$STUB_BIN:$PATH"
+        export C640_BAT0_DIR="$BAT_DIR"
+        export C640_AC_DIR="$AC_DIR_FIX"
+        export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        export C640_DAEMON_INTERVAL_S="$2"
+        unset C640_ALLOW_SEAMS
+        exec bash "$REPO_ROOT/scripts/c640-ec-control.sh" battery-daemon "$1"
+    ) > "$3" 2>&1 &
+    DAEMON_PID=$!
+}
+
+wait_for_grep() {
+    # $1=pattern (fixed string) $2=file $3=deadline_s [$4=min_count]
+    # Polls every 0.1s until the fixed-string match count in $2
+    # reaches $4 (default 1) or the deadline passes. The optional
+    # min_count lets Stage5 cases wait for a 2nd degraded line or
+    # for >=N ectool invocations without fixed sleeps.
+    local pattern="$1"
+    local file="$2"
+    local deadline_s="${3:-10}"
+    local min_count="${4:-1}"
+    local polls=0
+    local max_polls=$((deadline_s * 10))
+    local count=0
+    while [ "$polls" -le "$max_polls" ]; do
+        count="$(grep -c -F -- "$pattern" "$file" 2> /dev/null || true)"
+        if [ "${count:-0}" -ge "$min_count" ]; then
+            return 0
+        fi
+        polls=$((polls + 1))
+        sleep 0.1
+    done
+    return 1
 }
 
 stop_daemon() {
@@ -589,9 +657,12 @@ printf 'Chell\n' > "$DMI_DIR/product_family"
 export CROS_DMI_DIR="$DMI_DIR"
 
 run_installer_battery() {
-    # $1=pct
+    # $1=pct. C640_ALLOW_SEAMS=1 is explicit here so the installer's
+    # advisory battery-eval (via the fake-sudo intercept) inherits
+    # the harness seams even if the parent export were ever lost;
+    # direct installer invocations below inherit the global export.
     RUN_RC=0
-    RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit "$1" 2>&1)" || RUN_RC=$?
+    RUN_OUT="$(C640_ALLOW_SEAMS=1 PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit "$1" 2>&1)" || RUN_RC=$?
 }
 
 # ---------------------------------------------------------------------------
@@ -1563,7 +1634,8 @@ stop_daemon
 assert_rc_eq 0 "$RUN_RC" "daemon 90: TERM trap exits 0"
 
 # failing backends: daemon stays alive, failure logged rate-limited,
-# missing-ectool warning emitted once (cached probe)
+# missing-ectool warning emitted once per missing episode (the probe
+# is re-evaluated every iteration since Stage5, but must not re-warn)
 reset_bat
 rm -rf "$BAT_DIR"
 C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
@@ -1581,7 +1653,7 @@ else
     fail "failing daemon: expected 1-2 rate-limited failure lines over ~5 iterations, got '${fail_lines:-0}'"
 fi
 warn_lines="$(grep -c 'ectool binary not found' "$SANDBOX/daemon-c.out" 2> /dev/null || true)"
-assert_rc_eq 1 "${warn_lines:-0}" "failing daemon: missing-ectool warning emitted exactly once (cached probe)"
+assert_rc_eq 1 "${warn_lines:-0}" "failing daemon: missing-ectool warning emitted exactly once per missing episode"
 stop_daemon
 assert_rc_eq 0 "$RUN_RC" "failing daemon: TERM trap exits 0 despite backend failure"
 
@@ -1643,6 +1715,259 @@ start_daemon 85 3600 "$SANDBOX/daemon-interval-ok.out"
 sleep 1
 stop_daemon
 assert_contains "interval: 3600s" "$(cat "$SANDBOX/daemon-interval-ok.out" 2> /dev/null || true)" "daemon interval 3600 accepted"
+
+# ---------------------------------------------------------------------------
+# 4b. Stage5: daemon degraded reason/streak logging, ectool re-probe,
+# trap hardening (SIGHUP, disarm, double-TERM), seam gate
+# ---------------------------------------------------------------------------
+
+# Reason change: sysfs-ok + ectool-fail is degraded R1 (ectool);
+# flipping ectool ok + tee cache-fail is degraded R2 (sysfs
+# write-failed) and must log a second degraded line; flipping both
+# ok is FULL and logs exactly one fully-confirmed line.
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+printf 'fail\n' > "$FAKE_ECTOOL_MODE_FILE"
+start_daemon 85 1 "$SANDBOX/daemon-stage5-reason.out"
+if wait_for_grep "Battery charge control degraded" "$SANDBOX/daemon-stage5-reason.out" 10; then
+    ok
+else
+    fail "stage5 reason-change: first degraded line appears"
+fi
+degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-reason.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${degraded_count:-0}" "stage5 reason-change: degraded count 1 on ectool-fail entry"
+assert_contains "ectool chargecontrol normal failed" "$(cat "$SANDBOX/daemon-stage5-reason.out" 2> /dev/null || true)" "stage5 reason-change: R1 names ectool failure"
+printf 'ok\n' > "$FAKE_ECTOOL_MODE_FILE"
+printf 'cache-fail\n' > "$FAKE_SUDO_TEE_MODE_FILE"
+if wait_for_grep "Battery charge control degraded" "$SANDBOX/daemon-stage5-reason.out" 10 2; then
+    ok
+else
+    fail "stage5 reason-change: second degraded line appears on reason change"
+fi
+degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-reason.out" 2> /dev/null || true)"
+assert_rc_eq 2 "${degraded_count:-0}" "stage5 reason-change: degraded count 2 after reason change"
+assert_contains "sysfs write/readback failed (write-failed)" "$(cat "$SANDBOX/daemon-stage5-reason.out" 2> /dev/null || true)" "stage5 reason-change: R2 names sysfs write-failed"
+printf 'ok\n' > "$FAKE_SUDO_TEE_MODE_FILE"
+if wait_for_grep "fully confirmed again" "$SANDBOX/daemon-stage5-reason.out" 10; then
+    ok
+else
+    fail "stage5 reason-change: fully-confirmed line after both backends ok"
+fi
+fully_count="$(grep -c -F 'fully confirmed again' "$SANDBOX/daemon-stage5-reason.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${fully_count:-0}" "stage5 reason-change: exactly 1 fully-confirmed line"
+degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-reason.out" 2> /dev/null || true)"
+assert_rc_eq 2 "${degraded_count:-0}" "stage5 reason-change: degraded count still 2 after FULL recovery"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "stage5 reason-change: TERM exits 0"
+
+# Flip suppression: ectool-only degraded (sysfs absent) -> failing
+# (ectool fails) -> degraded with the SAME reason must not re-log
+# the degraded line. Then an atomically staged BAT0 fixture (mv of
+# a complete directory, so no intermediate differing degraded
+# reason is ever visible) restores FULL confirmation.
+reset_bat
+rm -rf "$BAT_DIR"
+printf 'ok\n' > "$FAKE_ECTOOL_MODE_FILE"
+start_daemon 85 1 "$SANDBOX/daemon-stage5-flip.out"
+if wait_for_grep "Battery charge control degraded" "$SANDBOX/daemon-stage5-flip.out" 10; then
+    ok
+else
+    fail "stage5 flip-suppress: degraded line appears (ectool-only)"
+fi
+assert_contains "sysfs absent" "$(cat "$SANDBOX/daemon-stage5-flip.out" 2> /dev/null || true)" "stage5 flip-suppress: degraded reason names sysfs absent"
+degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-flip.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${degraded_count:-0}" "stage5 flip-suppress: degraded count 1 on entry"
+printf 'fail\n' > "$FAKE_ECTOOL_MODE_FILE"
+if wait_for_grep "Battery charge control failing" "$SANDBOX/daemon-stage5-flip.out" 10; then
+    ok
+else
+    fail "stage5 flip-suppress: failing line appears after ectool flip to fail"
+fi
+printf 'ok\n' > "$FAKE_ECTOOL_MODE_FILE"
+ectool_calls_before="$(grep -c -F 'chargecontrol' "$FAKE_ECTOOL_LOG" 2> /dev/null || true)"
+if wait_for_grep "chargecontrol" "$FAKE_ECTOOL_LOG" 10 $((${ectool_calls_before:-0} + 2)); then
+    ok
+else
+    fail "stage5 flip-suppress: ectool re-evaluated at least twice after flip back"
+fi
+degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-flip.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${degraded_count:-0}" "stage5 flip-suppress: same-reason degraded return suppressed (count still 1)"
+failing_count="$(grep -c -F 'Battery charge control failing' "$SANDBOX/daemon-stage5-flip.out" 2> /dev/null || true)"
+if [ "${failing_count:-0}" -ge 1 ] && [ "${failing_count:-0}" -le 2 ]; then
+    ok
+else
+    fail "stage5 flip-suppress: failing count expected 1-2, got '${failing_count:-0}'"
+fi
+stage_bat="$SANDBOX/bat-stage5-flip"
+mkdir -p "$stage_bat"
+printf '50\n' > "$stage_bat/capacity"
+printf '[auto] inhibit-charge\n' > "$stage_bat/charge_behaviour"
+chmod 444 "$stage_bat/charge_behaviour"
+printf 'auto\n' > "$stage_bat/charge_behaviour.truth"
+mv "$stage_bat" "$BAT_DIR"
+if wait_for_grep "fully confirmed again" "$SANDBOX/daemon-stage5-flip.out" 10; then
+    ok
+else
+    fail "stage5 flip-suppress: fully-confirmed line after staged BAT0 appears"
+fi
+degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-flip.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${degraded_count:-0}" "stage5 flip-suppress: degraded count still 1 after FULL recovery"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "stage5 flip-suppress: TERM exits 0"
+
+# Stable degraded: the same reason re-logs at streak 10 (and only
+# then). Interval 1s puts the 10th degraded iteration ~10s in;
+# the wait deadline is 25s and the next re-log is ~10s later
+# still, so stopping promptly after count 2 is deterministic.
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+printf 'fail\n' > "$FAKE_ECTOOL_MODE_FILE"
+start_daemon 85 1 "$SANDBOX/daemon-stage5-stable.out"
+if wait_for_grep "Battery charge control degraded" "$SANDBOX/daemon-stage5-stable.out" 25 2; then
+    ok
+else
+    fail "stage5 stable-degraded: second degraded line by streak 10"
+fi
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "stage5 stable-degraded: TERM exits 0"
+degraded_count="$(grep -c -F 'Battery charge control degraded' "$SANDBOX/daemon-stage5-stable.out" 2> /dev/null || true)"
+assert_rc_eq 2 "${degraded_count:-0}" "stage5 stable-degraded: exactly 2 degraded lines (entry + streak 10)"
+
+# Late ectool: a missing seam ectool is re-probed every iteration,
+# so creating the stub mid-run is picked up (found line + FULL
+# confirmation) while the missing-episode warning stays at 1.
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+rm -f "$SANDBOX/no-ectool"
+C640_ECTOOL_BIN="$SANDBOX/no-ectool"
+start_daemon 85 1 "$SANDBOX/daemon-stage5-late.out"
+if wait_for_grep "Battery charge control degraded" "$SANDBOX/daemon-stage5-late.out" 10; then
+    ok
+else
+    fail "stage5 late-ectool: degraded line appears with ectool missing"
+fi
+warn_count="$(grep -c -F 'ectool binary not found' "$SANDBOX/daemon-stage5-late.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${warn_count:-0}" "stage5 late-ectool: missing warning once before stub appears"
+cp "$STUB_BIN/ectool" "$SANDBOX/no-ectool"
+chmod +x "$SANDBOX/no-ectool"
+if wait_for_grep "ectool found; direct EC controls available." "$SANDBOX/daemon-stage5-late.out" 10; then
+    ok
+else
+    fail "stage5 late-ectool: ectool-found line after stub appears mid-run"
+fi
+if wait_for_grep "fully confirmed again" "$SANDBOX/daemon-stage5-late.out" 10; then
+    ok
+else
+    fail "stage5 late-ectool: fully-confirmed line once late ectool confirms"
+fi
+assert_contains "chargecontrol normal" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "stage5 late-ectool: late stub invoked via seam path"
+warn_count="$(grep -c -F 'ectool binary not found' "$SANDBOX/daemon-stage5-late.out" 2> /dev/null || true)"
+assert_rc_eq 1 "${warn_count:-0}" "stage5 late-ectool: missing warning still exactly 1 (one episode)"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "stage5 late-ectool: TERM exits 0"
+C640_ECTOOL_BIN="$STUB_BIN/ectool"
+
+# SIGHUP: same trap as TERM/INT (restore + exit 0), exercised
+# during a 30s interval after inhibit-charge was applied.
+reset_bat
+set_cap 87
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_ECTOOL_MODE=fail
+start_daemon 85 30 "$SANDBOX/daemon-stage5-hup.out"
+if wait_for_grep "auto [inhibit-charge] force-discharge" "$BAT_DIR/charge_behaviour" 10; then
+    ok
+else
+    fail "stage5 SIGHUP: inhibit-charge applied while running"
+fi
+stopping_before="$(grep -c -F 'Stopping battery daemon' "$LOG_FILE" 2> /dev/null || true)"
+kill -HUP "$DAEMON_PID"
+RUN_RC=0
+wait "$DAEMON_PID" || RUN_RC=$?
+DAEMON_PID=""
+assert_rc_eq 0 "$RUN_RC" "stage5 SIGHUP: daemon exits 0 on HUP"
+stopping_after="$(grep -c -F 'Stopping battery daemon' "$LOG_FILE" 2> /dev/null || true)"
+assert_rc_eq $((${stopping_before:-0} + 1)) "${stopping_after:-0}" "stage5 SIGHUP: stopping log emitted exactly once"
+assert_contains "[auto] inhibit-charge force-discharge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "stage5 SIGHUP: TERM-style restore to auto"
+truth_val="$(cat "$BAT_DIR/charge_behaviour.truth" 2> /dev/null || true)"
+if [ "$truth_val" = "auto" ]; then
+    ok
+else
+    fail "stage5 SIGHUP: truth sidecar expected 'auto', got '$truth_val'"
+fi
+
+# Double TERM: FAKE_ECTOOL_DELAY makes the cleanup restore call
+# (chargecontrol normal, distinct from daemon idle iterations at
+# cap>=pct) log-then-sleep, giving a deterministic window to send
+# a second TERM during cleanup. The disarmed trap must make the
+# restore run exactly once.
+reset_bat
+set_cap 95
+set_behaviour "[auto] inhibit-charge force-discharge"
+FAKE_ECTOOL_MODE=ok
+export FAKE_ECTOOL_DELAY=5
+stopping_before="$(grep -c -F 'Stopping battery daemon' "$LOG_FILE" 2> /dev/null || true)"
+start_daemon 85 30 "$SANDBOX/daemon-stage5-doubleterm.out"
+if wait_for_grep "chargecontrol idle" "$FAKE_ECTOOL_LOG" 15; then
+    ok
+else
+    fail "stage5 double-TERM: daemon idle call logged"
+fi
+kill -TERM "$DAEMON_PID"
+if wait_for_grep "chargecontrol normal" "$FAKE_ECTOOL_LOG" 15; then
+    ok
+else
+    fail "stage5 double-TERM: cleanup restore call logged"
+fi
+kill -TERM "$DAEMON_PID" 2> /dev/null || true
+RUN_RC=0
+wait "$DAEMON_PID" || RUN_RC=$?
+DAEMON_PID=""
+export FAKE_ECTOOL_DELAY=0
+assert_rc_eq 0 "$RUN_RC" "stage5 double-TERM: daemon exits 0"
+normal_count="$(grep -c -F 'chargecontrol normal' "$FAKE_ECTOOL_LOG" 2> /dev/null || true)"
+assert_rc_eq 1 "${normal_count:-0}" "stage5 double-TERM: exactly one cleanup chargecontrol normal"
+# The stopping count is read from $LOG_FILE, not the daemon's
+# terminal output: the first TERM lands during the >/dev/null-
+# redirected ectool call, bash defers the trap until that call
+# returns and runs it in that redirection context, so the
+# terminal copy is lost (the >> LOG_FILE copy is not).
+stopping_after="$(grep -c -F 'Stopping battery daemon' "$LOG_FILE" 2> /dev/null || true)"
+assert_rc_eq $((${stopping_before:-0} + 1)) "${stopping_after:-0}" "stage5 double-TERM: exactly one stopping/cleanup run"
+assert_contains "[auto] inhibit-charge force-discharge" "$(cat "$BAT_DIR/charge_behaviour" 2> /dev/null || true)" "stage5 double-TERM: restored auto"
+
+# Seam gate (a): without C640_ALLOW_SEAMS the daemon interval env
+# is ignored (3600 -> default 30s in the startup log) and the
+# daemon is then TERM'd. The other C640_* dirs are likewise
+# ignored in this variant; only the startup line is asserted.
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+FAKE_ECTOOL_MODE=ok
+start_daemon_no_allow 85 3600 "$SANDBOX/daemon-stage5-noseam.out"
+if wait_for_grep "interval: 30s" "$SANDBOX/daemon-stage5-noseam.out" 10; then
+    ok
+else
+    fail "stage5 seam-gate daemon: interval falls back to 30s without allow"
+fi
+assert_not_contains "interval: 3600s" "$(cat "$SANDBOX/daemon-stage5-noseam.out" 2> /dev/null || true)" "stage5 seam-gate daemon: 3600 interval ignored without allow"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "stage5 seam-gate daemon: TERM exits 0"
+
+# Seam gate (b): without allow, a bogus C640_ECTOOL_BIN is ignored
+# and the PATH stub ectool is used (contrast the allow=1 missing
+# cases above, e.g. the existing fan-silent missing case, rc != 0).
+reset_bat
+FAKE_ECTOOL_MODE=ok
+C640_ECTOOL_BIN="/nonexistent"
+run_control_no_allow fan-silent
+assert_rc_eq 0 "$RUN_RC" "stage5 seam-gate fan-silent: rc0 via PATH stub (seam ignored)"
+assert_contains "Fan set to 0% duty" "$RUN_OUT" "stage5 seam-gate fan-silent: success via stub"
+assert_contains "fanduty 0" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "stage5 seam-gate fan-silent: PATH stub invoked"
+C640_ECTOOL_BIN="$STUB_BIN/ectool"
+export C640_ALLOW_SEAMS=1
 
 # ---------------------------------------------------------------------------
 # 5. Installer: limit change on a running daemon restarts it (#43)
