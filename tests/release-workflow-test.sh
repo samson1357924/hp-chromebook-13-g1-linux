@@ -674,6 +674,18 @@ assert_matches '^      cancel-in-progress:[[:space:]]*false[[:space:]]*$' "$publ
 assert_matches '^    timeout-minutes:[[:space:]]*15[[:space:]]*$' "$build_section" "build-source timeout-minutes is 15 (anchored)"
 assert_matches '^    timeout-minutes:[[:space:]]*30[[:space:]]*$' "$publish_section" "publish-release timeout-minutes is 30 (anchored)"
 
+# Phase 3 determinism pin: the build job (the one running
+# `git archive`) is pinned to ubuntu-24.04 to reduce tooling drift;
+# publish-release stays on ubuntu-latest. Anchored to exactly 4
+# spaces (the jobs.<job> key level) within each section.
+assert_matches '^    runs-on: ubuntu-24.04$' "$build_section" "build-source runs-on is ubuntu-24.04 (anchored)"
+assert_matches '^    runs-on: ubuntu-latest$' "$publish_section" "publish-release runs-on is ubuntu-latest (anchored)"
+
+# Phase 3 header caveat: the 403 dispatch tag-creation failure mode
+# is documented in the workflow (whole-file check; no exact prose
+# sentence is asserted).
+assert_file_contains 'Resource not accessible by integration' "$WORKFLOW" "workflow documents the 403 dispatch tag-creation caveat"
+
 # The publish job needs no checkout (verification is via the API);
 # only the build job checks out (asserted in Phase 1 above).
 assert_not_contains 'actions/checkout@' "$publish_section" "publish job has no actions/checkout step"
@@ -739,6 +751,8 @@ assert_file_not_contains '${{' "$DET_BLOCK" "determine block contains no GitHub 
 assert_file_not_contains '${{' "$VERIFY_BLOCK" "verify block contains no GitHub expressions"
 assert_file_not_contains '${{' "$GEN_BLOCK" "generate block contains no GitHub expressions"
 assert_file_contains 'git archive --format=tar.gz' "$BUILD_BLOCK" "build block sentinel: git archive --format=tar.gz"
+assert_contains_line 'sha256sum -- "dist/${tarball}"' "$(cat "$BUILD_BLOCK")" "build block sentinel: sha256sum provenance line"
+assert_file_not_contains 'ls -l' "$BUILD_BLOCK" "build block has no ls -l provenance line"
 assert_file_contains 'git check-ref-format' "$BUILD_BLOCK" "build block sentinel: git check-ref-format"
 assert_file_contains 'git check-ref-format' "$DET_BLOCK" "determine block sentinel: git check-ref-format"
 assert_file_contains 'GITHUB_OUTPUT' "$DET_BLOCK" "determine block sentinel: GITHUB_OUTPUT"
