@@ -153,7 +153,7 @@ jobs:
       - name: Prepare Minimal Container Environment
         run: |
           apt-get update -y
-          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3
+          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3 passwd
           # Real alice account so the user-scope ownership fallback
           # assert in tests/rollback-test.sh (#44) can run.
           id alice > /dev/null 2>&1 || useradd -m alice
