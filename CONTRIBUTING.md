@@ -8,6 +8,18 @@ Thank you for your interest in improving hardware support for the HP Chromebook 
 
 ## 🛠️ Development & Testing
 
+* **Shell scripts**: run the same ShellCheck invocation as CI (`.github/workflows/lint-and-validate.yml`) — this is the quiet gate (`-S warning` filters style/info findings; `.shellcheckrc` has no severity filter, as ShellCheck 0.11 ignores `severity=` in rc files):
+
+  ```bash
+  find . -type f -name "*.sh" -not -path "*/.*/*" -print0 | xargs -0 shellcheck -S warning -x -P lib:scripts:audio:keyboard:power:ec -s bash
+  ```
+
+  A plain `shellcheck <file>` instead also reports style/info findings (rc enables all optional checks and follows sources). Plain `shellcheck <file>` runs and editor integrations likewise assume the repository root as the working directory (`.shellcheckrc` `source-path` entries are cwd-relative; the rc uses one `source-path=` directive per directory, unlike the colon-separated CLI `-P` list above, which is correct as shown). For a full audit including style/info and the optional errexit-masking checks (SC2310/SC2311/SC2312), bypass the rc:
+
+  ```bash
+  find . -type f -name "*.sh" -not -path "*/.*/*" -print0 | xargs -0 shellcheck --norc -S style --enable=all -x -P lib:scripts:audio:keyboard:power:ec -s bash
+  ```
+
 ### 1. Fingerprint Driver (`crfpmoc`) — *Not applicable to Chell*
 
 > **Chell (HP Chromebook 13 G1) has no fingerprint hardware.** This section is retained for legacy `c640` compatibility only.

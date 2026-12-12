@@ -5,9 +5,26 @@ shell=bash
 # Enable all optional checks
 enable=all
 
-# Severity threshold: style, info, warning, error
-severity=style
+# Follow `source=` directives without needing -x, so plain single-file
+# runs (e.g. in an editor opened at the repository root) resolve lib/*.sh
+# instead of emitting false SC2154s for sourced variables. In
+# `.shellcheckrc` each `source-path` directive takes exactly one
+# directory, so it is repeated below; the colon-joined form is `-P` CLI
+# syntax only and would be read here as a single directory name.
+# Entries are relative to the working directory, so run ShellCheck from
+# the repository root.
+external-sources=true
+source-path=lib
+source-path=scripts
+source-path=audio
+source-path=keyboard
+source-path=power
+source-path=ec
 
 # Disables:
 # SC1091: Not following dynamic sourced files (/etc/os-release, etc.)
 disable=SC1091
+
+# Note: ShellCheck 0.11 rc files have no severity directive (`severity=`
+# is ignored), so CI's `-S warning` filter is reproduced only by running
+# the documented CI command (see CONTRIBUTING.md), not by this file.
