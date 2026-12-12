@@ -46,7 +46,21 @@ chmod +x setup.sh
 
 ## 📝 安裝後事項
 
-1. **圖形**：若經由安全圖形模式安裝，請先執行 `./scripts/fix-graphics.sh` 以啟用 `i915` 加速。腳本範圍：它僅在 `nomodeset` 分支中、寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生（失敗會被容忍），而 `power/install-power.sh` 寫入相同 modprobe conf 但不做重建——因此請在所有檔案就位後，於每個發行版上手動完成：Fedora——先以 `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt` 儲存，再以 `sudo grubby --update-kernel=ALL --remove-args="nomodeset"` 移除 `nomodeset`；Debian/Ubuntu、Arch 與 openSUSE——以 `sudo sed -i 's/ *nomodeset//g' /etc/default/grub` 從 `/etc/default/grub` 移除 `nomodeset`，再分別以 `sudo update-grub`／`sudo grub-mkconfig -o /boot/grub/grub.cfg`／`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` 重新產生；NixOS——在 `configuration.nix` 設定 `boot.kernelParams`；systemd-boot——編輯條目的 `options` 行。完整指令字面值與完整順序規則見 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明。接著在所有檔案就位**後**執行**一次**最終 initramfs 重建（依發行版適用者：`sudo update-initramfs -u`／`sudo dracut --regenerate-all --force`／`sudo mkinitcpio -P`／`sudo nixos-rebuild switch`），驗證實際啟動條目已無 `nomodeset`，並**僅在**重新產生與重建都成功時才重新開機。重新開機後請驗證 `cat /proc/cmdline`（無 `nomodeset`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
+僅 Fedora：在任何手動 `grubby` 變更前先儲存一次變更前基線（受保護的寫入不會覆寫既有基線；若區塊回報基線未儲存，請停止且不要變更核心參數）：
+
+```bash
+if sudo install -d -m 700 /var/backups/chell &&
+   sudo sh -c '[ -s /var/backups/chell/grubby-before.txt ] ||
+     { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
+       [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
+       mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
+  echo "Baseline is saved (or already exists) - safe to edit kernel arguments."
+else
+  echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+fi
+```
+
+1. **圖形**：若經由安全圖形模式安裝，請先執行 `./scripts/fix-graphics.sh` 以啟用 `i915` 加速。腳本範圍：它僅在 `nomodeset` 分支中、寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生（失敗會被容忍），而 `power/install-power.sh` 寫入相同 modprobe conf 但不做重建——因此請在所有檔案就位後，於每個發行版上手動完成：Fedora——先以上方區塊儲存變更前基線（僅寫入一次，之後絕不覆寫），再以 `sudo grubby --update-kernel=ALL --remove-args="nomodeset"` 移除 `nomodeset`；Debian/Ubuntu、Arch 與 openSUSE——先備份再以 `&&` 串接編輯與重新產生，例如 Debian/Ubuntu：`sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" && sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo update-initramfs -u`（Arch/openSUSE：同樣先 `cp -a` 備份並執行 `sed`，再分別執行 `sudo grub-mkconfig -o /boot/grub/grub.cfg`／`sudo grub2-mkconfig -o /boot/grub2/grub.cfg`）；NixOS——在 `configuration.nix` 設定 `boot.kernelParams`；systemd-boot——編輯條目的 `options` 行。完整指令字面值與完整順序規則見 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明。接著在所有檔案就位**後**執行**一次**最終 initramfs 重建（依發行版適用者：`sudo update-initramfs -u`／`sudo dracut --regenerate-all --force`／`sudo mkinitcpio -P`／`sudo nixos-rebuild switch`），驗證實際啟動條目已無 `nomodeset`，並**僅在**重新產生與重建都成功時才重新開機。重新開機後請驗證 `cat /proc/cmdline`（無 `nomodeset`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
 2. **音效**：請使用 `aplay -l`／`arecord -l` 實際列出的裝置。編號由安裝器依序
    偵測：即時（live）的 `obsolete_card_names` 參數
    （`/sys/module/snd_soc_avs/parameters/obsolete_card_names`）、明確的

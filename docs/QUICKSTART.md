@@ -36,15 +36,33 @@ chmod +x setup.sh
 
 ## 📝 After Install
 
+Fedora only: save the pre-change baseline once before any manual `grubby`
+change (the guarded write never overwrites it; if the block reports that
+the baseline was not saved, stop and do not change kernel arguments):
+
+```bash
+if sudo install -d -m 700 /var/backups/chell &&
+   sudo sh -c '[ -s /var/backups/chell/grubby-before.txt ] ||
+     { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
+       [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
+       mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
+  echo "Baseline is saved (or already exists) - safe to edit kernel arguments."
+else
+  echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+fi
+```
+
 1. **Graphics**: If you installed via safe graphics, run `./scripts/fix-graphics.sh`
    first to enable `i915` acceleration. Script scope: it only attempts
    Debian/Arch GRUB regeneration (failures are tolerated) in its
    `nomodeset` branch, before writing the modprobe conf, and
    `power/install-power.sh` writes the same modprobe conf with no rebuild
    — so finish manually on every distro, with all files in place first:
-   Fedora — save with `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt`, then remove `nomodeset` with `sudo grubby --update-kernel=ALL --remove-args="nomodeset"`;
-   Debian/Ubuntu, Arch and openSUSE — remove `nomodeset` from
-   `/etc/default/grub` with `sudo sed -i 's/ *nomodeset//g' /etc/default/grub`, then regenerate with `sudo update-grub` / `sudo grub-mkconfig -o /boot/grub/grub.cfg` / `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` respectively;
+   Fedora — save the pre-change baseline once with the block above (it is never overwritten), then remove `nomodeset` with `sudo grubby --update-kernel=ALL --remove-args="nomodeset"`;
+   Debian/Ubuntu, Arch and openSUSE — back up first, then chain the edit
+   with regeneration, e.g. Debian/Ubuntu:
+   `sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" && sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo update-initramfs -u`
+   (Arch/openSUSE: same `cp -a` backup and `sed`, then `sudo grub-mkconfig -o /boot/grub/grub.cfg` / `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` respectively);
    NixOS — set `boot.kernelParams` in `configuration.nix`; systemd-boot —
    edit the entry `options` line. Complete literals and the full order
    rule are in the canonical §9 note in the

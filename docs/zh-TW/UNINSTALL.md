@@ -39,7 +39,7 @@
 4. 移除 EC 工具、電池保護服務（預設 90%；可傳入 `85` 等 20–95 值）與
    `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
-   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u`；Fedora：先以 `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt` 儲存，僅還原你自己已儲存的變更（例如僅重新加入已儲存檔案原有且你已移除的 `nomodeset`：`sudo grubby --update-kernel=ALL --args="nomodeset"`，或僅移除你已加入的 `pcie_aspm=force`：`sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`），以 `sudo grubby --info=ALL | grep -E '^(kernel|args)='` 驗證，再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：還原條目的 `options` 行 + 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
+   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線（絕不重新覆寫），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
    之後的後備清理還會無條件移除 `/usr/local/bin/chell-cdclk-fix.sh` 與
    `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
    剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
@@ -57,6 +57,72 @@
    安裝器為呼叫/已記錄使用者（`SUDO_USER`/`get_real_user`）新增的成員資格；
    安裝前已存在的成員資格會被保留；若 `/etc/udev/rules.d/` 仍有其他規則引用
    `GROUP="plugdev"`，也會保留。
+
+Fedora BLS/`grubby` 還原（僅還原與 QUICKSTART／第 9 節儲存一次的基線不同的
+條目／參數；基線絕不覆寫）：
+
+```bash
+sudo less /var/backups/chell/grubby-before.txt
+# 重新取得目前快照；若為空請停止（絕不 diff 過期資料）：
+sudo rm -f /var/backups/chell/grubby-current.txt
+sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
+  [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
+  mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt' &&
+  sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
+# 逐條目，僅還原實際不同的參數（絕不使用
+# --update-kernel=ALL 還原：它會重寫所有條目）：
+sudo grubby --info=ALL | grep -E '^(kernel|args)='
+kernel="/boot/vmlinuz-<version>"   # 該條目的確切 kernel= 路徑
+token="<token>"                   # 要還原或移除的確切參數
+sudo grubby --update-kernel="$kernel" --args="$token"
+sudo grubby --update-kernel="$kernel" --remove-args="$token"
+sudo dracut --regenerate-all --force
+```
+
+若 `/var/backups/chell/grubby-current.txt` 缺失或為空，請停止。不在基線中的
+條目（例如後來安裝的 kernel）沒有可還原的內容。若基線檔案
+`/var/backups/chell/grubby-before.txt` 本身不存在，代表沒有任何已記錄的
+內容可還原：不要猜測舊參數；請依自己的記錄或發行版預設值重建、重新產生，
+並以 `cat /proc/cmdline` 驗證。
+
+systemd-boot
+還原（僅還原選定條目；備份目錄由疑難排解第 9 節流程建立）：
+
+```bash
+entries="$(bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID.conf"   # 你曾變更的同一個條目
+backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # 唯讀：絕不編輯
+struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
+if [ -n "$struct" ]; then
+  echo "STOP: $entry differs from the backup by more than the options line." >&2
+  echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
+else
+  opt="$(sudo sed -n '/^options /p' "$backup")" &&
+    [ -n "$opt" ] &&
+    tmp="$(sudo mktemp "$entry.XXXXXX")" &&
+    sudo cp -a "$entry" "$tmp" &&
+    sudo sed -i '/^options /d' "$tmp" &&
+    printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
+    sudo mv "$tmp" "$entry"
+fi
+grep -H '^options' "$entry"
+sudo bootctl list
+```
+
+備份只寫入一次，因此絕不要整個條目複製回去：kernel 更新後備份可能已過期，
+會連 `kernel=`／`initrd=` 一起還原，而不只是 `options`。上方區塊僅在差異只
+有 `options` 行時才會繼續，經由暫存檔與 `mv` 只還原該行，且絕不編輯備份。
+若顯示 `STOP`，請 diff 兩個檔案、手動修正該條目後再繼續。
+
+若 `bootctl --print-esp-path` 不可用，指令會回退至 `/boot`；若 `bootctl`
+無法回報且你的 ESP 掛載於 `/efi` 或 `/boot/efi`，請改用該路徑。
+
+UKI（Type #2 條目）的命令列內建於 `.efi` 映像：不要手動編輯條目或 UKI，
+請變更 `/etc/kernel/cmdline`（或你的 ukify／`kernel-install` 設定）並以
+`kernel-install`／發行版工具重新產生，再以 `bootctl` 驗證。若
+`/var/backups/chell/systemd-boot/` 沒有該條目的備份，不得憑空還原：請依
+自己的記錄或發行版預設值重建參數、重新產生，並以 `sudo bootctl list` 與
+`cat /proc/cmdline` 驗證。
 
 完整解除安裝也會移除 logind drop-in，因此預期先前的 lid policy 恢復前，
 請重新開機。

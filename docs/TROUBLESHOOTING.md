@@ -18,26 +18,48 @@ This guide collects the most common problems encountered when installing and usi
 ### 2. After install still using simpledrm, no i915 (`lsmod | grep i915` empty)
 
 * **Root cause**: Installer left `nomodeset` in `/etc/default/grub` (`quiet splash nomodeset`)
-* **Solution**:
+* **Solution**: run the project script.
+
   ```bash
   ./scripts/fix-graphics.sh
-  # Debian/Ubuntu manual example only (does not install the modprobe conf — see §11):
-  sudo sed -i 's/ *nomodeset//g' /etc/default/grub
-  sudo update-grub
-  sudo update-initramfs -u
-  # Fedora BLS example:
-  sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
   ```
 
-  The script attempts an initramfs rebuild only in its `nomodeset` branch,
-  before it writes the modprobe conf, and those attempts tolerate failure
-  (`|| true`) — so after the script or a manual edit, install/restore all
-  files first, run **one** final successful regeneration and initramfs
-  rebuild, verify the active boot entry, and reboot only if both
-  succeeded (complete literals for openSUSE, Arch, NixOS and systemd-boot
-  are in the canonical §9 note below). After reboot, verify
-  `cat /proc/cmdline` shows no `nomodeset` and `lsmod | grep i915` shows
-  `i915`.
+**Debian/Ubuntu manual example only** (does not install the modprobe
+conf — see §11): back up `/etc/default/grub` first and abort the chain
+on the first failure.
+
+```bash
+sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo update-grub &&
+  sudo update-initramfs -u
+```
+
+**Fedora BLS example**: save the pre-change arguments first (the
+canonical baseline path is never overwritten; see §9); the repair is
+skipped if the baseline cannot be saved.
+
+```bash
+if sudo install -d -m 700 /var/backups/chell &&
+   sudo sh -c '[ -s /var/backups/chell/grubby-before.txt ] ||
+     { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
+       [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
+       mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
+  sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
+else
+  echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+fi
+```
+
+The script attempts an initramfs rebuild only in its `nomodeset` branch,
+before it writes the modprobe conf, and those attempts tolerate failure
+(`|| true`) — so after the script or a manual edit, install/restore all
+files first, run **one** final successful regeneration and initramfs
+rebuild, verify the active boot entry, and reboot only if both
+succeeded (complete literals for openSUSE, Arch, NixOS and systemd-boot
+are in the canonical §9 note below). After reboot, verify
+`cat /proc/cmdline` shows no `nomodeset` and `lsmod | grep i915` shows
+`i915`.
 
 ### 3. `xrandr` shows only `None-1` / `simpledrm` / no backlight
 
@@ -381,14 +403,15 @@ This guide collects the most common problems encountered when installing and usi
      GRUB systems)** (append `pcie_aspm=force` to the `linux` line for
      that boot only); if it hangs, remove it there and boot normally. Only if a
      one-boot / one-sleep-cycle test actually helps, persist it via the
-     canonical note below (Fedora: `sudo grubby --update-kernel=ALL --args="pcie_aspm=force"`;
+     canonical note below (Fedora: `sudo grubby --update-kernel=DEFAULT --args="pcie_aspm=force"`
+     for the tested entry, never `ALL`;
      Debian/Ubuntu/openSUSE/Arch: add it to `GRUB_CMDLINE_LINUX_DEFAULT` in
      `/etc/default/grub`, then regenerate and rebuild per the note; NixOS:
      add it to `boot.kernelParams`; systemd-boot: add it to the entry
      `options` line), verify the active boot entry, reboot only if
      generation and the initramfs rebuild both succeeded, and remeasure.
      Removal: undo only that token the same way (Fedora:
-     `sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`),
+     `sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force"`),
      regenerate and rebuild, reboot only if both succeeded, and remeasure.
      Measure before/after in every case.
 
@@ -416,37 +439,42 @@ procedure; the short forms in Quick Start step 1, §2 above and §11 below, and
 **Debian/Ubuntu:**
 
 ```bash
-sudo sed -i 's/ *nomodeset//g' /etc/default/grub
-sudo update-grub
-sudo update-initramfs -u
+sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo update-grub &&
+  sudo update-initramfs -u
 ```
 
 For the §9 experiment, instead add `pcie_aspm=force` to
 `GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` (and remove only
-that token there to undo it), then regenerate and rebuild as above.
+that token there to undo it) **after the same backup**, then regenerate
+and rebuild as above.
 
 **openSUSE (traditional GRUB, no BLS):**
 
 ```bash
-sudo sed -i 's/ *nomodeset//g' /etc/default/grub
-sudo grub2-mkconfig -o /boot/grub2/grub.cfg
-sudo dracut --regenerate-all --force
+sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo grub2-mkconfig -o /boot/grub2/grub.cfg &&
+  sudo dracut --regenerate-all --force
 ```
 
 Add/remove `pcie_aspm=force` via `GRUB_CMDLINE_LINUX_DEFAULT` as for
-Debian/Ubuntu above.
+Debian/Ubuntu above (after the same backup).
 
 **Arch:**
 
 ```bash
-sudo sed -i 's/ *nomodeset//g' /etc/default/grub
-sudo grub-mkconfig -o /boot/grub/grub.cfg
-sudo mkinitcpio -P
+sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo grub-mkconfig -o /boot/grub/grub.cfg &&
+  sudo mkinitcpio -P
 ```
 
 If you use dracut on Arch instead of mkinitcpio, run
 `sudo dracut --regenerate-all --force` instead of the `mkinitcpio`
-line. Add/remove `pcie_aspm=force` via `GRUB_CMDLINE_LINUX_DEFAULT`.
+line. Add/remove `pcie_aspm=force` via `GRUB_CMDLINE_LINUX_DEFAULT`
+(after the same backup).
 
 **Fedora (traditional BLS): kernel arguments are per-BLS-entry via `grubby`**
 
@@ -455,30 +483,86 @@ BLS entries unchanged unless `--update-bls-cmdline` is supported and
 passed through, and a rewrite from `GRUB_CMDLINE_LINUX` can drop
 grubby-only arguments — so run `grubby` **last** and verify. Save the
 current arguments first (BLS/`grubby` edits, including manual ones, are
-**not** in the install manifest):
+**not** in the install manifest). This baseline is written once and
+never overwritten; read it with
+`sudo less /var/backups/chell/grubby-before.txt`. Any later/current
+snapshot goes to a different file, e.g.
+`/var/backups/chell/grubby-current.txt`.
+
+**(a) Normal graphics repair** (remove `nomodeset`, verify, rebuild;
+the repair is skipped if the baseline cannot be saved):
 
 ```bash
-sudo grubby --info=ALL | tee ~/chell-grubby-before.txt
-sudo grubby --update-kernel=ALL --remove-args="nomodeset"
-sudo grubby --update-kernel=ALL --args="pcie_aspm=force"
-sudo grubby --info=ALL | grep -E '^(kernel|args)='
-sudo dracut --regenerate-all --force
+if sudo install -d -m 700 /var/backups/chell &&
+   sudo sh -c '[ -s /var/backups/chell/grubby-before.txt ] ||
+     { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
+       [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
+       mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
+  sudo grubby --update-kernel=ALL --remove-args="nomodeset"
+  sudo grubby --info=ALL | grep -E '^(kernel|args)='
+  sudo dracut --regenerate-all --force
+else
+  echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+fi
 ```
 
-Use the `pcie_aspm=force` line (§9) only after a one-boot test helped.
 `--update-kernel=ALL` is persistent: it applies to all entries (and the
 saved defaults, and usually also updates `GRUB_CMDLINE_LINUX` /
 `/etc/kernel/cmdline`), whereas `DEFAULT` or an exact `kernel=` path
 changes a single entry only and is lost at the next kernel update.
 Restore **only your own** changes per the saved file, per token: re-add
-`nomodeset` only if the saved file had it and you removed it; remove
-`pcie_aspm=force` only if you added it; restore a single-entry
-`nomodeset` removal via that exact kernel path, not `ALL`. On
-Silverblue/CoreOS (rpm-ostree) use
-`sudo rpm-ostree kargs --delete=nomodeset` /
-`sudo rpm-ostree kargs --append=pcie_aspm=force`, then reboot only if
-the kargs change succeeded and verify with `rpm-ostree kargs` and
+`nomodeset` only if the saved file had it and you removed it, and
+restore a single-entry removal via that exact kernel path, not `ALL`:
+
+```bash
+sudo less /var/backups/chell/grubby-before.txt   # compare with the current entries
+sudo grubby --info=ALL | grep -E '^(kernel|args)='
+# Example for one entry that had nomodeset before (use its exact kernel= path):
+kernel='/boot/vmlinuz-<version>'   # replace <version> with the exact kernel version
+sudo grubby --update-kernel="$kernel" --args="nomodeset"
+```
+
+On Silverblue/CoreOS (rpm-ostree) the repair is
+`sudo rpm-ostree kargs --delete=nomodeset`; reboot only if the kargs
+change succeeded and verify with `rpm-ostree kargs` and
 `cat /proc/cmdline`.
+
+**(b) OPTIONAL ASPM experiment** — only after a successful one-boot
+test, behind this decision gate:
+
+Do this **only** if the one-boot test in item 4 above **actually
+helped** and you accept that forcing ASPM may lock the system up;
+otherwise stop here. Keep at least one known-good entry untouched as a
+fallback, target only the entry you tested (`--update-kernel=DEFAULT`
+or its exact `kernel=` path), and never use `ALL` for this experiment.
+Verify the current arguments of that entry first:
+
+```bash
+sudo grubby --info=DEFAULT | grep -E '^(kernel|args)='
+sudo grubby --update-kernel=DEFAULT --args="pcie_aspm=force" &&
+  sudo grubby --info=DEFAULT | grep -E '^(kernel|args)=' &&
+  sudo dracut --regenerate-all --force
+```
+
+`DEFAULT` follows the default entry and can move at the next kernel
+update; an exact `kernel=` path pins the tested entry but is lost at
+the next kernel update. Reboot only if the grubby update and the
+initramfs rebuild both succeeded, verify the active boot entry, and
+remeasure. On Silverblue/CoreOS use
+`sudo rpm-ostree kargs --append=pcie_aspm=force`.
+
+**Rollback of the ASPM experiment** (same entry only):
+
+```bash
+sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force" &&
+  sudo grubby --info=DEFAULT | grep -E '^(kernel|args)=' &&
+  sudo dracut --regenerate-all --force
+```
+
+If you targeted an exact `kernel=` path, repeat with that path instead
+of `DEFAULT`; on Silverblue/CoreOS use
+`sudo rpm-ostree kargs --delete=pcie_aspm=force`. Reboot only if the
+rollback and the rebuild both succeeded, and remeasure.
 
 **NixOS:**
 
@@ -495,19 +579,81 @@ tokens/lines in `configuration.nix` and running
 
 **systemd-boot:**
 
-`sudo bootctl list` shows the entry paths. On an ESP mounted at `/boot`:
+`sudo bootctl list` shows the entry paths and types. Type #1 entries are
+the mutable text files under `/boot/loader/entries/*.conf` (their
+`options` line can be edited); Type #2 entries are UKIs/generated
+`.efi` images whose command line is built into the image — never edit
+those, change `/etc/kernel/cmdline` (or your ukify/kernel-install
+config) and regenerate with `kernel-install`/your distro's tooling,
+verifying with `bootctl`.
+
+On an ESP mounted at `/boot`, back up the selected entry first and edit
+it only if the copy succeeded (replace `ENTRY_ID` with the id from
+`bootctl list`):
 
 ```bash
-sudo sed -i '/^options /s/ *nomodeset//g' /boot/loader/entries/*.conf
+sudo install -d -m 700 /var/backups/chell/systemd-boot
+sudo bootctl list
+entry=/boot/loader/entries/ENTRY_ID.conf   # Type #1 entry only
+sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
+  sudo sed -i '/^options /s/ *nomodeset//g' "$entry"
+grep -H '^options' "$entry"
+```
+
+Only if the saved copies prove **every** entry carries the token may
+you apply the same edit to all Type #1 entries; copy them all first so
+a failed backup aborts before any edit:
+
+```bash
+sudo cp -a -n /boot/loader/entries/*.conf /var/backups/chell/systemd-boot/ &&
+  for f in /boot/loader/entries/*.conf; do
+    sudo sed -i '/^options /s/ *nomodeset//g' "$f" || break
+  done
 grep -H '^options' /boot/loader/entries/*.conf
 ```
 
-For the §9 experiment only, append `pcie_aspm=force` to the chosen
-entry's `options` line — grep first and never add a duplicate token.
-If the ESP is at `/efi` or `/boot/efi`, use that prefix instead of
-`/boot`. Then run your distro's initramfs generator (e.g.
-`sudo update-initramfs -u`, `sudo dracut --regenerate-all --force`, or
-`sudo mkinitcpio -P`).
+If an edit fails (for example an immutable entry), stop and restore
+only the `options` lines of the entries you already changed (same
+diff-first procedure as the restore block below) before continuing.
+
+Backups are write-once, so never copy a whole entry back: after a
+kernel update the backup may be stale and would revert `kernel=`/
+`initrd=`, not just `options`. Redefine `entry` if you are in a new
+shell, diff the read-only backup against the current entry (only the
+`options` line may differ), restore only that line, then verify:
+
+```bash
+entry=/boot/loader/entries/ENTRY_ID.conf   # same entry as above
+backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
+if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
+  echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
+  sudo diff -u "$backup" "$entry" >&2
+else
+  opt="$(sudo sed -n '/^options /p' "$backup")"
+  if [ -z "$opt" ]; then
+    echo "STOP: no options line in the backup - nothing restored." >&2
+  else
+    tmp="$(sudo mktemp "${entry}.XXXXXX")" &&
+      sudo sed '/^options /d' "$entry" | sudo tee "$tmp" >/dev/null &&
+      printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
+      sudo chmod --reference="$entry" "$tmp" &&
+      sudo mv "$tmp" "$entry"
+  fi
+fi
+grep -H '^options' "$entry"
+```
+
+If the diff shows anything other than the `options` line, stop and
+fix that entry by hand: the backup is stale for it.
+
+For the §9 experiment only (after the one-boot test helped), append
+`pcie_aspm=force` the same way: back up the entry first, grep before
+editing and never add a duplicate token, and restore only the
+`options` line from `/var/backups/chell/systemd-boot/` (same
+diff-first procedure) to undo it. If the ESP is at `/efi`
+or `/boot/efi`, use that prefix instead of `/boot`. Then run your
+distro's initramfs generator (e.g. `sudo update-initramfs -u`,
+`sudo dracut --regenerate-all --force`, or `sudo mkinitcpio -P`).
 
 ### 10. Closing the lid does not suspend
 

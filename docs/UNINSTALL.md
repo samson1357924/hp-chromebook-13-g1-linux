@@ -46,11 +46,11 @@ Removes: (list order is not execution order)
    final successful regeneration and initramfs rebuild per the canonical
    §9 note in the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md)
    (Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u`;
-   Fedora: save with `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt`, restore only your own saved changes (e.g. re-add only a `nomodeset` the saved file had and you removed with `sudo grubby --update-kernel=ALL --args="nomodeset"`, or remove only a `pcie_aspm=force` you added with `sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`), verify with `sudo grubby --info=ALL | grep -E '^(kernel|args)='`, then `sudo dracut --regenerate-all --force`;
+   Fedora: read the baseline with `sudo less /var/backups/chell/grubby-before.txt` (never re-save over it), restore only the exact entries/tokens that differ per entry (see the restore details after this list), then `sudo dracut --regenerate-all --force`;
    openSUSE: `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`;
    Arch: `sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`;
    NixOS: restore `boot.kernelParams` / `boot.extraModprobeConfig` in `configuration.nix` + `sudo nixos-rebuild switch`;
-   systemd-boot: restore the entry `options` line + the distro initramfs rebuild), verify the active
+   systemd-boot: restore only the selected entry from `/var/backups/chell/systemd-boot/` (UKIs: `bootctl`/native tooling; no backup: no fabricated restore) + the distro initramfs rebuild), verify the active
    boot entry, and reboot only if regeneration and the rebuild both
    succeeded — until then a restored `nomodeset` or modprobe conf may
    not be active. After reboot verify `cat /proc/cmdline` and `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`.**
@@ -79,6 +79,78 @@ Removes: (list order is not execution order)
    (`SUDO_USER`/`get_real_user`), only if the installer added it (a
    pre-existing membership is kept), and only if no other rule in
    `/etc/udev/rules.d/` still references `GROUP="plugdev"`.
+
+Fedora BLS/`grubby` restore (only entries/tokens that differ from the
+baseline saved once by QUICKSTART/§9; the baseline is never overwritten):
+
+```bash
+sudo less /var/backups/chell/grubby-before.txt
+# refresh the current snapshot; stop if it is empty (never diff stale data):
+sudo rm -f /var/backups/chell/grubby-current.txt
+sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
+  [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
+  mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt' &&
+  sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
+# per entry, restore only the exact tokens that differ (never use
+# --update-kernel=ALL to restore: it rewrites every entry):
+sudo grubby --info=ALL | grep -E '^(kernel|args)='
+kernel="/boot/vmlinuz-<version>"   # exact kernel= path of that entry
+token="<token>"                   # exact argument to restore or remove
+sudo grubby --update-kernel="$kernel" --args="$token"
+sudo grubby --update-kernel="$kernel" --remove-args="$token"
+sudo dracut --regenerate-all --force
+```
+
+Stop if `/var/backups/chell/grubby-current.txt` is missing or empty.
+Entries that are not in the baseline (e.g. a kernel installed later) have
+nothing to restore. If `/var/backups/chell/grubby-before.txt` itself is
+missing, nothing was recorded: do not guess the old arguments; reconstruct
+them from your own record or the distro defaults, regenerate, and verify
+with `cat /proc/cmdline`.
+
+systemd-boot restore (selected entry only; the backup
+directory is created by the Troubleshooting §9 procedure):
+
+```bash
+entries="$(bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID.conf"   # same entry you changed
+backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
+struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
+if [ -n "$struct" ]; then
+  echo "STOP: $entry differs from the backup by more than the options line." >&2
+  echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
+else
+  opt="$(sudo sed -n '/^options /p' "$backup")" &&
+    [ -n "$opt" ] &&
+    tmp="$(sudo mktemp "$entry.XXXXXX")" &&
+    sudo cp -a "$entry" "$tmp" &&
+    sudo sed -i '/^options /d' "$tmp" &&
+    printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
+    sudo mv "$tmp" "$entry"
+fi
+grep -H '^options' "$entry"
+sudo bootctl list
+```
+
+Backups are write-once, so never copy a whole entry back: after a kernel
+update the backup may be stale and would revert `kernel=`/`initrd=`, not
+just `options`. The block above stops unless the only difference is the
+`options` line, restores only that line through a temporary file and
+`mv`, and never edits the backup. If it prints `STOP`, diff the two files,
+fix the entry by hand, and only then continue.
+
+If `bootctl --print-esp-path` is unavailable the command falls back to
+`/boot`; if `bootctl` cannot report it and your ESP is mounted at `/efi`
+or `/boot/efi`, substitute that path instead.
+
+For UKIs (Type #2 entries) the command line is built into the `.efi`
+image: do not edit the entry or the UKI by hand; change
+`/etc/kernel/cmdline` (or your ukify/`kernel-install` config) and
+regenerate with `kernel-install`/your distro's tooling, verifying with
+`bootctl`. If no saved copy of that entry exists in
+`/var/backups/chell/systemd-boot/`, do not fabricate a restore: reconstruct
+the options from your own record or the distro defaults, regenerate, and
+verify with `sudo bootctl list` and `cat /proc/cmdline`.
 
 Full uninstall also removes the logind drop-in, so reboot before expecting
 the previous lid policy to be restored.
