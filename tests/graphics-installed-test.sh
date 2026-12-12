@@ -188,6 +188,13 @@ case "$verb" in
         if [ -f "$STATE_DIR/fail-enable" ]; then
             exit 1
         fi
+        # Opt-in (section 10): unit-exists-on-enable models a
+        # just-written unit becoming visible to the manager, so
+        # enable creates unit-exists before succeeding. Unseeded
+        # behavior is unchanged (enable still requires unit-exists).
+        if [ -f "$STATE_DIR/unit-exists-on-enable" ]; then
+            : > "$STATE_DIR/unit-exists"
+        fi
         if [ ! -f "$STATE_DIR/unit-exists" ]; then
             exit 1
         fi
@@ -1973,6 +1980,287 @@ else
 fi
 assert_manifest_svc_absent "9o no service record synthesized"
 assert_stub_not_contains "rm -f" "9o tracked paths preserved without rm"
+
+# ---------------------------------------------------------------------------
+# 10. First-install durable baseline + uninstall sanitize-delete
+#     (Stage R2, finding 2): a fresh install records a durable
+#     graphics baseline BEFORE the lib snapshot (append-if-absent,
+#     first record wins forever), so a reinstall can never snapshot
+#     installer-created enablement as the "original" state; and a
+#     legacy contradictory service record (svc present against a
+#     was_existing=0 unit record with no vendor unit) is deleted
+#     at uninstall so the fresh-install derivation governs.
+# ---------------------------------------------------------------------------
+
+assert_manifest_graphics_clean() {
+    # $1 label: no graphics services or records remain in the JSON.
+    if python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'; then
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+graphics_services = [
+    s for s in data.get("services", [])
+    if isinstance(s, dict) and s.get("component") == "graphics"
+]
+graphics_records = [
+    r for r in data.get("records", [])
+    if isinstance(r, dict) and r.get("component") == "graphics"
+]
+sys.exit(0 if len(graphics_services) == 0 and len(graphics_records) == 0 else 1)
+PYEOF
+        ok
+    else
+        fail "$1: manifest still has graphics services/records"
+    fi
+}
+
+assert_no_vendor_unit() {
+    # $1 label: precondition that no default probe dir ships a
+    # vendor chell-cdclk-fix.service on this host (dev and CI).
+    local vendor_dir=""
+    local found=0
+    for vendor_dir in /usr/lib/systemd/system /lib/systemd/system /run/systemd/system /usr/local/lib/systemd/system; do
+        if [ -e "$vendor_dir/chell-cdclk-fix.service" ] || [ -L "$vendor_dir/chell-cdclk-fix.service" ]; then
+            found=1
+        fi
+    done
+    if [ "$found" -eq 0 ]; then
+        ok
+    else
+        fail "$1: vendor chell-cdclk-fix.service present in a default probe dir (precondition for sanitize-delete case)"
+    fi
+}
+
+seed_manifest_legacy_contradictory() {
+    seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+}
+
+# 10a Fresh -> reinstall -> uninstall -> second uninstall. The
+#     first install runs with the unit invisible to the stub
+#     manager (unit-exists removed after reset_install_state,
+#     unit-exists-on-enable seeded so the install-time enable
+#     creates it) and STUB_WAS_ENABLED/STUB_WAS_ACTIVE=1, so the
+#     stub lib snapshot alone would record true/true: a resulting
+#     false/false record can only be the graphics baseline. Host
+#     branch: on a dev host the real /etc unit file shadows the
+#     install, so the absent-cat determination must refuse a
+#     guessed baseline; that branch then re-runs install1b with
+#     the unit visible (cat-ok path) and converges on the same
+#     reinstall/uninstall/second-uninstall assertions.
+if [ -e /etc/systemd/system/chell-cdclk-fix.service ]; then
+    # Dev-host branch (shadow unit file present).
+    reset_install_state
+    rm -f "$STUB_SYSTEMCTL_STATE/unit-exists"
+    seed_systemctl_state unit-exists-on-enable
+    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 1 "10a dev-host install1 refused guessed baseline (cat fails, shadow unit exists)"
+    assert_run_contains "unit exists but systemctl cat failed; refusing to snapshot guessed baseline" "10a dev-host install1 refusal wording"
+    assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10a dev-host install1 must not write the unit after refusing the baseline"
+    assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10a dev-host install1 must not enable after refusing the baseline"
+    # install1b: unit visible to the stub manager, is-enabled
+    # disabled / is-active inactive, so the cat-ok live probes
+    # yield the false/false baseline (pre-empting stub true/true).
+    reset_stub_log
+    seed_systemctl_state unit-exists
+    rm -f "$STUB_SYSTEMCTL_STATE/enabled" "$STUB_SYSTEMCTL_STATE/active"
+    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "10a dev-host install1b cat-ok install"
+    assert_manifest_svc_record false false "10a dev-host install1b baseline false/false from cat-ok probes"
+    svc_line_10a="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+    unit_line_10a="$(grep -n "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+    if [ -n "$svc_line_10a" ] && [ -n "$unit_line_10a" ] && [ "$svc_line_10a" -lt "$unit_line_10a" ]; then
+        ok
+    else
+        fail "10a dev-host install1b manifest_add_service (line '$svc_line_10a') must precede unit write (line '$unit_line_10a')"
+    fi
+else
+    # CI branch (no host shadow unit file).
+    reset_install_state
+    rm -f "$STUB_SYSTEMCTL_STATE/unit-exists"
+    seed_systemctl_state unit-exists-on-enable
+    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "10a install1 fresh install"
+    assert_manifest_svc_record false false "10a install1 graphics baseline false/false pre-empts stub lib true/true"
+    svc_line_10a="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+    unit_line_10a="$(grep -n "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+    if [ -n "$svc_line_10a" ] && [ -n "$unit_line_10a" ] && [ "$svc_line_10a" -lt "$unit_line_10a" ]; then
+        ok
+    else
+        fail "10a install1 manifest_add_service (line '$svc_line_10a') must precede unit write (line '$unit_line_10a')"
+    fi
+fi
+
+# Converged 10a continuation (both host branches): simulate a
+# boot (unit active; enabled already set by the first install),
+# reinstall, uninstall, then a second uninstall.
+seed_systemctl_state active
+reset_stub_log
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10a reinstall"
+assert_manifest_svc_record false false "10a reinstall keeps exactly one false/false (first baseline wins)"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10a uninstall tracked"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "10a uninstall disable present (quiesce)"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10a uninstall must not enable"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10a uninstall must not start"
+assert_manifest_svc_absent "10a uninstall consumed service record"
+assert_manifest_graphics_clean "10a uninstall graphics records+services consumed"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10a second uninstall"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10a second uninstall must not enable"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10a second uninstall must not start"
+assert_manifest_graphics_clean "10a second uninstall graphics-clean"
+
+# 10b Legacy contradictory record: unit was_existing=false with a
+#     true/true service record and no vendor unit. Uninstall must
+#     sanitize-delete the record and derive disabled/inactive
+#     from the fresh-install unit record (no enable/start), then
+#     a second uninstall stays clean and idle.
+assert_no_vendor_unit "10b precondition"
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_legacy_contradictory
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10b legacy contradictory uninstall"
+assert_run_contains "contradictory service record for originally-absent unit" "10b sanitize-delete wording"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "10b disable present (quiesce via fresh derivation)"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10b must not enable from the contradictory record"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10b must not start from the contradictory record"
+assert_manifest_svc_absent "10b JSON svc absent at end"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10b second uninstall"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10b second uninstall must not enable"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10b second uninstall must not start"
+
+# 10c Legacy contradictory record + rollback failure: the
+#     rollback-failure path must upsert the sanitized false/false
+#     baseline for retry, never the contradictory true/true.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_legacy_contradictory
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 ROLLBACK_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10c legacy contradictory rollback-fail uninstall"
+assert_run_contains "contradictory service record for originally-absent unit" "10c sanitize-delete wording before rollback"
+assert_rollback_called "10c rollback attempted after sanitize-delete"
+assert_manifest_svc_record false false "10c sanitized baseline upserted on rollback failure (not true/true)"
+
+# 10d Vendor unit present: the same contradictory-looking seed is
+#     genuine original state, so NO sanitize-delete: svc record
+#     precedence (quiesce stop-only, post-apply disable-then-
+#     enable + start), with the R1 was_active sanitize still
+#     applied because the record is kept.
+reset_rc2_state
+mkdir -p "$SANDBOX/vendor-systemd"
+printf '[Unit]\nDescription=vendor fixture\n' > "$SANDBOX/vendor-systemd/chell-cdclk-fix.service"
+seed_systemctl_state unit-exists enabled active
+seed_manifest_legacy_contradictory
+RUN_OUT="$(CROS_GRAPHICS_VENDOR_UNIT_DIRS="$SANDBOX/vendor-systemd" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10d vendor-present uninstall"
+assert_run_not_contains "contradictory service record for originally-absent unit" "10d must not sanitize-delete when a vendor unit is present"
+assert_stub_contains "rollback_saw_active=false" "10d kept record still gets R1 was_active sanitize before rollback"
+disable_line_10d="$(grep -n '^systemctl disable chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+saw_line_10d="$(grep -n '^rollback_saw_active=false$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+if [ -n "$disable_line_10d" ] && [ -n "$saw_line_10d" ] && [ "$disable_line_10d" -gt "$saw_line_10d" ]; then
+    ok
+else
+    fail "10d quiesce must be stop-only: first disable (line '$disable_line_10d') must follow rollback_saw_active=false (line '$saw_line_10d', i.e. post-apply disable-then-enable)"
+fi
+assert_stub_contains "systemctl enable chell-cdclk-fix.service" "10d post-apply enable logged (svc precedence)"
+assert_stub_contains "systemctl start chell-cdclk-fix.service" "10d post-apply start logged (svc precedence)"
+assert_manifest_svc_absent "10d JSON svc absent at end (consumed on success)"
+
+# 10e Baseline before a failed lib snapshot (section 8.7 analog
+#     with ADD_SERVICE_RC=1; unit-exists seeded by
+#     reset_install_state so the determination reaches the live
+#     probe path or the legacy-fresh path, both false/false):
+#     the graphics baseline is already durable when the lib call
+#     fails, the install aborts, and no unit is written.
+reset_install_state
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_SERVICE_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10e baseline-before-failed-lib-snapshot install"
+assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "10e lib snapshot attempted after baseline"
+assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10e no unit write after lib snapshot failure"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "10e no success after lib snapshot failure"
+assert_manifest_svc_record false false "10e graphics baseline persisted (exactly one false/false) before lib failure"
+
+# 10f Svc-present refresh short-circuit (Stage-R2 review finding 1):
+#     a durable service record (true/true) already recorded must
+#     skip the determination probes and the reinsert entirely, so
+#     a `systemctl cat` failure (no unit-exists flag, stub cat
+#     fails) with a vendor unit present -- the conditions that
+#     abort the svc-absent path as a guessed baseline -- proceeds
+#     to write/daemon-reload/enable with the seeded record
+#     unchanged. The vendor seam dir guarantees the abort branch
+#     would have fired host-independently (regardless of a host
+#     /etc shadow unit). unit-exists-on-enable only materialises
+#     unit-exists at the enable verb, preserving cat-fail at
+#     determination time while letting enable succeed. The
+#     guarded lib manifest_add_service after the short-circuit
+#     appends-if-absent, so it is a no-op against the seeded
+#     record (exactly one true/true preserved).
+reset_install_state
+rm -f "$STUB_SYSTEMCTL_STATE/unit-exists"
+seed_systemctl_state unit-exists-on-enable
+mkdir -p "$SANDBOX/vendor-systemd"
+printf '[Unit]\nDescription=vendor fixture\n' > "$SANDBOX/vendor-systemd/chell-cdclk-fix.service"
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(CROS_GRAPHICS_VENDOR_UNIT_DIRS="$SANDBOX/vendor-systemd" CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10f svc-present cat-fail refresh proceeds"
+assert_run_contains "baseline already recorded; not re-snapshotting on refresh" "10f short-circuit wording"
+assert_run_not_contains "refusing to snapshot guessed baseline" "10f must not refuse a guessed baseline when baseline already recorded"
+assert_stub_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10f unit write proceeds"
+assert_stub_contains "systemctl daemon-reload" "10f daemon-reload proceeds"
+assert_stub_contains "systemctl enable chell-cdclk-fix.service" "10f enable proceeds"
+assert_manifest_svc_record true true "10f seeded baseline unchanged (exactly one true/true, no re-snapshot/reinsert overwrite)"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

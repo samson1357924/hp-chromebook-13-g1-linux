@@ -374,6 +374,96 @@ PYEOF
     return "$upsert_rc"
 }
 
+# Vendor-unit probe (Stage R2, finding 2): a vendor-shipped
+# chell-cdclk-fix.service in a system unit directory means the unit
+# is NOT installer-created even when the /etc unit record says
+# was_existing=0, so svc-record contradictions against such a unit
+# are genuine original state and must not be sanitized away.
+# Probe dirs default to the standard system dirs and are
+# overridable (space-separated) via CROS_GRAPHICS_VENDOR_UNIT_DIRS
+# as a test seam. The ${VAR-default} form (no colon) means an
+# explicitly empty override yields an empty probe list (the loop
+# below no-ops and returns 1), while unset yields the defaults.
+# Returns 0 when any probe dir contains the unit
+# (-e or a dangling symlink -L), 1 otherwise. Errexit-safe: every
+# test is in a condition context at the call sites.
+graphics_vendor_unit_present() {
+    local vendor_dirs="${CROS_GRAPHICS_VENDOR_UNIT_DIRS-/usr/lib/systemd/system /lib/systemd/system /run/systemd/system /usr/local/lib/systemd/system}"
+    local -a vendor_dir_list=()
+    read -r -a vendor_dir_list <<< "$vendor_dirs"
+    local vendor_dir=""
+    for vendor_dir in "${vendor_dir_list[@]}"; do
+        if [ -e "$vendor_dir/chell-cdclk-fix.service" ] || [ -L "$vendor_dir/chell-cdclk-fix.service" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Remove ALL graphics service records for chell-cdclk-fix.service
+# from the manifest (Stage R2, finding 2), preserving everything
+# else (other keys, sibling services/records/groups, manifest
+# mode and ownership via the same stat-preserve tmp+replace
+# pattern as the upsert helper). Uses the same python runner
+# selection as graphics_upsert_service_record (direct when the
+# file and its directory are writable, else sudo). Returns 1
+# when the manifest is absent, unparseable, not a dict, its
+# services value is not a list, or no matching entry exists; the
+# file is left untouched on every load/filter failure (the write
+# happens only after a successful parse and filter).
+graphics_remove_service_record() {
+    local manifest_file=""
+    manifest_file="$(graphics_manifest_file)"
+    if [ ! -f "$manifest_file" ]; then
+        return 1
+    fi
+    local -a py_runner=(python3)
+    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ]; then
+        py_runner=(sudo python3)
+    fi
+    local remove_rc=0
+    "${py_runner[@]}" - "$manifest_file" << 'PYEOF' || remove_rc=$?
+import json, os, stat, sys
+
+mp = sys.argv[1]
+try:
+    before = os.stat(mp)
+except Exception:
+    sys.exit(1)
+try:
+    with open(mp) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+services = data.get("services")
+if not isinstance(services, list):
+    sys.exit(1)
+kept = [
+    svc for svc in services
+    if not (
+        isinstance(svc, dict)
+        and svc.get("name") == "chell-cdclk-fix.service"
+        and svc.get("component") == "graphics"
+    )
+]
+if len(kept) == len(services):
+    sys.exit(1)
+data["services"] = kept
+tmp = mp + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+os.chmod(tmp, stat.S_IMODE(before.st_mode))
+try:
+    os.chown(tmp, before.st_uid, before.st_gid)
+except OSError:
+    pass
+os.replace(tmp, mp)
+PYEOF
+    return "$remove_rc"
+}
+
 # Pending-regeneration marker (#60 P1): install/uninstall edit or
 # restore /etc/default/grub and then regenerate the boot configuration.
 # If regeneration fails, that failure must not be forgotten on the next
@@ -664,15 +754,135 @@ install_autofix_service() {
         log_error "Failed to back up/record $service_file in the manifest; aborting before writing the unit."
         return 1
     fi
-    # Record service state BEFORE overwriting the unit: the state
-    # must be captured from the pre-existing unit before we overwrite
-    # it, so rollback can restore the original enable/active state
-    # on uninstall. On a fresh install there is no pre-existing unit:
-    # manifest_add_service's `systemctl cat` gate records nothing,
-    # which is expected -- uninstall then treats the service as
-    # never-enabled (handled at uninstall via was_existing, Stage 3).
-    # Failures here propagate (#39 honesty): abort before writing or
-    # enabling the unit.
+    # Record the durable FIRST-INSTALL baseline BEFORE overwriting
+    # the unit (Stage R2, finding 2): the state must be captured
+    # from the pre-existing unit before we overwrite it, so rollback
+    # can restore the original enable/active state on uninstall.
+    # The lib's manifest_add_service `systemctl cat` gate records
+    # NOTHING on a fresh install (no pre-existing unit), which left
+    # no service record at all; a later reinstall then snapshotted
+    # the installer-created enablement/active state as the
+    # "original" state, and uninstall precedence (service record
+    # over the fresh-install unit record) re-applied that installer
+    # state forever. Baseline-first rationale: the graphics
+    # baseline is written here, before the lib call below, because
+    # the lib cat-gate misses the absent case; both writes are
+    # append-if-absent, so the FIRST record wins forever and a
+    # refresh/reinstall never overwrites the original baseline.
+    # Failures here propagate (#39 honesty): abort before writing
+    # or enabling the unit. Determination:
+    #   * service record already present: the baseline is already
+    #     durable, so skip the determination probes and the
+    #     reinsert entirely (a failed `systemctl cat` etc. must
+    #     not abort a refresh whose baseline is already recorded);
+    #   * legacy-fresh repair (no service record, a fresh-install
+    #     unit record was_existing=0 just recorded by the backup
+    #     above, and no vendor unit): baseline disabled/inactive,
+    #     even if the live installer unit would probe enabled;
+    #   * else `systemctl cat` succeeds: live is-enabled/is-active
+    #     probes (direct systemctl, like the lib);
+    #   * else a unit file/vendor unit exists but `systemctl cat`
+    #     failed: refuse to snapshot a guessed baseline;
+    #   * else fresh-absent: baseline disabled/inactive.
+    local baseline_manifest_file=""
+    baseline_manifest_file="$(graphics_manifest_file)"
+    local cap_svc_record=0
+    local cap_unit_record=0
+    local cap_unit_was_existing=0
+    local cap_output=""
+    local cap_rc=0
+    cap_output="$(graphics_capture_manifest_service_state "$baseline_manifest_file" "$service_file")" || cap_rc=$?
+    if [ "$cap_rc" -ne 0 ]; then
+        log_error "Failed to capture existing chell-cdclk-fix.service manifest state (capture rc=$cap_rc for $baseline_manifest_file); aborting before writing $service_file."
+        return 1
+    fi
+    local cap_bad=0
+    local cap_seen_svc=0
+    local cap_seen_svc_enabled=0
+    local cap_seen_svc_active=0
+    local cap_seen_unit=0
+    local cap_seen_unit_existing=0
+    local cap_key=""
+    local cap_value=""
+    while IFS='=' read -r cap_key cap_value || [ -n "$cap_key" ]; do
+        case "$cap_value" in
+            0 | 1) ;;
+            *) cap_bad=1 ;;
+        esac
+        case "$cap_key" in
+            svc_record)
+                cap_seen_svc=1
+                cap_svc_record="$cap_value"
+                ;;
+            svc_was_enabled)
+                cap_seen_svc_enabled=1
+                ;;
+            svc_was_active)
+                cap_seen_svc_active=1
+                ;;
+            unit_record)
+                cap_seen_unit=1
+                cap_unit_record="$cap_value"
+                ;;
+            unit_was_existing)
+                cap_seen_unit_existing=1
+                cap_unit_was_existing="$cap_value"
+                ;;
+            *) cap_bad=1 ;;
+        esac
+    done <<< "$cap_output"
+    # Mirror the uninstall precapture seen-checks: the capture
+    # python always prints the value lines when the corresponding
+    # record line is 1; a missing value line means unknown/
+    # truncated capture output, so fold it into cap_bad and abort
+    # below (defence in depth).
+    if [ "$cap_svc_record" = "1" ] && [ "$cap_seen_svc_enabled" -ne 1 ]; then
+        cap_bad=1
+    fi
+    if [ "$cap_svc_record" = "1" ] && [ "$cap_seen_svc_active" -ne 1 ]; then
+        cap_bad=1
+    fi
+    if [ "$cap_unit_record" = "1" ] && [ "$cap_seen_unit_existing" -ne 1 ]; then
+        cap_bad=1
+    fi
+    if [ "$cap_bad" -ne 0 ] || [ "$cap_seen_svc" -ne 1 ] || [ "$cap_seen_unit" -ne 1 ]; then
+        log_error "unexpected output while capturing existing chell-cdclk-fix.service manifest state from $baseline_manifest_file; aborting before writing $service_file."
+        return 1
+    fi
+    if [ "$cap_svc_record" = "1" ]; then
+        log_info "chell-cdclk-fix.service baseline already recorded; not re-snapshotting on refresh"
+    else
+        local baseline_enabled=0
+        local baseline_active=0
+        if [ "$cap_svc_record" = "0" ] && [ "$cap_unit_record" = "1" ] && [ "$cap_unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
+            baseline_enabled=0
+            baseline_active=0
+        elif systemctl cat chell-cdclk-fix.service > /dev/null 2>&1; then
+            if systemctl is-enabled chell-cdclk-fix.service > /dev/null 2>&1; then
+                baseline_enabled=1
+            else
+                baseline_enabled=0
+            fi
+            if systemctl is-active chell-cdclk-fix.service > /dev/null 2>&1; then
+                baseline_active=1
+            else
+                baseline_active=0
+            fi
+        elif [ -e "$service_file" ] || graphics_vendor_unit_present; then
+            log_error "chell-cdclk-fix.service unit exists but systemctl cat failed; refusing to snapshot guessed baseline for $service_file; aborting before writing the unit."
+            return 1
+        else
+            baseline_enabled=0
+            baseline_active=0
+        fi
+        if ! graphics_reinsert_service_record "$baseline_enabled" "$baseline_active"; then
+            log_error "Failed to record original chell-cdclk-fix.service baseline (was_enabled=$baseline_enabled was_active=$baseline_active) in the manifest; aborting before writing $service_file."
+            return 1
+        fi
+    fi
+    # Existing guarded lib snapshot, unchanged: a no-op when the
+    # baseline above (or any earlier record) already exists under
+    # both lib versions, and the lib's own snapshot otherwise.
     if ! manifest_add_service "chell-cdclk-fix.service" "graphics"; then
         log_error "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing $service_file."
         return 1
@@ -840,6 +1050,7 @@ uninstall_graphics() {
     local svc_record_present=0
     local svc_was_enabled=0
     local svc_was_active=0
+    local svc_sanitized_fresh=0
     local unit_record_present=0
     local unit_was_existing=0
     local precapture_output=""
@@ -912,9 +1123,37 @@ uninstall_graphics() {
         return 1
     fi
 
+    # Sanitize-delete a contradictory service record (Stage R2,
+    # finding 2): a service record captured against a unit record
+    # that says the unit was originally absent (was_existing=0)
+    # with no vendor unit present can only be installer-created
+    # enablement snapshotted by a buggy reinstall (the lib cat-gate
+    # left no record on the fresh install, then the reinstall
+    # recorded the installer unit's own enabled/active state).
+    # Deleting it here, after capture validation and before
+    # ownership derivation/quiesce/rollback (the pending-regen
+    # marker above already persists on this abort), lets the
+    # fresh-install derivation below supply the true original
+    # disabled/inactive end-state instead of the perpetual
+    # re-enable of a removed unit. A vendor unit makes the record
+    # genuine original state, so it is kept (svc precedence).
+    if [ "$svc_record_present" = "1" ] && [ "$unit_record_present" = "1" ] && [ "$unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
+        if ! graphics_remove_service_record; then
+            log_error "manifest corrupt/unremovable contradictory service record for chell-cdclk-fix.service in $svc_manifest_file (unit was originally absent, was_existing=0, no vendor unit); cannot remove it safely, aborting before quiesce/rollback. Fix the manifest manually and re-run --uninstall."
+            return 1
+        fi
+        svc_record_present=0
+        svc_was_enabled=0
+        svc_was_active=0
+        svc_sanitized_fresh=1
+        log_info "Removed contradictory service record for originally-absent unit (was_existing=0, no vendor unit) from $svc_manifest_file before rollback; the fresh-install unit record now derives the original disabled/inactive end-state."
+    fi
+
     # Positive service ownership + desired ORIGINAL end-state onto
     # the RESTORED unit. Ownership is proven ONLY by (a) a captured
-    # manifest service record (desired = its was_enabled/was_active),
+    # manifest service record (desired = its was_enabled/was_active;
+    # a sanitized-away contradictory record above falls through to
+    # (b), so its derivation source reads fresh-install-default),
     # (b) a fresh-install unit record (unit record present with
     # was_existing=0: the installer created the unit, so the original
     # end-state is disabled/inactive), or (c) the explicit
@@ -1039,7 +1278,14 @@ uninstall_graphics() {
     local rollback_stop_note=""
     rollback_component "graphics" || rollback_rc=$?
     if [ "$rollback_rc" -ne 0 ]; then
-        if [ "$svc_record_present" = "1" ]; then
+        if [ "$svc_sanitized_fresh" = "1" ]; then
+            if graphics_upsert_service_record 0 0; then
+                rollback_svc_note="Sanitized fresh-install baseline service-state record (was_enabled=0 was_active=0) was preserved/restored in the manifest for retry."
+            else
+                log_warn "Failed to restore sanitized fresh-install baseline chell-cdclk-fix.service state (was_enabled=0 was_active=0) into $svc_manifest_file; restore that state manually on retry."
+                rollback_svc_note="Sanitized fresh-install baseline service-state values (was_enabled=0 was_active=0) could not be restored; see warning above."
+            fi
+        elif [ "$svc_record_present" = "1" ]; then
             if graphics_upsert_service_record "$svc_was_enabled" "$svc_was_active"; then
                 rollback_svc_note="Captured original service-state record (was_enabled=$svc_was_enabled was_active=$svc_was_active) was preserved/restored in the manifest for retry."
             else
