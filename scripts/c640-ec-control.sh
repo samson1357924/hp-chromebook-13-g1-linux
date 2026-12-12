@@ -527,6 +527,13 @@ daemon_battery_limit() {
     trap cleanup_daemon SIGTERM SIGINT SIGHUP
 
     log_info "Starting Chell battery protection daemon (Limit: $pct%, interval: ${interval}s)..."
+    # Publish only from this service's fixed systemd runtime directory.
+    # The resume hook compares this startup snapshot with its config parse.
+    if [ "${RUNTIME_DIRECTORY:-}" = "/run/c640-battery-limit" ]; then
+        if ! printf '%s\n' "$pct" > /run/c640-battery-limit/limit; then
+            log_warn "Could not publish captured battery limit to /run/c640-battery-limit/limit; daemon will continue."
+        fi
+    fi
     local failing=0
     local fail_streak=0
     local degraded_reason=""
