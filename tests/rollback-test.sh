@@ -1303,6 +1303,9 @@ test_shared_existing_both_orders() {
 test_shared_new_file_last_owner_removes() {
     run_shared_scenario "new" "audio" "power" "power" "audio"
     run_shared_scenario "new" "power" "audio" "audio" "power"
+    # First-installed releases first (completes the 4/4 permutation matrix).
+    run_shared_scenario "new" "audio" "power" "audio" "power"
+    run_shared_scenario "new" "power" "audio" "power" "audio"
 }
 
 # ---------------------------------------------------------------------------
@@ -4723,6 +4726,899 @@ EOF
     assert_eq "2" "$(manifest_record_count "$sandbox")" "#87: real rollback keeps both records"
 }
 
+manifest_tmp_leftover_count() {
+    # $1=sandbox; prints the count of leftover manifest temp files
+    find "$1/manifest" \( -name '.install-manifest-*' -o -name '*.tmp*' \) 2> /dev/null | wc -l | tr -d ' '
+}
+
+# ---------------------------------------------------------------------------
+# 88. Phase 5 service/group writer global validation: a malformed
+#     "components" anywhere, or a non-object record anywhere, aborts
+#     manifest_add_service / manifest_add_group byte-preserving (these
+#     writers have no single file target to scope to, unlike Phase 1);
+#     a valid manifest still records service and group state
+# ---------------------------------------------------------------------------
+test_phase5_service_group_global_validation() {
+    local sandbox="/tmp/rollback-test-phase5-svcgrp-validation"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled|is-active) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+
+    # Malformed components anywhere in records.
+    printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"audio","components":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' \
+        "$sandbox" > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "global validation: manifest_add_service must abort on malformed components (rc=$rc)"; fi
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "global validation: malformed components reported by manifest_add_service"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "global validation: manifest byte-identical after manifest_add_service abort"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "global validation: manifest_add_group must abort on malformed components (rc=$rc)"; fi
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "global validation: malformed components reported by manifest_add_group"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "global validation: manifest byte-identical after manifest_add_group abort"
+
+    # Non-object record anywhere in records.
+    printf '{"version":"2.0","records":["bogus"],"services":[],"groups":[]}' \
+        > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "global validation: manifest_add_service must abort on a non-object record (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "global validation: manifest byte-identical after manifest_add_service non-object abort"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "global validation: manifest_add_group must abort on a non-object record (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "global validation: manifest byte-identical after manifest_add_group non-object abort"
+
+    # Valid manifest (with a well-formed record) still records both.
+    printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"audio","components":["audio"],"was_existing":true,"backup_path":""}],"services":[],"groups":[]}' \
+        "$sandbox" > "$sandbox/manifest/install-manifest.json"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "global validation: valid manifest still records the service"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "global validation: service record written on valid manifest"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    ')"
+    assert_eq "0" "$rc" "global validation: valid manifest still records the group"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "global validation: group record written on valid manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 89. Phase 5 duplicate-target grouping in rollback (well-formed only):
+#     first baseline wins, owners union; malformed-involved sets stay
+#     ungrouped with the existing per-record semantics
+# ---------------------------------------------------------------------------
+test_phase5_duplicate_target_grouping_rollback() {
+    local sandbox="/tmp/rollback-test-phase5-dupgroup-existing"
+    local target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": first, "installed_at": "2024-01-01 00:00:00"},
+    {"target": target, "component": "power", "components": ["power"], "was_existing": True, "backup_path": second, "installed_at": "2024-02-02 00:00:00"},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "dup grouping existing: two records seeded"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "dup grouping existing: audio rollback succeeds"
+    assert_eq "CUSTOM" "$(cat "$target")" "dup grouping existing: file kept unchanged after audio release"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "dup grouping existing: merged owners released to [power]"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "dup grouping existing: duplicates collapsed to one persisted record"
+    assert_eq "$sandbox/backups/first/shared.conf" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "dup grouping existing: first baseline backup_path kept"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "dup grouping existing: first baseline installed_at kept"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "dup grouping existing: power rollback succeeds as last owner"
+    assert_eq "FIRST" "$(cat "$target")" "dup grouping existing: last owner restores FIRST baseline, not SECOND"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "dup grouping existing: record dropped after last owner"
+
+    # Newly-created duplicate target: first release keeps, second removes.
+    sandbox="/tmp/rollback-test-phase5-dupgroup-new"
+    target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": False, "backup_path": ""},
+    {"target": target, "component": "power", "components": ["power"], "was_existing": False, "backup_path": ""},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "dup grouping new: audio rollback succeeds"
+    assert_eq "CUSTOM" "$(cat "$target")" "dup grouping new: file kept after first release"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "dup grouping new: merged owners released to [power]"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "dup grouping new: power rollback succeeds as last owner"
+    if [ ! -e "$target" ]; then ok; else fail "dup grouping new: last owner removes the created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "dup grouping new: record dropped after last owner"
+
+    # Legacy duplicates on a shared WP target: merged record has no
+    # "components" key, so Phase 3 materialization still applies (the
+    # second original duplicate is counterpart evidence in the snapshot).
+    sandbox="/tmp/rollback-test-phase5-dupgroup-legacy-wp"
+    target="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc/wireplumber/wireplumber.conf.d" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "was_existing": True, "backup_path": first, "installed_at": "2024-01-01 00:00:00"},
+    {"target": target, "component": "power", "was_existing": True, "backup_path": second, "installed_at": "2024-02-02 00:00:00"},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "dup grouping legacy WP: audio rollback succeeds with materialization"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "dup grouping legacy WP: materialization still applies on merged legacy record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "dup grouping legacy WP: file kept byte-identical after audio release"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "dup grouping legacy WP: merged owners released to [power]"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "dup grouping legacy WP: duplicates collapsed to one persisted record"
+    assert_eq "$sandbox/backups/first/shared.conf" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "dup grouping legacy WP: first baseline backup_path kept"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "dup grouping legacy WP: power rollback succeeds as last owner"
+    assert_eq "FIRST" "$(cat "$target")" "dup grouping legacy WP: last owner restores FIRST baseline, not SECOND"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "dup grouping legacy WP: record dropped after last owner"
+
+    # Malformed-involved duplicate set: left ungrouped. The attributed
+    # (power) rollback fails isolated with both records kept and no
+    # crash; a later audio rollback still processes the first record
+    # independently (restores FIRST, drops only that record).
+    sandbox="/tmp/rollback-test-phase5-dupgroup-malformed"
+    target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": first},
+    {"target": target, "component": "power", "components": "power", "was_existing": True, "backup_path": second},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "1" "$rc" "dup grouping malformed: attributed power rollback fails (rc=1)"
+    assert_not_contains "Traceback" "$(cat "$sandbox/out.txt")" "dup grouping malformed: no crash traceback"
+    assert_eq "CUSTOM" "$(cat "$target")" "dup grouping malformed: file left intact"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "dup grouping malformed: both records kept ungrouped"
+    assert_eq '"power"' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["records"][1]["components"]))' "$sandbox/manifest/install-manifest.json")" "dup grouping malformed: malformed record kept unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "dup grouping malformed: audio rollback processes the first record independently"
+    assert_eq "FIRST" "$(cat "$target")" "dup grouping malformed: first record restores FIRST independently (ungrouped)"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "dup grouping malformed: only the malformed record remains"
+    assert_eq '"power"|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "dup grouping malformed: malformed record kept after audio rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 90. Phase 5 unique manifest temp names: no leftover temp files in the
+#     manifest directory after successful writes or abort writes across
+#     manifest_add_entry, manifest_add_service, manifest_add_group and
+#     the rollback persist
+# ---------------------------------------------------------------------------
+test_phase5_unique_tmp_no_leftovers() {
+    local sandbox="/tmp/rollback-test-phase5-tmp"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled|is-active) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after manifest_add_entry success"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    '
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after manifest_add_service success"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    '
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after manifest_add_group success"
+
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "unique tmp: rollback persist still restores the original"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after rollback persist success"
+
+    # Abort writes: corrupt manifest must leave no temp behind either.
+    printf '{invalid json\n' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "unique tmp: manifest_add_entry abort expected (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "unique tmp: manifest byte-identical after manifest_add_entry abort"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after manifest_add_entry abort"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "unique tmp: manifest_add_service abort expected (rc=$rc)"; fi
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after manifest_add_service abort"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "unique tmp: manifest_add_group abort expected (rc=$rc)"; fi
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after manifest_add_group abort"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "unique tmp: rollback abort expected on corrupt manifest (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "unique tmp: manifest byte-identical after rollback abort"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after rollback abort"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        remove_group_membership "plugdev" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "unique tmp: remove_group_membership abort expected on corrupt manifest (rc=$rc)"; fi
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique tmp: no leftover after remove_group_membership abort"
+}
+
+# ---------------------------------------------------------------------------
+# 91. Phase 5 rollback "all" after a partial (non-last) release, and a
+#     repeated rollback of the already-released component in between
+#     (rc=0 no-match warning, file and owners unchanged)
+# ---------------------------------------------------------------------------
+test_phase5_rollback_all_after_partial_and_repeat() {
+    local sandbox="/tmp/rollback-test-phase5-all-after-partial"
+    local target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-P" "$(cat "$target")" "all-after-partial existing: file kept after partial release"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "all-after-partial existing: owners after partial release"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "repeat after release existing: repeat rollback succeeds as no-op (rc=0)"
+    assert_contains "no manifest records matched component audio" "$(cat "$sandbox/out.txt")" "repeat after release existing: no-match warning is reported"
+    assert_eq "CUSTOM-P" "$(cat "$target")" "repeat after release existing: file unchanged by repeat rollback"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "repeat after release existing: owners unchanged by repeat rollback"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "all-after-partial existing: rollback all succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "all-after-partial existing: original restored once by rollback all"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "all-after-partial existing: record dropped by rollback all"
+
+    # Newly-created variant: repeat is a no-op, rollback all removes once.
+    sandbox="/tmp/rollback-test-phase5-all-after-partial-new"
+    target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-P" "$(cat "$target")" "all-after-partial new: file kept after partial release"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "all-after-partial new: owners after partial release"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "repeat after release new: repeat rollback succeeds as no-op (rc=0)"
+    assert_contains "no manifest records matched component power" "$(cat "$sandbox/out.txt")" "repeat after release new: no-match warning is reported"
+    assert_eq "CUSTOM-P" "$(cat "$target")" "repeat after release new: file unchanged by repeat rollback"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "repeat after release new: owners unchanged by repeat rollback"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "all-after-partial new: rollback all succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "all-after-partial new: created file removed once by rollback all"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "all-after-partial new: record dropped by rollback all"
+}
+
+# ---------------------------------------------------------------------------
+# 92. Phase 5 rollback "all" with a malformed sibling: valid records are
+#     still completed and persisted, the malformed (attributed to all)
+#     record fails rc=1 and is kept
+# ---------------------------------------------------------------------------
+test_phase5_rollback_all_malformed_sibling() {
+    local sandbox="/tmp/rollback-test-phase5-all-malformed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-A\n' > "$sandbox/backups/manual/a.conf"
+    printf 'CUSTOM-A\n' > "$sandbox/etc/a.conf"
+    printf 'ORIGINAL-B\n' > "$sandbox/backups/manual/b.conf"
+    printf 'CUSTOM-B\n' > "$sandbox/etc/b.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/a.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/a.conf"},
+    {"target": f"{sandbox}/etc/b.conf", "component": "demo", "components": [123], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/b.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "1" "$rc" "all-malformed: rollback all fails on the malformed sibling (rc=1)"
+    assert_contains "components is not a list" "$(cat "$sandbox/out.txt")" "all-malformed: malformed components are reported"
+    assert_not_contains "Traceback" "$(cat "$sandbox/out.txt")" "all-malformed: no crash traceback"
+    assert_eq "ORIGINAL-A" "$(cat "$sandbox/etc/a.conf")" "all-malformed: valid sibling still restored by rollback all"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/a.conf")" "all-malformed: valid sibling record persisted as dropped"
+    assert_eq "CUSTOM-B" "$(cat "$sandbox/etc/b.conf")" "all-malformed: malformed file left intact"
+    assert_eq "[123]|demo|True" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/b.conf")" "all-malformed: malformed record kept for retry"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "all-malformed: only the malformed record remains"
+}
+
+# ---------------------------------------------------------------------------
+# 93. Phase 5 repair-then-retry tail (#35-style fixture, additive case):
+#     malformed attributed record kept on rc=1, components repaired in
+#     the manifest, retry succeeds and drops the record
+# ---------------------------------------------------------------------------
+test_phase5_malformed_repair_retry() {
+    local sandbox="/tmp/rollback-test-phase5-repair-retry"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-A\n' > "$sandbox/backups/manual/a.conf"
+    printf 'CUSTOM-A\n' > "$sandbox/etc/a.conf"
+    printf 'ORIGINAL-B\n' > "$sandbox/backups/manual/b.conf"
+    printf 'CUSTOM-B\n' > "$sandbox/etc/b.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/a.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/a.conf"},
+    {"target": f"{sandbox}/etc/b.conf", "component": "demo", "components": [123], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/b.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "repair-retry: first rollback fails on malformed components (rc=1)"
+    assert_eq "ORIGINAL-A" "$(cat "$sandbox/etc/a.conf")" "repair-retry: valid sibling restored on first rollback"
+    assert_eq "CUSTOM-B" "$(cat "$sandbox/etc/b.conf")" "repair-retry: malformed file intact on first rollback"
+    assert_eq "[123]|demo|True" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/b.conf")" "repair-retry: malformed record kept before repair"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"].endswith("/b.conf"):
+        r["components"] = ["demo"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "repair-retry: retry succeeds after repairing components (rc=0)"
+    assert_eq "ORIGINAL-B" "$(cat "$sandbox/etc/b.conf")" "repair-retry: repaired record restores its original on retry"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/b.conf")" "repair-retry: repaired record dropped on retry"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "repair-retry: no records remain after retry"
+}
+
+# ---------------------------------------------------------------------------
+# 94. Phase 5 mixed mid-sequence: one run releases a shared file (kept
+#     for the other owner, persisted) while a private file with a missing
+#     backup fails (kept, rc=1); restoring the backup lets a retry
+#     process only the private record
+# ---------------------------------------------------------------------------
+test_phase5_mixed_shared_release_private_missing_backup() {
+    local sandbox="/tmp/rollback-test-phase5-mixed"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    printf 'CUSTOM-PRIVATE\n' > "$sandbox/etc/private.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/shared.conf", "component": "demo", "components": ["demo", "other"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+    {"target": f"{sandbox}/etc/private.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/missing-private.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "mixed: first run fails on the private missing backup (rc=1)"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox/etc/shared.conf")" "mixed: shared file kept in place on first run"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "mixed: shared release persisted on first run"
+    assert_eq "CUSTOM-PRIVATE" "$(cat "$sandbox/etc/private.conf")" "mixed: private file left intact on first run"
+    assert_eq '["demo"]|demo|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/private.conf")" "mixed: private record kept on first run"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "mixed: both records remain after first run"
+
+    printf 'ORIGINAL-PRIVATE\n' > "$sandbox/backups/manual/missing-private.conf"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "mixed: retry succeeds once the private backup is restored (rc=0)"
+    assert_eq "ORIGINAL-PRIVATE" "$(cat "$sandbox/etc/private.conf")" "mixed: private file restored on retry"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/private.conf")" "mixed: private record dropped on retry"
+    assert_not_contains "Processing rollback for: $sandbox/etc/shared.conf" "$(cat "$sandbox/out.txt")" "mixed: retry processes only the private record"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox/etc/shared.conf")" "mixed: shared file still kept for the other owner after retry"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "mixed: shared record unchanged by retry"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "mixed: only the shared record remains after retry"
+}
+
+# ---------------------------------------------------------------------------
+# 95. Phase 5 installed_at preservation (raw JSON asserts): a co-owner
+#     append and a Phase 3 materialization both preserve the seeded
+#     installed_at byte-value (and its baseline backup_path)
+# ---------------------------------------------------------------------------
+test_phase5_installed_at_preservation() {
+    local sandbox="/tmp/rollback-test-phase5-installedat-append"
+    local target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM\n' > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": backup, "installed_at": "2023-05-06 07:08:09"},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    assert_eq "2023-05-06 07:08:09" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["installed_at"])' "$sandbox/manifest/install-manifest.json")" "installed_at append: seeded value as written (raw JSON)"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "installed_at append: co-owner appended"
+    assert_eq "2023-05-06 07:08:09" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["installed_at"])' "$sandbox/manifest/install-manifest.json")" "installed_at append: value preserved byte-for-byte (raw JSON)"
+    assert_eq "$sandbox/backups/manual/shared.conf" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")" "installed_at append: baseline backup_path preserved (raw JSON)"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "installed_at append: release keeps the remaining owner"
+    assert_eq "2023-05-06 07:08:09" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["installed_at"])' "$sandbox/manifest/install-manifest.json")" "installed_at append: value preserved through release (raw JSON)"
+
+    # Materialization on a legacy shared record preserves it too.
+    sandbox="/tmp/rollback-test-phase5-installedat-materialize"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    assert_eq "2024-01-01 00:00:00" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["installed_at"])' "$sandbox/manifest/install-manifest.json")" "installed_at materialize: seeded value as written (raw JSON)"
+
+    local rc
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "installed_at materialize: audio rollback succeeds with materialization"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "installed_at materialize: counterpart persisted after release"
+    assert_eq "2024-01-01 00:00:00" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"][0]; print(r["installed_at"])' "$sandbox/manifest/install-manifest.json")" "installed_at materialize: value preserved byte-for-byte (raw JSON)"
+}
+
+# ---------------------------------------------------------------------------
+# 96. Phase 5 manifest mode preservation: mkstemp creates 0600, but the
+#     replaced manifest must keep its pre-existing mode (0644 for a fresh
+#     skeleton) so plain unprivileged readers (manifest_has_target) work
+# ---------------------------------------------------------------------------
+test_phase5_manifest_mode_preservation() {
+    local sandbox="/tmp/rollback-test-phase5-mode"
+    local target
+    local rc=0
+    local nobody_out=""
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled|is-active) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+
+    # (a) Fresh manifest via manifest_add_entry (through the aware backup).
+    run_sandboxed "$sandbox" '
+        umask 022
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    assert_eq "644" "$(stat -c %a "$sandbox/manifest/install-manifest.json")" "mode preservation fresh: manifest_add_entry on absent manifest creates mode 0644"
+
+    # Optional unprivileged read of the fresh 0644 manifest as nobody.
+    if id nobody > /dev/null 2>&1; then
+        chmod o+x "$sandbox" "$sandbox/manifest"
+        rc=0
+        set +e
+        nobody_out="$(sudo -u nobody env CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" LOG_FILE="$sandbox/nobody.log" bash -c 'source "$1/lib/backup.sh"; manifest_has_target "$2"' _ "$REPO_ROOT" "$sandbox/etc/demo.conf" 2>&1)" || rc=$?
+        set -e
+        assert_eq "" "$nobody_out" "mode preservation: nobody manifest_has_target emits no corrupt-manifest error"
+        assert_eq "0" "$rc" "mode preservation: unprivileged nobody manifest_has_target on fresh 0644 manifest returns 0"
+    else
+        echo "skip: nobody user absent, unprivileged manifest read not checked"
+    fi
+
+    # (b) Pre-existing 0640 manifest survives manifest_add_entry.
+    chmod 640 "$sandbox/manifest/install-manifest.json"
+    assert_eq "640" "$(stat -c %a "$sandbox/manifest/install-manifest.json")" "mode preservation 640 seed: chmod applied before add_entry"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "other" "1" ""
+    '
+    assert_eq "640" "$(stat -c %a "$sandbox/manifest/install-manifest.json")" "mode preservation: manifest_add_entry preserves pre-existing mode 0640"
+
+    # (c) Pre-existing 0640 manifest survives manifest_add_service.
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    '
+    assert_eq "640" "$(stat -c %a "$sandbox/manifest/install-manifest.json")" "mode preservation: manifest_add_service preserves pre-existing mode 0640"
+
+    # (d) Pre-existing 0640 manifest survives the rollback persist.
+    sandbox="/tmp/rollback-test-phase5-mode-rollback"
+    target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1], sys.argv[2], sys.argv[3]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": backup},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    chmod 640 "$sandbox/manifest/install-manifest.json"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "mode preservation rollback: rollback succeeds on 0640 manifest"
+    assert_eq "FIRST" "$(cat "$target")" "mode preservation rollback: sole-owner rollback restores the backup"
+    assert_eq "640" "$(stat -c %a "$sandbox/manifest/install-manifest.json")" "mode preservation: rollback persist preserves pre-existing mode 0640"
+}
+
+# ---------------------------------------------------------------------------
+# 97. Phase 5 preview duplicate grouping mirrors the real rollback:
+#     well-formed component duplicates preview as a shared KEPT note,
+#     legacy shared duplicates preview as materialized-kept, and a
+#     backup_path=123 duplicate stays ungrouped (attributed failure on
+#     both the preview and the real side)
+# ---------------------------------------------------------------------------
+test_phase5_preview_duplicate_grouping() {
+    local sandbox="/tmp/rollback-test-phase5-preview-dupgroup"
+    local target="$sandbox/etc/shared.conf"
+    local rc
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": first, "installed_at": "2024-01-01 00:00:00"},
+    {"target": target, "component": "power", "components": ["power"], "was_existing": True, "backup_path": second, "installed_at": "2024-02-02 00:00:00"},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "preview dup grouping: first-owner dry rollback succeeds"
+    assert_contains "would be KEPT for other owners (power)" "$(cat "$sandbox/out.txt")" "preview dup grouping: well-formed duplicates preview as shared KEPT for power"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "preview dup grouping: dry run leaves file byte-identical"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "preview dup grouping: dry run leaves manifest byte-identical"
+
+    # Legacy duplicates on a shared WP target preview as materialized-kept.
+    sandbox="/tmp/rollback-test-phase5-preview-dupgroup-legacy-wp"
+    target="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc/wireplumber/wireplumber.conf.d" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "was_existing": True, "backup_path": first, "installed_at": "2024-01-01 00:00:00"},
+    {"target": target, "component": "power", "was_existing": True, "backup_path": second, "installed_at": "2024-02-02 00:00:00"},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt" "1")"
+    assert_eq "0" "$rc" "preview dup grouping legacy WP: dry audio rollback succeeds"
+    assert_contains "would be KEPT via materialized co-owner power" "$(cat "$sandbox/out.txt")" "preview dup grouping legacy WP: duplicates preview as materialized-kept for power"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "preview dup grouping legacy WP: dry run leaves file byte-identical"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "preview dup grouping legacy WP: dry run leaves manifest byte-identical"
+
+    # Malformed backup_path in the second duplicate: the set stays
+    # ungrouped, so the preview shows the attributed failure and the
+    # real rollback fails rc=1 with both records kept.
+    sandbox="/tmp/rollback-test-phase5-preview-dupgroup-badbp"
+    target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": first},
+    {"target": target, "component": "power", "components": ["power"], "was_existing": True, "backup_path": 123},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "preview dup grouping bad backup_path: dry power rollback succeeds as a preview"
+    assert_contains "(backup_path is not a string) attributed to power" "$(cat "$sandbox/out.txt")" "preview dup grouping bad backup_path: dry run previews the attributed backup_path failure"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "preview dup grouping bad backup_path: dry run does not preview a grouped KEPT release"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "preview dup grouping bad backup_path: dry run leaves file byte-identical"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "preview dup grouping bad backup_path: dry run leaves manifest byte-identical"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "1" "$rc" "preview dup grouping bad backup_path: real power rollback fails rc=1"
+    assert_contains "backup_path is not a string" "$(cat "$sandbox/out.txt")" "preview dup grouping bad backup_path: real rollback reports the backup_path type failure"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "preview dup grouping bad backup_path: real rollback does not release as a grouped shared file"
+    assert_eq "CUSTOM" "$(cat "$target")" "preview dup grouping bad backup_path: real rollback leaves file intact"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "preview dup grouping bad backup_path: real rollback keeps both records ungrouped"
+}
+
+# ---------------------------------------------------------------------------
+# 98. Phase 5 grouping of generic (non-shared) legacy duplicates: the
+#     union representation keeps both owners, so either owner's
+#     rollback releases only itself (last owner restores the FIRST
+#     baseline), and an unrelated-component rollback persist-collapses
+#     the duplicates without losing owners
+# ---------------------------------------------------------------------------
+seed_phase5_generic_legacy_dups() {
+    # $1=sandbox $2=target $3=first-backup $4=second-backup
+    sudo python3 - "$1/manifest/install-manifest.json" "$2" "$3" "$4" << 'EOF'
+import json, sys
+mp, target, first, second = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "was_existing": True, "backup_path": first, "installed_at": "2024-01-01 00:00:00"},
+    {"target": target, "component": "power", "was_existing": True, "backup_path": second, "installed_at": "2024-02-02 00:00:00"},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+}
+
+test_phase5_duplicate_grouping_legacy_nonshared() {
+    local sandbox="/tmp/rollback-test-phase5-legacy-nonshared-audio-first"
+    local target="$sandbox/etc/shared.conf"
+    local rc
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+    seed_phase5_generic_legacy_dups "$sandbox" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "legacy nonshared audio-first: two legacy records seeded"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "legacy nonshared audio-first: audio rollback succeeds"
+    assert_eq "CUSTOM" "$(cat "$target")" "legacy nonshared audio-first: file kept after audio release"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "legacy nonshared audio-first: persisted components contains power"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "legacy nonshared audio-first: duplicates collapsed to one record"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "legacy nonshared audio-first: power rollback succeeds as last owner"
+    assert_eq "FIRST" "$(cat "$target")" "legacy nonshared audio-first: last owner restores FIRST baseline"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "legacy nonshared audio-first: record dropped after last owner"
+
+    # Reverse order: power releases first and keeps audio.
+    sandbox="/tmp/rollback-test-phase5-legacy-nonshared-power-first"
+    target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+    seed_phase5_generic_legacy_dups "$sandbox" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "legacy nonshared power-first: power rollback succeeds"
+    assert_eq "CUSTOM" "$(cat "$target")" "legacy nonshared power-first: file kept after power release"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "legacy nonshared power-first: persisted owners kept as [audio]"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "legacy nonshared power-first: audio rollback succeeds as last owner"
+    assert_eq "FIRST" "$(cat "$target")" "legacy nonshared power-first: last owner restores FIRST baseline"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "legacy nonshared power-first: record dropped after last owner"
+
+    # Unrelated-component rollback: persist-collapse retains BOTH owners.
+    sandbox="/tmp/rollback-test-phase5-legacy-nonshared-unrelated"
+    target="$sandbox/etc/shared.conf"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/first" "$sandbox/backups/second" "$sandbox/manifest"
+    echo "FIRST" > "$sandbox/backups/first/shared.conf"
+    echo "SECOND" > "$sandbox/backups/second/shared.conf"
+    echo "CUSTOM" > "$target"
+    seed_phase5_generic_legacy_dups "$sandbox" "$target" "$sandbox/backups/first/shared.conf" "$sandbox/backups/second/shared.conf"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "other"
+    ')"
+    assert_eq "0" "$rc" "legacy nonshared unrelated: unrelated rollback succeeds with no match"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "legacy nonshared unrelated: file kept byte-identical"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "legacy nonshared unrelated: duplicates persist-collapsed to one record"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "legacy nonshared unrelated: both owners retained in components"
+    assert_eq '["audio", "power"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["records"][0]["components"]))' "$sandbox/manifest/install-manifest.json")" "legacy nonshared unrelated: raw JSON components retains both owners"
+}
+
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
@@ -4813,6 +5709,17 @@ test_phase4_preview_absent_manifest
 test_phase4_preview_nondict_service
 test_phase4_preview_nul_nonfirst_owner
 test_phase4_preview_legacy_component_not_owner
+test_phase5_service_group_global_validation
+test_phase5_duplicate_target_grouping_rollback
+test_phase5_unique_tmp_no_leftovers
+test_phase5_rollback_all_after_partial_and_repeat
+test_phase5_rollback_all_malformed_sibling
+test_phase5_malformed_repair_retry
+test_phase5_mixed_shared_release_private_missing_backup
+test_phase5_installed_at_preservation
+test_phase5_manifest_mode_preservation
+test_phase5_preview_duplicate_grouping
+test_phase5_duplicate_grouping_legacy_nonshared
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

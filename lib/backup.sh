@@ -304,7 +304,7 @@ manifest_add_service() {
     systemctl is-active "$1" > /dev/null 2>&1 && active=1 || active=0
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c '
-import json, sys, os
+import json, sys, os, tempfile
 mp, name, comp, enabled, active = sys.argv[1:6]
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(mp):
@@ -327,15 +327,50 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
+# Global records validation: unlike the Phase 1 scoped file writers
+# (manifest_add_entry / manifest_has_target, which only validate
+# "components" for their single file target), this writer has no
+# single file target to scope to. Recording service state requires
+# trustworthy ownership overall, so a non-object record or malformed
+# "components" anywhere aborts byte-preserving (rc=1, before any
+# write); retryable after the manifest is repaired manually.
+for r in data["records"]:
+    if not isinstance(r, dict):
+        print(f"Error: corrupt install manifest {mp}: \"records\" entry is not a JSON object", file=sys.stderr)
+        sys.exit(1)
+    if "components" in r:
+        comps = r["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            print(f"Error: corrupt install manifest {mp}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+            sys.exit(1)
 if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp for s in data["services"]):
     data["services"].append({
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
     })
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp, mp)
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(mp) or "."
+fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(mp).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+finally:
+    if os.path.lexists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
 }
 
@@ -356,7 +391,7 @@ manifest_add_group() {
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c '
-import json, sys, os
+import json, sys, os, tempfile
 mp, group, user, comp, member = sys.argv[1:6]
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(mp):
@@ -379,15 +414,50 @@ for key in ("records", "services", "groups"):
     if not isinstance(data[key], list):
         print(f"Error: corrupt install manifest {mp}: \"{key}\" is not a list", file=sys.stderr)
         sys.exit(1)
+# Global records validation: unlike the Phase 1 scoped file writers
+# (manifest_add_entry / manifest_has_target, which only validate
+# "components" for their single file target), this writer has no
+# single file target to scope to. Recording group state requires
+# trustworthy ownership overall, so a non-object record or malformed
+# "components" anywhere aborts byte-preserving (rc=1, before any
+# write); retryable after the manifest is repaired manually.
+for r in data["records"]:
+    if not isinstance(r, dict):
+        print(f"Error: corrupt install manifest {mp}: \"records\" entry is not a JSON object", file=sys.stderr)
+        sys.exit(1)
+    if "components" in r:
+        comps = r["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            print(f"Error: corrupt install manifest {mp}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+            sys.exit(1)
 if not any(isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp for g in data["groups"]):
     data["groups"].append({
         "group": group, "user": user, "component": comp,
         "was_member": member == "1"
     })
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp, mp)
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(mp) or "."
+fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(mp).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, mp)
+finally:
+    if os.path.lexists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 ' "$MANIFEST_FILE" "$1" "$2" "$3" "$was_member" || return 1
 }
 
@@ -448,7 +518,7 @@ sys.exit(1)
         return 0
     fi
     sudo python3 -c '
-import json, sys, os
+import json, sys, os, tempfile
 mp, group, user, comp = sys.argv[1:5]
 if not os.path.exists(mp):
     sys.exit(0)
@@ -466,10 +536,29 @@ except Exception as e:
     sys.exit(1)
 d.setdefault("groups", [])
 d["groups"] = [g for g in d["groups"] if not (isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
-tmp = mp + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(d, f, indent=2)
-os.replace(tmp, mp)
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(mp) or "."
+fd, tmp = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(mp).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(d, f, indent=2)
+    os.replace(tmp, mp)
+finally:
+    if os.path.lexists(tmp):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
 ' "$MANIFEST_FILE" "$1" "$2" "$3"
 }
 
@@ -562,7 +651,7 @@ manifest_add_entry() {
     fi
     local py_rc=0
     sudo python3 -c '
-import json, sys, os
+import json, sys, os, tempfile
 manifest_path = sys.argv[1]
 target = sys.argv[2]
 comp = sys.argv[3]
@@ -663,10 +752,29 @@ else:
         "backup_path": bp
     })
 
-tmp_manifest = manifest_path + ".tmp"
-with open(tmp_manifest, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp_manifest, manifest_path)
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
+tmp_dir = os.path.dirname(manifest_path) or "."
+fd, tmp_manifest = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(manifest_path).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_manifest, manifest_path)
+finally:
+    if os.path.lexists(tmp_manifest):
+        try:
+            os.remove(tmp_manifest)
+        except OSError:
+            pass
 ' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh" "$require_existing" || py_rc=$?
     # Propagate the writer's rc=3 (require-existing: record vanished)
     # distinctly; every other failure keeps the historical rc=1.
@@ -812,12 +920,84 @@ def type_problem(rec, target):
         return "backup_path is not a string"
     return None
 
+# Duplicate-target grouping: keep in sync with the real rollback
+# grouping below. Well-formed means dict with a non-empty string
+# target, valid "components" when present, and backup_path absent,
+# None, or a string. The evidence snapshot above holds the originals
+# (merged copies never `is` a snapshot entry), so duplicate-evidence
+# semantics mirror the real side exactly.
+def _grouping_owners(entry):
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps:
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+def _well_formed_for_grouping(entry):
+    if not isinstance(entry, dict):
+        return False
+    if not isinstance(entry.get("target"), str) or not entry.get("target"):
+        return False
+    if "components" in entry:
+        comps = entry["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return False
+    _bp = entry.get("backup_path")
+    if _bp is not None and not isinstance(_bp, str):
+        return False
+    return True
+
+records = d.get("records", [])
+_grouped_by_target = {}
+for _entry in records:
+    if isinstance(_entry, dict) and isinstance(_entry.get("target"), str) and _entry.get("target"):
+        _grouped_by_target.setdefault(_entry["target"], []).append(_entry)
+_merged_by_target = {}
+for _tgt, _dupes in _grouped_by_target.items():
+    if len(_dupes) < 2 or not all(_well_formed_for_grouping(_d) for _d in _dupes):
+        continue
+    _owners = []
+    _all_legacy = True
+    for _d in _dupes:
+        if isinstance(_d.get("components"), list) and _d["components"]:
+            _all_legacy = False
+        for _o in _grouping_owners(_d):
+            if _o not in _owners:
+                _owners.append(_o)
+    _merged = dict(_dupes[0])
+    if _all_legacy and _tgt in SHARED_TARGET_PAIRS:
+        _merged.pop("components", None)
+        if not (isinstance(_merged.get("component"), str) and _merged.get("component")) and _owners:
+            _merged["component"] = _owners[0]
+    else:
+        _merged["components"] = list(_owners)
+        if _owners:
+            _merged["component"] = _owners[0]
+    _merged_by_target[_tgt] = _merged
+if _merged_by_target:
+    _grouped_records = []
+    _seen_targets = set()
+    for _entry in records:
+        _tgt = _entry.get("target") if isinstance(_entry, dict) else None
+        if isinstance(_tgt, str) and _tgt in _merged_by_target:
+            if _tgt in _seen_targets:
+                continue
+            _seen_targets.add(_tgt)
+            _grouped_records.append(_merged_by_target[_tgt])
+        else:
+            _grouped_records.append(_entry)
+    records = _grouped_records
+
 PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
 
 if any(not isinstance(svc, dict) for svc in d.get("services", [])):
     print("Dry-run rollback preview: malformed service entry (not an object) would fail a real rollback (service failure counted, malformed service record kept); valid services and sibling records may still be processed and persisted (partial rollback).")
 
-for rec in d.get("records", []):
+for rec in records:
     owners_list = []
     owners_malformed = False
     comp = ""
@@ -1185,6 +1365,96 @@ def rec_owners(rec):
     comp = rec.get("component")
     return ([comp] if isinstance(comp, str) and comp else []), False
 
+# Duplicate-target grouping (well-formed sets only): collapse records
+# sharing the same string target into a copy of the FIRST duplicate
+# (its position and baseline was_existing/backup_path/installed_at),
+# with owners unioned in encounter order. Keep in sync with the
+# dry-run preview copy above. The evidence snapshot above
+# stays as-found (merged records are copies), so counterpart evidence
+# still sees the original duplicates. Sets involving any malformed
+# record (non-dict, bad target, malformed "components", or backup_path
+# present and neither None nor a string) are left ungrouped with the
+# existing per-record semantics below -- residual: such duplicates can
+# still be processed independently until repaired. The persist below
+# writes this grouped list, so any rollback run that reaches persist
+# collapses well-formed duplicates on disk (the writer-consistent
+# canonical form, mirroring manifest_add_entry), even when rolling
+# back an unrelated component. Legacy representation (no "components"
+# key) is retained ONLY for all-legacy sets on a known shared target
+# (SHARED_TARGET_PAIRS), where it is the Phase 3 materialization
+# trigger below; residual for that shared case: a rollback by the
+# non-first legacy owner is unattributed (the merged record reads as
+# the first owner only, no materialization), so it keeps the record
+# untouched -- file-safe. All-legacy non-shared sets use the union
+# representation below instead, so no owner is lost.
+def _grouping_owners(entry):
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps:
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+def _well_formed_for_grouping(entry):
+    if not isinstance(entry, dict):
+        return False
+    if not isinstance(entry.get("target"), str) or not entry.get("target"):
+        return False
+    if "components" in entry:
+        comps = entry["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return False
+    _bp = entry.get("backup_path")
+    if _bp is not None and not isinstance(_bp, str):
+        return False
+    return True
+
+_grouped_by_target = {}
+for _entry in records:
+    if isinstance(_entry, dict) and isinstance(_entry.get("target"), str) and _entry.get("target"):
+        _grouped_by_target.setdefault(_entry["target"], []).append(_entry)
+_merged_by_target = {}
+for _tgt, _dupes in _grouped_by_target.items():
+    if len(_dupes) < 2 or not all(_well_formed_for_grouping(_d) for _d in _dupes):
+        continue
+    _owners = []
+    _all_legacy = True
+    for _d in _dupes:
+        if isinstance(_d.get("components"), list) and _d["components"]:
+            _all_legacy = False
+        for _o in _grouping_owners(_d):
+            if _o not in _owners:
+                _owners.append(_o)
+    _merged = dict(_dupes[0])
+    if _all_legacy and _tgt in SHARED_TARGET_PAIRS:
+        # Legacy representation: no "components" key, so the Phase 3
+        # materialization below can still apply on shared targets
+        # (counterpart evidence includes the original duplicates).
+        _merged.pop("components", None)
+        if not (isinstance(_merged.get("component"), str) and _merged.get("component")) and _owners:
+            _merged["component"] = _owners[0]
+    else:
+        _merged["components"] = list(_owners)
+        if _owners:
+            _merged["component"] = _owners[0]
+    _merged_by_target[_tgt] = _merged
+if _merged_by_target:
+    _grouped_records = []
+    _seen_targets = set()
+    for _entry in records:
+        _tgt = _entry.get("target") if isinstance(_entry, dict) else None
+        if isinstance(_tgt, str) and _tgt in _merged_by_target:
+            if _tgt in _seen_targets:
+                continue
+            _seen_targets.add(_tgt)
+            _grouped_records.append(_merged_by_target[_tgt])
+        else:
+            _grouped_records.append(_entry)
+    records = _grouped_records
+
 for rec in records:
     if not isinstance(rec, dict):
         print(f"  [FAILED] malformed record (not an object): {rec!r}", file=sys.stderr)
@@ -1347,11 +1617,30 @@ if matched == 0:
 # only other-component, out-of-scope, and failed records, plus shared
 # records whose remaining owners still need the file (with the rolled-back
 # component removed from their owners list).
-tmp_manifest = manifest_path + ".tmp"
+# Unique temp in the same directory: prevents concurrent writers
+# clobbering each other fixed ".tmp" file. Stale-snapshot overwrite
+# between read and os.replace remains (flock follow-up, see
+# register_dependency_if_tracked). mkstemp creates mode 0600, so
+# fchmod the temp to the existing manifest mode (0644 if absent)
+# before replace: plain unprivileged readers must keep working.
 data["records"] = remaining_records
-with open(tmp_manifest, "w") as f:
-    json.dump(data, f, indent=2)
-os.replace(tmp_manifest, manifest_path)
+tmp_dir = os.path.dirname(manifest_path) or "."
+fd, tmp_manifest = tempfile.mkstemp(dir=tmp_dir, prefix=".install-manifest-")
+try:
+    _mode = os.stat(manifest_path).st_mode & 0o777
+except OSError:
+    _mode = 0o644
+os.fchmod(fd, _mode)
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp_manifest, manifest_path)
+finally:
+    if os.path.lexists(tmp_manifest):
+        try:
+            os.remove(tmp_manifest)
+        except OSError:
+            pass
 
 total_failures = failures + service_failures
 if total_failures:
