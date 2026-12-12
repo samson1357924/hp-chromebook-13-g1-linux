@@ -823,6 +823,8 @@ HOOK_CONTENT="$(cat "$HOOK_FILE")"
 assert_not_contains ". /etc/default" "$HOOK_CONTENT" "sleep hook does not source the default file"
 assert_not_contains "source /etc" "$HOOK_CONTENT" "sleep hook has no source builtin for the default file"
 assert_not_contains "set -a" "$HOOK_CONTENT" "sleep hook has no export-all sourcing block"
+assert_contains "/usr/bin/systemctl is-active --quiet c640-battery-limit.service" "$HOOK_CONTENT" "sleep hook gates post on the battery-limit service being active"
+assert_not_contains "is-enabled" "$HOOK_CONTENT" "sleep hook never queries enabled state (active-only gate)"
 hook_eval_line="$(printf '%s\n' "$HOOK_CONTENT" | grep '/usr/local/bin/c640-ec-control battery-eval' || true)"
 assert_not_contains "> /dev/null" "$hook_eval_line" "sleep hook does not discard battery-eval output"
 hook_fail_line="$(printf '%s\n' "$HOOK_CONTENT" | grep 'battery-eval failed' || true)"
@@ -838,20 +840,27 @@ fi
 # ---------------------------------------------------------------------------
 #
 # A path-substituted copy of the hook runs under `sh` against a
-# fake default file and a recording fake control binary. Only the
-# two absolute paths are substituted. The file content must be
-# inert: command substitutions, syntax errors and `exit` lines in
-# it are never executed, an invalid value warns on stderr and
-# falls back to 90, and the hook always exits 0.
+# fake default file, a recording fake control binary and a fake
+# systemctl (active by default). Only the three absolute paths are
+# substituted. The file content must be inert: command
+# substitutions, syntax errors and `exit` lines in it are never
+# executed, an invalid value warns on stderr and falls back to 90,
+# and the hook always exits 0. While the service is not active the
+# hook stands down without parsing the file or calling the control
+# binary.
 
 HOOK_FIX_DIR="$SANDBOX/hook-fix"
 mkdir -p "$HOOK_FIX_DIR"
 HOOK_FAKE_DEFAULT="$HOOK_FIX_DIR/fake-default"
 HOOK_FAKE_LOG="$HOOK_FIX_DIR/fake-control.log"
 HOOK_FAKE_RC_FILE="$HOOK_FIX_DIR/fake-control-rc"
+HOOK_FAKE_SYSTEMCTL_LOG="$HOOK_FIX_DIR/fake-systemctl.log"
+HOOK_FAKE_SYSTEMCTL_RC_FILE="$HOOK_FIX_DIR/fake-systemctl-rc"
 HOOK_COPY="$HOOK_FIX_DIR/c640-ec-sleep.sh"
 HOOK_MARKER="$HOOK_FIX_DIR/marker"
 printf '0\n' > "$HOOK_FAKE_RC_FILE"
+printf '0\n' > "$HOOK_FAKE_SYSTEMCTL_RC_FILE"
+: > "$HOOK_FAKE_SYSTEMCTL_LOG"
 
 cat > "$HOOK_FIX_DIR/c640-ec-control" << 'EOF'
 #!/bin/sh
@@ -864,26 +873,46 @@ exit "${rc}"
 EOF
 chmod +x "$HOOK_FIX_DIR/c640-ec-control"
 
-sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" "$HOOK_FILE" > "$HOOK_COPY"
+cat > "$HOOK_FIX_DIR/systemctl" << 'EOF'
+#!/bin/sh
+printf 'systemctl %s\n' "$*" >> "${HOOK_FAKE_SYSTEMCTL_LOG:?}"
+rc=0
+if [ -r "${HOOK_FAKE_SYSTEMCTL_RC_FILE:?}" ]; then
+    rc=$(cat "${HOOK_FAKE_SYSTEMCTL_RC_FILE}")
+fi
+if [ "${rc}" = "1" ]; then
+    printf '%s\n' "fake systemctl error" >&2
+fi
+exit "${rc}"
+EOF
+chmod +x "$HOOK_FIX_DIR/systemctl"
+
+sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/systemctl|g" "$HOOK_FILE" > "$HOOK_COPY"
 HOOK_COPY_CONTENT="$(cat "$HOOK_COPY")"
 assert_contains "${HOOK_FAKE_DEFAULT}" "$HOOK_COPY_CONTENT" "hook copy: default-file path substituted into sandbox"
 assert_contains "${HOOK_FIX_DIR}/c640-ec-control" "$HOOK_COPY_CONTENT" "hook copy: control binary path substituted into sandbox"
+assert_contains "${HOOK_FIX_DIR}/systemctl" "$HOOK_COPY_CONTENT" "hook copy: systemctl path substituted into sandbox"
 assert_not_contains "/etc/default/c640-battery-limit" "$HOOK_COPY_CONTENT" "hook copy: original default-file path absent"
 assert_not_contains "/usr/local/bin/c640-ec-control" "$HOOK_COPY_CONTENT" "hook copy: original control binary path absent"
+assert_not_contains "/usr/bin/systemctl" "$HOOK_COPY_CONTENT" "hook copy: original systemctl path absent"
 
 HOOK_RC=0
 HOOK_OUT=""
 HOOK_ERR=""
 
 run_hook() {
-    # $1 = hook argument (post/pre); $2 = fake control rc (default 0).
-    # Resets the fake log per case; captures stdout/stderr separately.
+    # $1 = hook argument (post/pre); $2 = fake control rc (default 0);
+    # $3 = fake systemctl rc (default 0, i.e. service active);
+    # $4 = hook copy to run (default $HOOK_COPY).
+    # Resets the fake logs per case; captures stdout/stderr separately.
     : > "$HOOK_FAKE_LOG"
+    : > "$HOOK_FAKE_SYSTEMCTL_LOG"
     printf '%s\n' "${2:-0}" > "$HOOK_FAKE_RC_FILE"
+    printf '%s\n' "${3:-0}" > "$HOOK_FAKE_SYSTEMCTL_RC_FILE"
     HOOK_RC=0
     (
-        export HOOK_FAKE_LOG HOOK_FAKE_RC_FILE
-        sh "$HOOK_COPY" "$1"
+        export HOOK_FAKE_LOG HOOK_FAKE_RC_FILE HOOK_FAKE_SYSTEMCTL_LOG HOOK_FAKE_SYSTEMCTL_RC_FILE
+        sh "${4:-$HOOK_COPY}" "$1"
     ) > "$HOOK_FIX_DIR/hook.out" 2> "$HOOK_FIX_DIR/hook.err" || HOOK_RC=$?
     HOOK_OUT="$(cat "$HOOK_FIX_DIR/hook.out" 2> /dev/null || true)"
     HOOK_ERR="$(cat "$HOOK_FIX_DIR/hook.err" 2> /dev/null || true)"
@@ -893,12 +922,17 @@ hook_log() {
     cat "$HOOK_FAKE_LOG" 2> /dev/null || true
 }
 
+hook_systemctl_log() {
+    cat "$HOOK_FAKE_SYSTEMCTL_LOG" 2> /dev/null || true
+}
+
 printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook valid 85: rc0"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook valid 85: evaluates 85 as one argv"
 assert_rc_eq "" "$HOOK_ERR" "hook valid 85: no warning"
 assert_rc_eq "" "$HOOK_OUT" "hook valid 85: silent stdout"
+assert_rc_eq "systemctl is-active --quiet c640-battery-limit.service" "$(hook_systemctl_log)" "hook valid 85: single is-active gate query"
 
 # systemd EnvironmentFile parity: space after `=`, indentation,
 # surrounding quotes and CRLF all parse to the same value.
@@ -1036,6 +1070,46 @@ assert_contains "battery-eval failed (limit 85%)" "$HOOK_ERR" "hook fake-control
 run_hook pre
 assert_rc_eq 0 "$HOOK_RC" "hook pre argument: rc0"
 assert_rc_eq "" "$(hook_log)" "hook pre argument: control binary not called"
+
+# Service-state gate: the hook re-evaluates only while
+# c640-battery-limit is active. rc3 = stopped/inactive, rc4 = unit
+# not found, rc1 = systemctl error (the fake prints to stderr).
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post 0 3
+assert_rc_eq 0 "$HOOK_RC" "hook stopped unit rc3: rc0"
+assert_rc_eq "" "$(hook_log)" "hook stopped unit rc3: control binary not called"
+assert_rc_eq "" "$HOOK_ERR" "hook stopped unit rc3: stderr empty"
+assert_rc_eq "systemctl is-active --quiet c640-battery-limit.service" "$(hook_systemctl_log)" "hook stopped unit rc3: single is-active query only"
+assert_not_contains "is-enabled" "$(hook_systemctl_log)" "hook stopped unit rc3: no enabled-state query"
+
+printf 'BATTERY_LIMIT=abc\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post 0 3
+assert_rc_eq 0 "$HOOK_RC" "hook stopped unit garbage limit: rc0"
+assert_rc_eq "" "$(hook_log)" "hook stopped unit garbage limit: control binary not called (gate before parse)"
+assert_not_contains "ignoring invalid" "$HOOK_ERR" "hook stopped unit garbage limit: no invalid-value warning (gate before parse)"
+
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post 0 4
+assert_rc_eq 0 "$HOOK_RC" "hook nonexistent unit rc4: rc0"
+assert_rc_eq "" "$(hook_log)" "hook nonexistent unit rc4: control binary not called"
+
+run_hook post 0 1
+assert_rc_eq 0 "$HOOK_RC" "hook systemctl rc1 error: rc0"
+assert_rc_eq "" "$(hook_log)" "hook systemctl rc1 error: control binary not called"
+assert_contains "fake systemctl error" "$HOOK_ERR" "hook systemctl rc1 error: systemctl stderr passes through"
+
+HOOK_COPY_MISSING="$HOOK_FIX_DIR/c640-ec-sleep-missing-systemctl.sh"
+sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/no-such-systemctl|g" "$HOOK_FILE" > "$HOOK_COPY_MISSING"
+assert_contains "${HOOK_FIX_DIR}/no-such-systemctl" "$(cat "$HOOK_COPY_MISSING")" "hook missing-systemctl copy: systemctl path pointed at nonexistent file"
+run_hook post 0 0 "$HOOK_COPY_MISSING"
+assert_rc_eq 0 "$HOOK_RC" "hook missing systemctl binary: rc0"
+assert_rc_eq "" "$(hook_log)" "hook missing systemctl binary: control binary not called"
+assert_contains "no-such-systemctl" "$HOOK_ERR" "hook missing systemctl binary: shell error passes through"
+
+run_hook pre 0 0
+assert_rc_eq 0 "$HOOK_RC" "hook pre active unit: rc0"
+assert_rc_eq "" "$(hook_log)" "hook pre active unit: control binary not called"
+assert_rc_eq "" "$(hook_systemctl_log)" "hook pre active unit: systemctl gate not queried (post-only)"
 
 # ---------------------------------------------------------------------------
 # 2. Battery backend-confirmation matrix (#45)
@@ -1560,6 +1634,9 @@ run_control battery-full
 assert_rc_eq 0 "$RUN_RC" "battery-full with active daemon: rc"
 assert_contains "will re-apply its captured limit within one interval" "$RUN_OUT" "battery-full with active daemon: re-apply warning"
 assert_contains "stop the service" "$RUN_OUT" "battery-full with active daemon: stop-service hint"
+assert_contains "FIRST" "$RUN_OUT" "battery-full with active daemon: stop-first ordering"
+assert_contains "then re-run this command" "$RUN_OUT" "battery-full with active daemon: re-run after stop"
+assert_contains "ExecStop" "$RUN_OUT" "battery-full with active daemon: stop restore warning"
 
 reset_bat
 set_behaviour "[inhibit-charge] auto"
@@ -1577,6 +1654,9 @@ run_control battery-idle
 assert_rc_eq 0 "$RUN_RC" "battery-idle with active daemon: rc"
 assert_contains "will re-apply its captured limit within one interval" "$RUN_OUT" "battery-idle with active daemon: re-apply warning"
 assert_contains "stop the service" "$RUN_OUT" "battery-idle with active daemon: stop-service hint"
+assert_contains "FIRST" "$RUN_OUT" "battery-idle with active daemon: stop-first ordering"
+assert_contains "then re-run this command" "$RUN_OUT" "battery-idle with active daemon: re-run after stop"
+assert_contains "ExecStop" "$RUN_OUT" "battery-idle with active daemon: stop restore warning"
 
 reset_bat
 set_behaviour "[auto] inhibit-charge"
