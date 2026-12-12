@@ -141,8 +141,9 @@ cat > "$SANDBOX/stubbin/systemctl" << 'EOF'
 # Stateful-lite systemctl stub (section 9): state files under
 # ${STUB_SYSTEMCTL_STATE:-/nonexistent-disabled} -- unit-exists,
 # enabled, active, static, fail-<verb> (present -> that verb exits
-# 1). Every call is logged to $STUB_LOG when set. 'sudo systemctl'
-# reaches this stub through the sudo stub's delegation;
+# 1), kill-on-start (kill the fix-graphics.sh ancestor at start
+# entry, section 11). Every call is logged to $STUB_LOG when set.
+# 'sudo systemctl' reaches this stub through the sudo stub's delegation;
 # STUB_SUDO_FAIL_PATTERN daemon-reload failures still preempt it.
 STATE_DIR="${STUB_SYSTEMCTL_STATE:-/nonexistent-disabled}"
 if [ -n "${STUB_LOG:-}" ]; then
@@ -216,6 +217,27 @@ case "$verb" in
         exit 0
         ;;
     start)
+        # Interruption injection (section 11): kill the script at start
+        # entry but BEFORE the active flag is set. 'sudo systemctl'
+        # execs this stub from the sudo stub, so walking the /proc PPid
+        # chain from $PPID finds the fix-graphics.sh ancestor (never the
+        # test harness, whose cmdline does not name fix-graphics.sh).
+        if [ -f "$STATE_DIR/kill-on-start" ]; then
+            ancestor_pid="${PPID:-}"
+            while [ -n "$ancestor_pid" ] && [ "$ancestor_pid" != "0" ]; do
+                ancestor_cmd="$(tr '\0' ' ' < "/proc/$ancestor_pid/cmdline" 2> /dev/null || true)"
+                case "$ancestor_cmd" in
+                    *fix-graphics.sh*)
+                        # Exit the stub immediately: otherwise the
+                        # orphaned child would keep running and set
+                        # the active flag after killing its parent.
+                        kill -9 "$ancestor_pid" 2> /dev/null || true
+                        exit 137
+                        ;;
+                esac
+                ancestor_pid="$(awk '/^PPid:/ {print $2}' "/proc/$ancestor_pid/status" 2> /dev/null || true)"
+            done
+        fi
         # Real systemctl semantics: starting an already-active unit
         # is a no-op success (RemainAfterExit oneshots included),
         # evaluated BEFORE the fail-start injection.
@@ -305,7 +327,8 @@ reset_systemctl_state() {
 
 seed_systemctl_state() {
     # $* = state flag names to create under $STUB_SYSTEMCTL_STATE
-    # (unit-exists, enabled, active, static, fail-<verb>).
+    # (unit-exists, enabled, active, static, fail-<verb>,
+    # kill-on-start for the section 11 start-window kill).
     mkdir -p "$STUB_SYSTEMCTL_STATE"
     local flag=""
     for flag in "$@"; do
@@ -676,6 +699,12 @@ PYEOF
 )"
     fi
     printf 'rollback_saw_active=%s\n' "$rollback_saw_active" >> "${STUB_LOG:?STUB_LOG unset}"
+    # Interruption injection (section 11): kill the fix-graphics.sh
+    # process (this stub runs inside it, so $$ is the script PID) at
+    # either side of manifest consumption.
+    if [ "${STUB_ROLLBACK_KILL:-}" = "before-consume" ]; then
+        kill -9 $$
+    fi
     local rollback_rc="${ROLLBACK_RC:-0}"
     if [ "$rollback_rc" -eq 0 ]; then
         if [ -n "${STUB_STATE_DIR:-}" ]; then
@@ -712,6 +741,9 @@ if isinstance(data, dict):
     os.replace(tmp, mp)
 PYEOF
         fi
+    fi
+    if [ "${STUB_ROLLBACK_KILL:-}" = "after-consume" ]; then
+        kill -9 $$
     fi
     return "$rollback_rc"
 }
@@ -816,11 +848,12 @@ reset_rollback_log() {
 # reset_rc2_state (logs truncated initially via the helpers above).
 RC2_STATE_DIR="$SANDBOX/rc2-state"
 PENDING_REGEN_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/graphics-regen.pending"
+JOURNAL_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/graphics-service-state.pending.json"
 mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
 
 reset_rc2_state() {
     mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
-    rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE"
+    rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE" "$JOURNAL_FILE"
     reset_systemctl_state
     reset_stub_log
     reset_rollback_log
@@ -851,6 +884,80 @@ assert_pending_marker_content() {
     else
         fail "$2: pending regeneration marker content mismatch at $PENDING_REGEN_FILE"
     fi
+}
+
+assert_journal_exists() {
+    # $1=label
+    if [ -e "$JOURNAL_FILE" ]; then
+        ok
+    else
+        fail "$1: pending service-state journal missing at $JOURNAL_FILE"
+    fi
+}
+
+assert_journal_absent() {
+    # $1=label
+    if [ -e "$JOURNAL_FILE" ]; then
+        fail "$1: pending service-state journal unexpectedly present at $JOURNAL_FILE"
+    else
+        ok
+    fi
+}
+
+assert_journal_values() {
+    # $1=desired_enabled(true|false) $2=desired_active $3=source
+    # $4=sanitize_delete $5=label. Strict schema/type checks mirror
+    # graphics_pending_service_state_read.
+    if python3 - "$JOURNAL_FILE" "$1" "$2" "$3" "$4" << 'PYEOF'; then
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        state = json.load(f)
+except Exception:
+    sys.exit(1)
+keys = {"version", "unit", "desired_enabled", "desired_active", "source", "sanitize_delete"}
+if not isinstance(state, dict) or set(state.keys()) != keys:
+    sys.exit(1)
+if type(state["version"]) is not int or state["version"] != 1:
+    sys.exit(1)
+if state["unit"] != "chell-cdclk-fix.service":
+    sys.exit(1)
+want = {
+    "desired_enabled": sys.argv[2] == "true",
+    "desired_active": sys.argv[3] == "true",
+    "sanitize_delete": sys.argv[5] == "true",
+}
+for key, value in want.items():
+    if type(state[key]) is not bool or state[key] is not value:
+        sys.exit(1)
+if sys.argv[4] not in ("manifest-service-record", "fresh-install-default", "explicit-legacy-cleanup"):
+    sys.exit(1)
+if state["source"] != sys.argv[4]:
+    sys.exit(1)
+PYEOF
+        ok
+    else
+        fail "$5: journal values mismatch (want enabled=$1 active=$2 source=$3 sanitize_delete=$4) at $JOURNAL_FILE"
+    fi
+}
+
+seed_journal() {
+    # $1=desired_enabled(0|1) $2=desired_active(0|1) $3=source
+    # $4=sanitize_delete(0|1): hand-seed a VALID journal (section 11).
+    local enabled_json="false"
+    local active_json="false"
+    local sanitize_json="false"
+    if [ "$1" = "1" ]; then
+        enabled_json="true"
+    fi
+    if [ "$2" = "1" ]; then
+        active_json="true"
+    fi
+    if [ "$4" = "1" ]; then
+        sanitize_json="true"
+    fi
+    mkdir -p "$(dirname "$JOURNAL_FILE")"
+    printf '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":%s,"desired_active":%s,"source":"%s","sanitize_delete":%s}\n' "$enabled_json" "$active_json" "$3" "$sanitize_json" > "$JOURNAL_FILE"
 }
 
 assert_rollback_absent() {
@@ -1404,6 +1511,8 @@ assert_stub_not_contains "daemon-reload" "9a quiesce stop-fail must not daemon-r
 assert_stub_not_contains "update-grub" "9a quiesce stop-fail must not regenerate GRUB"
 assert_pending_marker_exists "9a quiesce stop-fail marker written before capture/quiesce persists"
 assert_manifest_svc_record true true "9a quiesce stop-fail service record untouched"
+assert_journal_exists "9a journal written before quiesce (abort at stop still records desired state)"
+assert_journal_values true true manifest-service-record false "9a journal values from derived svc record"
 
 # 9b Absent/fresh success: captured svc record was disabled/inactive
 #    and the unit record was_existing=false, seeded with no manager
@@ -1436,6 +1545,7 @@ assert_stub_contains "daemon-reload" "9b daemon-reload runs"
 assert_rollback_called "9b captured-disabled uninstall"
 assert_pending_marker_absent "9b marker cleared on successful regen"
 assert_manifest_svc_absent "9b consumed service record not reinserted on success"
+assert_journal_absent "9b journal cleared after successful post-apply"
 
 # 9c Post-apply start failure reinserts durable retry state: the
 #    captured record (enabled/active) is consumed by the stub
@@ -1468,6 +1578,7 @@ assert_stub_contains "systemctl start chell-cdclk-fix.service" "9c post-apply st
 assert_manifest_svc_record true true "9c desired state reinserted for retry after post-apply failure"
 assert_stub_contains "update-grub" "9c regeneration still attempted after post-apply failure"
 assert_pending_marker_absent "9c marker cleared on regen success despite post-apply failure"
+assert_journal_exists "9c journal retained after post-apply failure"
 
 # 9d No positive ownership: leave the service completely alone.
 #    No service record, unit record was_existing=true
@@ -1594,6 +1705,7 @@ assert_run_contains "aborting before rollback" "9g malformed record abort wordin
 assert_rollback_absent "9g malformed record must abort before rollback"
 assert_stub_absent "9g malformed record must abort before any systemctl/sudo call"
 assert_pending_marker_exists "9g marker written before capture persists on capture abort"
+assert_journal_absent "9g capture abort happens before derivation/journal write"
 
 # 9h Unparseable manifest aborts capture (extra, exit 3): the stub
 #    tracked gate cannot see the corruption, so the pre-capture
@@ -1608,6 +1720,7 @@ assert_run_contains "cannot parse manifest to capture service state; aborting be
 assert_rollback_absent "9h unparseable manifest must abort before rollback"
 assert_stub_absent "9h unparseable manifest must abort before any systemctl/sudo call"
 assert_pending_marker_exists "9h marker written before capture persists on capture abort"
+assert_journal_absent "9h capture abort happens before derivation/journal write"
 
 # 9i Sibling preservation (extra): a successful uninstall consumes
 #    only the graphics manifest entries (stub rollback, modelling the
@@ -1783,6 +1896,7 @@ else
     fail "9k active flag must be present at end (post-apply start restored it)"
 fi
 assert_manifest_svc_absent "9k consumed service record not reinserted on success"
+assert_journal_absent "9k journal cleared after successful post-apply start"
 
 # 9k-fail Rollback failure after sanitize: the rollback-failure
 #     upsert must restore the sanitized record to the captured
@@ -1797,6 +1911,7 @@ assert_stub_contains "rollback_saw_active=false" "9k-fail rollback saw sanitized
 assert_run_contains "Rollback of the graphics component failed" "9k-fail rollback-fail wording"
 assert_run_contains "was stopped before rollback" "9k-fail owned quiesce-stop note present"
 assert_manifest_svc_record true true "9k-fail captured state restored over sanitized record by upsert"
+assert_journal_exists "9k-fail journal retained on rollback failure"
 
 # 9l Double uninstall with captured enabled+active: run 1 restores
 #     and consumes the record; run 2 (records consumed, no opt-in)
@@ -1808,6 +1923,7 @@ RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFES
 RUN_RC=$?
 assert_run_rc 0 "9l double-uninstall run 1"
 assert_manifest_svc_absent "9l run 1 consumed service record"
+assert_journal_absent "9l run 1 journal cleared on success"
 if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
     ok
 else
@@ -1838,6 +1954,7 @@ fi
 assert_stub_not_contains "rm -f" "9l run 2 must not rm restored files"
 assert_stub_not_contains "update-grub" "9l run 2 must not regenerate GRUB"
 assert_manifest_svc_absent "9l run 2 service record still absent"
+assert_journal_absent "9l run 2 unowned retry never creates a journal"
 
 # 9m Regen failure then retry with captured enabled+active: run 1
 #     post-apply start restores active despite the regen failure
@@ -1850,6 +1967,7 @@ RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFES
 RUN_RC=$?
 assert_run_rc 1 "9m regen-fail uninstall run 1"
 assert_pending_marker_exists "9m regen-fail uninstall run 1 marker persists"
+assert_journal_absent "9m run 1 service work done: journal cleared while regen marker stays pending"
 assert_manifest_svc_absent "9m run 1 consumed service record"
 if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
     ok
@@ -1912,6 +2030,7 @@ else
 fi
 assert_stub_not_contains "rm -f" "9n without opt-in must preserve untracked files"
 assert_run_contains "CROS_GRAPHICS_REMOVE_UNTRACKED" "9n without opt-in warning present"
+assert_journal_absent "9n without opt-in: unowned service never gets a journal"
 
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
@@ -1946,6 +2065,7 @@ else
 fi
 assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "9n opt-in removes untracked worker"
 assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "9n opt-in removes untracked unit"
+assert_journal_absent "9n opt-in journal cleared after successful owned post-apply"
 
 # 9o Opt-in guard: the opt-in WITH a unit record (was_existing=true,
 #    no service record) is NOT ownership -- a restored original
@@ -2129,6 +2249,7 @@ assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10a uninsta
 assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10a uninstall must not start"
 assert_manifest_svc_absent "10a uninstall consumed service record"
 assert_manifest_graphics_clean "10a uninstall graphics records+services consumed"
+assert_journal_absent "10a uninstall journal cleared on success"
 
 reset_stub_log
 reset_rollback_log
@@ -2156,6 +2277,7 @@ assert_stub_contains "systemctl disable chell-cdclk-fix.service" "10b disable pr
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10b must not enable from the contradictory record"
 assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10b must not start from the contradictory record"
 assert_manifest_svc_absent "10b JSON svc absent at end"
+assert_journal_absent "10b journal cleared after sanitize-delete uninstall succeeds"
 
 reset_stub_log
 reset_rollback_log
@@ -2177,6 +2299,7 @@ assert_run_rc 1 "10c legacy contradictory rollback-fail uninstall"
 assert_run_contains "contradictory service record for originally-absent unit" "10c sanitize-delete wording before rollback"
 assert_rollback_called "10c rollback attempted after sanitize-delete"
 assert_manifest_svc_record false false "10c sanitized baseline upserted on rollback failure (not true/true)"
+assert_journal_values false false fresh-install-default true "10c journal records sanitize_delete=true and fresh-install source on rollback failure"
 
 # 10d Vendor unit present: the same contradictory-looking seed is
 #     genuine original state, so NO sanitize-delete: svc record
@@ -2331,6 +2454,288 @@ if printf 'NOT JSON\n' | cmp -s - "$MANIFEST_JSON_FILE"; then
 else
     fail "10h manifest bytes unchanged after preflight abort"
 fi
+
+# ---------------------------------------------------------------------------
+# 11. Interruption-safe service baseline / journal recovery (Stage R1):
+#     kill the uninstall at each durable boundary (before/after rollback
+#     consumed the manifest, and at post-apply start entry) and prove a
+#     retry re-applies the ORIGINAL enabled+active state from the journal
+#     even when the manifest record is gone. A malformed journal aborts
+#     before ANY mutation; dry-run only probes existence.
+# ---------------------------------------------------------------------------
+
+# 11a Kill before rollback consumes the manifest (W2). Run 1 uses the
+#     §9k seed: captured true/true is sanitized to true/false in the
+#     manifest before rollback; the kill lands after rollback_saw_active
+#     is logged but before consumption. The journal still holds the
+#     original true/true.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+RUN_OUT="$(STUB_ROLLBACK_KILL=before-consume MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 137 "11a run 1 killed before rollback consumption"
+assert_journal_values true true manifest-service-record false "11a journal keeps original true/true across kill"
+assert_manifest_svc_record true false "11a in-manifest record sanitized to was_active=false on kill"
+assert_stub_contains "rollback_saw_active=false" "11a rollback never saw an active record"
+if [ ! -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "11a active flag must be cleared by quiesce stop"
+fi
+assert_pending_marker_exists "11a marker persists across kill"
+# Retry: reset logs only. Consumer flag, journal and marker are untouched.
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "11a retry resumes from journal"
+assert_run_contains "pending-journal" "11a retry reports journal ownership/source"
+assert_run_contains "Resuming interrupted uninstall" "11a retry resume wording"
+assert_run_contains "does not re-snapshot" "11a retry must not re-snapshot from the sanitized record"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "11a retry must end enabled"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "11a retry must end active (original active restored from journal)"
+fi
+assert_journal_absent "11a retry clears journal after successful post-apply"
+assert_manifest_svc_absent "11a retry consumes the sanitized service record again"
+start_lines_11a="$(grep -c '^systemctl start chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null || true)"
+if [ "$start_lines_11a" -eq 2 ]; then
+    ok
+else
+    fail "11a exactly one applied start expected (sudo + delegated lines), got '$start_lines_11a'"
+fi
+assert_stub_not_contains "rm -f" "11a retry must not rm restored/untracked files"
+
+# 11b Kill after rollback consumed the manifest (W4): the journal is the
+#     only surviving source of the true/true state. The retry must be
+#     journal-owned (NOT the unowned skip), disable-then-enable and
+#     start the restored unit, and clear the journal.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+RUN_OUT="$(STUB_ROLLBACK_KILL=after-consume MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 137 "11b run 1 killed after rollback consumption"
+assert_journal_values true true manifest-service-record false "11b journal survives consumption"
+assert_manifest_svc_absent "11b run 1 manifest service record consumed"
+if [ -f "$RC2_STATE_DIR/consumed" ]; then
+    ok
+else
+    fail "11b consumed marker must be set by run 1"
+fi
+assert_pending_marker_exists "11b marker persists across kill"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "11b retry resumes from journal with consumed manifest"
+assert_run_contains "pending-journal" "11b retry reports journal ownership/source"
+assert_run_contains "Skipping sanitize-delete" "11b retry skips sanitize-delete on journal replay"
+disable_line_11b="$(grep -n '^systemctl disable chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | tail -1 | cut -d: -f1)"
+enable_line_11b="$(grep -n '^systemctl enable chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | tail -1 | cut -d: -f1)"
+if [ -n "$disable_line_11b" ] && [ -n "$enable_line_11b" ] && [ "$disable_line_11b" -lt "$enable_line_11b" ]; then
+    ok
+else
+    fail "11b retry must disable before enable (disable='$disable_line_11b' enable='$enable_line_11b')"
+fi
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "11b retry quiesce stop"
+assert_stub_contains "systemctl start chell-cdclk-fix.service" "11b retry re-applies original active state"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "11b retry must end enabled"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "11b retry must end active"
+fi
+assert_stub_not_contains "rm -f" "11b consumed-record retry must preserve files"
+assert_journal_absent "11b retry clears journal after successful post-apply"
+assert_pending_marker_absent "11b retry still clears the regen marker on regen success"
+
+# 11c Kill at post-apply start entry (W5): the start call is logged but
+#     the active flag is never set. The retry must apply the start
+#     exactly once (two stub-log lines: sudo + delegated) and end active.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active kill-on-start
+seed_manifest_graphics_active
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 137 "11c run 1 killed at post-apply start entry"
+assert_journal_values true true manifest-service-record false "11c journal present after start-window kill"
+assert_stub_contains "systemctl start chell-cdclk-fix.service" "11c start entry logged before kill"
+if [ ! -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "11c active flag must NOT be set: kill precedes flag-setting in the start stub"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "11c enabled flag must survive (enable completed before start)"
+fi
+start_lines_11c_run1="$(grep -c '^systemctl start chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null || true)"
+if [ "$start_lines_11c_run1" -eq 2 ]; then
+    ok
+else
+    fail "11c run 1 start logged twice (sudo + delegated), got '$start_lines_11c_run1'"
+fi
+assert_pending_marker_exists "11c marker persists across start-window kill"
+rm -f "$STUB_SYSTEMCTL_STATE/kill-on-start"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "11c retry completes from journal"
+assert_run_contains "pending-journal" "11c retry reports journal ownership/source"
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "11c retry must end active"
+fi
+start_lines_11c_run2="$(grep -c '^systemctl start chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null || true)"
+if [ "$start_lines_11c_run2" -eq 2 ]; then
+    ok
+else
+    fail "11c retry must start exactly once (sudo + delegated lines), got '$start_lines_11c_run2'"
+fi
+assert_journal_absent "11c retry clears journal after successful post-apply"
+assert_stub_not_contains "rm -f" "11c retry must not rm restored/untracked files"
+
+# 11d Malformed journal: read happens before the tracked gate, marker
+#     write, capture and rollback, so a garbage or type-wrong/skew-
+#     version journal aborts with rc 1 at rc0 -- no mutation at all.
+assert_uninstall_aborts_on_journal() {
+    # $1=label: shared abort assertions for malformed-journal cases.
+    assert_run_rc 1 "$1 rc 1"
+    assert_rollback_absent "$1 rollback never invoked"
+    assert_stub_absent "$1 no sudo/systemctl call"
+    assert_manifest_svc_record true true "$1 captured service record untouched"
+    assert_journal_exists "$1 malformed journal left in place for manual repair"
+    assert_pending_marker_absent "$1 abort precedes marker write"
+    assert_run_contains "$JOURNAL_FILE" "$1 error names the journal path"
+}
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+printf 'garbage-not-json\n' > "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_uninstall_aborts_on_journal "11d garbage journal"
+assert_run_contains "malformed" "11d garbage journal malformed wording"
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+printf '%s\n' '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":true,"desired_active":"yes","source":"manifest-service-record","sanitize_delete":false}' > "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_uninstall_aborts_on_journal "11d type-wrong journal"
+# Version skew is rejected too (strict schema, no forward compat).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+printf '%s\n' '{"version":2,"unit":"chell-cdclk-fix.service","desired_enabled":true,"desired_active":true,"source":"manifest-service-record","sanitize_delete":false}' > "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_uninstall_aborts_on_journal "11d version skew journal"
+# Dry-run: existence-only preview wording, never parse/write/clear.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+printf 'garbage-not-json\n' > "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "11d dry-run does not abort on malformed journal"
+assert_run_contains "complete a pending interrupted uninstall recorded in $JOURNAL_FILE" "11d dry-run mentions the journal from existence probe only"
+assert_journal_exists "11d dry-run leaves journal in place"
+if printf 'garbage-not-json\n' | cmp -s - "$JOURNAL_FILE"; then
+    ok
+else
+    fail "11d dry-run must leave journal bytes identical"
+fi
+assert_rollback_absent "11d dry-run never invokes rollback"
+assert_stub_absent "11d dry-run never invokes sudo"
+
+# 11e Journal precedence over a hand-seeded sanitized manifest
+#     (true/false): the journal's true/true must win and restore active.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+seed_journal 1 1 manifest-service-record 0
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "11e journal-over-sanitized-manifest uninstall"
+assert_run_contains "pending-journal" "11e journal source wins over captured true/false"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "11e unit must end enabled"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "11e unit must end active from journal (not the sanitized manifest)"
+fi
+assert_journal_absent "11e journal cleared after precedence apply"
+assert_manifest_svc_absent "11e manifest service record consumed"
+
+# 11f Opt-in-shaped retry WITHOUT the opt-in env: a consumed manifest
+#     (U=0, no service record) plus a journal false/false
+#     explicit-legacy-cleanup still owns the service, so quiesce
+#     stop+disable fires and no enable/start or rm happens.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [],
+  "groups": []
+}
+JSON
+touch "$RC2_STATE_DIR/consumed"
+seed_journal 0 0 explicit-legacy-cleanup 0
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "11f opt-in-retry without opt-in env"
+assert_run_contains "pending-journal" "11f journal owns despite consumed manifest and no CROS_GRAPHICS_REMOVE_UNTRACKED"
+assert_stub_contains "rollback_saw_active=absent" "11f capture U=0: no service record survived rollback"
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "11f quiesce stop fires from journal"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "11f quiesce disable fires (desired_enabled=0)"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "11f must not enable"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "11f must not start"
+if [ ! -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "11f enabled flag must be cleared"
+fi
+if [ ! -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "11f active flag must be cleared"
+fi
+assert_stub_not_contains "rm -f" "11f no opt-in: preserved files must not be rm-ed"
+assert_journal_absent "11f journal cleared after successful owned apply"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

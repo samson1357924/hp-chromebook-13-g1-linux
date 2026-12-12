@@ -570,6 +570,201 @@ graphics_pending_regen_clear() {
     return 0
 }
 
+# Interruption-safe service-state journal (Stage R1, round 3 finding 1):
+# uninstall records the derived desired chell-cdclk-fix.service state BEFORE
+# quiesce/rollback/rm/post-apply, and a retry resumes from it even after
+# rollback has consumed the manifest records (an in-manifest record alone
+# cannot survive that consumption). This is a SINGLE-LINE JSON file with
+# exactly these keys: version (int 1), unit (chell-cdclk-fix.service),
+# desired_enabled/desired_active/sanitize_delete (strict booleans), and
+# source (manifest-service-record|fresh-install-default|
+# explicit-legacy-cleanup). Read is strict (version skew, missing/extra
+# keys or wrong types => rc 2 => abort before any mutation); clear is
+# warn-only rc 0 so a retry re-runs the idempotent post-apply. Install
+# paths NEVER read/write/clear this journal: only uninstall owns it, and
+# a valid journal is authoritative over a fresh manifest capture.
+graphics_pending_service_state_file() {
+    printf '%s\n' "${MANIFEST_DIR:-${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}}/graphics-service-state.pending.json"
+}
+
+graphics_pending_service_state_exists() {
+    local pending_file
+    pending_file="$(graphics_pending_service_state_file)"
+    if [ -e "$pending_file" ]; then
+        return 0
+    fi
+    return 1
+}
+
+graphics_pending_service_state_write() {
+    local enabled="${1:-}"
+    local active="${2:-}"
+    local source="${3:-}"
+    local sanitize_delete="${4:-}"
+    # Prevalidate every value in bash: the JSON is then emitted with
+    # fixed syntax and needs no escaping.
+    case "$enabled" in
+        0 | 1) ;;
+        *)
+            log_error "Invalid desired_enabled='$enabled' for pending service-state journal; refusing to write."
+            return 1
+            ;;
+    esac
+    case "$active" in
+        0 | 1) ;;
+        *)
+            log_error "Invalid desired_active='$active' for pending service-state journal; refusing to write."
+            return 1
+            ;;
+    esac
+    case "$sanitize_delete" in
+        0 | 1) ;;
+        *)
+            log_error "Invalid sanitize_delete='$sanitize_delete' for pending service-state journal; refusing to write."
+            return 1
+            ;;
+    esac
+    case "$source" in
+        manifest-service-record | fresh-install-default | explicit-legacy-cleanup) ;;
+        *)
+            log_error "Invalid source='$source' for pending service-state journal; refusing to write."
+            return 1
+            ;;
+    esac
+    # The 0/1 args are bash-side booleans; the JSON schema requires
+    # strict JSON booleans, so translate them before emitting the line.
+    local enabled_json="false"
+    local active_json="false"
+    local sanitize_json="false"
+    if [ "$enabled" = "1" ]; then
+        enabled_json="true"
+    fi
+    if [ "$active" = "1" ]; then
+        active_json="true"
+    fi
+    if [ "$sanitize_delete" = "1" ]; then
+        sanitize_json="true"
+    fi
+    local pending_file
+    local pending_dir
+    local pending_tmp
+    pending_file="$(graphics_pending_service_state_file)"
+    pending_dir="$(dirname "$pending_file")"
+    pending_tmp="${pending_file}.tmp.$$"
+    if ! mkdir -p "$pending_dir" 2> /dev/null; then
+        if ! sudo mkdir -p "$pending_dir"; then
+            log_error "Failed to create pending service-state journal directory $pending_dir; aborting before quiesce/rollback."
+            return 1
+        fi
+    fi
+    if [ -w "$pending_dir" ]; then
+        if ! printf '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":%s,"desired_active":%s,"source":"%s","sanitize_delete":%s}\n' "$enabled_json" "$active_json" "$source" "$sanitize_json" > "$pending_tmp" 2> /dev/null; then
+            rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+            return 1
+        fi
+        if ! mv "$pending_tmp" "$pending_file" 2> /dev/null; then
+            rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+            return 1
+        fi
+    else
+        if ! printf '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":%s,"desired_active":%s,"source":"%s","sanitize_delete":%s}\n' "$enabled_json" "$active_json" "$source" "$sanitize_json" | sudo tee "$pending_tmp" > /dev/null; then
+            sudo rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+            return 1
+        fi
+        if ! sudo mv "$pending_tmp" "$pending_file"; then
+            sudo rm -f "$pending_tmp" 2> /dev/null || true
+            log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+            return 1
+        fi
+    fi
+    if [ -e "$pending_file" ]; then
+        return 0
+    fi
+    log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+    return 1
+}
+
+graphics_pending_service_state_read() {
+    local pending_file
+    local pending_dir
+    pending_file="$(graphics_pending_service_state_file)"
+    pending_dir="$(dirname "$pending_file")"
+    # Same runner selection as graphics_capture_manifest_service_state:
+    # direct python when the file is readable or provably absent, else
+    # sudo python3 when sudo confirms the entry exists (root-owned 0700
+    # manifest dir), falling back to direct python.
+    local -a py_runner=(python3)
+    if [ -r "$pending_file" ]; then
+        py_runner=(python3)
+    elif [ -d "$pending_dir" ] && [ -x "$pending_dir" ] && [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
+        py_runner=(python3)
+    elif sudo -n true 2> /dev/null && sudo -n test -e "$pending_file" 2> /dev/null; then
+        py_runner=(sudo python3)
+    else
+        py_runner=(python3)
+    fi
+    local read_rc=0
+    "${py_runner[@]}" - "$pending_file" << 'PYEOF' || read_rc=$?
+import json, os, sys
+
+pending_path = sys.argv[1]
+if not os.path.exists(pending_path):
+    sys.exit(1)
+try:
+    with open(pending_path) as f:
+        state = json.load(f)
+except Exception:
+    sys.exit(2)
+expected = {
+    "version", "unit", "desired_enabled", "desired_active",
+    "source", "sanitize_delete",
+}
+if not isinstance(state, dict) or set(state.keys()) != expected:
+    sys.exit(2)
+if type(state["version"]) is not int or state["version"] != 1:
+    sys.exit(2)
+if type(state["unit"]) is not str or state["unit"] != "chell-cdclk-fix.service":
+    sys.exit(2)
+if type(state["desired_enabled"]) is not bool or type(state["desired_active"]) is not bool:
+    sys.exit(2)
+if type(state["sanitize_delete"]) is not bool:
+    sys.exit(2)
+if state["source"] not in ("manifest-service-record", "fresh-install-default", "explicit-legacy-cleanup"):
+    sys.exit(2)
+print(f"desired_enabled={1 if state['desired_enabled'] else 0}")
+print(f"desired_active={1 if state['desired_active'] else 0}")
+print(f"source={state['source']}")
+print(f"sanitize_delete={1 if state['sanitize_delete'] else 0}")
+PYEOF
+    return "$read_rc"
+}
+
+graphics_pending_service_state_clear() {
+    local pending_file
+    pending_file="$(graphics_pending_service_state_file)"
+    if [ ! -e "$pending_file" ]; then
+        return 0
+    fi
+    if rm -f "$pending_file" 2> /dev/null; then
+        if [ ! -e "$pending_file" ]; then
+            return 0
+        fi
+    fi
+    if sudo rm -f "$pending_file"; then
+        if [ ! -e "$pending_file" ]; then
+            return 0
+        fi
+    fi
+    # Clear failure is a warning only: the retry resumes from the
+    # retained journal and re-runs the already-applied post-apply
+    # idempotently (disable/enable/start are safe to repeat here).
+    log_warn "Failed to clear pending service-state journal $pending_file; it will be retried (idempotent service post-apply) on the next --uninstall."
+    return 0
+}
+
 # GRUB/boot regeneration shared by the install and uninstall paths (#41).
 # Policy: a regeneration tool that exists but fails is an ERROR (rc 1) --
 # the config file was already edited/restored, so claiming success would
@@ -976,7 +1171,14 @@ uninstall_graphics() {
     local grub_file="/etc/default/grub"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would stop/disable/re-apply chell-cdclk-fix.service only if positive graphics service ownership is proven (service record, fresh-install unit record, or CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with no unit record); otherwise the service is left completely untouched (including pending-regeneration retries)"
+        local dryrun_ownership_line="Would stop/disable/re-apply chell-cdclk-fix.service only if positive graphics service ownership is proven (service record, fresh-install unit record, or CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with no unit record); otherwise the service is left completely untouched (including pending-regeneration retries)"
+        # Existence probe only: a dry run never reads, parses, writes or
+        # clears the journal (so a malformed journal cannot abort a
+        # preview), it only mentions that a real run would resume.
+        if graphics_pending_service_state_exists; then
+            dryrun_ownership_line="$dryrun_ownership_line; would also complete a pending interrupted uninstall recorded in $(graphics_pending_service_state_file)"
+        fi
+        log_dryrun "$dryrun_ownership_line"
         # Preview-only rc semantics (see the ownership pre-checks in the
         # real path below): rc 0 = tracked, 1 = untracked, > 1 =
         # manifest corrupt/unreadable so tracked status is UNKNOWN.
@@ -1023,6 +1225,92 @@ uninstall_graphics() {
     # them there is no proven ownership record, so abort loudly rather
     # than rm-ing files that rollback may have just restored (#41).
     graphics_require_backup_libs "uninstall the graphics fix" || return 1
+
+    # Resume an interrupted uninstall from the service-state journal
+    # BEFORE the tracked gate, marker write, capture and any mutation.
+    # A malformed journal is authoritative about nothing: abort here,
+    # before any marker write or rollback, and tell the operator how to
+    # clear it after verifying the live service manually. When valid it
+    # makes the service owned regardless of what the manifest capture
+    # says (rollback may already have consumed those records); the
+    # capture vars below are intentionally left untouched because the
+    # tracked flags / rm decisions still use them.
+    local journal_file=""
+    journal_file="$(graphics_pending_service_state_file)"
+    local journal_loaded=0
+    local journal_source=""
+    local journal_sanitize_delete=0
+    local journal_desired_enabled=0
+    local journal_desired_active=0
+    local journal_output=""
+    local journal_rc=0
+    journal_output="$(graphics_pending_service_state_read)" || journal_rc=$?
+    if [ "$journal_rc" -eq 2 ]; then
+        log_error "pending service-state journal $journal_file is malformed (schema/version/type check failed); refusing to guess chell-cdclk-fix.service state after an interrupted uninstall. Aborting before any rollback/removal/regeneration. Fix or remove $journal_file manually after verifying the service with 'systemctl is-enabled/is-active chell-cdclk-fix.service', then re-run --uninstall."
+        return 1
+    fi
+    if [ "$journal_rc" -ne 0 ] && [ "$journal_rc" -ne 1 ]; then
+        log_error "failed to read pending service-state journal $journal_file (rc=$journal_rc); aborting before rollback/removal/regeneration. Fix or remove it manually after verifying the service state, then re-run --uninstall."
+        return 1
+    fi
+    if [ "$journal_rc" -eq 0 ]; then
+        local journal_bad=0
+        local journal_seen_enabled=0
+        local journal_seen_active=0
+        local journal_seen_source=0
+        local journal_seen_sanitize=0
+        local journal_key=""
+        local journal_value=""
+        while IFS='=' read -r journal_key journal_value || [ -n "$journal_key" ]; do
+            case "$journal_key" in
+                desired_enabled)
+                    journal_seen_enabled=1
+                    case "$journal_value" in
+                        0 | 1) journal_desired_enabled="$journal_value" ;;
+                        *) journal_bad=1 ;;
+                    esac
+                    ;;
+                desired_active)
+                    journal_seen_active=1
+                    case "$journal_value" in
+                        0 | 1) journal_desired_active="$journal_value" ;;
+                        *) journal_bad=1 ;;
+                    esac
+                    ;;
+                source)
+                    journal_seen_source=1
+                    case "$journal_value" in
+                        manifest-service-record | fresh-install-default | explicit-legacy-cleanup) journal_source="$journal_value" ;;
+                        *) journal_bad=1 ;;
+                    esac
+                    ;;
+                sanitize_delete)
+                    journal_seen_sanitize=1
+                    case "$journal_value" in
+                        0 | 1) journal_sanitize_delete="$journal_value" ;;
+                        *) journal_bad=1 ;;
+                    esac
+                    ;;
+                *) journal_bad=1 ;;
+            esac
+        done <<< "$journal_output"
+        if [ "$journal_bad" -ne 0 ] || [ "$journal_seen_enabled" -ne 1 ] || [ "$journal_seen_active" -ne 1 ] || [ "$journal_seen_source" -ne 1 ] || [ "$journal_seen_sanitize" -ne 1 ]; then
+            log_error "unexpected output while reading pending service-state journal $journal_file; refusing to guess service state after an interrupted uninstall. Aborting before any rollback/removal/regeneration. Fix or remove $journal_file manually after verifying the service state, then re-run --uninstall."
+            return 1
+        fi
+        journal_loaded=1
+        log_info "Resuming interrupted uninstall from pending service-state journal $journal_file (original source: $journal_source, desired_enabled=$journal_desired_enabled desired_active=$journal_desired_active sanitize_delete=$journal_sanitize_delete); the journal is authoritative over any fresh manifest capture for this service."
+    fi
+
+    # Positive service ownership + desired end-state variables are
+    # shared with the journal branch below; svc_owned is set to 1 by a
+    # valid journal before the derivation tree runs.
+    local svc_owned=0
+    local svc_journal_active=0
+    if [ "$journal_loaded" = "1" ]; then
+        svc_owned=1
+        svc_journal_active=1
+    fi
 
     # Determine manifest ownership BEFORE any disable/rollback/rm/regen
     # and before rollback consumes the records. manifest_has_target rc
@@ -1173,7 +1461,11 @@ uninstall_graphics() {
     # disabled/inactive end-state instead of the perpetual
     # re-enable of a removed unit. A vendor unit makes the record
     # genuine original state, so it is kept (svc precedence).
-    if [ "$svc_record_present" = "1" ] && [ "$unit_record_present" = "1" ] && [ "$unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
+    # On a journal retry this step is SKIPPED entirely: the first run
+    # already applied the deletion when sanitize_delete=true, or the
+    # condition was false when the journal was written, so re-deriving
+    # from a (possibly consumed) manifest must never undo it.
+    if [ "$journal_loaded" = "0" ] && [ "$svc_record_present" = "1" ] && [ "$unit_record_present" = "1" ] && [ "$unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
         if ! graphics_remove_service_record; then
             log_error "manifest corrupt/unremovable contradictory service record for chell-cdclk-fix.service in $svc_manifest_file (unit was originally absent, was_existing=0, no vendor unit); cannot remove it safely, aborting before quiesce/rollback. Fix the manifest manually and re-run --uninstall."
             return 1
@@ -1183,6 +1475,12 @@ uninstall_graphics() {
         svc_was_active=0
         svc_sanitized_fresh=1
         log_info "Removed contradictory service record for originally-absent unit (was_existing=0, no vendor unit) from $svc_manifest_file before rollback; the fresh-install unit record now derives the original disabled/inactive end-state."
+    elif [ "$journal_loaded" = "1" ]; then
+        if [ "$journal_sanitize_delete" = "1" ]; then
+            log_info "Skipping sanitize-delete of a contradictory service record: the pending journal records that the deletion was already applied on the interrupted run ($journal_file)."
+        else
+            log_info "Skipping sanitize-delete of a contradictory service record: the sanitize condition was false when the pending journal was written ($journal_file)."
+        fi
     fi
 
     # Positive service ownership + desired ORIGINAL end-state onto
@@ -1201,11 +1499,25 @@ uninstall_graphics() {
     # was_existing=1, no service record) are NOT owned, so the
     # service is left completely untouched instead of guessing --
     # stop/disable/post-apply are all gated on svc_owned below.
-    local svc_owned=0
+    # Journal precedence: a loaded journal is authoritative BEFORE the
+    # (a)/(b)/(c) manifest tree; svc_owned was already set at read time
+    # and the capture vars stay untouched for tracked flags/rm.
+    # NOTE residual: by that precedence a stale pending-service-state
+    # journal is authoritative over a fresh manifest capture -- if an
+    # operator reinstalls between an interrupted uninstall (journal
+    # written) and the retry, the journal wins and re-applies the OLD
+    # desired state over the new install's legitimate state. Remedy:
+    # complete the pending uninstall first, or after verifying the live
+    # service state manually remove $journal_file.
     local desired_enabled=0
     local desired_active=0
     local desired_source="unknown"
-    if [ "$svc_record_present" = "1" ]; then
+    if [ "$journal_loaded" = "1" ]; then
+        desired_enabled="$journal_desired_enabled"
+        desired_active="$journal_desired_active"
+        desired_source="pending-journal"
+        log_info "Using pending-journal chell-cdclk-fix.service state: enabled=$desired_enabled active=$desired_active (original source: $journal_source); this run does not re-snapshot the manifest capture and will re-apply the journaled state to the restored unit after rollback."
+    elif [ "$svc_record_present" = "1" ]; then
         svc_owned=1
         desired_enabled="$svc_was_enabled"
         desired_active="$svc_was_active"
@@ -1222,9 +1534,20 @@ uninstall_graphics() {
         desired_source="explicit-legacy-cleanup"
     fi
     if [ "$svc_owned" = "1" ]; then
-        log_info "Captured original chell-cdclk-fix.service state: enabled=$desired_enabled active=$desired_active (source: $desired_source); it will be re-applied to the restored unit after rollback."
+        if [ "$journal_loaded" = "0" ]; then
+            log_info "Captured original chell-cdclk-fix.service state: enabled=$desired_enabled active=$desired_active (source: $desired_source); it will be re-applied to the restored unit after rollback."
+        fi
     else
         log_warn "no captured original service state for chell-cdclk-fix.service in the manifest (no service record, no fresh-install unit record, and no legacy-cleanup opt-in); no positive ownership (no service record, no fresh-install unit record, no legacy-cleanup opt-in), so the service will not be stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
+    fi
+
+    # Record the derived state BEFORE quiesce/rollback/post-apply, so an
+    # interruption at any later step (including rollback consuming the
+    # manifest) is recoverable by the next --uninstall. Already-journaled
+    # runs reuse the original journal (never rewrite it here).
+    if [ "$svc_owned" = "1" ] && [ "$journal_loaded" = "0" ]; then
+        graphics_pending_service_state_write "$desired_enabled" "$desired_active" "$desired_source" "$svc_sanitized_fresh" || return 1
+        svc_journal_active=1
     fi
 
     # Checked quiesce of the OWNED installer unit before rollback;
@@ -1293,9 +1616,13 @@ uninstall_graphics() {
     # (future #54 lib). The true active state is preserved in
     # $svc_was_active above and re-applied onto the RESTORED unit
     # by the post-apply plain start below (and restored in the
-    # manifest by the rollback-failure upsert). Kill-window
-    # residual: killed between this sanitize and that upsert, a
-    # retry sees was_active=false and ends not-restarted.
+    # manifest by the rollback-failure upsert). This in-manifest
+    # sanitize is only about never starting a unit from a rollback
+    # record; it is NOT the durable retry source any more. The
+    # interruption-safe journal written before quiesce carries the
+    # true desired_active, so a kill in this window (or later, even
+    # after rollback consumed the record) resumes from the journal
+    # and re-applies the original active state.
     if [ "$svc_record_present" = "1" ] && [ "$svc_was_active" = "1" ]; then
         log_info "Sanitizing captured chell-cdclk-fix.service state in the manifest (was_enabled=$svc_was_enabled was_active=false) before rollback so rollback never starts the installer unit; the original active state will be re-applied to the restored unit after rollback."
         if ! graphics_upsert_service_record "$svc_was_enabled" 0; then
@@ -1314,19 +1641,20 @@ uninstall_graphics() {
     local rollback_stop_note=""
     rollback_component "graphics" || rollback_rc=$?
     if [ "$rollback_rc" -ne 0 ]; then
-        if [ "$svc_sanitized_fresh" = "1" ]; then
-            if graphics_upsert_service_record 0 0; then
-                rollback_svc_note="Sanitized fresh-install baseline service-state record (was_enabled=0 was_active=0) was preserved/restored in the manifest for retry."
+        # Single OWNED branch (journal or derived): always upsert the
+        # authoritative desired values, with no sanitized-fresh special
+        # case. The journal is retained on this path, so a failed upsert
+        # only warns -- the retry still knows the desired state even
+        # if rollback left the manifest record unusable.
+        if [ "$svc_owned" = "1" ]; then
+            if graphics_upsert_service_record "$desired_enabled" "$desired_active"; then
+                rollback_svc_note="Desired service-state record (was_enabled=$desired_enabled was_active=$desired_active, source: $desired_source) was preserved/restored in the manifest for retry."
             else
-                log_warn "Failed to restore sanitized fresh-install baseline chell-cdclk-fix.service state (was_enabled=0 was_active=0) into $svc_manifest_file; restore that state manually on retry."
-                rollback_svc_note="Sanitized fresh-install baseline service-state values (was_enabled=0 was_active=0) could not be restored; see warning above."
+                log_warn "Failed to restore chell-cdclk-fix.service state (was_enabled=$desired_enabled was_active=$desired_active source: $desired_source) into $svc_manifest_file; restore that state manually on retry."
+                rollback_svc_note="Desired service-state values (was_enabled=$desired_enabled was_active=$desired_active) could not be restored; see warning above."
             fi
-        elif [ "$svc_record_present" = "1" ]; then
-            if graphics_upsert_service_record "$svc_was_enabled" "$svc_was_active"; then
-                rollback_svc_note="Captured original service-state record (was_enabled=$svc_was_enabled was_active=$svc_was_active) was preserved/restored in the manifest for retry."
-            else
-                log_warn "Failed to restore captured chell-cdclk-fix.service state (was_enabled=$svc_was_enabled was_active=$svc_was_active) into $svc_manifest_file; restore that state manually on retry."
-                rollback_svc_note="Captured original service-state values (was_enabled=$svc_was_enabled was_active=$svc_was_active) could not be restored; see warning above."
+            if [ "$svc_journal_active" = "1" ]; then
+                rollback_svc_note="$rollback_svc_note The pending service-state journal is retained for retry, so the desired values survive even if the upsert failed."
             fi
         fi
         if [ "$quiesce_stop_done" = "1" ]; then
@@ -1534,6 +1862,17 @@ uninstall_graphics() {
             log_error "Failed to restore original chell-cdclk-fix.service state (enabled=$desired_enabled active=$desired_active source: $desired_source) onto the restored unit; desired state preserved/reinserted in the manifest for retry where possible. Fix the error and re-run --uninstall."
             rc=1
         fi
+        # Clear the journal only after the authoritative post-apply
+        # fully succeeded (including daemon-reload). A failed post-apply
+        # or daemon-reload keeps it for the retry; regeneration is a
+        # separate concern handled by its own marker below.
+        if [ "$svc_journal_active" = "1" ]; then
+            if [ "$svc_apply_fail" -eq 0 ] && [ "$rc_daemon" -eq 0 ]; then
+                graphics_pending_service_state_clear
+            else
+                log_info "Retaining pending service-state journal $journal_file because the service post-apply or daemon-reload did not fully succeed; the next --uninstall resumes from it."
+            fi
+        fi
     else
         log_warn "no captured original service state for chell-cdclk-fix.service; no positive ownership (no service record, no fresh-install unit record, no legacy-cleanup opt-in), so the service was not stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
     fi
@@ -1569,6 +1908,7 @@ show_help() {
     echo "  --uninstall, -u            Uninstall graphics fix and rollback configs"
     echo "                             Untracked worker/unit files are preserved unless CROS_GRAPHICS_REMOVE_UNTRACKED=1"
     echo "                             that opt-in also stops/disables a legacy unrecorded chell-cdclk-fix.service; without a service record, a fresh-install unit record, or the opt-in, the service is left completely alone"
+    echo "                             an interrupted uninstall with a pending service-state journal is resumed on the next --uninstall (graphics-service-state.pending.json in the manifest dir)"
     echo "  --dry-run, -n              Preview without modifying system"
     echo "  --allow-unverified         Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1; install paths only)"
     echo "                             Note: if lib/syscheck.sh is missing, install paths fail closed even with --dry-run"
