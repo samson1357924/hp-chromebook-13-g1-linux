@@ -999,6 +999,7 @@ assert_line_exact "Type=exec" "$UNIT_CONTENT" "unit Type=exec"
 assert_line_exact "StartLimitIntervalSec=60" "$UNIT_CONTENT" "unit StartLimitIntervalSec=60 bounds crash-churn"
 assert_line_exact "StartLimitBurst=5" "$UNIT_CONTENT" "unit StartLimitBurst=5 bounds crash-churn"
 assert_line_exact "TimeoutStopSec=30s" "$UNIT_CONTENT" "unit TimeoutStopSec=30s backstop"
+assert_line_exact "RuntimeDirectory=c640-battery-limit" "$UNIT_CONTENT" "unit provisions the battery-limit runtime directory"
 unit_section="$(sed -n '/^\[Unit\]/,/^\[Service\]/p' "$UNIT_FILE")"
 service_section="$(sed -n '/^\[Service\]/,/^\[Install\]/p' "$UNIT_FILE")"
 assert_line_exact "StartLimitIntervalSec=60" "$unit_section" "unit StartLimitIntervalSec=60 in [Unit] section"
@@ -1035,11 +1036,11 @@ fi
 # ---------------------------------------------------------------------------
 #
 # A path-substituted copy of the hook runs under `sh` against a
-# fake default file, a recording fake control binary and a fake
-# systemctl (active by default). Only the three absolute paths are
+# fake default file, captured-limit snapshot, recording fake control
+# binary and fake systemctl (active by default). All absolute paths are
 # substituted. The file content must be inert: command
 # substitutions, syntax errors and `exit` lines in it are never
-# executed, an invalid value warns on stderr and falls back to 90,
+# executed, an invalid value warns on stderr and skips evaluation,
 # and the hook always exits 0. While the service is not active the
 # hook stands down without parsing the file or calling the control
 # binary.
@@ -1047,6 +1048,9 @@ fi
 HOOK_FIX_DIR="$SANDBOX/hook-fix"
 mkdir -p "$HOOK_FIX_DIR"
 HOOK_FAKE_DEFAULT="$HOOK_FIX_DIR/fake-default"
+HOOK_FAKE_RUNTIME="$HOOK_FIX_DIR/runtime"
+HOOK_FAKE_LIMIT="$HOOK_FAKE_RUNTIME/limit"
+mkdir -p "$HOOK_FAKE_RUNTIME"
 HOOK_FAKE_LOG="$HOOK_FIX_DIR/fake-control.log"
 HOOK_FAKE_RC_FILE="$HOOK_FIX_DIR/fake-control-rc"
 HOOK_FAKE_SYSTEMCTL_LOG="$HOOK_FIX_DIR/fake-systemctl.log"
@@ -1082,12 +1086,14 @@ exit "${rc}"
 EOF
 chmod +x "$HOOK_FIX_DIR/systemctl"
 
-sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/systemctl|g" "$HOOK_FILE" > "$HOOK_COPY"
+sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/run/c640-battery-limit/limit|${HOOK_FAKE_LIMIT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/systemctl|g" "$HOOK_FILE" > "$HOOK_COPY"
 HOOK_COPY_CONTENT="$(cat "$HOOK_COPY")"
 assert_contains "${HOOK_FAKE_DEFAULT}" "$HOOK_COPY_CONTENT" "hook copy: default-file path substituted into sandbox"
+assert_contains "${HOOK_FAKE_LIMIT}" "$HOOK_COPY_CONTENT" "hook copy: captured-limit path substituted into sandbox"
 assert_contains "${HOOK_FIX_DIR}/c640-ec-control" "$HOOK_COPY_CONTENT" "hook copy: control binary path substituted into sandbox"
 assert_contains "${HOOK_FIX_DIR}/systemctl" "$HOOK_COPY_CONTENT" "hook copy: systemctl path substituted into sandbox"
 assert_not_contains "/etc/default/c640-battery-limit" "$HOOK_COPY_CONTENT" "hook copy: original default-file path absent"
+assert_not_contains "/run/c640-battery-limit/limit" "$HOOK_COPY_CONTENT" "hook copy: original captured-limit path absent"
 assert_not_contains "/usr/local/bin/c640-ec-control" "$HOOK_COPY_CONTENT" "hook copy: original control binary path absent"
 assert_not_contains "/usr/bin/systemctl" "$HOOK_COPY_CONTENT" "hook copy: original systemctl path absent"
 
@@ -1122,6 +1128,7 @@ hook_systemctl_log() {
 }
 
 printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook valid 85: rc0"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook valid 85: evaluates 85 as one argv"
@@ -1191,6 +1198,7 @@ printf '%s\n' 'BATTERY_LIMIT=85' 'NOTE="foo\"' 'BATTERY_LIMIT=90' 'line three"' 
 assert_hook_unsupported "escaped double quote at EOL hides assignment"
 
 printf '%s\n' 'NOTE="foo\"bar"' 'NOTE="even backslash pair\\"' 'BATTERY_LIMIT=85' > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook escaped single-line NOTE: rc0"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook escaped single-line NOTE: evaluates 85"
@@ -1247,16 +1255,23 @@ if [ "${C640_SYSTEMD_ENVFILE_CROSSCHECK:-0}" = "1" ]; then
     fi
 fi
 
-printf 'BATTERY_LIMIT=abc\n' > "$HOOK_FAKE_DEFAULT"
-run_hook post
-assert_rc_eq 0 "$HOOK_RC" "hook garbage abc: rc0 despite invalid value"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook garbage abc: falls back to 90"
-assert_contains "invalid BATTERY_LIMIT 'abc'" "$HOOK_ERR" "hook garbage abc: stderr warning names the value"
+assert_hook_invalid() {
+    label="$1"
+    value="$2"
+    printf 'BATTERY_LIMIT=%s\n' "$value" > "$HOOK_FAKE_DEFAULT"
+    run_hook post
+    assert_rc_eq 0 "$HOOK_RC" "hook ${label}: rc0 despite invalid value"
+    assert_rc_eq "" "$(hook_log)" "hook ${label}: skips battery-eval"
+    assert_contains "invalid BATTERY_LIMIT '${value}'" "$HOOK_ERR" "hook ${label}: stderr warning names the value"
+}
+
+assert_hook_invalid "garbage abc" "abc"
 
 # Unrelated shell syntax in the file is inert (the old sourcing
 # hook would have died here): a syntax-error line and an `exit`
 # line before a valid assignment change nothing.
 printf '%s\n' '!!!not shell(((' 'exit 9' 'BATTERY_LIMIT=85' > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook syntax-error/exit lines: rc0 (file inert)"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook syntax-error/exit lines: valid 85 still parsed"
@@ -1265,7 +1280,7 @@ rm -f "$HOOK_MARKER"
 printf 'BATTERY_LIMIT=$(touch %s)\n' "$HOOK_MARKER" > "$HOOK_FAKE_DEFAULT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook command-substitution value: rc0"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook command-substitution value: falls back to 90"
+assert_rc_eq "" "$(hook_log)" "hook command-substitution value: skips battery-eval"
 assert_contains '$(touch' "$HOOK_ERR" "hook command-substitution value: warning names the value"
 if [ ! -e "$HOOK_MARKER" ]; then
     ok
@@ -1274,46 +1289,34 @@ else
 fi
 
 rm -f "$HOOK_FAKE_DEFAULT"
+printf '90\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook missing default file: rc0"
 assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook missing default file: defaults to 90"
-assert_not_contains "ignoring invalid" "$HOOK_ERR" "hook missing default file: no invalid-value warning"
+assert_rc_eq "" "$HOOK_ERR" "hook missing default file: no invalid-value warning"
 
-printf 'BATTERY_LIMIT=999\n' > "$HOOK_FAKE_DEFAULT"
-run_hook post
-assert_rc_eq 0 "$HOOK_RC" "hook out-of-range 999: rc0"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook out-of-range 999: falls back to 90"
-assert_contains "invalid BATTERY_LIMIT '999'" "$HOOK_ERR" "hook out-of-range 999: stderr warning names the value"
+assert_hook_invalid "out-of-range 999" "999"
 
-printf 'BATTERY_LIMIT=10\n' > "$HOOK_FAKE_DEFAULT"
-run_hook post
-assert_rc_eq 0 "$HOOK_RC" "hook out-of-range 10: rc0"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook out-of-range 10: falls back to 90"
-assert_contains "invalid BATTERY_LIMIT '10'" "$HOOK_ERR" "hook out-of-range 10: stderr warning names the value"
+assert_hook_invalid "out-of-range 10" "10"
+assert_hook_invalid "zero" "0"
 
 printf 'BATTERY_LIMIT=085\n' > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook leading zeros 085: rc0"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook leading zeros 085: normalized to 85"
 assert_not_contains "battery-eval 085" "$(hook_log)" "hook leading zeros 085: not passed through verbatim"
 
-printf 'BATTERY_LIMIT=1000\n' > "$HOOK_FAKE_DEFAULT"
-run_hook post
-assert_rc_eq 0 "$HOOK_RC" "hook over-long 1000: rc0"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook over-long 1000: falls back to 90"
-assert_contains "invalid BATTERY_LIMIT '1000'" "$HOOK_ERR" "hook over-long 1000: stderr warning names the value"
+assert_hook_invalid "over-long 1000" "1000"
 
-printf 'BATTERY_LIMIT=12345678901234567890\n' > "$HOOK_FAKE_DEFAULT"
-run_hook post
-assert_rc_eq 0 "$HOOK_RC" "hook huge 20-digit: rc0"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook huge 20-digit: falls back to 90"
-assert_contains "invalid BATTERY_LIMIT '12345678901234567890'" "$HOOK_ERR" "hook huge 20-digit: stderr warning names the value"
+assert_hook_invalid "huge 20-digit" "12345678901234567890"
 
 printf 'BATTERY_LIMIT=\n' > "$HOOK_FAKE_DEFAULT"
+printf '90\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook empty value: rc0"
 assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook empty value: falls back to 90"
-assert_not_contains "ignoring invalid" "$HOOK_ERR" "hook empty value: no invalid-value warning"
+assert_rc_eq "" "$HOOK_ERR" "hook empty value: no invalid-value warning"
 
 {
     printf 'BATTERY_LIMIT=85'
@@ -1321,28 +1324,79 @@ assert_not_contains "ignoring invalid" "$HOOK_ERR" "hook empty value: no invalid
     head -c 1000 /dev/zero | tr '\0' '\t'
     printf '\n'
 } > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook trailing whitespace 85: rc0"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook trailing whitespace 85: evaluates 85"
 
-printf 'BATTERY_LIMIT=000\n' > "$HOOK_FAKE_DEFAULT"
-run_hook post
-assert_rc_eq 0 "$HOOK_RC" "hook all-zeros 000: rc0"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook all-zeros 000: falls back to 90"
-assert_contains "invalid BATTERY_LIMIT '000'" "$HOOK_ERR" "hook all-zeros 000: stderr warning names the value"
+assert_hook_invalid "all-zeros 000" "000"
 
 rm -f "$HOOK_MARKER"
 printf 'BATTERY_LIMIT=`touch %s`\n' "$HOOK_MARKER" > "$HOOK_FAKE_DEFAULT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook backtick value: rc0"
-assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook backtick value: falls back to 90"
+assert_rc_eq "" "$(hook_log)" "hook backtick value: skips battery-eval"
+assert_contains "invalid BATTERY_LIMIT" "$HOOK_ERR" "hook backtick value: warns on stderr"
 if [ ! -e "$HOOK_MARKER" ]; then
     ok
 else
     fail "hook backtick value: marker must not be created (file never executed)"
 fi
 
+# A live invalid edit while the daemon remains active must not replay the
+# default 90 over its retained 85 limit. Both resumes query active state.
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook live-edit daemon limit: initial 85 rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook live-edit daemon limit: initial active evaluation uses 85"
+printf 'BATTERY_LIMIT=100\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook live-edit invalid limit: rc0"
+assert_rc_eq "" "$(hook_log)" "hook live-edit invalid limit: no evaluation while daemon retains 85"
+assert_contains "invalid BATTERY_LIMIT '100'" "$HOOK_ERR" "hook live-edit invalid limit: warning names value"
+assert_rc_eq "systemctl is-active --quiet c640-battery-limit.service" "$(hook_systemctl_log)" "hook live-edit invalid limit: daemon still active, no stop/restart"
+
+# The resume hook only evaluates when the active daemon's published
+# normalized startup limit matches the current parsed setting.
+rm -f "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq "" "$(hook_log)" "hook live remove: skips evaluation while daemon retains 85"
+assert_contains "captured limit" "$HOOK_ERR" "hook live remove: warns about captured limit"
+
+printf 'BATTERY_LIMIT=\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq "" "$(hook_log)" "hook live empty edit: skips default 90 while daemon retains 85"
+assert_contains "captured limit" "$HOOK_ERR" "hook live empty edit: warns about captured limit"
+
+printf 'BATTERY_LIMIT=90\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq "" "$(hook_log)" "hook live valid edit 90: skips while daemon retains 85"
+assert_contains "captured limit" "$HOOK_ERR" "hook live valid edit 90: warns about captured limit"
+
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+rm -f "$HOOK_FAKE_LIMIT"
+run_hook post
+assert_rc_eq "" "$(hook_log)" "hook missing captured limit: skips evaluation"
+assert_contains "captured limit" "$HOOK_ERR" "hook missing captured limit: warns"
+
+printf '85\n' > "$HOOK_FAKE_LIMIT"
+chmod 000 "$HOOK_FAKE_LIMIT"
+run_hook post
+assert_rc_eq "" "$(hook_log)" "hook unreadable captured limit: skips evaluation"
+assert_contains "captured limit" "$HOOK_ERR" "hook unreadable captured limit: warns"
+chmod 600 "$HOOK_FAKE_LIMIT"
+
+# A service restart publishes its newly captured 90; the same valid edit
+# now matches and is evaluated.
+printf 'BATTERY_LIMIT=90\n' > "$HOOK_FAKE_DEFAULT"
+printf '90\n' > "$HOOK_FAKE_LIMIT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook restarted daemon snapshot 90: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook restarted daemon snapshot 90: evaluates matching limit"
+
 printf 'BATTERY_LIMIT=90\nBATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook duplicate last-wins: rc0"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook duplicate last-wins: last assignment evaluated"
@@ -1372,7 +1426,7 @@ printf 'BATTERY_LIMIT=abc\n' > "$HOOK_FAKE_DEFAULT"
 run_hook post 0 3
 assert_rc_eq 0 "$HOOK_RC" "hook stopped unit garbage limit: rc0"
 assert_rc_eq "" "$(hook_log)" "hook stopped unit garbage limit: control binary not called (gate before parse)"
-assert_not_contains "ignoring invalid" "$HOOK_ERR" "hook stopped unit garbage limit: no invalid-value warning (gate before parse)"
+assert_rc_eq "" "$HOOK_ERR" "hook stopped unit garbage limit: no invalid-value warning (gate before parse)"
 
 printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
 run_hook post 0 4
@@ -1385,8 +1439,12 @@ assert_rc_eq "" "$(hook_log)" "hook systemctl rc1 error: control binary not call
 assert_contains "fake systemctl error" "$HOOK_ERR" "hook systemctl rc1 error: systemctl stderr passes through"
 
 HOOK_COPY_MISSING="$HOOK_FIX_DIR/c640-ec-sleep-missing-systemctl.sh"
-sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/no-such-systemctl|g" "$HOOK_FILE" > "$HOOK_COPY_MISSING"
+sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/run/c640-battery-limit/limit|${HOOK_FAKE_LIMIT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/no-such-systemctl|g" "$HOOK_FILE" > "$HOOK_COPY_MISSING"
 assert_contains "${HOOK_FIX_DIR}/no-such-systemctl" "$(cat "$HOOK_COPY_MISSING")" "hook missing-systemctl copy: systemctl path pointed at nonexistent file"
+assert_not_contains "/etc/default/c640-battery-limit" "$(cat "$HOOK_COPY_MISSING")" "hook missing-systemctl copy: original default path absent"
+assert_not_contains "/run/c640-battery-limit/limit" "$(cat "$HOOK_COPY_MISSING")" "hook missing-systemctl copy: original captured-limit path absent"
+assert_not_contains "/usr/local/bin/c640-ec-control" "$(cat "$HOOK_COPY_MISSING")" "hook missing-systemctl copy: original control path absent"
+assert_not_contains "/usr/bin/systemctl" "$(cat "$HOOK_COPY_MISSING")" "hook missing-systemctl copy: original systemctl path absent"
 run_hook post 0 0 "$HOOK_COPY_MISSING"
 assert_rc_eq 0 "$HOOK_RC" "hook missing systemctl binary: rc0"
 assert_rc_eq "" "$(hook_log)" "hook missing systemctl binary: control binary not called"
@@ -2258,6 +2316,68 @@ start_daemon 85 3600 "$SANDBOX/daemon-interval-ok.out"
 wait_for_grep "interval: 3600s" "$SANDBOX/daemon-interval-ok.out" 10 || true
 stop_daemon
 assert_contains "interval: 3600s" "$(cat "$SANDBOX/daemon-interval-ok.out" 2> /dev/null || true)" "daemon interval 3600 accepted"
+
+# RuntimeDirectory publication: execute a path-substituted source copy so
+# the real daemon code runs without touching /run. The copy retains the
+# fixed-directory equality guard, substituted to this isolated fixture.
+DAEMON_RUNTIME_REPO="$SANDBOX/runtime-repo"
+DAEMON_RUNTIME_COPY="$DAEMON_RUNTIME_REPO/scripts/c640-ec-control.sh"
+DAEMON_RUNTIME_DIR="$SANDBOX/daemon-runtime"
+mkdir -p "$DAEMON_RUNTIME_REPO/scripts" "$DAEMON_RUNTIME_DIR"
+ln -s "$REPO_ROOT/lib" "$DAEMON_RUNTIME_REPO/lib"
+sed \
+    -e "s|/run/c640-battery-limit|${DAEMON_RUNTIME_DIR}|g" \
+    -e "s|/usr/local/lib/c640-ec|${DAEMON_RUNTIME_REPO}/lib|g" \
+    "$REPO_ROOT/scripts/c640-ec-control.sh" > "$DAEMON_RUNTIME_COPY"
+assert_not_contains "/run/c640-battery-limit" "$(cat "$DAEMON_RUNTIME_COPY")" "daemon runtime copy: no host runtime path remains"
+assert_not_contains "/usr/local/lib/c640-ec" "$(cat "$DAEMON_RUNTIME_COPY")" "daemon runtime copy: no host library fallback remains"
+if bash -n "$DAEMON_RUNTIME_COPY" 2> "$SANDBOX/daemon-runtime-syntax.err"; then
+    ok
+else
+    fail "daemon runtime copy syntax check: $(cat "$SANDBOX/daemon-runtime-syntax.err" 2> /dev/null || true)"
+fi
+
+start_runtime_copy_daemon() {
+    # $1=RUNTIME_DIRECTORY value $2=limit $3=output file
+    DAEMON_PID=""
+    (
+        export PATH="$STUB_BIN:$PATH"
+        export C640_BAT0_DIR="$BAT_DIR"
+        export C640_AC_DIR="$AC_DIR_FIX"
+        export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        export C640_ECTOOL_BIN="$STUB_BIN/ectool"
+        export C640_ALLOW_SEAMS=1
+        export C640_DAEMON_INTERVAL_S=30
+        export RUNTIME_DIRECTORY="$1"
+        exec bash "$DAEMON_RUNTIME_COPY" battery-daemon "$2"
+    ) > "$3" 2>&1 &
+    DAEMON_PID=$!
+}
+
+reset_bat
+set_cap 50
+set_behaviour "[auto] inhibit-charge"
+start_runtime_copy_daemon "$DAEMON_RUNTIME_DIR" 085 "$SANDBOX/daemon-runtime-publish.out"
+if wait_for_grep "85" "$DAEMON_RUNTIME_DIR/limit" 10; then
+    ok
+else
+    fail "daemon runtime publish: normalized 085 snapshot appears in isolated runtime directory"
+fi
+assert_rc_eq 85 "$(cat "$DAEMON_RUNTIME_DIR/limit" 2> /dev/null || true)" "daemon runtime publish: writes normalized 85"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "daemon runtime publish: TERM exits 0"
+
+printf 'sentinel\n' > "$DAEMON_RUNTIME_DIR/limit"
+: > "$FAKE_ECTOOL_LOG"
+start_runtime_copy_daemon "$SANDBOX/not-the-runtime-directory" 90 "$SANDBOX/daemon-runtime-mismatch.out"
+if wait_for_grep "chargecontrol normal" "$FAKE_ECTOOL_LOG" 10; then
+    ok
+else
+    fail "daemon runtime mismatch: first evaluation runs with isolated ectool stub"
+fi
+assert_rc_eq sentinel "$(cat "$DAEMON_RUNTIME_DIR/limit" 2> /dev/null || true)" "daemon runtime publish: refuses mismatched RUNTIME_DIRECTORY"
+stop_daemon
+assert_rc_eq 0 "$RUN_RC" "daemon runtime mismatch: TERM exits 0"
 
 # ---------------------------------------------------------------------------
 # 4b. Stage5: daemon degraded reason/streak logging, ectool re-probe,

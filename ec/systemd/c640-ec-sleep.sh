@@ -15,8 +15,9 @@
 # the hook under dash. A single awk pass reads the supported, single-line
 # subset (including whitespace and whole-value quotes). It is not a full
 # systemd EnvironmentFile parser. Unsupported constructs warn and skip
-# evaluation so the active daemon remains authoritative; simple invalid
-# numeric values still use the default 90 with a warning.
+# evaluation so the active daemon remains authoritative. Invalid nonempty
+# values warn and skip evaluation, preserving the active daemon's
+# current limit.
 #
 # Re-evaluation runs only while c640-battery-limit.service is active.
 # If it is not currently running (stopped, disabled and never started,
@@ -131,10 +132,11 @@ case "${1}" in
                 if [ "${config_state}" = missing ]; then
                     raw=""
                 fi
+                invalid_limit=0
                 case "${raw}" in
                     '') ;;
                     *[!0-9]* | ????*)
-                        printf '%s\n' "c640-ec-sleep: ignoring invalid BATTERY_LIMIT '${raw}' in /etc/default/c640-battery-limit; using default 90" >&2
+                        invalid_limit=1
                         ;;
                     *)
                         normalized="${raw}"
@@ -145,15 +147,22 @@ case "${1}" in
                             esac
                         done
                         if [ "${normalized}" -lt 20 ] || [ "${normalized}" -gt 95 ]; then
-                            printf '%s\n' "c640-ec-sleep: ignoring invalid BATTERY_LIMIT '${raw}' in /etc/default/c640-battery-limit; using default 90" >&2
+                            invalid_limit=1
                         else
                             limit="${normalized}"
                         fi
                         ;;
                 esac
-                # Surface failures to the journal, but never fail the hook.
-                if ! /usr/local/bin/c640-ec-control battery-eval "${limit}"; then
-                    echo "c640-ec-sleep: battery-eval failed (limit ${limit}%); charge state not confirmed on resume" >&2
+                if [ "${invalid_limit}" -eq 1 ]; then
+                    printf '%s\n' "c640-ec-sleep: invalid BATTERY_LIMIT '${raw}' in /etc/default/c640-battery-limit; skipping resume evaluation so the active daemon remains authoritative" >&2
+                else
+                    snapshot=/run/c640-battery-limit/limit
+                    if [ ! -f "${snapshot}" ] || [ -L "${snapshot}" ] || ! printf '%s\n' "${limit}" | cmp -s - "${snapshot}"; then
+                        printf '%s\n' "c640-ec-sleep: captured limit is missing, unreadable, or does not match configured limit '${limit}'; skipping resume evaluation so the active daemon remains authoritative" >&2
+                    elif ! /usr/local/bin/c640-ec-control battery-eval "${limit}"; then
+                        # Surface failures to the journal, but never fail the hook.
+                        echo "c640-ec-sleep: battery-eval failed (limit ${limit}%); charge state not confirmed on resume" >&2
+                    fi
                 fi
             fi
         fi

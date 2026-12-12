@@ -19,6 +19,9 @@ StartLimitBurst=5
 
 [Service]
 Type=exec
+# Cleared by systemd when the service stops; the daemon publishes its
+# normalized startup limit here for the resume hook.
+RuntimeDirectory=c640-battery-limit
 # Configurable via /etc/default/c640-battery-limit (BATTERY_LIMIT=85).
 # Fallback 90% if file absent. Override with: echo BATTERY_LIMIT=85 | sudo tee /etc/default/c640-battery-limit
 # After editing that file a RUNNING daemon keeps the limit captured at
