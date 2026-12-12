@@ -39,14 +39,7 @@
 4. 移除 EC 工具、電池保護服務（預設 90%；可傳入 `85` 等 20–95 值）與
    `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
-   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的
-   `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；它不會重新產生
-   bootloader 設定或 initramfs。之後請依發行版重新產生（Debian/Ubuntu：
-   `sudo update-grub && sudo update-initramfs -u`；Fedora/openSUSE：
-   `sudo grub2-mkconfig -o /boot/grub2/grub.cfg`；Arch：
-   `sudo grub-mkconfig -o /boot/grub/grub.cfg`；NixOS/systemd-boot/其他
-   載入器：其對應指令）並重新開機——在此之前，還原後的 `nomodeset` 在
-   GRUB 上可能不在實際啟動的項目中。**
+   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u`；Fedora：先以 `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt` 儲存，僅還原你自己已儲存的變更（例如僅重新加入已儲存檔案原有且你已移除的 `nomodeset`：`sudo grubby --update-kernel=ALL --args="nomodeset"`，或僅移除你已加入的 `pcie_aspm=force`：`sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`），以 `sudo grubby --info=ALL | grep -E '^(kernel|args)='` 驗證，再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：還原條目的 `options` 行 + 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
    之後的後備清理還會無條件移除 `/usr/local/bin/chell-cdclk-fix.sh` 與
    `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
    剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
@@ -108,9 +101,7 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
   ./ec/install-ec.sh --uninstall
   ```
 
-* **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；之後仍需重新
-  產生 bootloader/initramfs；共用 modprobe conf 若記錄於 power 之下，可能
-  保留）：
+* **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；rollback 後請依疑難排解第 9 節執行一次最終的成功 bootloader 重新產生與 initramfs 重建，僅在兩者都成功時才重新開機；共用 modprobe conf 若記錄於 power 之下，可能保留，若 power 之後移除／還原它，請在該之後再次執行重新產生與重建，僅在兩者都成功時才重新開機；Fedora BLS/`grubby` 編輯不在清單中——請依第 9 節僅還原你自己已儲存的變更）：
 
   ```bash
   ./scripts/fix-graphics.sh --uninstall

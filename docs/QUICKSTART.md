@@ -28,7 +28,7 @@ chmod +x setup.sh
 | **Power tuning** | `./setup.sh --power` |
 | **EC utility only** | `./setup.sh --ec` |
 | **Battery-limit service (default 90%; e.g. 85%; restart service if already running)** | `./ec/install-ec.sh --enable-battery-limit 85` |
-| **Graphics fix (remove nomodeset; Debian/Arch GRUB only — other distros: see below)** | `./setup.sh --graphics` or `./scripts/fix-graphics.sh` |
+| **Graphics fix (remove nomodeset; script: Debian/Arch GRUB only — other distros: see step 1 below and Troubleshooting §9)** | `./setup.sh --graphics` or `./scripts/fix-graphics.sh` |
 | **Hardware diagnostics** | `./setup.sh --check` or `./scripts/detect-hardware.sh` |
 | **Diagnostic bundle** | `./setup.sh --sysreport` |
 | **Dry-run preview** | `./setup.sh --all --dry-run` |
@@ -37,16 +37,19 @@ chmod +x setup.sh
 ## 📝 After Install
 
 1. **Graphics**: If you installed via safe graphics, run `./scripts/fix-graphics.sh`
-   then `sudo reboot` to enable `i915` acceleration (verify: `lsmod | grep i915`).
-   The script regenerates boot config only via Debian/Arch GRUB paths
-   (`update-grub` / `grub-mkconfig -o /boot/grub/grub.cfg`, plus an initramfs
-   update; failures are tolerated). On Fedora/openSUSE, regenerate with
-   `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` (plus
-   `sudo dracut --regenerate-all --force` if an initramfs rebuild is needed);
-   on NixOS, set kernel params via `boot.kernelParams` in
-   `configuration.nix` and run `sudo nixos-rebuild switch`; with
-   systemd-boot, update the loader entry. Verify the
-   generated config no longer has `nomodeset` (where applicable), then reboot.
+   first to enable `i915` acceleration. Script scope: it only attempts
+   Debian/Arch GRUB regeneration (failures are tolerated) in its
+   `nomodeset` branch, before writing the modprobe conf, and
+   `power/install-power.sh` writes the same modprobe conf with no rebuild
+   — so finish manually on every distro, with all files in place first:
+   Fedora — save with `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt`, then remove `nomodeset` with `sudo grubby --update-kernel=ALL --remove-args="nomodeset"`;
+   Debian/Ubuntu, Arch and openSUSE — remove `nomodeset` from
+   `/etc/default/grub` with `sudo sed -i 's/ *nomodeset//g' /etc/default/grub`, then regenerate with `sudo update-grub` / `sudo grub-mkconfig -o /boot/grub/grub.cfg` / `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` respectively;
+   NixOS — set `boot.kernelParams` in `configuration.nix`; systemd-boot —
+   edit the entry `options` line. Complete literals and the full order
+   rule are in the canonical §9 note in the
+   [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md). Then run **one**
+   final initramfs rebuild (`sudo update-initramfs -u` / `sudo dracut --regenerate-all --force` / `sudo mkinitcpio -P` / `sudo nixos-rebuild switch`, as applicable for your distro) **after** all files are in place, verify the active boot entry no longer has `nomodeset`, and reboot **only if** regeneration and the rebuild both succeeded. After reboot verify `cat /proc/cmdline` (no `nomodeset`), `lsmod | grep i915`, and `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` (expect `0 0 0` when the shipped modprobe conf applies).
 2. **Audio**: On kernel>=6.16 (new numbering), `aplay -l` should show
    `AVS I2S SSM4567` / `AVS I2S NAU8825` (PCM device `0` only) / `AVS HDMI`
    (devices `0-2`), `arecord -l` should show `AVS DMIC` (PCM device `0`), and a

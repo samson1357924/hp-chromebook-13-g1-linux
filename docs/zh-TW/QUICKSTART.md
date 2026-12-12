@@ -36,7 +36,7 @@ chmod +x setup.sh
 | **僅安裝電源管理調校** | `./setup.sh --power` |
 | **僅安裝 EC 工具** | `./setup.sh --ec` |
 | **啟用電池保護服務（預設 90%；範例 85%；若服務已在執行須 restart）** | `./ec/install-ec.sh --enable-battery-limit 85` |
-| **圖形修正（移除 nomodeset；僅 Debian/Arch GRUB——其他發行版見下方）** | `./setup.sh --graphics` 或 `./scripts/fix-graphics.sh` |
+| **圖形修正（移除 nomodeset；腳本僅處理 Debian/Arch GRUB——其他發行版見下方第 1 步與疑難排解第 9 節）** | `./setup.sh --graphics` 或 `./scripts/fix-graphics.sh` |
 | **系統硬體綜合診斷** | `./setup.sh --check` 或 `./scripts/detect-hardware.sh` |
 | **診斷封包** | `./setup.sh --sysreport` |
 | **預覽所有變更 (Dry-Run)** | `./setup.sh --all --dry-run` |
@@ -46,14 +46,7 @@ chmod +x setup.sh
 
 ## 📝 安裝後事項
 
-1. **圖形**：若經由安全圖形模式安裝，請執行 `./scripts/fix-graphics.sh` 後
-   `sudo reboot`，以啟用 `i915` 加速（驗證：`lsmod | grep i915`）。此腳本只會透過
-   Debian/Arch 的 GRUB 路徑重新產生開機設定（`update-grub`／
-   `grub-mkconfig -o /boot/grub/grub.cfg`，並更新 initramfs；失敗會被容忍）。
-   Fedora/openSUSE 請以 `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` 重新產生（如需重建 initramfs，再執行
-   `sudo dracut --regenerate-all --force`）；NixOS 請在 `configuration.nix` 以 `boot.kernelParams` 設定核心參數
-   並執行 `sudo nixos-rebuild switch`；systemd-boot 則請更新 loader entry。確認產生的設定中
-   不再有 `nomodeset`（適用時），再重新開機。
+1. **圖形**：若經由安全圖形模式安裝，請先執行 `./scripts/fix-graphics.sh` 以啟用 `i915` 加速。腳本範圍：它僅在 `nomodeset` 分支中、寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生（失敗會被容忍），而 `power/install-power.sh` 寫入相同 modprobe conf 但不做重建——因此請在所有檔案就位後，於每個發行版上手動完成：Fedora——先以 `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt` 儲存，再以 `sudo grubby --update-kernel=ALL --remove-args="nomodeset"` 移除 `nomodeset`；Debian/Ubuntu、Arch 與 openSUSE——以 `sudo sed -i 's/ *nomodeset//g' /etc/default/grub` 從 `/etc/default/grub` 移除 `nomodeset`，再分別以 `sudo update-grub`／`sudo grub-mkconfig -o /boot/grub/grub.cfg`／`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` 重新產生；NixOS——在 `configuration.nix` 設定 `boot.kernelParams`；systemd-boot——編輯條目的 `options` 行。完整指令字面值與完整順序規則見 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明。接著在所有檔案就位**後**執行**一次**最終 initramfs 重建（依發行版適用者：`sudo update-initramfs -u`／`sudo dracut --regenerate-all --force`／`sudo mkinitcpio -P`／`sudo nixos-rebuild switch`），驗證實際啟動條目已無 `nomodeset`，並**僅在**重新產生與重建都成功時才重新開機。重新開機後請驗證 `cat /proc/cmdline`（無 `nomodeset`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
 2. **音效**：在 kernel>=6.16（新編號）下，`aplay -l` 應顯示 `AVS I2S SSM4567`／
    `AVS I2S NAU8825`（僅 PCM device `0`）／`AVS HDMI`（devices `0-2`），
    `arecord -l` 應顯示 `AVS DMIC`（PCM device `0`）；快速試聽：

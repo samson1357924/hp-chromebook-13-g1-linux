@@ -24,11 +24,15 @@
 
   ```bash
   ./scripts/fix-graphics.sh
-  # or
-  sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo reboot
+  # Debian/Ubuntu 手動範例（僅此範例，不會安裝 modprobe conf——見第 11 節）：
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+  sudo update-grub
+  sudo update-initramfs -u
+  # Fedora BLS 範例：
+  sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
   ```
 
-  上方的 `update-grub` 僅為 Debian/Ubuntu 範例——請見第 9 節的發行版開機設定說明，依發行版重新產生設定後再重新開機。
+  此腳本僅在 `nomodeset` 分支中、寫入 modprobe conf 之前嘗試重建 initramfs，且這些嘗試容忍失敗（`|| true`）——因此執行腳本或手動編輯後，請先安裝／還原所有檔案，再執行**一次**最終的成功重新產生與 initramfs 重建、驗證實際啟動條目，僅在兩者都成功時才重新開機（openSUSE、Arch、NixOS 與 systemd-boot 的完整指令見下方第 9 節正典說明）。重新開機後，請驗證 `cat /proc/cmdline` 中已無 `nomodeset`，且 `lsmod | grep i915` 顯示 `i915`。
 
 ### 3. `xrandr` 只顯示 `None-1`／`simpledrm`／無背光
 * **先檢查**：確認主要驅動確為 `i915` 且背光裝置存在：`lsmod | grep i915`、`readlink /sys/class/drm/card*/device/driver`、`ls /sys/class/backlight/`。
@@ -208,9 +212,71 @@
 
   3. **確認省電守護程式已啟用**：`./setup.sh --power` 在 Debian/Fedora/Arch/openSUSE 家族會嘗試安裝 `thermald`＋`tlp` 並以 `--now` 啟用（啟用失敗會被忽略）；在 NixOS／不支援的發行版上不會安裝套件（請以宣告式或手動方式安裝），但設定檔仍會部署。請以 `systemctl is-active thermald tlp` 驗證——`./power/install-power.sh --check` 只會警告 `thermald` 未啟動，不會回報 `tlp` 或 `power-profiles-daemon` 未啟動。請使用 `power-profiles-daemon` **或** TLP，不要同時使用兩者。
 
-  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才以下方說明依發行版開機設定程序持久寫入，再重新開機。移除：從同一位置刪除該參數、重新產生設定、再重新開機。每種情況都請量測變更前後差異。
+  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才依下方正典說明持久寫入（Fedora：`sudo grubby --update-kernel=ALL --args="pcie_aspm=force"`；Debian/Ubuntu/openSUSE/Arch：將它加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再依說明重新產生並重建；NixOS：加入 `boot.kernelParams`；systemd-boot：加入該條目的 `options` 行），並驗證實際啟動條目，僅在設定產生與 initramfs 重建都成功時才重新開機，並重新量測。移除：以相同方式只撤銷該參數（Fedora：`sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`），重新產生並重建，僅在兩者都成功時才重新開機，並重新量測。每種情況都請量測變更前後差異。
 
-*發行版開機設定說明：Debian/Ubuntu 範例 `sudo update-grub`／`sudo update-initramfs -u`；Fedora/openSUSE `sudo grub2-mkconfig -o /boot/grub2/grub.cfg`（需要時另加 `sudo dracut --regenerate-all --force`）；Arch `sudo grub-mkconfig -o /boot/grub/grub.cfg`（另加 `sudo mkinitcpio -P`）；NixOS 在 `configuration.nix` 設定 `boot.kernelParams`（核心參數，例如 `pcie_aspm=force`）／`boot.extraModprobeConfig`（modprobe 選項，例如第 11 節的 `i915` 選項）並執行 `sudo nixos-rebuild switch`；systemd-boot／其他：更新 loader 條目。依你的發行版重新產生設定後再重新開機。*
+**發行版開機設定說明（正典）：本第 9 節說明為正典程序；快速上手指南第 1 步、上方第 2／11 節的簡短形式，以及 [UNINSTALL.md](UNINSTALL.md)，皆連結至此處。**
+
+* **順序規則——先寫入所有檔案，再做一次最終重建：** 先安裝或還原**所有**檔案（modprobe conf **與**核心參數），再執行**一次**最終成功的 bootloader 重新產生**與** initramfs 重建、驗證實際啟動條目，並**僅在兩者都成功時**才重新開機（腳本的 `|| true` 嘗試不算成功）。重新開機後請驗證：`cat /proc/cmdline`（無 `nomodeset`；僅在你已持久寫入該第 9 節實驗時才會有 `pcie_aspm=force`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
+* **腳本範圍：** `fix-graphics.sh` 僅在 `nomodeset` 分支中嘗試 Debian/Arch GRUB 重新產生（失敗以 `|| true` 容忍），且它在該嘗試**之後**才寫入 modprobe conf；`power/install-power.sh` 寫入相同 modprobe conf，但完全不做重建——因此即使腳本執行「成功」，在所有檔案就位後仍須手動執行最終重建（見下方）。
+
+**Debian/Ubuntu：**
+
+```bash
+sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+sudo update-grub
+sudo update-initramfs -u
+```
+
+第 9 節實驗則改為將 `pcie_aspm=force` 加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`（撤銷時僅移除該參數），再依上文重新產生並重建。
+
+**openSUSE（傳統 GRUB，無 BLS）：**
+
+```bash
+sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+sudo dracut --regenerate-all --force
+```
+
+`pcie_aspm=force` 的加入／移除經由 `GRUB_CMDLINE_LINUX_DEFAULT`，方式同上 Debian/Ubuntu。
+
+**Arch：**
+
+```bash
+sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+sudo grub-mkconfig -o /boot/grub/grub.cfg
+sudo mkinitcpio -P
+```
+
+若你在 Arch 上使用 dracut 而非 mkinitcpio，請以 `sudo dracut --regenerate-all --force` 取代上方的 `mkinitcpio` 行。`pcie_aspm=force` 的加入／移除經由 `GRUB_CMDLINE_LINUX_DEFAULT`。
+
+**Fedora（傳統 BLS）：核心參數為每個 BLS 條目經 `grubby` 設定**
+
+單獨使用 `grub2-mkconfig` 在此**不可靠**：若未通過支援的 `--update-bls-cmdline` 處理，它可能不改變 BLS 條目，而依 `GRUB_CMDLINE_LINUX` 重寫也可能捨棄僅經 grubby 加入的參數——因此請最後執行 `grubby` 並驗證。請先儲存目前參數（BLS／`grubby` 編輯包含手動編輯，皆**不在**安裝清單中）：
+
+```bash
+sudo grubby --info=ALL | tee ~/chell-grubby-before.txt
+sudo grubby --update-kernel=ALL --remove-args="nomodeset"
+sudo grubby --update-kernel=ALL --args="pcie_aspm=force"
+sudo grubby --info=ALL | grep -E '^(kernel|args)='
+sudo dracut --regenerate-all --force
+```
+
+僅在一次開機測試確實有幫助後，才使用 `pcie_aspm=force` 行（第 9 節）。`--update-kernel=ALL` 為持久寫入：它套用至所有條目（與已儲存的預設值，且通常也會更新 `GRUB_CMDLINE_LINUX`／`/etc/kernel/cmdline`），而 `DEFAULT` 或確切的 `kernel=` 路徑僅改變單一條目，並會在下次 kernel 更新時遺失。請依已儲存檔案、逐參數僅還原**你自己的**變更：僅在已儲存檔案中原有 `nomodeset` 且你已移除它時才重新加入；僅在你已加入 `pcie_aspm=force` 時才移除它；單一條目的 `nomodeset` 還原請經由該確切 kernel 路徑，不要使用 `ALL`。在 Silverblue/CoreOS（rpm-ostree）上，請使用 `sudo rpm-ostree kargs --delete=nomodeset`／`sudo rpm-ostree kargs --append=pcie_aspm=force`，重新開機，並以 `rpm-ostree kargs` 與 `cat /proc/cmdline` 驗證。
+
+**NixOS：**
+
+請在 `configuration.nix` 以宣告方式設定核心參數與 modprobe 選項——`boot.kernelParams`（例如第 9 節實驗的 `pcie_aspm=force`；`nomodeset` 只需不列出）與 `boot.extraModprobeConfig`，內容為隨附的兩行 `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 與 `options iwlwifi power_save=1 uapsd_disable=0`——再執行 `sudo nixos-rebuild switch`。不要經由手動編輯的 `/etc/default/grub` 或 `/etc/modprobe.d` 持久設定；移除方式是刪除 `configuration.nix` 中的參數／行，再次執行 `sudo nixos-rebuild switch`。
+
+**systemd-boot：**
+
+`sudo bootctl list` 會顯示條目路徑。ESP 掛載於 `/boot` 時：
+
+```bash
+sudo sed -i '/^options /s/ *nomodeset//g' /boot/loader/entries/*.conf
+grep -H '^options' /boot/loader/entries/*.conf
+```
+
+僅第 9 節實驗可將 `pcie_aspm=force` 加入所選條目的 `options` 行——請先 grep，且絕不加入重複參數。若 ESP 位於 `/efi` 或 `/boot/efi`，請改用該前綴取代 `/boot`。再執行你的發行版 initramfs 產生器（例如 `sudo update-initramfs -u`、`sudo dracut --regenerate-all --force` 或 `sudo mkinitcpio -P`）。
 
 ### 10. 蓋上盒蓋時筆電不會進入睡眠
 

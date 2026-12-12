@@ -21,12 +21,23 @@ This guide collects the most common problems encountered when installing and usi
 * **Solution**:
   ```bash
   ./scripts/fix-graphics.sh
-  # or
-  sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo reboot
+  # Debian/Ubuntu manual example only (does not install the modprobe conf — see §11):
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+  sudo update-grub
+  sudo update-initramfs -u
+  # Fedora BLS example:
+  sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
   ```
 
-  The `update-grub` above is the Debian/Ubuntu example — see the distro
-  boot-config note in §9; regenerate per your distro, then reboot.
+  The script attempts an initramfs rebuild only in its `nomodeset` branch,
+  before it writes the modprobe conf, and those attempts tolerate failure
+  (`|| true`) — so after the script or a manual edit, install/restore all
+  files first, run **one** final successful regeneration and initramfs
+  rebuild, verify the active boot entry, and reboot only if both
+  succeeded (complete literals for openSUSE, Arch, NixOS and systemd-boot
+  are in the canonical §9 note below). After reboot, verify
+  `cat /proc/cmdline` shows no `nomodeset` and `lsmod | grep i915` shows
+  `i915`.
 
 ### 3. `xrandr` shows only `None-1` / `simpledrm` / no backlight
 
@@ -355,20 +366,132 @@ This guide collects the most common problems encountered when installing and usi
      GRUB systems)** (append `pcie_aspm=force` to the `linux` line for
      that boot only); if it hangs, remove it there and boot normally. Only if a
      one-boot / one-sleep-cycle test actually helps, persist it via the
-     distro boot-config procedure in the note below, then reboot.
-     Removal: delete the parameter from the same place, regenerate,
-     reboot. Measure before/after in every case.
+     canonical note below (Fedora: `sudo grubby --update-kernel=ALL --args="pcie_aspm=force"`;
+     Debian/Ubuntu/openSUSE/Arch: add it to `GRUB_CMDLINE_LINUX_DEFAULT` in
+     `/etc/default/grub`, then regenerate and rebuild per the note; NixOS:
+     add it to `boot.kernelParams`; systemd-boot: add it to the entry
+     `options` line), verify the active boot entry, reboot only if
+     generation and the initramfs rebuild both succeeded, and remeasure.
+     Removal: undo only that token the same way (Fedora:
+     `sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`),
+     regenerate and rebuild, reboot only if both succeeded, and remeasure.
+     Measure before/after in every case.
 
-*Distro boot-config note: Debian/Ubuntu example `sudo update-grub` /
-`sudo update-initramfs -u`; Fedora/openSUSE
-`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` (plus
-`sudo dracut --regenerate-all --force` if a rebuild is needed); Arch
-`sudo grub-mkconfig -o /boot/grub/grub.cfg` (plus `sudo mkinitcpio -P`); NixOS
-`boot.kernelParams` (kernel parameters, e.g. `pcie_aspm=force`) /
-`boot.extraModprobeConfig` (modprobe options, e.g. the §11 `i915` options) in
-`configuration.nix` plus `sudo nixos-rebuild switch`; systemd-boot /
-other: update the loader entry. Regenerate per your distro, then
-reboot.*
+**Distro boot-config note (canonical): this §9 note is the canonical
+procedure; the short forms in Quick Start step 1, §2/§11 above, and
+[UNINSTALL.md](UNINSTALL.md) link here.**
+
+* **Order rule — all files first, then one final rebuild:** install or
+  restore **all** files first (the modprobe conf **and** the kernel
+  arguments), then run **one** final successful bootloader regeneration
+  **and** initramfs rebuild, verify the active boot entry, and
+  reboot **only if both succeeded** (the scripts' `|| true` attempts do not
+  count as success). After reboot, verify: `cat /proc/cmdline` (no
+  `nomodeset`; `pcie_aspm=force` only if you persisted that §9
+  experiment), `lsmod | grep i915`, and
+  `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`
+  (expect `0 0 0` when the shipped modprobe conf applies).
+* **Script scope:** `fix-graphics.sh` only attempts Debian/Arch GRUB
+  regeneration (with `|| true` failure tolerance) in its `nomodeset`
+  branch, and it writes the modprobe conf **after** that attempt;
+  `power/install-power.sh` writes the same modprobe conf with **no**
+  rebuild at all — so a manual final rebuild (below) is required even
+  after a "successful" script run, once every file is in place.
+
+**Debian/Ubuntu:**
+
+```bash
+sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+sudo update-grub
+sudo update-initramfs -u
+```
+
+For the §9 experiment, instead add `pcie_aspm=force` to
+`GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` (and remove only
+that token there to undo it), then regenerate and rebuild as above.
+
+**openSUSE (traditional GRUB, no BLS):**
+
+```bash
+sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+sudo grub2-mkconfig -o /boot/grub2/grub.cfg
+sudo dracut --regenerate-all --force
+```
+
+Add/remove `pcie_aspm=force` via `GRUB_CMDLINE_LINUX_DEFAULT` as for
+Debian/Ubuntu above.
+
+**Arch:**
+
+```bash
+sudo sed -i 's/ *nomodeset//g' /etc/default/grub
+sudo grub-mkconfig -o /boot/grub/grub.cfg
+sudo mkinitcpio -P
+```
+
+If you use dracut on Arch instead of mkinitcpio, run
+`sudo dracut --regenerate-all --force` instead of the `mkinitcpio`
+line. Add/remove `pcie_aspm=force` via `GRUB_CMDLINE_LINUX_DEFAULT`.
+
+**Fedora (traditional BLS): kernel arguments are per-BLS-entry via `grubby`**
+
+Plain `grub2-mkconfig` alone is **not reliable** here: it may leave the
+BLS entries unchanged unless `--update-bls-cmdline` is supported and
+passed through, and a rewrite from `GRUB_CMDLINE_LINUX` can drop
+grubby-only arguments — so run `grubby` **last** and verify. Save the
+current arguments first (BLS/`grubby` edits, including manual ones, are
+**not** in the install manifest):
+
+```bash
+sudo grubby --info=ALL | tee ~/chell-grubby-before.txt
+sudo grubby --update-kernel=ALL --remove-args="nomodeset"
+sudo grubby --update-kernel=ALL --args="pcie_aspm=force"
+sudo grubby --info=ALL | grep -E '^(kernel|args)='
+sudo dracut --regenerate-all --force
+```
+
+Use the `pcie_aspm=force` line (§9) only after a one-boot test helped.
+`--update-kernel=ALL` is persistent: it applies to all entries (and the
+saved defaults, and usually also updates `GRUB_CMDLINE_LINUX` /
+`/etc/kernel/cmdline`), whereas `DEFAULT` or an exact `kernel=` path
+changes a single entry only and is lost at the next kernel update.
+Restore **only your own** changes per the saved file, per token: re-add
+`nomodeset` only if the saved file had it and you removed it; remove
+`pcie_aspm=force` only if you added it; restore a single-entry
+`nomodeset` removal via that exact kernel path, not `ALL`. On
+Silverblue/CoreOS (rpm-ostree) use
+`sudo rpm-ostree kargs --delete=nomodeset` /
+`sudo rpm-ostree kargs --append=pcie_aspm=force`, reboot, and verify
+with `rpm-ostree kargs` and `cat /proc/cmdline`.
+
+**NixOS:**
+
+Set kernel parameters and modprobe options declaratively in
+`configuration.nix` — `boot.kernelParams` (e.g. `pcie_aspm=force` for
+the §9 experiment; simply do not list `nomodeset`) and
+`boot.extraModprobeConfig` with the shipped lines
+`options i915 enable_psr=0 enable_fbc=0 enable_dc=0` and
+`options iwlwifi power_save=1 uapsd_disable=0` — then run
+`sudo nixos-rebuild switch`. Do not persist these via hand-edited
+`/etc/default/grub` or `/etc/modprobe.d`; removal is deleting the
+tokens/lines in `configuration.nix` and running
+`sudo nixos-rebuild switch` again.
+
+**systemd-boot:**
+
+`sudo bootctl list` shows the entry paths. On an ESP mounted at `/boot`:
+
+```bash
+sudo sed -i '/^options /s/ *nomodeset//g' /boot/loader/entries/*.conf
+grep -H '^options' /boot/loader/entries/*.conf
+```
+
+For the §9 experiment only, append `pcie_aspm=force` to the chosen
+entry's `options` line — grep first and never add a duplicate token.
+If the ESP is at `/efi` or `/boot/efi`, use that prefix instead of
+`/boot`. Then run your distro's initramfs generator (e.g.
+`sudo update-initramfs -u`, `sudo dracut --regenerate-all --force`, or
+`sudo mkinitcpio -P`).
 
 ### 10. Closing the lid does not suspend
 

@@ -38,13 +38,22 @@ Removes: (list order is not execution order)
 5. Graphics fix (nomodeset removal).
    **Limitation: graphics uninstall restores/removes only the
    manifest-recorded files (including a recorded `/etc/default/grub`) and
-   disables `chell-cdclk-fix.service`; it does NOT regenerate the
-   bootloader configuration or initramfs. Afterwards regenerate per distro
-   (Debian/Ubuntu: `sudo update-grub && sudo update-initramfs -u`;
-   Fedora/openSUSE: `sudo grub2-mkconfig -o /boot/grub2/grub.cfg`; Arch:
-   `sudo grub-mkconfig -o /boot/grub/grub.cfg`; NixOS/systemd-boot/other
-   loaders: their equivalent) and reboot — until then a restored
-   `nomodeset` may not be in the active boot entry on GRUB.**
+   disables `chell-cdclk-fix.service`; power uninstall likewise rolls
+   back only recorded files (including the shared modprobe conf if power
+   owns its record); neither regenerates the bootloader configuration or
+   the initramfs, and manual Fedora BLS/`grubby` edits are not in the
+   manifest. After rollback has restored/removed the files, run one
+   final successful regeneration and initramfs rebuild per the canonical
+   §9 note in the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md)
+   (Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u`;
+   Fedora: save with `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt`, restore only your own saved changes (e.g. re-add only a `nomodeset` the saved file had and you removed with `sudo grubby --update-kernel=ALL --args="nomodeset"`, or remove only a `pcie_aspm=force` you added with `sudo grubby --update-kernel=ALL --remove-args="pcie_aspm=force"`), verify with `sudo grubby --info=ALL | grep -E '^(kernel|args)='`, then `sudo dracut --regenerate-all --force`;
+   openSUSE: `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`;
+   Arch: `sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`;
+   NixOS: restore `boot.kernelParams` / `boot.extraModprobeConfig` in `configuration.nix` + `sudo nixos-rebuild switch`;
+   systemd-boot: restore the entry `options` line + the distro initramfs rebuild), verify the active
+   boot entry, and reboot only if regeneration and the rebuild both
+   succeeded — until then a restored `nomodeset` or modprobe conf may
+   not be active. After reboot verify `cat /proc/cmdline` and `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`.**
    The fallback cleanup afterwards also removes
    `/usr/local/bin/chell-cdclk-fix.sh` and
    `/etc/systemd/system/chell-cdclk-fix.service` unconditionally, so it can
@@ -118,8 +127,14 @@ full-uninstall order handles them.
   ```
 
 * **Graphics only** (**see the graphics limitation in the one-click list
-  above**; bootloader/initramfs regeneration is still needed afterwards;
-  the shared modprobe conf may remain if it is recorded under power):
+  above**; after rollback, run one final successful bootloader
+  regeneration and initramfs rebuild per Troubleshooting §9, and
+  reboot only if both succeeded; the shared modprobe conf may remain if it is
+  recorded under power, and if power later removes/restores it, run the
+  regeneration and rebuild again after that and reboot only if both
+  succeeded; Fedora BLS/`grubby`
+  edits are not in the manifest — restore only your own saved changes
+  per §9):
 
   ```bash
   ./scripts/fix-graphics.sh --uninstall
