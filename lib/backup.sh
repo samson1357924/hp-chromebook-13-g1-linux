@@ -687,45 +687,218 @@ rollback_component() {
         return 0
     fi
 
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
         # Dry-run policy (mirrors backup_file_manifest_aware): a corrupt
         # manifest warns loudly but neither aborts the preview nor mutates
-        # anything; a real rollback would fail before touching any file.
-        # Validation mirrors the real rollback exactly (dict top level;
-        # records/services/groups must be lists when present, missing
-        # keys default to empty; any present "components" must be a list
-        # of non-empty strings) and reads via sudo -n like the real
-        # rollback, so a root-owned 0600 manifest does not warn spuriously
-        # for an unprivileged caller.
+        # anything. Structural validation mirrors the real rollback load
+        # (dict top level; records/services/groups must be lists when
+        # present, missing keys default to empty) and reads via sudo -n
+        # so a root-owned 0600 manifest does not warn spuriously for an
+        # unprivileged caller. The preview uses sudo -n (non-interactive)
+        # unlike the real rollback's plain sudo: password-required sudo
+        # therefore makes the preview warn (generic preview error) while
+        # a real run could prompt and succeed -- an accepted preview
+        # limitation, since a dry run must not block on a credential prompt.
+        # Per-record outcomes
+        # are classified below as in the real records loop, which runs
+        # services first and isolates each record: structural corruption
+        # fails before modifying anything, while malformed records are
+        # previewed as attributed failures (partial rollback) or
+        # unattributed kept-untouched notes, and shared records as kept
+        # for other owners (including legacy materialized co-owners).
+        # The preview itself never mutates anything.
         if ! command -v python3 > /dev/null 2>&1; then
             log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
-        elif ! sudo -n python3 -c '
-import json, sys
+        else
+            local preview_rc=0
+            sudo -n python3 -c '
+import fnmatch, json, os, sys
+
+manifest_path = sys.argv[1]
+target_comp = sys.argv[2]
+shared_wp_target = sys.argv[3] if len(sys.argv) > 3 else ""
+shared_modprobe_target = sys.argv[4] if len(sys.argv) > 4 else ""
+allowed_prefixes = tuple(sys.argv[5].split()) if len(sys.argv) > 5 else ()
+
+# Structural load validation only: exit 2 is reported by the caller as
+# fatal (a real rollback fails before modifying any files). Any other
+# preview failure exits nonzero but not 2, so the caller can warn
+# generically instead of claiming structural corruption.
 try:
-    with open(sys.argv[1]) as f:
+    with open(manifest_path) as f:
         d = json.load(f)
-    if not isinstance(d, dict):
-        sys.exit(1)
-    for key in ("records", "services", "groups"):
-        if not isinstance(d.get(key, []), list):
-            sys.exit(1)
-    for r in d.get("records", []):
-        if isinstance(r, dict) and "components" in r:
-            comps = r["components"]
-            if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
-                sys.exit(1)
 except Exception:
-    sys.exit(1)
-' "$MANIFEST_FILE" 2> /dev/null; then
-            log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
+    sys.exit(2)
+if not isinstance(d, dict):
+    sys.exit(2)
+for key in ("records", "services", "groups"):
+    if not isinstance(d.get(key, []), list):
+        sys.exit(2)
+
+def in_scope(path):
+    return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+
+# Keep in sync with the real rollback copies of entry_owners/counterpart_evidence/rec_owners below.
+def entry_owners(entry):
+    if not isinstance(entry, dict):
+        return []
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+evidence_records = list(d.get("records", []))
+evidence_services = list(d.get("services", []))
+evidence_groups = list(d.get("groups", []))
+
+def counterpart_evidence(counterpart, exclude_rec, requesting_component):
+    for entry in evidence_records:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            entry_target = entry.get("target")
+            return f"record {entry_target!r} owned by {counterpart}"
+    for entry in evidence_services:
+        if entry is exclude_rec:
+            continue
+        if isinstance(entry, dict) and entry.get("component") == requesting_component:
+            continue
+        if counterpart in entry_owners(entry):
+            service_name = entry.get("name")
+            return f"service {service_name!r} owned by {counterpart}"
+    for entry in evidence_groups:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            group_name = entry.get("group")
+            group_user = entry.get("user")
+            return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
+    return None
+
+SHARED_TARGET_PAIRS = {}
+if shared_wp_target:
+    SHARED_TARGET_PAIRS[shared_wp_target] = ("audio", "power")
+if shared_modprobe_target:
+    SHARED_TARGET_PAIRS[shared_modprobe_target] = ("power", "graphics")
+
+def rec_owners(rec):
+    if "components" in rec:
+        comps = rec["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return None, True
+        if comps:
+            owners = []
+            for c in comps:
+                if c not in owners:
+                    owners.append(c)
+            return owners, False
+    comp = rec.get("component")
+    return ([comp] if isinstance(comp, str) and comp else []), False
+
+def type_problem(rec, target):
+    if not isinstance(target, str) or not target:
+        return "target is not a non-empty string"
+    recorded_backup = rec.get("backup_path")
+    if recorded_backup is not None and not isinstance(recorded_backup, str):
+        return "backup_path is not a string"
+    return None
+
+PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
+
+if any(not isinstance(svc, dict) for svc in d.get("services", [])):
+    print("Dry-run rollback preview: malformed service entry (not an object) would fail a real rollback (service failure counted, malformed service record kept); valid services and sibling records may still be processed and persisted (partial rollback).")
+
+for rec in d.get("records", []):
+    owners_list = []
+    owners_malformed = False
+    comp = ""
+    try:
+        if not isinstance(rec, dict):
+            print(f"Dry-run rollback preview: malformed record (not an object) {rec!r} would fail a real rollback for every component and be kept; services may already have been restored before the failure and valid sibling records may still be processed and persisted (partial rollback).")
+            continue
+        comp = rec.get("component", "")
+        target = rec.get("target", "")
+        owners_list, owners_malformed = rec_owners(rec)
+        if owners_malformed:
+            if target_comp == "all" or comp == target_comp:
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            else:
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+            continue
+        materialized_counterpart = None
+        materialized_evidence = None
+        if target_comp != "all" and isinstance(target, str) and target in SHARED_TARGET_PAIRS and ("components" not in rec or rec.get("components") == []):
+            pair = SHARED_TARGET_PAIRS[target]
+            legacy_owner = comp if isinstance(comp, str) and comp else None
+            if legacy_owner in pair and target_comp == legacy_owner:
+                counterpart = pair[1] if legacy_owner == pair[0] else pair[0]
+                evidence = counterpart_evidence(counterpart, rec, target_comp)
+                if evidence is not None:
+                    materialized_counterpart = counterpart
+                    materialized_evidence = evidence
+                    owners_list = [legacy_owner, counterpart]
+        problem = type_problem(rec, target)
+        if target_comp == "all":
+            remaining_owners = []
+        elif target_comp in owners_list:
+            remaining_owners = [o for o in owners_list if o != target_comp]
+        else:
+            if problem is not None:
+                print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+            continue
+        if problem is not None:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            continue
+        real = os.path.realpath(target)
+        if real in PROTECTED_DIRS or not in_scope(real):
+            print(f"Dry-run rollback preview: record {target} would be skipped as out-of-scope and kept untouched.")
+            continue
+        if materialized_counterpart is not None:
+            print(f"Dry-run rollback preview: legacy shared record {target} would be KEPT via materialized co-owner {materialized_counterpart} (evidence: {materialized_evidence}); a real rollback would release {target_comp} without touching the file.")
+            continue
+        if remaining_owners:
+            remaining_str = ", ".join(remaining_owners)
+            print(f"Dry-run rollback preview: shared record {target} would be KEPT for other owners ({remaining_str}) after releasing {target_comp}; the file would be left in place.")
+    except Exception as e:
+        # Per-record isolation: the handler prints only {rec!r} (repr
+        # escapes NUL/lone surrogates) and the exception type name --
+        # never str(e) or a raw target, both of which may themselves be
+        # unencodable (e.g. a lone-surrogate target). No stdout
+        # reconfigure: strict encoding mirrors the real rollback, whose
+        # per-record try catches the same print/realpath failures.
+        problem = f"unpreviewable record ({type(e).__name__})"
+        safe_target_comp = target_comp.encode("ascii", "backslashreplace").decode("ascii") if isinstance(target_comp, str) else repr(target_comp)
+        attributed = (
+            target_comp == "all"
+            or not isinstance(rec, dict)
+            or (owners_malformed and comp == target_comp)
+            or (not owners_malformed and target_comp in owners_list)
+        )
+        if attributed:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+        else:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
+        continue
+' "$MANIFEST_FILE" "$target_comp" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" "$allowed_prefixes" 2> /dev/null || preview_rc=$?
+            if [ "$preview_rc" -eq 2 ]; then
+                log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail before modifying any files. Fix or remove it manually."
+            elif [ "$preview_rc" -ne 0 ]; then
+                log_warn "Dry-run rollback preview could not complete (unexpected preview error); treat per-record outcomes as unknown and fix the manifest/preview issue."
+            fi
         fi
         return 0
     fi
 
     if command -v python3 > /dev/null 2>&1; then
-        local allowed_prefixes
-        allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
         local py_rc=0
         sudo python3 -c '
 import json, os, sys, shutil, glob, fnmatch, tempfile
@@ -886,6 +1059,7 @@ if shared_wp_target:
 if shared_modprobe_target:
     SHARED_TARGET_PAIRS[shared_modprobe_target] = ("power", "graphics")
 
+# Keep in sync with the dry-run preview copies of entry_owners/counterpart_evidence/rec_owners above.
 def entry_owners(entry):
     # Owners of any manifest entry (record, service, or group): a
     # non-empty valid "components" list wins; otherwise (absent, empty,
@@ -1100,7 +1274,12 @@ for rec in records:
             print(f"  [SKIPPED OUT-OF-SCOPE TARGET] {target}", file=sys.stderr)
             remaining_records.append(rec)
             continue
-        print(f"Processing rollback for: {target} (component: {comp})")
+        # Name the requesting component, not the legacy first owner in
+        # "component": for a shared record rolled back by a non-first
+        # owner the latter misattributes the rollback. For "all" there
+        # is no single requester, so keep the per-record component.
+        display_comp = comp if target_comp == "all" else target_comp
+        print(f"Processing rollback for: {target} (component: {display_comp})")
         if remaining_owners:
             # Shared file with other owners remaining: release only this
             # component. The file (and its first-install baseline backup)
