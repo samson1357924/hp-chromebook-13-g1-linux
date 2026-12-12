@@ -5,10 +5,10 @@
 # 🛠️ 疑難排解與避坑 FAQ (Troubleshooting & Pitfall Guide)
 
 > [!CAUTION]
-> **指紋章節適用性**：§5–§8、§13 為 HP Pro c640 (Dratini) 歷史殘留，**HP Chromebook 13 G1 (Chell) 無指紋硬體**（見 [COMPATIBILITY.md](COMPATIBILITY.md)），請忽略；僅作 c640 交叉參考。Chell 相關章節為 §1–§4、§9–15。
+> **指紋章節適用性**：§5–§8、§13 為 HP Pro c640 (Dratini) 歷史殘留，**HP Chromebook 13 G1 (Chell) 無指紋硬體**（見 [COMPATIBILITY.md](COMPATIBILITY.md)），請忽略；僅作 c640 交叉參考。Chell 相關章節為 §1–§4、§9–16。
 
 本文整理了在 **HP Chromebook 13 G1 (Google `chell`)** 安裝與使用 Linux 時
-最常遇到的十五大問題與根本解決之道。
+最常遇到的十六大問題與根本解決之道。
 
 ---
 
@@ -360,3 +360,13 @@
   2. 該服務採用守護程式 (`battery-daemon 90`) 搭配 `sysinit.target` 開機提早啟動與 `systemd-sleep` 喚醒鉤子，
      主動下達 0 mA AC 旁路 (`idle` / `inhibit-charge`)，無需依賴 EC Sustainer 即可精準控電。
   3. 執行 `c640-ec-control status` 或 `ectool battery` 驗證（目前充電電流應為 `0 mA`）。
+
+---
+
+## 📌 其他
+
+### 16. 單一模組解除安裝後共享檔案仍存在
+
+* **症狀**：移除單一模組後，共享檔案仍在磁碟上，看似解除安裝失敗。
+* **根本原因**：若另一模組仍是擁有者，這是預期行為——rollback 會記錄 `[KEPT SHARED FILE]`（舊版記錄依其他 manifest 證據調和時另有 `[MATERIALIZED CO-OWNER]`）。共享檔案為 `/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf`（音訊＋電源）與 `/etc/modprobe.d/99-hp-chell-power.conf`（電源＋顯示）。
+* **檢查／解決方法**：檢查 `/var/lib/cros-enablement/install-manifest.json` 中該目標記錄的 `components` 擁有者；再解除安裝剩餘模組，或執行全自動 `./setup.sh --uninstall` 還原／移除它。詳見 [UNINSTALL](UNINSTALL.md)。

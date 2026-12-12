@@ -94,7 +94,12 @@ backup_file_manifest_aware() {
     # tracked target does not re-back up, but is appended to the record's
     # "components" owners, and the file is only restored/removed when the
     # LAST owner rolls back. The legacy "component" field stays populated
-    # with the first owner for downgrade/mixed-version readers.
+    # with the first owner for downgrade/mixed-version readers. That field
+    # only prevents misparsing by older readers; it does NOT make a
+    # first-owner rollback by old code safe (old code reads only the first
+    # owner and would remove/restore a shared file other owners still
+    # need). Run a full uninstall with new code before downgrading; see
+    # the downgrade section in docs/UNINSTALL.md.
     local target="$1" component="$2" force="${3:-0}"
     local existed=0
     if [ -e "$target" ] || [ -L "$target" ]; then
@@ -925,7 +930,10 @@ def type_problem(rec, target):
 # target, valid "components" when present, and backup_path absent,
 # None, or a string. The evidence snapshot above holds the originals
 # (merged copies never `is` a snapshot entry), so duplicate-evidence
-# semantics mirror the real side exactly.
+# semantics mirror the real side exactly. Shared-target residual,
+# mirroring the real grouping comment: a rollback by a non-first
+# legacy owner is unattributed (the merged record reads as the first
+# owner only, no materialization), so it keeps the record untouched.
 def _grouping_owners(entry):
     comps = entry.get("components")
     if isinstance(comps, list) and comps:
@@ -1556,7 +1564,10 @@ for rec in records:
             # must stay in place for the remaining owners, so no filesystem
             # action happens here. Persist the record with the remaining
             # owners ("component" tracks the first remaining owner for
-            # legacy readers).
+            # legacy readers). That legacy field only prevents
+            # misparsing by older readers; it does NOT make an old-code
+            # first-owner rollback safe. See the downgrade section in
+            # docs/UNINSTALL.md.
             if materialized_counterpart is not None:
                 print(f"  [MATERIALIZED CO-OWNER] {target}: legacy record listed only {target_comp}; counterpart {materialized_counterpart} has other manifest evidence ({materialized_evidence}); treating {materialized_counterpart} as co-owner and releasing {target_comp} without touching the file. Re-run the {materialized_counterpart} installer to confirm ownership; a full uninstall needs no reconciliation.")
             released = dict(rec)
