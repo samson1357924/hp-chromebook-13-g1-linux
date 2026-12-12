@@ -1074,7 +1074,7 @@ assert_rc_eq "" "$HOOK_ERR" "hook valid 85: no warning"
 assert_rc_eq "" "$HOOK_OUT" "hook valid 85: silent stdout"
 assert_rc_eq "systemctl is-active --quiet c640-battery-limit.service" "$(hook_systemctl_log)" "hook valid 85: single is-active gate query"
 
-# systemd EnvironmentFile parity: space after `=`, indentation,
+# Supported single-line subset: space after `=`, indentation,
 # surrounding quotes and CRLF all parse to the same value.
 printf 'BATTERY_LIMIT= 85\n' > "$HOOK_FAKE_DEFAULT"
 run_hook post
@@ -1100,6 +1100,97 @@ printf 'BATTERY_LIMIT=85\r\n' > "$HOOK_FAKE_DEFAULT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook CRLF 85: rc0"
 assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook CRLF 85: evaluates 85"
+
+# Unsupported EnvironmentFile constructs must defer to the active daemon,
+# rather than silently evaluating the hook's default 90.
+assert_hook_unsupported() {
+    label="$1"
+    run_hook post
+    assert_rc_eq 0 "$HOOK_RC" "hook ${label}: rc0"
+    assert_rc_eq "" "$(hook_log)" "hook ${label}: skips battery-eval"
+    assert_contains "unsupported or unreadable" "$HOOK_ERR" "hook ${label}: warns on stderr"
+}
+
+printf 'BATTERY_LIMIT=8\\\n5\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "continuation"
+
+printf 'BATTERY_LIMIT=85\nNOTE="line one\nBATTERY_LIMIT=90\nline three"\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "multiline quote hides assignment"
+
+printf 'BATTERY_LIMIT=85\nNOTE="unterminated\nBATTERY_LIMIT=90\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "unterminated quote"
+
+printf 'BATTERY_LIMIT="85"junk\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "malformed quote tail"
+
+printf 'BATTERY_LIMIT=85"junk\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "double quote in unquoted limit"
+
+printf "BATTERY_LIMIT=85'junk\n" > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "single quote in unquoted limit"
+
+printf 'BATTERY_LIMIT=8\\5\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "BATTERY_LIMIT escape"
+
+printf '%s\n' 'BATTERY_LIMIT=85' 'NOTE="foo\"' 'BATTERY_LIMIT=90' 'line three"' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "escaped double quote at EOL hides assignment"
+
+printf '%s\n' 'NOTE="foo\"bar"' 'NOTE="even backslash pair\\"' 'BATTERY_LIMIT=85' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook escaped single-line NOTE: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook escaped single-line NOTE: evaluates 85"
+assert_rc_eq "" "$HOOK_ERR" "hook escaped single-line NOTE: no warning"
+
+printf '\357\273\277BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "BOM"
+
+printf 'BATTERY_LIMIT=85\rjunk\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "embedded CR"
+
+printf 'BATTERY_LIMIT=85\000\n' > "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "NUL"
+
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+chmod 000 "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "unreadable config"
+chmod 600 "$HOOK_FAKE_DEFAULT"
+
+rm -f "$HOOK_FAKE_DEFAULT"
+mkdir "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "nonregular config"
+
+rmdir "$HOOK_FAKE_DEFAULT"
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FIX_DIR/symlink-target"
+ln -s "$HOOK_FIX_DIR/symlink-target" "$HOOK_FAKE_DEFAULT"
+assert_hook_unsupported "symlink config"
+rm -f "$HOOK_FAKE_DEFAULT" "$HOOK_FIX_DIR/symlink-target"
+
+# Inactive service skips parsing entirely, including unsupported syntax.
+printf 'BATTERY_LIMIT=8\\\n5\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post 0 3
+assert_rc_eq 0 "$HOOK_RC" "hook inactive unsupported config: rc0"
+assert_rc_eq "" "$(hook_log)" "hook inactive unsupported config: no battery-eval"
+assert_rc_eq "" "$HOOK_ERR" "hook inactive unsupported config: silent"
+
+# Optional real systemd parser comparison. This starts only transient
+# printenv processes with private, test-generated EnvironmentFiles; it
+# never invokes the EC control binary or changes a persistent unit.
+if [ "${C640_SYSTEMD_ENVFILE_CROSSCHECK:-0}" = "1" ]; then
+    if command -v systemd-run > /dev/null 2>&1 && systemctl --user show-environment > /dev/null 2>&1; then
+        SYSTEMD_ENVFILE_FIX="$HOOK_FIX_DIR/systemd-envfile"
+        printf 'BATTERY_LIMIT=8\\\n5\n' > "$SYSTEMD_ENVFILE_FIX"
+        SYSTEMD_ENVFILE_OUT="$(systemd-run --user --quiet --wait --pipe --collect --property="EnvironmentFile=${SYSTEMD_ENVFILE_FIX}" /usr/bin/printenv BATTERY_LIMIT 2> /dev/null)" || SYSTEMD_ENVFILE_OUT=""
+        assert_rc_eq 85 "$SYSTEMD_ENVFILE_OUT" "systemd EnvironmentFile continuation parser cross-check"
+        printf 'BATTERY_LIMIT=85\nNOTE="line one\nBATTERY_LIMIT=90\nline three"\n' > "$SYSTEMD_ENVFILE_FIX"
+        SYSTEMD_ENVFILE_OUT="$(systemd-run --user --quiet --wait --pipe --collect --property="EnvironmentFile=${SYSTEMD_ENVFILE_FIX}" /usr/bin/printenv BATTERY_LIMIT 2> /dev/null)" || SYSTEMD_ENVFILE_OUT=""
+        assert_rc_eq 85 "$SYSTEMD_ENVFILE_OUT" "systemd EnvironmentFile multiline quote parser cross-check"
+        printf '%s\n' 'BATTERY_LIMIT=85' 'NOTE="foo\"' 'BATTERY_LIMIT=90' 'line three"' > "$SYSTEMD_ENVFILE_FIX"
+        SYSTEMD_ENVFILE_OUT="$(systemd-run --user --quiet --wait --pipe --collect --property="EnvironmentFile=${SYSTEMD_ENVFILE_FIX}" /usr/bin/printenv BATTERY_LIMIT 2> /dev/null)" || SYSTEMD_ENVFILE_OUT=""
+        assert_rc_eq 85 "$SYSTEMD_ENVFILE_OUT" "systemd EnvironmentFile escaped multiline quote parser cross-check"
+    else
+        printf '%s\n' "SKIP: systemd-run --user EnvironmentFile cross-check unavailable"
+    fi
+fi
 
 printf 'BATTERY_LIMIT=abc\n' > "$HOOK_FAKE_DEFAULT"
 run_hook post

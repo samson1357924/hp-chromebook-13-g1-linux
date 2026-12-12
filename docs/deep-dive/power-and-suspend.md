@@ -10,7 +10,10 @@ Chell exposes `[s2idle] deep` (s2idle default, deep available; no hardware S0ix 
   restart a running daemon with `sudo systemctl restart c640-battery-limit`;
   enable via `./ec/install-ec.sh --enable-battery-limit 85`)
   — `Restart=always` covers crashes, not explicit `systemctl stop`
-  (stop is intentional maintenance).
+  (stop is intentional maintenance). Keep the config to single-line
+  assignments; unsupported syntax warns and skips resume evaluation.
+  For a manual battery-full/idle mode, stop the service first, then issue
+  the command (stopping itself restores automatic charging).
 - Keyboard backlight follow idle (opt-in): `power/kbd-follow-idle.sh` +
   `power/systemd/user/kbd-backlight-follow-idle.service`
   — enabled via `./ec/install-ec.sh --enable-kbd-follow-idle`
