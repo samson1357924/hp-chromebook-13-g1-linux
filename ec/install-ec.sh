@@ -341,6 +341,56 @@ enable_battery_service() {
     local verify_ok=1
     local advisory_ok=1
     local success_suffix=""
+    local previous_invocation=""
+    local previous_invocation_known=0
+    local was_active=0
+    local current_invocation=""
+    local snapshot_state=""
+    local publication_attempt=0
+
+    valid_invocation_id() {
+        [[ "$1" =~ ^[0-9a-f]{32}$ ]] && [[ "$1" =~ [1-9a-f] ]]
+    }
+
+    verify_battery_generation() {
+        local expected_id="$1"
+        local actual_id=""
+        if ! systemctl is-active --quiet c640-battery-limit.service \
+            || ! systemctl is-enabled --quiet c640-battery-limit.service; then
+            snapshot_state="service is not both active and enabled"
+            return 1
+        fi
+        if ! actual_id="$(systemctl show c640-battery-limit.service -p InvocationID --value 2> /dev/null)" \
+            || ! valid_invocation_id "$actual_id" \
+            || [ "$actual_id" != "$expected_id" ]; then
+            snapshot_state="missing or stale invocation marker (manager InvocationID is missing, invalid, or changed)"
+            return 1
+        fi
+        if sudo test -L /run/c640-battery-limit/invocation \
+            || ! sudo test -f /run/c640-battery-limit/invocation \
+            || ! printf '%s\n' "$expected_id" | sudo cmp -s - /run/c640-battery-limit/invocation; then
+            snapshot_state="missing or stale invocation marker"
+            return 1
+        fi
+        if sudo test -L /run/c640-battery-limit/limit \
+            || ! sudo test -f /run/c640-battery-limit/limit; then
+            snapshot_state="missing effective-limit snapshot"
+            return 1
+        fi
+        if ! printf '%s\n' "$pct" | sudo cmp -s - /run/c640-battery-limit/limit; then
+            snapshot_state="effective-limit mismatch (daemon snapshot is not ${pct})"
+            return 1
+        fi
+        if ! systemctl is-active --quiet c640-battery-limit.service \
+            || ! systemctl is-enabled --quiet c640-battery-limit.service \
+            || ! actual_id="$(systemctl show c640-battery-limit.service -p InvocationID --value 2> /dev/null)" \
+            || [ "$actual_id" != "$expected_id" ]; then
+            snapshot_state="missing or stale invocation marker (service changed during verification)"
+            return 1
+        fi
+        snapshot_state="verified"
+        return 0
+    }
 
     cleanup_envfile_backup() {
         local backup_dir="$1"
@@ -575,6 +625,13 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # the settle verify below is observability only and
         # never gates install success.
         if systemctl is-active --quiet c640-battery-limit.service; then
+            was_active=1
+            if ! previous_invocation="$(systemctl show c640-battery-limit.service -p InvocationID --value 2> /dev/null)" \
+                || ! valid_invocation_id "$previous_invocation"; then
+                previous_invocation=""
+            else
+                previous_invocation_known=1
+            fi
             if ! sudo systemctl restart c640-battery-limit.service; then
                 log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; restart manually: systemctl restart c640-battery-limit"
                 return 1
@@ -583,9 +640,9 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
             log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; start manually: systemctl enable --now c640-battery-limit"
             return 1
         fi
-        # Settle, then verify BOTH running and enabled before any
-        # success claim: a unit that crashes right after start
-        # reports rc 0 from (re)start but is not actually running.
+        # Settle, then verify BOTH running and enabled. The invocation
+        # marker plus limit snapshot prove the daemon actually captured
+        # this requested limit rather than an administrator drop-in value.
         sleep 2
         verify_ok=1
         systemctl is-active --quiet c640-battery-limit.service || verify_ok=0
@@ -594,15 +651,37 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
             log_error "BATTERY_LIMIT=$pct written to $default_file but daemon is not running and enabled with the new limit after (re)start; enable manually: sudo systemctl enable c640-battery-limit; restart manually: sudo systemctl restart c640-battery-limit"
             return 1
         fi
+        if ! current_invocation="$(systemctl show c640-battery-limit.service -p InvocationID --value 2> /dev/null)" \
+            || ! valid_invocation_id "$current_invocation" \
+            || { [ "$was_active" = "1" ] && [ "$previous_invocation_known" != "1" ]; } \
+            || { [ "$previous_invocation_known" = "1" ] && [ "$current_invocation" = "$previous_invocation" ]; }; then
+            snapshot_state="missing or stale invocation marker (no valid fresh manager invocation ID)"
+        else
+            snapshot_state="effective-limit snapshot not published yet"
+            for ((publication_attempt = 0; publication_attempt < 10; publication_attempt++)); do
+                if verify_battery_generation "$current_invocation"; then
+                    break
+                fi
+                sleep 0.25
+            done
+        fi
+        if [ "$snapshot_state" != "verified" ]; then
+            log_error "The effective limit could not be verified for ${pct}% ($snapshot_state); refusing to claim it is running. Check systemctl cat c640-battery-limit.service and its drop-ins, then inspect journalctl -u c640-battery-limit."
+            return 1
+        fi
         # Advisory only: surface whether a backend confirms the
         # charge state right now. The daemon keeps retrying even
         # if this fails, so it warns (with a success-banner suffix)
         # but must not fail the install.
         if ! sudo /usr/local/bin/c640-ec-control battery-eval "$pct"; then
             advisory_ok=0
-            log_warn "Advisory check did not confirm charge state at install time; the daemon is running with the new limit and will keep retrying — see journalctl -u c640-battery-limit"
+        fi
+        if ! verify_battery_generation "$current_invocation"; then
+            log_error "The effective limit could not be verified after advisory evaluation ($snapshot_state); refusing to claim it is running. Check systemctl cat c640-battery-limit.service and its drop-ins, then inspect journalctl -u c640-battery-limit."
+            return 1
         fi
         if [ "$advisory_ok" != "1" ]; then
+            log_warn "Advisory check did not confirm charge state at install time; the verified daemon remains active with the effective limit and will keep retrying — see journalctl -u c640-battery-limit"
             success_suffix=" (charge state NOT yet confirmed by advisory check; daemon running with new limit and retrying)"
         fi
         log_success "${pct}% Battery protection service and resume hook enabled! (BATTERY_LIMIT=$pct in $default_file; daemon running with the new limit)${success_suffix}"

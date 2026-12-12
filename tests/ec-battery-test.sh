@@ -54,6 +54,13 @@ export FAKE_SYSTEMCTL_FAIL=""
 export FAKE_SYSTEMCTL_SHOW_FAIL=0
 export FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
 export FAKE_SYSTEMCTL_CRASH_AFTER_START=0
+export FAKE_SYSTEMCTL_EFFECTIVE_PCT=""
+export FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE=normal
+export FAKE_SYSTEMCTL_INVOCATION_CHANGE_AFTER=""
+export FAKE_ADVISORY_CHANGE_INVOCATION=0
+export FAKE_ADVISORY_STOP_SERVICE=0
+export FAKE_RUNTIME_ROOT="$SANDBOX/runtime"
+mkdir -p "$FAKE_RUNTIME_ROOT"
 export FAKE_ECTOOL_LOG="$SANDBOX/ectool.log"
 export FAKE_ECTOOL_MODE=ok
 export FAKE_ECTOOL_MODE_FILE="$SANDBOX/ectool-mode"
@@ -159,9 +166,11 @@ chmod +x "$STUB_BIN/ectool"
 
 cat > "$STUB_BIN/systemctl" << 'EOF'
 #!/usr/bin/env bash
-# Stateful fake systemctl: tracks enabled/active files, a generation
-# counter bumped whenever the unit (re)starts with a fresh snapshot of
-# BATTERY_LIMIT from the fake EnvironmentFile, and an argv log.
+# Stateful fake systemctl: tracks enabled/active files and a manager
+# invocation generation bumped whenever the unit (re)starts. Runtime
+# publication modes independently model immediate, missing, stale, and
+# delayed daemon snapshots of BATTERY_LIMIT from the fake EnvironmentFile.
+# All invocations are recorded in an argv log.
 # `enable --now` on an already-active unit is a NO-OP (faithful systemd).
 state="${FAKE_SYSTEMCTL_STATE_DIR:-/tmp/c640-fake-systemctl-state}"
 root="${FAKE_SYSTEMCTL_ROOT:-}"
@@ -236,7 +245,14 @@ snapshot_pct() {
         done < "$f"
     fi
     # Empty/missing EnvFile snapshots the default limit (90).
-    printf '%s\n' "${v:-90}" > "$state/pct"
+    # Keep the manager's effective argument independent from the
+    # EnvironmentFile extractor so a systemd drop-in override is testable.
+    printf '%s\n' "${FAKE_SYSTEMCTL_EFFECTIVE_PCT:-${v:-90}}" > "$state/pct"
+}
+invocation_id() {
+    local g
+    g=$(cat "$state/gen" 2> /dev/null || echo 0)
+    printf '%032x' "$g"
 }
 bump_gen() {
     local g
@@ -246,6 +262,23 @@ bump_gen() {
     esac
     printf '%s\n' "$((g + 1))" > "$state/gen"
     snapshot_pct
+    case "${FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE:-normal}" in
+        missing)
+            rm -f "${FAKE_RUNTIME_ROOT:?}/invocation" "$FAKE_RUNTIME_ROOT/limit"
+            ;;
+        stale)
+            # Preserve the previous generation's runtime publication.
+            ;;
+        delayed)
+            # The InvocationID query publishes this generation later.
+            rm -f "${FAKE_RUNTIME_ROOT:?}/invocation" "$FAKE_RUNTIME_ROOT/limit"
+            ;;
+        *)
+            mkdir -p "${FAKE_RUNTIME_ROOT:?}"
+            printf '%s\n' "$(invocation_id)" > "$FAKE_RUNTIME_ROOT/invocation"
+            printf '%s\n' "$(cat "$state/pct")" > "$FAKE_RUNTIME_ROOT/limit"
+            ;;
+    esac
     touch "$state/active"
     # Crash-after-start injection: the (re)start reports success
     # (gen bumped, snapshot taken) but the unit immediately dies.
@@ -270,6 +303,28 @@ case "$cmd" in
         exit 0
         ;;
     show)
+        if [ "${3:-}" = "-p" ] && [ "${4:-}" = "InvocationID" ]; then
+            count=$(cat "$state/invocation-show-count" 2> /dev/null || echo 0)
+            count=$((count + 1))
+            printf '%s\n' "$count" > "$state/invocation-show-count"
+            case "${FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE:-normal}" in
+                delayed)
+                    if [ "$count" -ge 4 ]; then
+                        mkdir -p "${FAKE_RUNTIME_ROOT:?}"
+                        printf '%s\n' "$(invocation_id)" > "$FAKE_RUNTIME_ROOT/invocation"
+                        printf '%s\n' "$(cat "$state/pct")" > "$FAKE_RUNTIME_ROOT/limit"
+                    fi
+                    ;;
+            esac
+            if [ -n "${FAKE_SYSTEMCTL_INVOCATION_CHANGE_AFTER:-}" ] \
+                && [ "$count" -ge "${FAKE_SYSTEMCTL_INVOCATION_CHANGE_AFTER}" ]; then
+                printf '%032x\n' 999
+            else
+                invocation_id
+                printf '\n'
+            fi
+            exit 0
+        fi
         if [ "${FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE:-0}" = "1" ]; then
             printf 'ActiveState=inactive\nLoadState=not-found\n'
             exit 0
@@ -422,6 +477,20 @@ case "$cmd" in
             exec "$FAKE_SYSTEMCTL_BIN" "$@"
         fi
         exec systemctl "$@"
+        ;;
+    cmp)
+        args=()
+        for a in "$@"; do
+            case "$a" in
+                /run/c640-battery-limit/*)
+                    args+=("${FAKE_RUNTIME_ROOT:?}/${a##*/}")
+                    ;;
+                *)
+                    args+=("$a")
+                    ;;
+            esac
+        done
+        exec "${args[@]}"
         ;;
     chmod)
         args=("$@")
@@ -633,6 +702,9 @@ case "$cmd" in
         last_idx=$(( ${#args[@]} - 1 ))
         last="${args[$last_idx]}"
         case "$last" in
+            /run/c640-battery-limit/*)
+                args[$last_idx]="${FAKE_RUNTIME_ROOT:?}/${last##*/}"
+                ;;
             /etc/* | /usr/local/* | /usr/lib/*)
                 args[$last_idx]="${FAKE_SYSTEMCTL_ROOT:-}$last"
                 ;;
@@ -703,7 +775,7 @@ case "$cmd" in
         # for real on the host. Final allowlist: systemctl, tee,
         # sed, grep, cat, test, rm, mv, chmod, install, cp, mkdir,
         # groupadd, usermod, gpasswd, udevadm, python3, ectool
-        # (bare or */ectool). The host control path above is intercepted
+        # (bare or */ectool), cmp and runtime paths. The host control path above is intercepted
         # and routed to the hermetic PATH wrapper only.
         printf 'fake sudo denied: %s\n' "$*" >> "${FAKE_SUDO_LOG:-/dev/null}" 2> /dev/null || true
         echo "fake sudo: denied not-allowlisted command: $*" >&2
@@ -716,7 +788,21 @@ chmod +x "$STUB_BIN/sudo"
 cat > "$STUB_BIN/c640-ec-control" << 'EOF'
 #!/usr/bin/env bash
 printf 'c640-ec-control %s\n' "$*" >> "${FAKE_EC_CONTROL_LOG:?}"
-exec "${FAKE_EC_CONTROL_BIN:?}" "$@"
+"${FAKE_EC_CONTROL_BIN:?}" "$@"
+rc=$?
+if [ "${1:-}" = "battery-eval" ]; then
+    if [ "${FAKE_ADVISORY_CHANGE_INVOCATION:-0}" = "1" ]; then
+        g=$(cat "${FAKE_SYSTEMCTL_STATE_DIR:?}/gen" 2> /dev/null || echo 0)
+        printf '%s\n' "$((g + 1))" > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
+        printf '%032x\n' 999 > "${FAKE_RUNTIME_ROOT:?}/invocation"
+    fi
+    if [ "${FAKE_ADVISORY_STOP_SERVICE:-0}" = "1" ]; then
+        rm -f "${FAKE_SYSTEMCTL_STATE_DIR:?}/active"
+        g=$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo 0)
+        printf '%s\n' "$((g + 1))" > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
+    fi
+fi
+exit "$rc"
 EOF
 chmod +x "$STUB_BIN/c640-ec-control"
 
@@ -959,6 +1045,17 @@ reset_systemctl() {
     fi
     if [ "$seeded_enabled" = "1" ]; then
         touch "$FAKE_SYSTEMCTL_STATE_DIR/enabled"
+    fi
+    : > "$FAKE_SYSTEMCTL_STATE_DIR/invocation-show-count"
+    FAKE_SYSTEMCTL_EFFECTIVE_PCT=""
+    FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE=normal
+    FAKE_SYSTEMCTL_INVOCATION_CHANGE_AFTER=""
+    FAKE_ADVISORY_CHANGE_INVOCATION=0
+    FAKE_ADVISORY_STOP_SERVICE=0
+    rm -f "$FAKE_RUNTIME_ROOT/invocation" "$FAKE_RUNTIME_ROOT/limit"
+    if [ "$seeded_active" = "1" ]; then
+        printf '%032x\n' 1 > "$FAKE_RUNTIME_ROOT/invocation"
+        printf '%s\n' "$seeded_pct" > "$FAKE_RUNTIME_ROOT/limit"
     fi
 }
 
@@ -2367,6 +2464,7 @@ start_runtime_copy_daemon() {
         export C640_ALLOW_SEAMS=1
         export C640_DAEMON_INTERVAL_S=30
         export RUNTIME_DIRECTORY="$1"
+        export INVOCATION_ID=00000000000000000000000000000002
         exec bash "$DAEMON_RUNTIME_COPY" battery-daemon "$2"
     ) > "$3" 2>&1 &
     DAEMON_PID=$!
@@ -2376,12 +2474,22 @@ reset_bat
 set_cap 50
 set_behaviour "[auto] inhibit-charge"
 start_runtime_copy_daemon "$DAEMON_RUNTIME_DIR" 085 "$SANDBOX/daemon-runtime-publish.out"
-if wait_for_grep "85" "$DAEMON_RUNTIME_DIR/limit" 10; then
+if wait_for_grep "00000000000000000000000000000002" "$DAEMON_RUNTIME_DIR/invocation" 10; then
     ok
 else
     fail "daemon runtime publish: normalized 085 snapshot appears in isolated runtime directory"
 fi
 assert_rc_eq 85 "$(cat "$DAEMON_RUNTIME_DIR/limit" 2> /dev/null || true)" "daemon runtime publish: writes normalized 85"
+if grep -Eq '^[0-9a-f]{32}$' "$DAEMON_RUNTIME_DIR/invocation"; then
+    ok
+else
+    fail "daemon runtime publish: writes a 32-character lowercase hexadecimal invocation ID"
+fi
+if [ "$(cat "$DAEMON_RUNTIME_DIR/invocation" 2> /dev/null || true)" != "00000000000000000000000000000000" ]; then
+    ok
+else
+    fail "daemon runtime publish: invocation ID is nonzero"
+fi
 stop_daemon
 assert_rc_eq 0 "$RUN_RC" "daemon runtime publish: TERM exits 0"
 
@@ -2689,6 +2797,7 @@ reset_installer_bat_ok() {
     C640_BAT0_DIR="$BAT_DIR"
     C640_AC_DIR="$AC_DIR_FIX"
     C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+    : > "$FAKE_EC_CONTROL_LOG"
 }
 
 reset_installer_bat_ok
@@ -2701,6 +2810,8 @@ else
     fail "installer 90->85 on active daemon: expected exactly 1 restart call, got '$(restart_count)' (argv log: $(cat "$FAKE_SYSTEMCTL_LOG"))"
 fi
 assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer 90->85 on active daemon: generation bumped by restart"
+assert_rc_eq "00000000000000000000000000000002" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer 90->85 on active daemon: fresh runtime invocation marker"
+assert_rc_eq 85 "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer 90->85 on active daemon: runtime limit"
 if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
     ok
 else
@@ -2708,8 +2819,20 @@ else
 fi
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer 90->85 on active daemon: success claim"
 assert_contains "BATTERY_LIMIT=85" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null || true)" "installer 90->85 on active daemon: config written"
+assert_contains "c640-ec-control battery-eval 85" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer 90->85 on active daemon: advisory interceptor actually records invocation"
 assert_not_contains "c640-ec-control battery-eval" "$RUN_OUT" "installer: advisory battery-eval silent on success (no masking one-shot output)"
 assert_contains "one-shot evaluation only" "$RUN_OUT" "installer: install_ec_tools example carries one-shot caveat"
+
+# Runtime publication may lag the manager restart; polling must accept
+# the exact new invocation once both runtime values have appeared.
+reset_installer_bat_ok
+reset_systemctl 1
+FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE=delayed
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer delayed runtime publication: rc"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer delayed runtime publication: manager generation"
+assert_rc_eq "00000000000000000000000000000002" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer delayed runtime publication: invocation"
+assert_rc_eq 85 "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer delayed runtime publication: limit"
 
 reset_installer_bat_ok
 reset_systemctl 1
@@ -2770,6 +2893,72 @@ assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_
 assert_rc_eq 0 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer enable-fail injection: generation unchanged"
 assert_rc_eq 0 "$(restart_count)" "installer enable-fail injection: no restart issued"
 FAKE_SYSTEMCTL_FAIL=""
+
+# A manager may be active while a drop-in changes the daemon's actual
+# argument. The independent runtime snapshot must veto the success claim.
+reset_installer_bat_ok
+reset_systemctl 1
+FAKE_SYSTEMCTL_EFFECTIVE_PCT=90
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer effective limit mismatch: rc"
+assert_contains "effective limit" "$RUN_OUT" "installer effective limit mismatch: actionable diagnostic"
+assert_contains "systemctl cat" "$RUN_OUT" "installer effective limit mismatch: drop-in diagnostic"
+assert_contains "drop-ins" "$RUN_OUT" "installer effective limit mismatch: mentions drop-ins"
+assert_contains "journalctl -u c640-battery-limit" "$RUN_OUT" "installer effective limit mismatch: journal diagnostic"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer effective limit mismatch: no success claim"
+assert_rc_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer effective limit mismatch: advisory not invoked"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer effective limit mismatch: manager generation advanced"
+assert_rc_eq 90 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer effective limit mismatch: manager actual limit"
+assert_rc_eq "00000000000000000000000000000002" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer effective limit mismatch: runtime belongs to fresh invocation"
+assert_rc_eq 90 "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer effective limit mismatch: runtime actual limit"
+
+# Missing runtime publication must fail before the advisory even when
+# the manager reports a valid fresh InvocationID.
+reset_installer_bat_ok
+reset_systemctl 1
+FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE=missing
+printf '85\n' > "$FAKE_RUNTIME_ROOT/limit"
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer missing invocation publication: rc"
+assert_contains "effective limit" "$RUN_OUT" "installer missing invocation publication: actionable diagnostic"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer missing invocation publication: no success claim"
+assert_rc_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer missing invocation publication: advisory not invoked"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer missing publication: manager restarted"
+assert_rc_eq 85 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer missing publication: manager limit"
+assert_rc_eq "" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer missing publication: no runtime invocation"
+assert_rc_eq "" "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer missing publication: old matching limit removed"
+
+# The prior generation's marker cannot establish success merely because
+# its limit value matches; generation verification must reject it.
+reset_installer_bat_ok
+reset_systemctl 1
+printf '00000000000000000000000000000001\n' > "$FAKE_RUNTIME_ROOT/invocation"
+printf '85\n' > "$FAKE_RUNTIME_ROOT/limit"
+FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE=stale
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer stale invocation marker: rc"
+assert_contains "effective limit" "$RUN_OUT" "installer stale invocation marker: actionable diagnostic"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer stale invocation marker: no success claim"
+assert_rc_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer stale invocation marker: advisory not invoked"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer stale marker: manager generation advanced"
+assert_rc_eq 85 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer stale marker: manager limit is requested value"
+assert_rc_eq "00000000000000000000000000000001" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer stale marker: old invocation retained"
+
+# The advisory is not the final verification point: reject a manager
+# generation change or service stop that races while it is running.
+for advisory_race in invocation service-stop; do
+    reset_installer_bat_ok
+    reset_systemctl 1
+    case "$advisory_race" in
+        invocation) FAKE_ADVISORY_CHANGE_INVOCATION=1 ;;
+        service-stop) FAKE_ADVISORY_STOP_SERVICE=1 ;;
+    esac
+    run_installer_battery 85
+    assert_rc_nonzero "$RUN_RC" "installer post-advisory $advisory_race: rc"
+    assert_contains "effective limit" "$RUN_OUT" "installer post-advisory $advisory_race: actionable diagnostic"
+    assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer post-advisory $advisory_race: no success claim"
+    assert_contains "c640-ec-control battery-eval 85" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer post-advisory $advisory_race: advisory was intercepted"
+done
 
 # ---------------------------------------------------------------------------
 # 5b. Stage 3: enablement order, EnvFile normalization, preflight,

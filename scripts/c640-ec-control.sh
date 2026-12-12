@@ -528,10 +528,26 @@ daemon_battery_limit() {
 
     log_info "Starting Chell battery protection daemon (Limit: $pct%, interval: ${interval}s)..."
     # Publish only from this service's fixed systemd runtime directory.
-    # The resume hook compares this startup snapshot with its config parse.
+    # The installer verifies both files against this invocation before
+    # claiming that the requested limit is effective.
     if [ "${RUNTIME_DIRECTORY:-}" = "/run/c640-battery-limit" ]; then
         if ! printf '%s\n' "$pct" > /run/c640-battery-limit/limit; then
             log_warn "Could not publish captured battery limit to /run/c640-battery-limit/limit; daemon will continue."
+        else
+            local invocation_id="${INVOCATION_ID:-}"
+            local invocation_tmp=""
+            if [[ "$invocation_id" =~ ^[0-9a-f]{32}$ ]] && [[ "$invocation_id" =~ [1-9a-f] ]]; then
+                if invocation_tmp="$(mktemp /run/c640-battery-limit/.invocation.XXXXXX 2> /dev/null)" \
+                    && printf '%s\n' "$invocation_id" > "$invocation_tmp" \
+                    && mv -fT "$invocation_tmp" /run/c640-battery-limit/invocation; then
+                    invocation_tmp=""
+                else
+                    [ -n "$invocation_tmp" ] && rm -f "$invocation_tmp" || true
+                    log_warn "Could not publish this daemon invocation to /run/c640-battery-limit/invocation; daemon will continue."
+                fi
+            else
+                log_warn "systemd INVOCATION_ID is missing or invalid; could not publish /run/c640-battery-limit/invocation; daemon will continue."
+            fi
         fi
     fi
     local failing=0
