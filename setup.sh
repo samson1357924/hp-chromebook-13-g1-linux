@@ -69,7 +69,7 @@ show_help() {
     echo "  --uninstall          Uninstall and restore configs"
     echo "  --dry-run, -n        Preview without modifying system"
     echo "  --allow-unverified   Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
-    echo "                       Keyboard-only needs no opt-in only when vendor+product match a shipped hwdb rule;"
+    echo "                       Keyboard-only needs no opt-in only when vendor+product match a shipped hwdb rule (case-sensitive);"
     echo "                       --all --allow-unverified unlocks all components."
     echo "  --help, -h           Show help"
     echo ""
@@ -230,7 +230,7 @@ fi
 # mutating modes (--all / single-module install). --check, --uninstall and
 # --sysreport are unaffected; --dry-run only warns (DRY_RUN export above).
 # The keyboard-only mode uses the keyboard hwdb pair exception (no opt-in
-# only when vendor+product match a shipped hwdb rule); every other mutating
+# only when vendor+product match a shipped hwdb rule, case-sensitive); every other mutating
 # mode is exact-only.
 # Individual installers re-check their own gate as defense in depth.
 case "$MODE" in
