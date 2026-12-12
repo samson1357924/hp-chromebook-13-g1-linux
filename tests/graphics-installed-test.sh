@@ -209,7 +209,23 @@ case "$verb" in
         exit 0
         ;;
     start)
+        # Real systemctl semantics: starting an already-active unit
+        # is a no-op success (RemainAfterExit oneshots included),
+        # evaluated BEFORE the fail-start injection.
+        if [ -f "$STATE_DIR/active" ]; then
+            exit 0
+        fi
         if [ -f "$STATE_DIR/fail-start" ]; then
+            exit 1
+        fi
+        if [ ! -f "$STATE_DIR/unit-exists" ]; then
+            exit 1
+        fi
+        : > "$STATE_DIR/active"
+        exit 0
+        ;;
+    restart)
+        if [ -f "$STATE_DIR/fail-restart" ]; then
             exit 1
         fi
         if [ ! -f "$STATE_DIR/unit-exists" ]; then
@@ -471,6 +487,7 @@ RUN_OUT="$(cd / && PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash 
 RUN_RC=$?
 assert_run_rc 0 "isolated --help"
 assert_run_contains "--cycle-dpms-if-needed" "isolated --help"
+assert_run_contains "left completely alone" "isolated --help opt-in service wording"
 
 RUN_OUT="$(cd / && PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$ISOLATED_BIN" --bogus-option 2>&1)"
 RUN_RC=$?
@@ -553,6 +570,7 @@ reset_stub_log
 RUN_OUT="$(PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$GRAPHICS_SCRIPT" --uninstall --dry-run 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "checkout --uninstall --dry-run"
+assert_run_contains "only if positive graphics service ownership is proven" "checkout --uninstall --dry-run conditional service preview"
 assert_run_contains "Would regenerate GRUB/boot configuration" "checkout --uninstall --dry-run would-regen report"
 assert_run_contains "Would preserve untracked" "checkout --uninstall --dry-run untracked preservation report"
 assert_run_contains "remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1" "checkout --uninstall --dry-run untracked opt-in report"
@@ -623,6 +641,34 @@ manifest_has_target() {
 }
 rollback_component() {
     printf 'rollback_component %s\n' "$*" >> "${ROLLBACK_STUB_LOG:?ROLLBACK_STUB_LOG unset}"
+    # Record the was_active value rollback would see at entry (both
+    # rc paths, before consumption/return): the first graphics
+    # chell-cdclk-fix.service manifest match wins; absent file, no
+    # match, or parse error all report absent.
+    local rollback_saw_active="absent"
+    if [ -n "${MANIFEST_FILE:-}" ] && [ -f "$MANIFEST_FILE" ]; then
+        rollback_saw_active="$(python3 - "$MANIFEST_FILE" << 'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    print("absent")
+    sys.exit(0)
+value = "absent"
+if isinstance(data, dict):
+    for svc in data.get("services", []):
+        if isinstance(svc, dict) and svc.get("name") == "chell-cdclk-fix.service" and svc.get("component") == "graphics":
+            if svc.get("was_active") is True:
+                value = "true"
+            elif svc.get("was_active") is False:
+                value = "false"
+            break
+print(value)
+PYEOF
+)"
+    fi
+    printf 'rollback_saw_active=%s\n' "$rollback_saw_active" >> "${STUB_LOG:?STUB_LOG unset}"
     local rollback_rc="${ROLLBACK_RC:-0}"
     if [ "$rollback_rc" -eq 0 ]; then
         if [ -n "${STUB_STATE_DIR:-}" ]; then
@@ -827,6 +873,18 @@ assert_stub_not_contains() {
     fi
 }
 
+assert_no_service_mutations() {
+    # $1=label: no systemctl stop/disable/enable/start/restart of
+    # chell-cdclk-fix.service may appear in the stub log (sudo
+    # delegation double-logs each call, but any single line fails).
+    # daemon-reload and queries (cat/is-enabled/is-active) are allowed.
+    if [ -f "$STUB_LOG_FILE" ] && grep -Eq 'systemctl (stop|disable|enable|start|restart) chell-cdclk-fix\.service' "$STUB_LOG_FILE"; then
+        fail "$1: unexpected chell-cdclk-fix.service mutation in stub log: $(grep -E 'systemctl (stop|disable|enable|start|restart) chell-cdclk-fix\.service' "$STUB_LOG_FILE")"
+    else
+        ok
+    fi
+}
+
 # rc=2 real uninstall: abort before rollback/rm/regen despite the
 # stubbed rollback_component being willing to succeed.
 reset_rc2_state
@@ -870,6 +928,7 @@ assert_run_contains "sudo rm -f /usr/local/bin/chell-cdclk-fix.sh /etc/systemd/s
 assert_rollback_called "rc1 untracked simulated --uninstall"
 assert_stub_not_contains "rm -f" "rc1 untracked simulated --uninstall must preserve untracked files by default"
 assert_stub_contains "daemon-reload" "rc1 untracked simulated --uninstall"
+assert_no_service_mutations "rc1 untracked simulated --uninstall must not mutate unowned service"
 
 # rc=0 tracked: rollback runs, NO rm fallback (restored originals
 # are preserved), daemon-reload and GRUB regeneration run, the
@@ -885,6 +944,7 @@ assert_stub_not_contains "rm -f" "rc0 tracked simulated --uninstall must not rm 
 assert_stub_contains "daemon-reload" "rc0 tracked simulated --uninstall"
 assert_stub_contains "update-grub" "rc0 tracked simulated --uninstall regenerates GRUB"
 assert_pending_marker_absent "rc0 tracked simulated --uninstall"
+assert_no_service_mutations "rc0 tracked simulated --uninstall without captured service/unit records must not mutate service"
 
 # ---------------------------------------------------------------------------
 # 7. Pending-regeneration marker + never-rm-on-miss (#60 P1): a
@@ -926,6 +986,7 @@ assert_rollback_called "7a retry uninstall run 2"
 assert_stub_contains "update-grub" "7a retry uninstall run 2 regenerates GRUB from pending marker"
 assert_stub_not_contains "rm -f" "7a retry uninstall run 2 must not rm restored originals"
 assert_pending_marker_absent "7a retry uninstall run 2 clears marker on regen success"
+assert_no_service_mutations "7a retry uninstall run 2 (consumed records) must not mutate service"
 
 # (b) Double successful uninstall: run 2 (records consumed ->
 #     untracked, no marker) neither removes the restored files nor
@@ -947,6 +1008,7 @@ assert_stub_not_contains "rm -f" "7b double uninstall run 2 must not rm restored
 assert_stub_not_contains "update-grub" "7b double uninstall run 2 must not regenerate GRUB"
 assert_stub_not_contains "grub-mkconfig" "7b double uninstall run 2 must not regenerate GRUB"
 assert_pending_marker_absent "7b double uninstall run 2"
+assert_no_service_mutations "7b double uninstall run 2 (consumed records) must not mutate service"
 
 # (c) Untracked opt-in: preserved without CROS_GRAPHICS_REMOVE_UNTRACKED=1,
 #     removed (logged) only with it.
@@ -956,6 +1018,7 @@ RUN_RC=$?
 assert_run_rc 0 "7c untracked uninstall without opt-in"
 assert_run_contains "CROS_GRAPHICS_REMOVE_UNTRACKED" "7c untracked uninstall without opt-in"
 assert_stub_not_contains "rm -f" "7c untracked uninstall without opt-in must preserve files"
+assert_no_service_mutations "7c untracked uninstall without opt-in must not mutate service"
 
 reset_stub_log
 reset_rollback_log
@@ -965,6 +1028,19 @@ assert_run_rc 0 "7c untracked uninstall with opt-in"
 assert_run_contains "Graphics fix uninstalled" "7c untracked uninstall with opt-in"
 assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "7c untracked uninstall with opt-in removes worker"
 assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "7c untracked uninstall with opt-in removes unit"
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "7c untracked uninstall with opt-in stops legacy service"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "7c untracked uninstall with opt-in disables legacy service"
+# Ordering: the first quiesce stop/disable must precede unit
+# removal. First occurrence (not last) is used because the
+# post-apply may legitimately disable/stop again after removal
+# when the unit still reads present (host /etc unit file).
+svc_mut_line_7c="$(grep -nE 'systemctl (stop|disable) chell-cdclk-fix\.service' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+rm_svc_line_7c="$(grep -nF 'rm -f /etc/systemd/system/chell-cdclk-fix.service' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+if [ -n "$svc_mut_line_7c" ] && [ -n "$rm_svc_line_7c" ] && [ "$svc_mut_line_7c" -lt "$rm_svc_line_7c" ]; then
+    ok
+else
+    fail "7c opt-in quiesce stop/disable (first line '$svc_mut_line_7c') must precede unit removal (line '$rm_svc_line_7c')"
+fi
 
 # (d) Marker dry-run: a pre-existing marker alone (untracked GRUB)
 #     previews regeneration without writing/clearing anything. The
@@ -1001,6 +1077,8 @@ assert_rollback_called "7e rollback-fail uninstall"
 assert_stub_not_contains "rm -f" "7e rollback-fail uninstall must not rm tracked files"
 assert_stub_not_contains "update-grub" "7e rollback-fail uninstall must not regenerate GRUB"
 assert_stub_not_contains "daemon-reload" "7e rollback-fail uninstall must not daemon-reload"
+assert_stub_not_contains "systemctl stop chell-cdclk-fix.service" "7e rollback-fail uninstall must not stop unowned service"
+assert_run_not_contains "was stopped before rollback" "7e rollback-fail uninstall must not claim a quiesce stop"
 assert_pending_marker_exists "7e rollback-fail uninstall marker survives rollback failure"
 
 # (f) Opt-in rm-failure continuation: untracked files with
@@ -1016,6 +1094,8 @@ assert_run_not_contains "Graphics fix uninstalled" "7f opt-in rm-fail uninstall"
 assert_rollback_called "7f opt-in rm-fail uninstall"
 assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "7f opt-in rm-fail uninstall attempts worker removal"
 assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "7f opt-in rm-fail uninstall attempts unit removal"
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "7f opt-in stop attempted before rollback"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "7f opt-in disable attempted before rollback"
 assert_stub_contains "daemon-reload" "7f opt-in rm-fail uninstall still daemon-reloads after rm failure"
 assert_stub_not_contains "update-grub" "7f opt-in rm-fail uninstall must not regenerate GRUB (untracked, no marker)"
 assert_pending_marker_absent "7f opt-in rm-fail uninstall"
@@ -1034,6 +1114,7 @@ assert_rollback_called "7g daemon-reload-fail uninstall"
 assert_stub_contains "daemon-reload" "7g daemon-reload-fail uninstall attempts daemon-reload"
 assert_stub_contains "update-grub" "7g daemon-reload-fail uninstall still regenerates GRUB"
 assert_pending_marker_absent "7g daemon-reload-fail uninstall clears marker on regen success"
+assert_no_service_mutations "7g daemon-reload-fail uninstall without captured records must not mutate service"
 
 # (h) Mixed tracked/untracked summary: worker tracked (possibly
 #     just-restored by rollback), unit untracked-preserved. The
@@ -1048,6 +1129,7 @@ assert_run_contains "sudo rm -f /etc/systemd/system/chell-cdclk-fix.service" "7h
 assert_run_not_contains "sudo rm -f /usr/local/bin/chell-cdclk-fix.sh" "7h mixed summary must not name tracked worker"
 assert_rollback_called "7h mixed tracked/untracked --uninstall"
 assert_stub_not_contains "rm -f" "7h mixed tracked/untracked --uninstall must not rm files"
+assert_no_service_mutations "7h mixed tracked/untracked --uninstall (no svc record) must not mutate service"
 assert_stub_contains "update-grub" "7h mixed tracked/untracked --uninstall regenerates GRUB (tracked)"
 assert_pending_marker_absent "7h mixed tracked/untracked --uninstall"
 
@@ -1380,12 +1462,13 @@ assert_manifest_svc_record true true "9c desired state reinserted for retry afte
 assert_stub_contains "update-grub" "9c regeneration still attempted after post-apply failure"
 assert_pending_marker_absent "9c marker cleared on regen success despite post-apply failure"
 
-# 9d Desired state unknown: leave enablement alone. No service
-#    record, unit record was_existing=true (cat-gate-miss shape),
-#    worker/unit tracked, GRUB untracked, no pre-existing marker.
-#    Quiesce stops the unit but must not disable/enable/start it;
-#    the honesty mechanism is the warning (the stub stop does clear
-#    the active flag, so active-state preservation is not asserted).
+# 9d No positive ownership: leave the service completely alone.
+#    No service record, unit record was_existing=true
+#    (cat-gate-miss shape), worker/unit tracked, GRUB untracked,
+#    no pre-existing marker and no legacy-cleanup opt-in. Quiesce
+#    must NOT stop/disable the unit and the post-apply must NOT
+#    disable/enable/start it; the seeded enabled+active flags must
+#    survive untouched.
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
 seed_manifest_json << 'JSON'
@@ -1404,13 +1487,23 @@ RUN_RC=$?
 assert_run_rc 0 "9d desired-unknown uninstall succeeds with warning"
 assert_run_contains "no captured original service state" "9d desired-unknown warning"
 assert_run_contains "leaving enablement/state as-is" "9d desired-unknown leave-alone wording"
-assert_run_contains "was stopped before rollback" "9d desired-unknown quiesce-stop note"
-assert_stub_contains "systemctl stop chell-cdclk-fix.service" "9d quiesce stop attempted"
+assert_run_not_contains "was stopped before rollback" "9d no quiesce-stop note for unowned service"
+assert_stub_not_contains "systemctl stop chell-cdclk-fix.service" "9d must not stop when ownership is unproven"
 assert_stub_not_contains "systemctl disable chell-cdclk-fix.service" "9d must not disable when desired state is unknown"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "9d must not enable when desired state is unknown"
 assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "9d must not start when desired state is unknown"
 assert_run_contains "Graphics fix uninstalled" "9d desired-unknown uninstall"
 assert_pending_marker_absent "9d desired-unknown uninstall (no marker written: GRUB untracked)"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9d enabled flag must survive (unowned service left enabled)"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9d active flag must survive (unowned service left active)"
+fi
 
 # 9e Static unit: disable fails because the unit is static; both
 #    quiesce and post-apply must tolerate it (warn) and verify the
@@ -1463,6 +1556,7 @@ assert_run_rc 0 "9f fresh-install-default uninstall"
 assert_run_contains "fresh-install-default" "9f fresh-install desired source reported"
 assert_run_contains "Graphics fix uninstalled" "9f fresh-install-default uninstall"
 assert_stub_contains "systemctl disable chell-cdclk-fix.service" "9f installer unit disabled"
+assert_stub_contains "systemctl stop chell-cdclk-fix.service" "9f quiesce stop attempted for fresh-install unit"
 assert_manifest_svc_absent "9f no service record synthesized on success"
 assert_pending_marker_absent "9f fresh-install-default uninstall"
 
@@ -1630,6 +1724,255 @@ fi
 assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "9j must not start when desired_active=0"
 assert_stub_contains "systemctl stop chell-cdclk-fix.service" "9j post-apply stop attempted when desired_active=0"
 assert_manifest_svc_absent "9j consumed service record not reinserted on success"
+
+# Shared seed for 9k-9m: captured service record enabled+active,
+# unit record was_existing=true, worker+grub records present.
+seed_manifest_graphics_active() {
+    seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+}
+
+# 9k Sanitize: captured was_active=true must be rewritten to false
+#    in the manifest BEFORE rollback runs, so rollback never starts
+#    the installer unit; the post-apply plain start then executes
+#    the restored definition exactly once. The stub rollback logs
+#    rollback_saw_active=<value> at entry to the stub log.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9k sanitize uninstall"
+assert_stub_contains "rollback_saw_active=false" "9k rollback saw sanitized was_active=false"
+stop_line_k="$(grep -n '^systemctl stop chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+saw_line_k="$(grep -n '^rollback_saw_active=false$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+start_line_k="$(grep -n '^systemctl start chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+if [ -n "$stop_line_k" ] && [ -n "$saw_line_k" ] && [ -n "$start_line_k" ] && [ "$stop_line_k" -lt "$saw_line_k" ] && [ "$saw_line_k" -lt "$start_line_k" ]; then
+    ok
+else
+    fail "9k ordering stop (line '$stop_line_k') < rollback_saw_active=false (line '$saw_line_k') < start (line '$start_line_k')"
+fi
+start_lines_k="$(grep -c '^systemctl start chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null || true)"
+if [ "$start_lines_k" -eq 2 ]; then
+    ok
+else
+    fail "9k exactly one start execution expected (2 stub-log lines: sudo stub + systemctl stub), got $start_lines_k"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9k active flag must be present at end (post-apply start restored it)"
+fi
+assert_manifest_svc_absent "9k consumed service record not reinserted on success"
+
+# 9k-fail Rollback failure after sanitize: the rollback-failure
+#     upsert must restore the sanitized record to the captured
+#     true/true values for retry.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 ROLLBACK_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9k-fail rollback-fail after sanitize"
+assert_stub_contains "rollback_saw_active=false" "9k-fail rollback saw sanitized was_active=false"
+assert_run_contains "Rollback of the graphics component failed" "9k-fail rollback-fail wording"
+assert_run_contains "was stopped before rollback" "9k-fail owned quiesce-stop note present"
+assert_manifest_svc_record true true "9k-fail captured state restored over sanitized record by upsert"
+
+# 9l Double uninstall with captured enabled+active: run 1 restores
+#     and consumes the record; run 2 (records consumed, no opt-in)
+#     must leave the restored service completely untouched.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9l double-uninstall run 1"
+assert_manifest_svc_absent "9l run 1 consumed service record"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9l run 1 enabled flag must be intact"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9l run 1 active flag must be intact"
+fi
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9l double-uninstall run 2 (consumed records)"
+assert_no_service_mutations "9l run 2 must not mutate restored service"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9l run 2 enabled flag must be intact"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9l run 2 active flag must be intact"
+fi
+assert_stub_not_contains "rm -f" "9l run 2 must not rm restored files"
+assert_stub_not_contains "update-grub" "9l run 2 must not regenerate GRUB"
+assert_manifest_svc_absent "9l run 2 service record still absent"
+
+# 9m Regen failure then retry with captured enabled+active: run 1
+#     post-apply start restores active despite the regen failure
+#     and the marker persists; run 2 (records consumed) regenerates
+#     without touching the service at all.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_SUDO_FAIL_PATTERN='*grub*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9m regen-fail uninstall run 1"
+assert_pending_marker_exists "9m regen-fail uninstall run 1 marker persists"
+assert_manifest_svc_absent "9m run 1 consumed service record"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9m run 1 enabled flag must be intact"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9m run 1 active flag must be intact (post-apply start despite regen failure)"
+fi
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9m regen-fail retry run 2 (consumed records)"
+assert_pending_marker_absent "9m retry run 2 clears marker on regen success"
+assert_stub_contains "update-grub" "9m retry run 2 regenerates GRUB from pending marker"
+assert_no_service_mutations "9m retry run 2 must not mutate restored service"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9m run 2 enabled flag must be intact"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9m run 2 active flag must be intact"
+fi
+assert_stub_not_contains "rm -f" "9m run 2 must not rm restored files"
+
+# 9n Admin-installed untracked service (empty manifest lists): without
+#    the opt-in the service is left completely alone; with
+#    CROS_GRAPHICS_REMOVE_UNTRACKED=1 (and no unit record) it is
+#    owned legacy cleanup: stop+disable BEFORE unit removal.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9n admin-untracked uninstall without opt-in"
+assert_no_service_mutations "9n without opt-in must not mutate unowned service"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9n without opt-in enabled flag must be intact"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9n without opt-in active flag must be intact"
+fi
+assert_stub_not_contains "rm -f" "9n without opt-in must preserve untracked files"
+assert_run_contains "CROS_GRAPHICS_REMOVE_UNTRACKED" "9n without opt-in warning present"
+
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9n admin-untracked uninstall with opt-in"
+stop_line_n="$(grep -n '^systemctl stop chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+disable_line_n="$(grep -n '^systemctl disable chell-cdclk-fix\.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+rm_line_n="$(grep -nF 'rm -f /etc/systemd/system/chell-cdclk-fix.service' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+if [ -n "$stop_line_n" ] && [ -n "$disable_line_n" ] && [ -n "$rm_line_n" ] && [ "$stop_line_n" -lt "$rm_line_n" ] && [ "$disable_line_n" -lt "$rm_line_n" ]; then
+    ok
+else
+    fail "9n opt-in stop (line '$stop_line_n') and disable (line '$disable_line_n') must precede unit removal (line '$rm_line_n')"
+fi
+if [ ! -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9n opt-in enabled flag must be cleared"
+fi
+if [ ! -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9n opt-in active flag must be cleared"
+fi
+assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "9n opt-in removes untracked worker"
+assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "9n opt-in removes untracked unit"
+
+# 9o Opt-in guard: the opt-in WITH a unit record (was_existing=true,
+#    no service record) is NOT ownership -- a restored original
+#    must not be stopped/disabled on a retry-shaped run.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [],
+  "groups": []
+}
+JSON
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "9o opt-in with unit record uninstall"
+assert_no_service_mutations "9o opt-in with unit record must not mutate service"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9o enabled flag must be intact"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9o active flag must be intact"
+fi
+assert_manifest_svc_absent "9o no service record synthesized"
+assert_stub_not_contains "rm -f" "9o tracked paths preserved without rm"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

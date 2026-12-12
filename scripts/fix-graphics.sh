@@ -229,10 +229,15 @@ PYEOF
 # so when rollback or the post-rollback apply fails this durable
 # record lets a retry re-apply the same desired state onto the
 # restored unit. Existing records/groups/other services are
-# preserved; the write is atomic (tmp + replace). The manifest must
-# already exist and parse; returns 1 otherwise (callers log_warn
-# with the values so they are not silently lost). Writes directly
-# when the file and its directory are writable, else via sudo.
+# preserved; the write is atomic (tmp + replace) preserving the
+# existing manifest's mode and ownership (stat-ed before the write
+# and applied to the tmp file, like the #54 save_or_exit pattern).
+# The manifest must already exist and parse; returns 1 otherwise
+# (callers log_warn with the values so they are not silently lost).
+# Writes directly when the file and its directory are writable,
+# else via sudo. Retained (with append-if-absent semantics) for
+# the install-time baseline write in the next stage; uninstall
+# paths use graphics_upsert_service_record below instead.
 graphics_reinsert_service_record() {
     local enabled="${1:-0}"
     local active="${2:-0}"
@@ -247,9 +252,13 @@ graphics_reinsert_service_record() {
     fi
     local reinsert_rc=0
     "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << 'PYEOF' || reinsert_rc=$?
-import json, os, sys
+import json, os, stat, sys
 
 mp, enabled, active = sys.argv[1:4]
+try:
+    before = os.stat(mp)
+except Exception:
+    sys.exit(1)
 try:
     with open(mp) as f:
         data = json.load(f)
@@ -273,9 +282,96 @@ if not any(isinstance(s, dict) and s.get("name") == "chell-cdclk-fix.service" an
 tmp = mp + ".tmp"
 with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
+os.chmod(tmp, stat.S_IMODE(before.st_mode))
+try:
+    os.chown(tmp, before.st_uid, before.st_gid)
+except OSError:
+    pass
 os.replace(tmp, mp)
 PYEOF
     return "$reinsert_rc"
+}
+
+# Upsert (update-in-place or append) the graphics service record for
+# chell-cdclk-fix.service with the given enabled/active values. The
+# FIRST matching name+component entry is updated in place (other
+# keys and its position are preserved) and any subsequent graphics
+# duplicates are dropped; when no entry matches, the canonical
+# entry is appended. The write is atomic (tmp + replace) and
+# preserves the existing manifest's mode and ownership (stat-ed
+# before the write and applied to the tmp file, like the #54
+# save_or_exit pattern). Returns 1 when the manifest is absent,
+# unparseable, not a dict/list-shaped manifest, or the matched
+# entry is malformed (was_enabled/was_active not boolean); the
+# file is left untouched in those cases. Uses the same python
+# runner selection as graphics_reinsert_service_record above
+# (direct when the file and its directory are writable, else sudo).
+graphics_upsert_service_record() {
+    local enabled="${1:-0}"
+    local active="${2:-0}"
+    local manifest_file=""
+    manifest_file="$(graphics_manifest_file)"
+    if [ ! -f "$manifest_file" ]; then
+        return 1
+    fi
+    local -a py_runner=(python3)
+    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ]; then
+        py_runner=(sudo python3)
+    fi
+    local upsert_rc=0
+    "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << 'PYEOF' || upsert_rc=$?
+import json, os, stat, sys
+
+mp, enabled, active = sys.argv[1:4]
+try:
+    before = os.stat(mp)
+except Exception:
+    sys.exit(1)
+try:
+    with open(mp) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+services = data.setdefault("services", [])
+if not isinstance(services, list):
+    sys.exit(1)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("groups", [])
+found = [
+    i for i, svc in enumerate(services)
+    if isinstance(svc, dict)
+    and svc.get("name") == "chell-cdclk-fix.service"
+    and svc.get("component") == "graphics"
+]
+if found:
+    first = services[found[0]]
+    if type(first.get("was_enabled")) is not bool or type(first.get("was_active")) is not bool:
+        sys.exit(1)
+    first["was_enabled"] = enabled == "1"
+    first["was_active"] = active == "1"
+    drop = set(found[1:])
+    data["services"] = [svc for i, svc in enumerate(services) if i not in drop]
+else:
+    services.append({
+        "name": "chell-cdclk-fix.service",
+        "component": "graphics",
+        "was_enabled": enabled == "1",
+        "was_active": active == "1",
+    })
+tmp = mp + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(data, f, indent=2)
+os.chmod(tmp, stat.S_IMODE(before.st_mode))
+try:
+    os.chown(tmp, before.st_uid, before.st_gid)
+except OSError:
+    pass
+os.replace(tmp, mp)
+PYEOF
+    return "$upsert_rc"
 }
 
 # Pending-regeneration marker (#60 P1): install/uninstall edit or
@@ -634,7 +730,7 @@ uninstall_graphics() {
     local grub_file="/etc/default/grub"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would disable chell-cdclk-fix.service and rollback graphics component"
+        log_dryrun "Would stop/disable/re-apply chell-cdclk-fix.service only if positive graphics service ownership is proven (service record, fresh-install unit record, or CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with no unit record); otherwise the service is left completely untouched (including pending-regeneration retries)"
         # Preview-only rc semantics (see the ownership pre-checks in the
         # real path below): rc 0 = tracked, 1 = untracked, > 1 =
         # manifest corrupt/unreadable so tracked status is UNKNOWN.
@@ -717,17 +813,6 @@ uninstall_graphics() {
     fi
     if [ "$grub_rc" -eq 0 ]; then
         grub_tracked=1
-    fi
-
-    # Snapshot whether a pending-regeneration marker already existed
-    # BEFORE this run possibly writes one below: the Stage-3 desired
-    # service-state determination distinguishes a genuine
-    # untracked-legacy install (no pre-existing marker) from a
-    # consumed-record retry (marker pre-existing), even when this run
-    # just wrote the marker because GRUB is tracked.
-    local marker_preexisting=0
-    if graphics_pending_regen_exists; then
-        marker_preexisting=1
     fi
 
     # Record pending regeneration BEFORE rollback consumes the manifest
@@ -827,111 +912,121 @@ uninstall_graphics() {
         return 1
     fi
 
-    # Desired ORIGINAL end-state onto the RESTORED unit. Unknown
-    # (desired_known=0) deliberately covers the consumed-record
-    # retry (marker pre-existing, records already consumed) and the
-    # cat-gate-miss case (unit record was_existing=1 but no service
-    # record was captured at install): in both, enablement is left
-    # as-is after rollback with a warning instead of guessing.
-    local desired_known=0
+    # Positive service ownership + desired ORIGINAL end-state onto
+    # the RESTORED unit. Ownership is proven ONLY by (a) a captured
+    # manifest service record (desired = its was_enabled/was_active),
+    # (b) a fresh-install unit record (unit record present with
+    # was_existing=0: the installer created the unit, so the original
+    # end-state is disabled/inactive), or (c) the explicit
+    # CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with NO unit
+    # record (desired disabled/inactive). unit_tracked (has_target)
+    # and any pending-regeneration marker are NOT ownership signals:
+    # a consumed-record retry (records already consumed, marker
+    # pre-existing) and the cat-gate-miss case (unit record
+    # was_existing=1, no service record) are NOT owned, so the
+    # service is left completely untouched instead of guessing --
+    # stop/disable/post-apply are all gated on svc_owned below.
+    local svc_owned=0
     local desired_enabled=0
     local desired_active=0
     local desired_source="unknown"
     if [ "$svc_record_present" = "1" ]; then
-        desired_known=1
+        svc_owned=1
         desired_enabled="$svc_was_enabled"
         desired_active="$svc_was_active"
         desired_source="manifest-service-record"
     elif [ "$unit_record_present" = "1" ] && [ "$unit_was_existing" = "0" ]; then
-        desired_known=1
+        svc_owned=1
         desired_enabled=0
         desired_active=0
         desired_source="fresh-install-default"
-    elif [ "$unit_tracked" = "0" ] && [ "$marker_preexisting" = "0" ]; then
-        desired_known=1
+    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$unit_record_present" = "0" ]; then
+        svc_owned=1
         desired_enabled=0
         desired_active=0
-        desired_source="untracked-legacy"
+        desired_source="explicit-legacy-cleanup"
     fi
-    if [ "$desired_known" = "1" ]; then
+    if [ "$svc_owned" = "1" ]; then
         log_info "Captured original chell-cdclk-fix.service state: enabled=$desired_enabled active=$desired_active (source: $desired_source); it will be re-applied to the restored unit after rollback."
     else
-        log_warn "No captured original chell-cdclk-fix.service state in the manifest (no service record and no fresh-install/untracked-legacy determination); enablement will be left as-is after rollback."
+        log_warn "no captured original service state for chell-cdclk-fix.service in the manifest (no service record, no fresh-install unit record, and no legacy-cleanup opt-in); no positive ownership (no service record, no fresh-install unit record, no legacy-cleanup opt-in), so the service will not be stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
     fi
 
-    # Checked quiesce of the installer unit before rollback. Residual
+    # Checked quiesce of the OWNED installer unit before rollback;
+    # the unowned case below makes NO systemctl calls at all. Residual
     # lib ordering issue (#54 follow-up, deliberately not forked
     # here): lib rollback_component restores service state BEFORE
-    # touching files, applying it onto the installer unit and
-    # ignoring/mishandling failures, so a transient wrong-unit start
-    # is possible during rollback and the restored unit's final
-    # enable/active state is not guaranteed by the lib. The
-    # authoritative post-apply after rollback below re-applies the
-    # captured ORIGINAL state onto the RESTORED unit with checked
-    # failures; the root fix belongs in lib/#54 (stop/(disable) ->
-    # files -> daemon-reload -> enable/start).
-    local quiesce_unit_absent_proven=0
-    if [ ! -e "$service_file" ] && ! systemctl cat chell-cdclk-fix.service > /dev/null 2>&1; then
-        quiesce_unit_absent_proven=1
-    fi
-    # Disable iff (exactly):
-    #   (a) a captured service record says the original was disabled
-    #       (svc_record_present=1 && svc_was_enabled=0), or
-    #   (b) no service record (svc_record_present=0) and the desired
-    #       state is known-disabled (desired_known=1 &&
-    #       desired_enabled=0; fresh-install/untracked-legacy), or
-    #   (c) no service record (svc_record_present=0) and the
-    #       untracked-legacy shape (marker_preexisting=0 &&
-    #       unit_tracked=0),
-    # and the disabled state will be authoritatively re-applied/
-    # verified after rollback. (b) subsumes (c) as the desired state
-    # is currently computed (untracked-legacy sets known-disabled),
-    # but (c) is kept explicit so the gate stays correct if that
-    # derivation changes. Gating (b)/(c) on svc_record_present=0
-    # matters in the divergent state svc_record_present=1 with
-    # svc_was_enabled=1 and the untracked-legacy shape: stop only
-    # there, and the post-apply restores enabled from the service
-    # record. NEVER disable when the desired state is
-    # unknown-with-marker (consumed-record retry: leave the restored
-    # original's enablement alone), and do not disable for the
-    # unknown was_existing=1 case either (stop only; the post-apply
-    # warning covers it).
-    local quiesce_disable=0
-    if [ "$svc_record_present" = "1" ] && [ "$svc_was_enabled" = "0" ]; then
-        quiesce_disable=1
-    fi
-    if [ "$svc_record_present" = "0" ] && [ "$desired_known" = "1" ] && [ "$desired_enabled" = "0" ]; then
-        quiesce_disable=1
-    fi
-    if [ "$svc_record_present" = "0" ] && [ "$marker_preexisting" = "0" ] && [ "$unit_tracked" = "0" ]; then
-        quiesce_disable=1
-    fi
+    # touching files. The sanitize step between quiesce and rollback
+    # below (was_active=false) guarantees the lib never starts either
+    # unit (the current lib stops instead of starting; a future #54
+    # lib likewise finds nothing to start in the sanitized record),
+    # so no transient wrong-unit start is possible. The current
+    # lib's transient enable/disable-before-files still applies onto
+    # the installer unit and is reconciled by the authoritative
+    # post-apply after rollback, which re-applies the captured
+    # ORIGINAL state onto the RESTORED unit with checked failures;
+    # the root fix belongs in lib/#54 (stop/(disable) -> files ->
+    # daemon-reload -> enable/start).
     local quiesce_stop_done=0
-    local quiesce_disable_probe=""
-    log_info "Quiescing chell-cdclk-fix.service before graphics rollback (desired_known=$desired_known source: $desired_source, quiesce_disable=$quiesce_disable)."
-    if sudo systemctl stop chell-cdclk-fix.service; then
-        quiesce_stop_done=1
-    elif [ "$quiesce_unit_absent_proven" = "1" ]; then
-        log_info "chell-cdclk-fix.service is absent (no unit file and 'systemctl cat' fails); skipping stop."
-    else
-        log_error "Failed to stop chell-cdclk-fix.service before rollback: service could not be stopped; records untouched, fix the error and re-run --uninstall."
-        return 1
-    fi
-    if [ "$quiesce_disable" = "1" ]; then
-        log_info "Disabling chell-cdclk-fix.service before rollback (desired end-state disabled, source: $desired_source)."
-        if ! sudo systemctl disable chell-cdclk-fix.service; then
-            quiesce_disable_probe="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null || true)"
-            if [ "$quiesce_disable_probe" = "static" ]; then
-                log_warn "chell-cdclk-fix.service is static and cannot be disabled; continuing (static unit)."
-            elif [ "$quiesce_unit_absent_proven" = "1" ]; then
-                log_info "chell-cdclk-fix.service is absent (no unit file and 'systemctl cat' fails); skipping disable."
-            else
-                log_error "Failed to disable chell-cdclk-fix.service before rollback; records untouched, fix the error and re-run --uninstall."
-                return 1
+    if [ "$svc_owned" = "1" ]; then
+        local quiesce_unit_absent_proven=0
+        if [ ! -e "$service_file" ] && ! systemctl cat chell-cdclk-fix.service > /dev/null 2>&1; then
+            quiesce_unit_absent_proven=1
+        fi
+        # Disable iff the desired end-state is disabled
+        # (desired_enabled=0). Stop always runs for an owned unit:
+        # it is checked, with the absent-proven case (no unit file
+        # and 'systemctl cat' fails) tolerated and the static-unit
+        # probe preserved on disable failure. quiesce_stop_done is
+        # set ONLY on a successful (rc 0) stop -- an absent-tolerated
+        # stop does not count as "was stopped" for later wording.
+        local quiesce_disable_probe=""
+        log_info "Quiescing chell-cdclk-fix.service before graphics rollback (svc_owned=$svc_owned source: $desired_source, desired_enabled=$desired_enabled)."
+        if sudo systemctl stop chell-cdclk-fix.service; then
+            quiesce_stop_done=1
+        elif [ "$quiesce_unit_absent_proven" = "1" ]; then
+            log_info "chell-cdclk-fix.service is absent (no unit file and 'systemctl cat' fails); skipping stop."
+        else
+            log_error "Failed to stop chell-cdclk-fix.service before rollback: service could not be stopped; records untouched, fix the error and re-run --uninstall."
+            return 1
+        fi
+        if [ "$desired_enabled" = "0" ]; then
+            log_info "Disabling chell-cdclk-fix.service before rollback (desired end-state disabled, source: $desired_source)."
+            if ! sudo systemctl disable chell-cdclk-fix.service; then
+                quiesce_disable_probe="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null || true)"
+                if [ "$quiesce_disable_probe" = "static" ]; then
+                    log_warn "chell-cdclk-fix.service is static and cannot be disabled; continuing (static unit)."
+                elif [ "$quiesce_unit_absent_proven" = "1" ]; then
+                    log_info "chell-cdclk-fix.service is absent (no unit file and 'systemctl cat' fails); skipping disable."
+                else
+                    log_error "Failed to disable chell-cdclk-fix.service before rollback; records untouched, fix the error and re-run --uninstall."
+                    return 1
+                fi
             fi
+        else
+            log_info "Leaving chell-cdclk-fix.service enablement unchanged before rollback (svc_owned=$svc_owned enabled=$desired_enabled source: $desired_source); stop only."
         fi
     else
-        log_info "Leaving chell-cdclk-fix.service enablement unchanged before rollback (desired_known=$desired_known enabled=$desired_enabled source: $desired_source); stop only."
+        log_info "Skipping quiesce of chell-cdclk-fix.service before graphics rollback: no positive ownership (source: $desired_source); the service is left completely untouched (not stopped or disabled)."
+    fi
+
+    # Sanitize the captured service record before rollback: when a
+    # service record says the original was active, rewrite its
+    # was_active to false in the manifest so rollback_component
+    # never starts a unit from it -- neither the installer unit
+    # (current lib applies state before files) nor any other unit
+    # (future #54 lib). The true active state is preserved in
+    # $svc_was_active above and re-applied onto the RESTORED unit
+    # by the post-apply plain start below (and restored in the
+    # manifest by the rollback-failure upsert). Kill-window
+    # residual: killed between this sanitize and that upsert, a
+    # retry sees was_active=false and ends not-restarted.
+    if [ "$svc_record_present" = "1" ] && [ "$svc_was_active" = "1" ]; then
+        log_info "Sanitizing captured chell-cdclk-fix.service state in the manifest (was_enabled=$svc_was_enabled was_active=false) before rollback so rollback never starts the installer unit; the original active state will be re-applied to the restored unit after rollback."
+        if ! graphics_upsert_service_record "$svc_was_enabled" 0; then
+            log_error "Failed to sanitize captured chell-cdclk-fix.service state in the manifest at $svc_manifest_file before rollback; aborting before rollback, records untouched (any pending-regeneration marker persists for retry). Fix the manifest and re-run --uninstall."
+            return 1
+        fi
     fi
 
     # Rollback tracked files via manifest (grub, modprobe, service,
@@ -941,17 +1036,21 @@ uninstall_graphics() {
     # setup.sh aggregates this rc into its uninstall failure flag.
     local rollback_rc=0
     local rollback_svc_note="No captured service-state record was present to preserve for retry."
+    local rollback_stop_note=""
     rollback_component "graphics" || rollback_rc=$?
     if [ "$rollback_rc" -ne 0 ]; then
         if [ "$svc_record_present" = "1" ]; then
-            if graphics_reinsert_service_record "$svc_was_enabled" "$svc_was_active"; then
-                rollback_svc_note="Captured original service-state record (was_enabled=$svc_was_enabled was_active=$svc_was_active) was preserved/reinserted in the manifest for retry."
+            if graphics_upsert_service_record "$svc_was_enabled" "$svc_was_active"; then
+                rollback_svc_note="Captured original service-state record (was_enabled=$svc_was_enabled was_active=$svc_was_active) was preserved/restored in the manifest for retry."
             else
-                log_warn "Failed to reinsert captured chell-cdclk-fix.service state (was_enabled=$svc_was_enabled was_active=$svc_was_active) into $svc_manifest_file; restore that state manually on retry."
-                rollback_svc_note="Captured original service-state values (was_enabled=$svc_was_enabled was_active=$svc_was_active) could not be reinserted; see warning above."
+                log_warn "Failed to restore captured chell-cdclk-fix.service state (was_enabled=$svc_was_enabled was_active=$svc_was_active) into $svc_manifest_file; restore that state manually on retry."
+                rollback_svc_note="Captured original service-state values (was_enabled=$svc_was_enabled was_active=$svc_was_active) could not be restored; see warning above."
             fi
         fi
-        log_error "Rollback of the graphics component failed (rc=$rollback_rc); leaving tracked worker/unit files and manifest records untouched for retry. $rollback_svc_note chell-cdclk-fix.service was stopped before rollback (and possibly disabled by quiesce). Fix the manifest/backup problem and re-run --uninstall; the re-run restores the captured state."
+        if [ "$quiesce_stop_done" = "1" ]; then
+            rollback_stop_note=" chell-cdclk-fix.service was stopped before rollback (and possibly disabled by quiesce)."
+        fi
+        log_error "Rollback of the graphics component failed (rc=$rollback_rc); leaving tracked worker/unit files and manifest records untouched for retry. $rollback_svc_note$rollback_stop_note Fix the manifest/backup problem and re-run --uninstall; the re-run restores the captured state."
         return "$rollback_rc"
     fi
 
@@ -997,13 +1096,15 @@ uninstall_graphics() {
     # Reload units (restored/removed unit files). Daemon-reload is
     # checked separately: the post-apply start/stop below is gated on
     # it (the loaded definition must be the restored unit), while
-    # enable/disable (disk symlinks) still runs. Then, when the
-    # original state was captured, authoritatively re-apply it onto
-    # the RESTORED unit (lib rollback applied its state onto the
-    # installer unit before files -- see the quiesce comment; this
-    # post-apply is what guarantees the final state). Regeneration
-    # below is still attempted afterwards even if daemon-reload or
-    # the post-apply failed.
+    # enable/disable (disk symlinks) still runs. Then, when positive
+    # service ownership was proven, authoritatively re-apply the
+    # captured ORIGINAL state onto the RESTORED unit. The sanitize
+    # above guarantees the lib never started either unit during
+    # rollback (the current lib's transient enable/disable-before-
+    # files remains and is reconciled here by disable->enable), so
+    # this post-apply is what guarantees the final state.
+    # Regeneration below is still attempted afterwards even if
+    # daemon-reload or the post-apply failed.
     local rc_daemon=0
     if ! sudo systemctl daemon-reload; then
         log_error "systemctl daemon-reload failed after graphics rollback; run 'sudo systemctl daemon-reload' manually."
@@ -1011,7 +1112,7 @@ uninstall_graphics() {
         rc_daemon=1
     fi
 
-    if [ "$desired_known" = "1" ]; then
+    if [ "$svc_owned" = "1" ]; then
         local svc_file_present_for_apply=0
         local svc_apply_fail=0
         local svc_enable_call_ok=0
@@ -1074,6 +1175,11 @@ uninstall_graphics() {
                 log_error "Skipping start/stop of chell-cdclk-fix.service because daemon-reload failed; the loaded unit definition may not be the restored unit."
                 svc_apply_fail=1
             elif [ "$desired_active" = "1" ]; then
+                # Plain start, never restart: restart would
+                # double-execute under the #54 two-phase lib, and
+                # the sanitize above guarantees this start executes
+                # the restored unit definition exactly once (the
+                # unit is inactive here, so start is not a no-op).
                 svc_active_attempted=1
                 log_info "Applying original chell-cdclk-fix.service state to the restored unit: start (source: $desired_source)."
                 if sudo systemctl start chell-cdclk-fix.service; then
@@ -1140,18 +1246,14 @@ uninstall_graphics() {
             fi
         fi
         if [ "$svc_apply_fail" -ne 0 ]; then
-            if ! graphics_reinsert_service_record "$desired_enabled" "$desired_active"; then
-                log_warn "Failed to reinsert chell-cdclk-fix.service desired state (was_enabled=$desired_enabled was_active=$desired_active source: $desired_source) into $svc_manifest_file for retry; restore manually and verify with 'systemctl is-enabled/is-active chell-cdclk-fix.service'."
+            if ! graphics_upsert_service_record "$desired_enabled" "$desired_active"; then
+                log_warn "Failed to upsert chell-cdclk-fix.service desired state (was_enabled=$desired_enabled was_active=$desired_active source: $desired_source) into $svc_manifest_file for retry; restore manually and verify with 'systemctl is-enabled/is-active chell-cdclk-fix.service'."
             fi
             log_error "Failed to restore original chell-cdclk-fix.service state (enabled=$desired_enabled active=$desired_active source: $desired_source) onto the restored unit; desired state preserved/reinserted in the manifest for retry where possible. Fix the error and re-run --uninstall."
             rc=1
         fi
     else
-        local svc_unknown_note=""
-        if [ "$quiesce_stop_done" = "1" ]; then
-            svc_unknown_note=" chell-cdclk-fix.service was stopped before rollback."
-        fi
-        log_warn "no captured original service state for chell-cdclk-fix.service; leaving enablement/state as-is - verify with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed.$svc_unknown_note"
+        log_warn "no captured original service state for chell-cdclk-fix.service; no positive ownership (no service record, no fresh-install unit record, no legacy-cleanup opt-in), so the service was not stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
     fi
     if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
         local regen_rc=0
@@ -1184,6 +1286,7 @@ show_help() {
     echo "  --install-service          Install persistent CDCLK auto-fix service"
     echo "  --uninstall, -u            Uninstall graphics fix and rollback configs"
     echo "                             Untracked worker/unit files are preserved unless CROS_GRAPHICS_REMOVE_UNTRACKED=1"
+    echo "                             that opt-in also stops/disables a legacy unrecorded chell-cdclk-fix.service; without a service record, a fresh-install unit record, or the opt-in, the service is left completely alone"
     echo "  --dry-run, -n              Preview without modifying system"
     echo "  --allow-unverified         Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1; install paths only)"
     echo "                             Note: if lib/syscheck.sh is missing, install paths fail closed even with --dry-run"
