@@ -216,6 +216,30 @@ SENT_EQCOMMA_HEAD="SENTINELEQCOMMAHEAD924"
 SENT_EQCOMMA_TAIL="SENTINELEQCOMTAIL925"
 SENT_EQSEMI_HEAD="SENTINELEQSEMIHEAD926"
 SENT_EQSEMI_TAIL="SENTINELEQSEMITAIL927"
+# P2 quoted-argument-suffix regression sentinels: a contiguous non-whitespace
+# suffix after a closing quote is part of the same argument and must vanish
+# with the redacted device/hostname value, while benign whitespace-delimited
+# args (quiet/ro) on the line survive.
+SENT_SUF_CRYPT_UUID="A1B2C3D4-E5F6-4789-9ABC-DEF012345678"
+SENT_SUF_CRYPT_NAME="SENTINELSUFCRYPNAME981"
+SENT_SUF_ROOT_HEAD="SENTINELSUFROOTHEAD982"
+SENT_SUF_ROOT_TAIL="SENTINELSUFROOTTAIL983"
+SENT_SUF_ROOT_SUF="SENTINELSUFROOTSUF984"
+SENT_SUF_WHOLE_HEAD="SENTINELSUFWHOLHEAD985"
+SENT_SUF_WHOLE_TAIL="SENTINELSUFWHOLTAIL986"
+SENT_SUF_WHOLE_SUF="SENTINELSUFWHOLSUF987"
+SENT_SUF_HOST_WHOLE="SENTINELSUFHOSTWHOLE988"
+SENT_SUF_HOST_WHOLESUF="SENTINELSUFHOSTWHOLESUF989"
+SENT_SUF_HOST_HEAD="SENTINELSUFHOSTHEAD990"
+SENT_SUF_HOST_TAIL="SENTINELSUFHOSTTAIL991"
+SENT_SUF_HOST_SUF="SENTINELSUFHOSTSUF992"
+SENT_SUF_DMESG_ROOT_HEAD="SENTINELSUFDMRHEAD993"
+SENT_SUF_DMESG_ROOT_TAIL="SENTINELSUFDMRTAIL994"
+SENT_SUF_DMESG_ROOT_SUF="SENTINELSUFDMRSUF995"
+SENT_SUF_DMESG_LUKS_UUID="B2C3D4E5-F6A7-4890-8BCD-EF0123456789"
+SENT_SUF_DMESG_LUKS_NAME="SENTINELSUFDMLUKSNAME996"
+SENT_SUF_DMESG_HOST="SENTINELSUFDHOSTWHOLE997"
+SENT_SUF_DMESG_HOSTSUF="SENTINELSUFDHOSTSUF998"
 TEST_USER="$(id -un)"
 BASH_BIN="$(command -v bash)"
 
@@ -250,6 +274,15 @@ printf 'BOOT_IMAGE=/vmlinuz root=/dev/disk/by-id/usb-%s-part1 resume=UUID=%s cry
     "$SENT_WHOLE_ROOT_HEAD" "$SENT_WHOLE_ROOT_TAIL" \
     "$SENT_WHOLE_CRYPT_HEAD" "$SENT_WHOLE_CRYPT_TAIL" "$SENT_WHOLE_CRYPT_NAME" \
     > "$SANDBOX/cmdline"
+# P2 regression: quoted device/hostname arguments whose closing quote is
+# followed immediately by a non-whitespace suffix (a single kernel argument).
+printf 'cryptdevice="UUID=%s":%s quiet\nroot="PARTLABEL=%s %s%s" quiet\n"root=LABEL=%s %s%s" quiet\n"hostname=%s%s" ro quiet\nhostname="%s %s"%s quiet\n' \
+    "$SENT_SUF_CRYPT_UUID" "$SENT_SUF_CRYPT_NAME" \
+    "$SENT_SUF_ROOT_HEAD" "$SENT_SUF_ROOT_TAIL" "$SENT_SUF_ROOT_SUF" \
+    "$SENT_SUF_WHOLE_HEAD" "$SENT_SUF_WHOLE_TAIL" "$SENT_SUF_WHOLE_SUF" \
+    "$SENT_SUF_HOST_WHOLE" "$SENT_SUF_HOST_WHOLESUF" \
+    "$SENT_SUF_HOST_HEAD" "$SENT_SUF_HOST_TAIL" "$SENT_SUF_HOST_SUF" \
+    >> "$SANDBOX/cmdline"
 printf '%s\n' "$SENT_HOST" > "$SANDBOX/kernel-hostname"
 printf 'NAME="FixtureOS"\nID=fixture\n' > "$SANDBOX/os-release"
 printf '[s2idle] deep\n' > "$SANDBOX/mem_sleep"
@@ -361,6 +394,9 @@ printf '%s\n' "'root=LABEL=$SENT_WHOLE_SQ_HEAD $SENT_WHOLE_SQ_TAIL' quiet"
 printf '%s\n' "\"root=LABEL=$SENT_WHOLE_UNTERM_HEAD $SENT_WHOLE_UNTERM_TAIL"
 printf '%s\n' "'hostname=$SENT_WHOLE_UNTERM_SQ_HEAD $SENT_WHOLE_UNTERM_SQ_TAIL"
 printf '%s\n' "\"root=LABEL=$SENT_WHOLE_COMP_HEAD $SENT_WHOLE_COMP_TAIL\" quiet hostname=\"$SENT_WHOLE_COMP_HOSTHEAD $SENT_WHOLE_COMP_HOSTTAIL\" end"
+printf '%s\n' "root='PARTLABEL=$SENT_SUF_DMESG_ROOT_HEAD $SENT_SUF_DMESG_ROOT_TAIL'$SENT_SUF_DMESG_ROOT_SUF quiet"
+printf '%s\n' "rd.luks.name=\"UUID=$SENT_SUF_DMESG_LUKS_UUID\":$SENT_SUF_DMESG_LUKS_NAME quiet"
+printf '%s\n' "'hostname=$SENT_SUF_DMESG_HOST$SENT_SUF_DMESG_HOSTSUF' quiet"
 EOF
 # wpctl stub: real tree-glyph layout. SENT_MAC is deliberately no longer
 # routed through a wpctl Streams line: Streams are now dropped at
@@ -893,7 +929,16 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_WHOLE_UNTERM_SQ_HEAD" "$SENT_WHOLE_UNTERM_SQ_TAIL" \
         "$SENT_BARE_LOWER" "$SENT_BARE_MIXED" "$SENT_BARE_UNDER" \
         "$SENT_EQCOMMA_HEAD" "$SENT_EQCOMMA_TAIL" \
-        "$SENT_EQSEMI_HEAD" "$SENT_EQSEMI_TAIL"; do
+        "$SENT_EQSEMI_HEAD" "$SENT_EQSEMI_TAIL" \
+        "$SENT_SUF_CRYPT_UUID" "$SENT_SUF_CRYPT_NAME" \
+        "$SENT_SUF_ROOT_HEAD" "$SENT_SUF_ROOT_TAIL" "$SENT_SUF_ROOT_SUF" \
+        "$SENT_SUF_WHOLE_HEAD" "$SENT_SUF_WHOLE_TAIL" "$SENT_SUF_WHOLE_SUF" \
+        "$SENT_SUF_HOST_WHOLE" "$SENT_SUF_HOST_WHOLESUF" \
+        "$SENT_SUF_HOST_HEAD" "$SENT_SUF_HOST_TAIL" "$SENT_SUF_HOST_SUF" \
+        "$SENT_SUF_DMESG_ROOT_HEAD" "$SENT_SUF_DMESG_ROOT_TAIL" \
+        "$SENT_SUF_DMESG_ROOT_SUF" "$SENT_SUF_DMESG_LUKS_UUID" \
+        "$SENT_SUF_DMESG_LUKS_NAME" "$SENT_SUF_DMESG_HOST" \
+        "$SENT_SUF_DMESG_HOSTSUF"; do
         sentinel_grc=0
         grep -R -a -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null || sentinel_grc=$?
         if [ "$sentinel_grc" -eq 1 ]; then
@@ -974,6 +1019,18 @@ if [ -f "$ARCHIVE" ]; then
     if grep -qxF -- '"root=<DEVICE>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "unterminated whole-argument double-quoted root= in dmesg should be redacted to end of line"; fi
     if grep -qxF -- "'hostname=<HOSTNAME>" "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "unterminated whole-argument single-quoted hostname= in dmesg should be redacted to end of line"; fi
     if grep -qxF -- 'serial_number=<SERIAL>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "equals serial value at end of line should be redacted to end of line"; fi
+
+    # P2 quoted-argument-suffix: the entire selected argument is masked,
+    # including a contiguous suffix after the closing quote; benign
+    # whitespace-delimited args (ro/quiet) on the same line survive.
+    if grep -qxF -- 'cryptdevice="<DEVICE>" quiet' "$SANDBOX/extract/system/cmdline.txt"; then ok; else fail "quoted cryptdevice UUID with :name suffix should be fully redacted in cmdline"; fi
+    if grep -qxF -- 'root="<DEVICE>" quiet' "$SANDBOX/extract/system/cmdline.txt"; then ok; else fail "at-start quoted root with contiguous suffix should be fully redacted in cmdline"; fi
+    if grep -qxF -- '"root=<DEVICE>" quiet' "$SANDBOX/extract/system/cmdline.txt"; then ok; else fail "whole-arg quoted root with contiguous suffix should be fully redacted in cmdline"; fi
+    if grep -qxF -- '"hostname=<HOSTNAME>" ro quiet' "$SANDBOX/extract/system/cmdline.txt"; then ok; else fail "whole-arg quoted hostname with suffix should be fully redacted, benign ro/quiet preserved"; fi
+    if grep -qxF -- 'hostname="<HOSTNAME>" quiet' "$SANDBOX/extract/system/cmdline.txt"; then ok; else fail "at-start quoted hostname with suffix should be fully redacted in cmdline"; fi
+    if grep -qxF -- "root='<DEVICE>' quiet" "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "single-quoted at-start root with suffix should be fully redacted in dmesg"; fi
+    if grep -qxF -- 'rd.luks.name="<DEVICE>" quiet' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "quoted rd.luks.name with :name suffix should be fully redacted in dmesg"; fi
+    if grep -qxF -- "'hostname=<HOSTNAME>' quiet" "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "whole-arg single-quoted hostname with suffix should be fully redacted in dmesg"; fi
 
     # pw-dump: only ALSA node.name lines survive, in pw-dump.txt
     # (line-delimited fragments, not JSON).
