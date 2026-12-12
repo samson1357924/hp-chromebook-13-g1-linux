@@ -69,13 +69,13 @@ chmod +x setup.sh
    `ec/bin/ectool`）。`c640-ec-control battery-limit 85` 僅一次性評估：它檢查當下
    的 AC 狀態與電量，僅在接上 AC 且 capacity>=85% 時抑制充電（否則為
    auto/normal，包括未接電源時）；它不會監控後續變化，且執行中守護行程會覆寫它
-   （每30秒重新評估）。若要跨重新開機／睡眠的持久保護，請改為啟用服務：
+   （每30秒重新評估）。若要跨重新開機／喚醒的持久保護，請改為啟用服務：
    `./ec/install-ec.sh --enable-battery-limit 85`（不帶參數預設 90；有效範圍
    20-95）。若服務已在執行，新值必須 restart 才會生效：
    `sudo systemctl restart c640-battery-limit.service`；請以
    `journalctl -u c640-battery-limit -n 20` 與
    `cat /sys/class/power_supply/BAT0/charge_behaviour`（達上限且接上 AC 時應為
-   `[inhibit-charge]`，否則為 auto/normal）驗證新上限。選用且具暫時性，
+   `[inhibit-charge]`，否則為 auto/normal）驗證新上限。輪詢僅在清醒時執行（每 30 秒一次，喚醒時另執行一次），因此在 AC 且低於上限時進入睡眠，可能讓 auto/normal 充電在睡眠期間持續超過上限，直到喚醒鉤子抑制充電為止。執行採盡力而為，經由 sysfs `charge_behaviour` 及／或 ectool；若 `charge_behaviour` 缺失，或在 AC 且達上限時未顯示 `[inhibit-charge]`，請勿假定已強制執行（詳見疑難排解第 8 節）。選用且具暫時性，
    僅限輕負載：`c640-ec-control fan-silent` 經由 ectool 將風扇 duty 設為 0
    （需要 ectool；腳本不會監控溫度，也沒有時間限制）；之後恢復，或若溫度上升，
    請使用 `c640-ec-control fan-auto`。

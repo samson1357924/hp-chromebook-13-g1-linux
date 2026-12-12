@@ -245,10 +245,18 @@ This guide collects the most common problems encountered when installing and usi
 * **Root cause**: Chell EC v1 firmware (`chell_v1.9.425`) only supports the
   basic charge states (`normal`, `idle`, `discharge`) — there is no
   sustainer algorithm that holds a charge percentage range in firmware.
-  Without an early-boot daemon and a resume hook there is a transient
-  window at boot/resume where the default `normal` charging applies.
-  These transients occur at boot and at resume — **not** during sleep
-  itself.
+  Enforcement is userspace polling: the daemon polls every 30 s while
+  awake, and the sleep hook re-evaluates once on resume. Transient
+  windows therefore remain: (a) at boot, before the daemon starts;
+  (b) **during sleep itself** when suspending on AC below the limit —
+  the last awake evaluation selected `auto`/`normal`, userspace is
+  frozen during sleep, and the EC can keep charging in `normal` past
+  the limit until the resume hook inhibits it (e.g. suspending at
+  80% against an 85% limit); and (c) at resume, until the post hook
+  re-evaluates. If suspending already at/above the limit, the last
+  awake evaluation selected `inhibit-charge`/`idle`; that carried-in
+  state is what the resume hook re-asserts on wake (per that
+  evaluation, not an absolute sysfs guarantee).
 * **Solution**: Enable the project's battery-limit service and sleep hook
   (valid range 20–95, default 90):
 
@@ -260,9 +268,12 @@ This guide collects the most common problems encountered when installing and usi
   `c640-ec-control battery-daemon` (limit read from
   `/etc/default/c640-battery-limit` at startup) and starts at
   `multi-user.target` — there is a brief pre-daemon window at boot before
-  it starts enforcing the limit. `c640-ec-sleep.sh` reapplies it on
-  resume via the system-sleep hook. It drives the AC bypass
-  (`idle` / `inhibit-charge`) without relying on EC sustainer.
+  the daemon starts. `c640-ec-sleep.sh` re-evaluates once on resume via
+  the system-sleep post hook, reading the percentage fresh from
+  `/etc/default/c640-battery-limit`; this ends overshoot after wake but
+  cannot undo charging that crossed the limit during sleep. It attempts
+  the AC bypass (`idle` / `inhibit-charge`) without relying on EC
+  sustainer (best-effort, see verification note).
 * **Changing the threshold later**: if the service is already running,
   re-running `--enable-battery-limit <pct>` updates
   `/etc/default/c640-battery-limit` and runs a one-shot `battery-eval`,
@@ -281,7 +292,13 @@ This guide collects the most common problems encountered when installing and usi
   `c640-ec-control status` prints no charging current, so do not look
   for one there. With AC connected and capacity at/above the limit,
   `charge_behaviour` should show `[inhibit-charge]` (on battery it
-  resets to `auto`/`normal`). Note `battery-limit` / `battery-eval` are
+  resets to `auto`/`normal`). Enforcement is best-effort and silently
+  ignores failures on each channel independently: an absent
+  `charge_behaviour` file, a failed sysfs write, or missing/failing
+  `ectool` is ignored (one channel being unavailable may still work
+  via the other). If the file is absent or does not show
+  `[inhibit-charge]` on AC at/above the limit, do not assume the
+  limit is enforced. Note `battery-limit` / `battery-eval` are
   one-shot evaluations of the current AC/capacity only — they do not
   monitor, and an active daemon overrides them on its next loop.
 

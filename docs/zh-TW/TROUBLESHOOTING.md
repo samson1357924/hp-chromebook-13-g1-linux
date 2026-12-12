@@ -162,7 +162,7 @@
 * **根本原因**：
   1. HP Chromebook 13 G1 (Chell) 搭載 ChromeOS EC v1 韌體 (`chell_v1.9.425`)。EC v1 僅支援硬體狀態切換
      (`normal`, `idle`, `discharge`)，韌體內部不支援自動維持百分比區間的 Sustainer 演算法。
-  2. 暫態空窗發生在開機時（守護程式啟動前短暫空窗）與喚醒時（resume hook 重新套用前），**不是睡眠期間本身**；缺乏喚醒鉤子與提早啟動的守護程式，會在這兩個時刻短暫以預設 normal 模式充電。
+  2. 執行機制是使用者空間輪詢：守護程式在清醒時每 30 秒輪詢一次，睡眠鉤子在喚醒時重新評估一次。因此暫態空窗仍然存在：(a) 開機時、守護程式啟動前；(b) **睡眠期間本身**——在 AC（接電源）且電量低於上限時進入睡眠：最後一次清醒評估選的是 `auto`／`normal`，睡眠期間使用者空間凍結，EC 可持續以 `normal` 充電並超過上限，直到喚醒鉤子抑制充電為止（例如以 80% 對 85% 上限進入睡眠）；(c) 喚醒時、post 鉤子重新評估之前。若進入睡眠時已達／超過上限，最後一次清醒評估選的是 `inhibit-charge`／`idle`；喚醒鉤子依該次評估重新主張此帶入的狀態（是依該次評估的重新主張，並非 sysfs 的絕對保證）。
 * **解決方案**（有效範圍 20–95，預設 90）：
   1. 使用專案強化後的 `c640-battery-limit.service` 與 `c640-ec-sleep.sh`：
 
@@ -170,9 +170,7 @@
      ./ec/install-ec.sh --enable-battery-limit   # 預設 90%；想要 85% 請改為 --enable-battery-limit 85
      ```
 
-  2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作，並由 `systemd-sleep`
-     喚醒鉤子在喚醒時重新套用，主動下達 AC 旁路
-     (`idle` / `inhibit-charge`)，無需依賴 EC Sustainer 即可精準控電。
+  2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作。`c640-ec-sleep.sh` 經由 system-sleep post 鉤子在喚醒時重新評估一次，並即時讀取 `/etc/default/c640-battery-limit` 的最新百分比；這能結束喚醒後的超充，但無法復原睡眠期間已跨過上限的充電。它會嘗試在不依賴 EC Sustainer 的情況下下達 AC 旁路 (`idle` / `inhibit-charge`)（盡力而為，見下方驗證說明）。
   3. **之後更改門檻**：若服務已在執行，重跑 `--enable-battery-limit <pct>` 只會更新 `/etc/default/c640-battery-limit` 並執行一次 one-shot `battery-eval`，`enable --now` **不會**重啟執行中的守護程式。守護程式會繼續使用啟動時讀到的舊百分比（迴圈為 30 秒），可能在 30 秒內重新啟用充電，而喚醒鉤子讀的是新檔案——兩者因此不一致。更改門檻後**必須**重啟：
 
      ```bash
@@ -181,7 +179,7 @@
      cat /sys/class/power_supply/BAT0/charge_behaviour
      ```
 
-     `c640-ec-control status` 不會印出充電電流，不要在那裡找。接上 AC 且電量達上限時，`charge_behaviour` 應顯示 `[inhibit-charge]`（使用電池時它會重置為 `auto`／`normal`）。另注意 `battery-limit`／`battery-eval` 只是一次性評估目前的 AC／電量狀態，不會持續監控，且執行中的守護程式會在下一輪覆寫其結果。
+     `c640-ec-control status` 不會印出充電電流，不要在那裡找。接上 AC 且電量達上限時，`charge_behaviour` 應顯示 `[inhibit-charge]`（使用電池時它會重置為 `auto`／`normal`）。執行為盡力而為，且兩個通道各自獨立、失敗時靜默略過：`charge_behaviour` 檔案不存在、sysfs 寫入失敗，或 `ectool` 缺失／失敗時都會被靜默略過——一個通道不可用時，另一通道可能仍有效。若檔案不存在，或在 AC 且達上限時未顯示 `[inhibit-charge]`，請勿假定上限已執行。另注意 `battery-limit`／`battery-eval` 只是一次性評估目前的 AC／電量狀態，不會持續監控，且執行中的守護程式會在下一輪覆寫其結果。
 
 ### 9. 蓋上盒蓋睡眠一整夜耗電過多 (超過 5~8%)
 

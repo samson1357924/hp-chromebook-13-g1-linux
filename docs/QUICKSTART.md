@@ -64,13 +64,19 @@ chmod +x setup.sh
    state and capacity and inhibits charging only if on AC and capacity>=85%
    (otherwise auto/normal, including when unplugged); it does not monitor future
    changes, and an active daemon overrides it (re-evaluates every 30s). For
-   persistent protection across reboot/suspend, enable the service instead:
+   persistent protection across reboot/resume, enable the service instead:
    `./ec/install-ec.sh --enable-battery-limit 85` (default 90 without an argument;
    valid 20-95). If the service is already running, the new value does not take
    effect until `sudo systemctl restart c640-battery-limit.service`; verify the
    new limit in `journalctl -u c640-battery-limit -n 20` and
    `cat /sys/class/power_supply/BAT0/charge_behaviour` (expect
    `[inhibit-charge]` only on AC at/above the limit; otherwise auto/normal).
+   Polling runs only while awake (every 30 s, plus once on resume), so
+   suspending on AC below the limit can let auto/normal charging continue
+   past the limit during sleep until the resume hook inhibits it.
+   Enforcement is best-effort via sysfs charge_behaviour and/or ectool;
+   if charge_behaviour is missing or not [inhibit-charge] on AC at/above
+   the limit, do not assume it is enforced (see Troubleshooting §8).
    Optional and temporary,
    for light load only: `c640-ec-control fan-silent` sets fan duty to 0 via
    ectool (requires ectool); the script does no temperature monitoring or
