@@ -2,7 +2,7 @@
 
 [English](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/README.md) | [繁體中文](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/README.zh-TW.md)
 
-# 🛠️ 疑難排解與避坑 FAQ (Troubleshooting & Pitfall Guide)
+# 🛠️ 疑難排解與常見陷阱 FAQ (Troubleshooting & Pitfall Guide)
 
 > **首次安裝**：若 USB 安裝程式顯示黑畫面，請見 [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)
 > ——必須選擇 **Ubuntu (safe graphics)**，或透過 GRUB `e` 加入 `nomodeset`。
@@ -18,7 +18,7 @@
 * **根本原因**：`i915` KMS 與 chell 的 GOP/VBT 在 kernel 7.0 上不相容。
 * **解決方法**：使用 **`Ubuntu (safe graphics)`**，或編輯 GRUB `linux` 行加入 `nomodeset`，再按 `Ctrl+x` 開機。詳見 [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)。
 
-### 2. 安裝後仍使用 simpledrm，無 i915 硬體加速 (`lsmod` 無 i915)
+### 2. 安裝後仍使用 simpledrm，無 i915 硬體加速 (`lsmod | grep i915` 無輸出)
 * **根本原因**：安裝程式將 `nomodeset` 殘留在 `/etc/default/grub`（`quiet splash nomodeset`）。
 * **解決方法**：執行本專案腳本。
 
@@ -30,7 +30,9 @@
 請先備份 `/etc/default/grub`，並在第一個失敗時中止整串指令。
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo update-grub &&
   sudo update-initramfs -u
@@ -47,18 +49,19 @@ if sudo install -d -m 700 /var/backups/chell &&
   sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+  false
 fi
 ```
 
-此腳本僅在 `nomodeset` 分支中、寫入 modprobe conf 之前嘗試重建 initramfs，且這些嘗試容忍失敗（`|| true`）——因此執行腳本或手動編輯後，請先安裝／還原所有檔案，再執行**一次**最終的成功重新產生與 initramfs 重建、驗證實際啟動條目，僅在兩者都成功時才重新開機（openSUSE、Arch、NixOS 與 systemd-boot 的完整指令見下方第 9 節正典說明）。重新開機後，請驗證 `cat /proc/cmdline` 中已無 `nomodeset`，且 `lsmod | grep i915` 顯示 `i915`。
+此腳本僅在 `nomodeset` 分支中，於寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生與 Debian initramfs 更新，兩者皆容忍失敗（`|| true`）——因此執行腳本或手動編輯後，請先安裝／還原所有檔案，再執行**一次**最終的成功重新產生與 initramfs 重建、驗證實際啟動條目，僅在兩者都成功時才重新開機（openSUSE、Arch、NixOS 與 systemd-boot 的完整指令見下方第 9 節正典說明）。重新開機後，請驗證 `cat /proc/cmdline` 中已無 `nomodeset`，且 `lsmod | grep i915` 顯示 `i915`。
 
 ### 3. `xrandr` 只顯示 `None-1`／`simpledrm`／無背光
 * **先檢查**：確認主要驅動確為 `i915` 且背光裝置存在：`lsmod | grep i915`、`readlink /sys/class/drm/card*/device/driver`、`ls /sys/class/backlight/`。
 * **解決方法**：與第 2 節相同——啟用 `i915` 後，`ls /sys/class/backlight/` 應出現背光裝置。
 * **注意事項**：`xrandr` 只反映 X11／XWayland 輸出——在 Wayland session 下它只顯示 XWayland，因此該處只見 `None-1` 只是 X11 範圍的症狀，不能證明 Wayland 合成器沒有顯示；請以上方驅動／背光檢查為準。
 
-### 3.1 開機時 i915 驅動已載入，但面板全黑屏（CDCLK 337.5MHz FIFO Underrun 陷阱）
-* **症狀**：螢幕背光已亮，`lsmod | grep i915` 正常，SSH、GDM3 登入器與 GNOME Wayland 背景皆正常，但實體面板全黑無畫面。核心日誌出現 `[drm] *ERROR* CPU pipe A FIFO underrun`。
+### 3.1 開機時 i915 驅動已載入，但面板全黑畫面（CDCLK 337.5MHz FIFO Underrun 陷阱）
+* **症狀**：螢幕背光已亮，`lsmod | grep i915` 正常，SSH、GDM3 登入器與 GNOME Wayland 背景皆正常，但實體面板（3200x1800@60Hz）全黑無畫面。核心日誌出現 `[drm] *ERROR* CPU pipe A FIFO underrun`。
 * **根本原因**：MrChromebox UEFI GOP 韌體開機時將 CDCLK 設定於 337.5 MHz。Linux `i915` 驅動開機時採用 fastboot 無縫接管，未在初始階段觸發完整 Modeset 重算時鐘。由於 3200x1800@60Hz 螢幕像素時鐘需 361.31 MHz（> 337.5 MHz），導致開機瞬間顯示管線 FIFO 欠載（underrun）而無法輸出畫面。
 * **解決方法**：
   ```bash
@@ -126,7 +129,7 @@ fi
   aplay -l   # 記下 NAU8825 播放裝置
   ```
 
-  device `0` 範例僅適用於新編號；舊編號可能列出 device `1`——擷取與播放都請使用列出的裝置。若聲卡／profile 處於 off，請先執行 `bash ./audio/install-audio.sh --check`；僅在偵測到的編號下屬於可修復的不符時，才重跑 `sudo bash ./audio/install-audio.sh --install`（新編號：陳舊的 `,1`／`,2`；舊編號：保留原廠 `,1`／`,2`）。舊編號但 UCM 已為 `,0` 時，安裝器會依設計中止——**不要**盲目重裝；請還原原廠 UCM（重新安裝 `alsa-ucm-conf` 或使用安裝器備份——見 [audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md) 的 obsolete 編號程序），或停用 `obsolete_card_names` 並重新開機，再依第 4 節重跑。
+  device `0` 範例僅適用於新編號；舊編號可能列出 device `1`——擷取與播放都請使用列出的裝置。若音效卡／profile 處於 off，請先執行 `bash ./audio/install-audio.sh --check`；僅在偵測到的編號下屬於可修復的不符時，才重跑 `sudo bash ./audio/install-audio.sh --install`（新編號：陳舊的 `,1`／`,2`；舊編號：保留原廠 `,1`／`,2`）。舊編號但 UCM 已為 `,0` 時，安裝器會依設計中止——**不要**盲目重裝；請還原原廠 UCM（重新安裝 `alsa-ucm-conf` 或使用安裝器備份——見 [audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md) 的 obsolete 編號程序），或停用 `obsolete_card_names` 並重新開機，再依第 4 節重跑。
 
 ### 5.1 耳機插入後喇叭仍出聲，或無法自動切換
 
@@ -155,7 +158,7 @@ fi
 ### 6. 頂排功能鍵（上一頁/重新整理/亮度/音量）按了無反應
 
 * **根本原因**：系統缺少 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` 掃描碼映射。
-  預設映射提供 Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量鍵，本身不產生 F1-F10。
+  預設 `systemd-hwdb` 映射提供 ChromeOS／多媒體動作鍵（Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量），本身不產生 F1-F10。
 * **解決方法**：
 
   ```bash
@@ -240,12 +243,14 @@ fi
 **發行版開機設定說明（正典）：本第 9 節說明為正典程序；快速上手指南第 1 步、上方第 2 節與下方第 11 節的簡短形式，以及 [UNINSTALL.md](UNINSTALL.md)，皆連結至此處。**
 
 * **順序規則——先寫入所有檔案，再做一次最終重建：** 先安裝或還原**所有**檔案（modprobe conf **與**核心參數），再執行**一次**最終成功的 bootloader 重新產生**與** initramfs 重建、驗證實際啟動條目，並**僅在兩者都成功時**才重新開機（腳本的 `|| true` 嘗試不算成功）。重新開機後請驗證：`cat /proc/cmdline`（無 `nomodeset`；僅在你已持久寫入該第 9 節實驗時才會有 `pcie_aspm=force`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
-* **腳本範圍：** `fix-graphics.sh` 僅在 `nomodeset` 分支中嘗試 Debian/Arch GRUB 重新產生（失敗以 `|| true` 容忍），且它在該嘗試**之後**才寫入 modprobe conf；`power/install-power.sh` 寫入相同 modprobe conf，但完全不做重建——因此即使腳本執行「成功」，在所有檔案就位後仍須手動執行最終重建（見下方）。
+* **腳本範圍：** `fix-graphics.sh` 在 `nomodeset` 分支中嘗試 Debian/Arch GRUB 重新產生與 Debian initramfs 更新（兩者皆以 `|| true` 容忍失敗），且它在該嘗試**之後**才寫入 modprobe conf；`power/install-power.sh` 寫入相同 modprobe conf，但完全不做重建——因此即使腳本執行「成功」，在所有檔案就位後仍須手動執行最終重建（見下方）。
 
 **Debian/Ubuntu：**
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo update-grub &&
   sudo update-initramfs -u
@@ -256,7 +261,9 @@ sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
 **openSUSE（傳統 GRUB，無 BLS）：**
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo grub2-mkconfig -o /boot/grub2/grub.cfg &&
   sudo dracut --regenerate-all --force
@@ -267,7 +274,9 @@ sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
 **Arch：**
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo grub-mkconfig -o /boot/grub/grub.cfg &&
   sudo mkinitcpio -P
@@ -292,6 +301,7 @@ if sudo install -d -m 700 /var/backups/chell &&
   sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+  false
 fi
 ```
 
@@ -336,14 +346,15 @@ sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force" &&
 
 **systemd-boot：**
 
-`sudo bootctl list` 會顯示條目路徑與類型。Type #1 條目是 `/boot/loader/entries/*.conf` 下可編輯的文字檔（其 `options` 行可直接編輯）；Type #2 條目是 UKI／產生的 `.efi` 映像，命令列已內建於映像中——絕不要編輯它們，請改動 `/etc/kernel/cmdline`（或你的 ukify／kernel-install 設定），並以 `kernel-install`／發行版工具重新產生、以 `bootctl` 驗證。
+`sudo bootctl list` 會顯示條目路徑與類型。Type #1 條目是 `$entries/*.conf` 下可編輯的文字檔（其 `options` 行可直接編輯）；Type #2 條目是 UKI／產生的 `.efi` 映像，命令列已內建於映像中——絕不要編輯它們，請改動 `/etc/kernel/cmdline`（或你的 ukify／kernel-install 設定），並以 `kernel-install`／發行版工具重新產生、以 `bootctl` 驗證。
 
-ESP 掛載於 `/boot` 時，請先備份所選條目，僅在複製成功時才編輯（將 `ENTRY_ID` 換成 `bootctl list` 顯示的 id）：
+請先備份所選條目，僅在複製成功時才編輯。`entries` 依下列順序解析開機分割區：開機路徑（`bootctl --print-boot-path`；存在 XBOOTLDR 時為其路徑，否則為 ESP）、再來是 ESP（`bootctl --print-esp-path`）、最後才是 `/boot` 後備值。請將 `ENTRY_ID` 換成 `bootctl list` 顯示的完整條目檔名（例如 `arch.conf`），包含副檔名：
 
 ```bash
 sudo install -d -m 700 /var/backups/chell/systemd-boot
 sudo bootctl list
-entry=/boot/loader/entries/ENTRY_ID.conf   # 僅限 Type #1 條目
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # 僅限 Type #1 條目
 sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entry"
 grep -H '^options' "$entry"
@@ -352,19 +363,21 @@ grep -H '^options' "$entry"
 僅在已儲存的副本證明**每個**條目都帶有該參數時，才可將相同編輯套用至所有 Type #1 條目；請先全部複製，讓備份失敗時在任何編輯之前中止：
 
 ```bash
-sudo cp -a -n /boot/loader/entries/*.conf /var/backups/chell/systemd-boot/ &&
-  for f in /boot/loader/entries/*.conf; do
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
+  for f in "$entries"/*.conf; do
     sudo sed -i '/^options /s/ *nomodeset//g' "$f" || break
   done
-grep -H '^options' /boot/loader/entries/*.conf
+grep -H '^options' "$entries"/*.conf
 ```
 
 若編輯失敗（例如條目不可變更），請先停止，並僅還原已改動條目的 `options` 行（作法同下方還原區塊：先 diff），再繼續。
 
-備份只寫入一次，因此絕不要整個條目複製回去：kernel 更新後備份可能已過期，會連 `kernel=`／`initrd=` 一起還原，而不只是 `options`。若在新的 shell 中請重新定義 `entry`，先將唯讀備份與目前條目 diff（只允許 `options` 行不同），僅還原該行，然後驗證：
+備份只寫入一次，因此絕不要整個條目複製回去：kernel 更新後備份可能已過期，會連 `kernel=`／`initrd=` 一起還原，而不只是 `options`。若在新的 shell 中請重新定義 `entries` 與 `entry`，先將唯讀備份與目前條目 diff（只允許 `options` 行不同），僅還原該行，然後驗證：
 
 ```bash
-entry=/boot/loader/entries/ENTRY_ID.conf   # 與上方相同的條目
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # 與上方相同的條目
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # 唯讀：絕不編輯
 if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
@@ -377,9 +390,9 @@ else
     false
   else
     tmp="$(sudo mktemp "${entry}.XXXXXX")" &&
-      sudo sed '/^options /d' "$entry" | sudo tee "$tmp" >/dev/null &&
+      sudo cp -a "$entry" "$tmp" &&
+      sudo sed -i '/^options /d' "$tmp" &&
       printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
-      sudo chmod --reference="$entry" "$tmp" &&
       sudo mv "$tmp" "$entry" || { sudo rm -f "$tmp"; false; }
   fi
 fi
@@ -388,7 +401,9 @@ grep -H '^options' "$entry"
 
 若 diff 顯示 `options` 行以外的差異，請停止並手動修正該條目：此備份對它已過期。
 
-僅第 9 節實驗（在一次開機測試有幫助後）可依相同方式加入 `pcie_aspm=force`：先備份條目、編輯前先 grep 且絕不加入重複參數，並從 `/var/backups/chell/systemd-boot/` 僅還原 `options` 行（同樣先 diff）以撤銷。若 ESP 位於 `/efi` 或 `/boot/efi`，請改用該前綴取代 `/boot`。再執行你的發行版 initramfs 產生器（例如 `sudo update-initramfs -u`、`sudo dracut --regenerate-all --force` 或 `sudo mkinitcpio -P`）。
+此逐條目還原並不涵蓋共用的預設命令列：`--update-kernel=ALL` 可能也已改動 `/etc/kernel/cmdline`（Fedora/BLS）或 `/etc/default/grub` 中的 `GRUB_CMDLINE_LINUX`（Debian/GRUB）。請以你自己的變更前記錄比對，若已變更則還原（修復程序會留下只寫入一次的 `/etc/default/grub.bak.*` 備份），之後重新產生開機載入程式與 initramfs。
+
+僅第 9 節實驗（在一次開機測試有幫助後）可依相同方式加入 `pcie_aspm=force`：先備份條目、編輯前先 grep 且絕不加入重複參數，並從 `/var/backups/chell/systemd-boot/` 僅還原 `options` 行（同樣先 diff）以撤銷。若 `bootctl` 無法回報開機路徑且 ESP 位於 `/efi` 或 `/boot/efi`，請改用該前綴取代 `/boot` 後備值。再執行你的發行版 initramfs 產生器（例如 `sudo update-initramfs -u`、`sudo dracut --regenerate-all --force` 或 `sudo mkinitcpio -P`）。
 
 ### 10. 蓋上盒蓋時筆電不會進入睡眠
 
@@ -427,17 +442,17 @@ grep -H '^options' "$entry"
 * **症狀**：蓋上盒蓋進入睡眠（睡眠模式 `[s2idle] deep`；s2idle 為預設、deep 可用）後打開盒蓋，系統已喚醒（`PM: suspend exit`）
   但面板**全黑**，直到按鍵或點擊才亮。不是當機——輸入可正常抵達鎖定畫面。
 * **根因（2026-08-18 兩個候選機制）**：
-  1. **GNOME 使用者層再次黑屏**（最可能，符合「按鍵即恢復」特徵）：
+  1. **GNOME 使用者層再次黑畫面**（最可能，符合「按鍵即恢復」特徵）：
      `gsd-power` 在睡眠時關閉面板；螢幕護盾的鎖定動畫在顯示器關閉期間停滯，
      resume 後動畫完成、電源外掛又把螢幕**關回去**（GNOME/mutter#4111，
      修補候選 gnome-shell!3742——尚未合併）。
-  2. **Skylake 的 i915 PSR resume bug**（gitlab.freedesktop.org/drm/i915），
+  2. **Skylake 的 i915 PSR resume bug**（drm/i915），
      或 kernel 7.0 的 eDP 背光回歸（drm/i915/kernel#16791、#16825）。
      可能性較低——那些 bug 不會因按鍵而恢復。
 * **本專案的緩解措施**：`power/install-power.sh` 的 modprobe 調校
     `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 是 repo 針對
-    睡眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重新開機，但**未解決本機的
-    黑屏問題**（仍須按鍵才亮——此為已知限制，並非已驗證的行為）。
+    睡眠/喚醒黑畫面的候選對策。2026-08-19 已安裝並重新開機，但**未解決本機的
+    黑畫面問題**（仍須按鍵才亮——此為已知限制，並非已驗證的行為）。
 
     **主要方式——單一變數的 PSR-only 試驗：**僅以試驗檔案中**只有** `options i915 enable_psr=0` 來單獨測試 PSR 候選對策。整份隨附設定還另外設定 FBC/DC 與 iwlwifi，因此整份複製後無論有無變化，都無法歸因於 PSR 本身。
 
@@ -586,7 +601,7 @@ grep -H '^options' "$entry"
   `MUTTER_DEBUG_FORCE_KMS_MODE=simple`（隔離 atomic-KMS resume 路徑，見
   drm/i915/kernel#16825），或用 `busctl monitor` 監看
   `org.gnome.SettingsDaemon.Power` 是否有 resume 後再度關閉螢幕的事件
-  （可證實使用者層再黑屏假說）。回報至 GNOME/mutter#4111。
+  （可證實使用者層再黑畫面假說）。回報至 GNOME/mutter#4111。
 
 ---
 

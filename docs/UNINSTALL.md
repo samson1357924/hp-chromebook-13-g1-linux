@@ -49,7 +49,7 @@ Removes: (list order is not execution order)
    manifest. After rollback has restored/removed the files, run one
    final successful regeneration and initramfs rebuild per the canonical
    §9 note in the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md)
-   (Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u`;
+   (Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u -k all`;
    Fedora: read the baseline with `sudo less /var/backups/chell/grubby-before.txt` (never re-save over it), restore only the exact entries/tokens that differ per entry (see the restore details after this list), then `sudo dracut --regenerate-all --force`;
    openSUSE: `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`;
    Arch: `sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`;
@@ -92,33 +92,48 @@ baseline saved once by QUICKSTART/§9; the baseline is never overwritten):
 sudo less /var/backups/chell/grubby-before.txt
 # refresh the current snapshot; stop if it is empty (never diff stale data):
 sudo rm -f /var/backups/chell/grubby-current.txt
-sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
+if sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
   [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
-  mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt' &&
+  mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
   sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
-# per entry, restore only the exact tokens that differ (never use
-# --update-kernel=ALL to restore: it rewrites every entry):
-sudo grubby --info=ALL | grep -E '^(kernel|args)='
-kernel="/boot/vmlinuz-<version>"   # exact kernel= path of that entry
-token="<token>"                   # exact argument to restore or remove
-sudo grubby --update-kernel="$kernel" --args="$token"
-sudo grubby --update-kernel="$kernel" --remove-args="$token"
-sudo dracut --regenerate-all --force
+  # per entry, restore only the exact tokens that differ (never use
+  # --update-kernel=ALL to restore: it rewrites every entry):
+  sudo grubby --info=ALL | grep -E '^(kernel|args)='
+  kernel="/boot/vmlinuz-<version>"   # exact kernel= path of that entry
+  token="<token>"                   # exact argument to restore or remove
+  # Restore a token (choose ONE of the two commands, comment out the other):
+  sudo grubby --update-kernel="$kernel" --args="$token" &&
+    sudo grubby --info=ALL | grep -E '^(kernel|args)=' &&
+    sudo dracut --regenerate-all --force
+  # To remove a token instead:
+  # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
+  #   sudo dracut --regenerate-all --force
+else
+  echo "Snapshot failed or is empty - aborting without changing the boot configuration." >&2
+  false
+fi
 ```
 
-Stop if `/var/backups/chell/grubby-current.txt` is missing or empty.
+The block stops if `/var/backups/chell/grubby-current.txt` is missing or empty.
 Entries that are not in the baseline (e.g. a kernel installed later) have
 nothing to restore. If `/var/backups/chell/grubby-before.txt` itself is
 missing, nothing was recorded: do not guess the old arguments; reconstruct
 them from your own record or the distro defaults, regenerate, and verify
 with `cat /proc/cmdline`.
 
+The per-entry restore above does not cover the shared default command line:
+also compare `/etc/kernel/cmdline` (Fedora/BLS) and `GRUB_CMDLINE_LINUX` in
+`/etc/default/grub` (Debian/GRUB) with your own pre-change record, and
+restore them if they changed (the repair procedure leaves a
+`/etc/default/grub.bak.*` backup); regenerate the bootloader and
+initramfs afterwards.
+
 systemd-boot restore (selected entry only; the backup
 directory is created by the Troubleshooting §9 procedure):
 
 ```bash
-entries="$(bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
-entry="$entries/ENTRY_ID.conf"   # same entry you changed
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # same entry you changed
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
 struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
 if [ -n "$struct" ]; then
@@ -144,9 +159,13 @@ just `options`. The block above stops unless the only difference is the
 `mv`, and never edits the backup. If it prints `STOP`, diff the two files,
 fix the entry by hand, and only then continue.
 
-If `bootctl --print-esp-path` is unavailable the command falls back to
-`/boot`; if `bootctl` cannot report it and your ESP is mounted at `/efi`
-or `/boot/efi`, substitute that path instead.
+In the block, `ENTRY_ID` is the full entry file name shown by
+`bootctl list` (e.g. `arch.conf`), including its extension.
+
+The command prefers `bootctl --print-boot-path` (XBOOTLDR-aware), then
+falls back to `bootctl --print-esp-path`, then to `/boot`; if `bootctl`
+cannot report either and your ESP is mounted at `/efi` or `/boot/efi`,
+substitute that path instead.
 
 For UKIs (Type #2 entries) the command line is built into the `.efi`
 image: do not edit the entry or the UKI by hand; change

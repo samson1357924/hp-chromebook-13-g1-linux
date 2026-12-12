@@ -29,7 +29,9 @@ conf — see §11): back up `/etc/default/grub` first and abort the chain
 on the first failure.
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo update-grub &&
   sudo update-initramfs -u
@@ -48,12 +50,14 @@ if sudo install -d -m 700 /var/backups/chell &&
   sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+  false
 fi
 ```
 
-The script attempts an initramfs rebuild only in its `nomodeset` branch,
-before it writes the modprobe conf, and those attempts tolerate failure
-(`|| true`) — so after the script or a manual edit, install/restore all
+In its `nomodeset` branch the script attempts Debian/Arch GRUB
+regeneration and a Debian initramfs update, both tolerating failure
+(`|| true`), before writing the modprobe conf — so after the script or a
+manual edit, install/restore all
 files first, run **one** final successful regeneration and initramfs
 rebuild, verify the active boot entry, and reboot only if both
 succeeded (complete literals for openSUSE, Arch, NixOS and systemd-boot
@@ -430,9 +434,10 @@ procedure; the short forms in Quick Start step 1, §2 above and §11 below, and
   experiment), `lsmod | grep i915`, and
   `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`
   (expect `0 0 0` when the shipped modprobe conf applies).
-* **Script scope:** `fix-graphics.sh` only attempts Debian/Arch GRUB
-  regeneration (with `|| true` failure tolerance) in its `nomodeset`
-  branch, and it writes the modprobe conf **after** that attempt;
+* **Script scope:** in its `nomodeset` branch `fix-graphics.sh` attempts
+  Debian/Arch GRUB regeneration and a Debian initramfs update, both
+  tolerating failure (`|| true`), and it writes the modprobe conf
+  **after** those attempts;
   `power/install-power.sh` writes the same modprobe conf with **no**
   rebuild at all — so a manual final rebuild (below) is required even
   after a "successful" script run, once every file is in place.
@@ -440,7 +445,9 @@ procedure; the short forms in Quick Start step 1, §2 above and §11 below, and
 **Debian/Ubuntu:**
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo update-grub &&
   sudo update-initramfs -u
@@ -454,7 +461,9 @@ and rebuild as above.
 **openSUSE (traditional GRUB, no BLS):**
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo grub2-mkconfig -o /boot/grub2/grub.cfg &&
   sudo dracut --regenerate-all --force
@@ -466,7 +475,9 @@ Debian/Ubuntu above (after the same backup).
 **Arch:**
 
 ```bash
-sudo cp -a /etc/default/grub "/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
   sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
   sudo grub-mkconfig -o /boot/grub/grub.cfg &&
   sudo mkinitcpio -P
@@ -504,6 +515,7 @@ if sudo install -d -m 700 /var/backups/chell &&
   sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+  false
 fi
 ```
 
@@ -581,21 +593,25 @@ tokens/lines in `configuration.nix` and running
 **systemd-boot:**
 
 `sudo bootctl list` shows the entry paths and types. Type #1 entries are
-the mutable text files under `/boot/loader/entries/*.conf` (their
+the mutable text files under `$entries/*.conf` (their
 `options` line can be edited); Type #2 entries are UKIs/generated
 `.efi` images whose command line is built into the image — never edit
 those, change `/etc/kernel/cmdline` (or your ukify/kernel-install
 config) and regenerate with `kernel-install`/your distro's tooling,
 verifying with `bootctl`.
 
-On an ESP mounted at `/boot`, back up the selected entry first and edit
-it only if the copy succeeded (replace `ENTRY_ID` with the id from
-`bootctl list`):
+Back up the selected entry first and edit it only if the copy succeeded.
+`entries` resolves the boot partition in this order: the boot path
+(`bootctl --print-boot-path`; XBOOTLDR when present, otherwise the ESP),
+then the ESP (`bootctl --print-esp-path`), then `/boot` as a last resort.
+Replace `ENTRY_ID` with the full entry file name from `bootctl list`
+(e.g. `arch.conf`), including its extension:
 
 ```bash
 sudo install -d -m 700 /var/backups/chell/systemd-boot
 sudo bootctl list
-entry=/boot/loader/entries/ENTRY_ID.conf   # Type #1 entry only
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # Type #1 entry only
 sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entry"
 grep -H '^options' "$entry"
@@ -606,11 +622,12 @@ you apply the same edit to all Type #1 entries; copy them all first so
 a failed backup aborts before any edit:
 
 ```bash
-sudo cp -a -n /boot/loader/entries/*.conf /var/backups/chell/systemd-boot/ &&
-  for f in /boot/loader/entries/*.conf; do
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
+  for f in "$entries"/*.conf; do
     sudo sed -i '/^options /s/ *nomodeset//g' "$f" || break
   done
-grep -H '^options' /boot/loader/entries/*.conf
+grep -H '^options' "$entries"/*.conf
 ```
 
 If an edit fails (for example an immutable entry), stop and restore
@@ -619,12 +636,14 @@ diff-first procedure as the restore block below) before continuing.
 
 Backups are write-once, so never copy a whole entry back: after a
 kernel update the backup may be stale and would revert `kernel=`/
-`initrd=`, not just `options`. Redefine `entry` if you are in a new
-shell, diff the read-only backup against the current entry (only the
-`options` line may differ), restore only that line, then verify:
+`initrd=`, not just `options`. Redefine `entries` and `entry` if you are
+in a new shell, diff the read-only backup against the current entry
+(only the `options` line may differ), restore only that line, then
+verify:
 
 ```bash
-entry=/boot/loader/entries/ENTRY_ID.conf   # same entry as above
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # same entry as above
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
 if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
@@ -637,9 +656,9 @@ else
     false
   else
     tmp="$(sudo mktemp "${entry}.XXXXXX")" &&
-      sudo sed '/^options /d' "$entry" | sudo tee "$tmp" >/dev/null &&
+      sudo cp -a "$entry" "$tmp" &&
+      sudo sed -i '/^options /d' "$tmp" &&
       printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
-      sudo chmod --reference="$entry" "$tmp" &&
       sudo mv "$tmp" "$entry" || { sudo rm -f "$tmp"; false; }
   fi
 fi
@@ -649,12 +668,21 @@ grep -H '^options' "$entry"
 If the diff shows anything other than the `options` line, stop and
 fix that entry by hand: the backup is stale for it.
 
+This per-entry restore does not cover the shared default command line:
+`--update-kernel=ALL` may also have changed `/etc/kernel/cmdline`
+(Fedora/BLS) or `GRUB_CMDLINE_LINUX` in `/etc/default/grub`
+(Debian/GRUB). Compare them with your own pre-change record and restore
+them if changed (the repair procedure leaves a write-once
+`/etc/default/grub.bak.*` backup), then regenerate the bootloader and
+initramfs.
+
 For the §9 experiment only (after the one-boot test helped), append
 `pcie_aspm=force` the same way: back up the entry first, grep before
 editing and never add a duplicate token, and restore only the
 `options` line from `/var/backups/chell/systemd-boot/` (same
-diff-first procedure) to undo it. If the ESP is at `/efi`
-or `/boot/efi`, use that prefix instead of `/boot`. Then run your
+diff-first procedure) to undo it. If `bootctl` reports no boot path
+and your ESP is at `/efi` or `/boot/efi`, use that prefix instead of the
+`/boot` fallback. Then run your
 distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 `sudo dracut --regenerate-all --force`, or `sudo mkinitcpio -P`).
 
