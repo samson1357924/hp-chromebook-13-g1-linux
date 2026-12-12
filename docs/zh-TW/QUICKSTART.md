@@ -64,6 +64,8 @@ c640-ec-control battery-limit 85
 c640-ec-control fan-silent
 ```
 
+> 注意：`battery-limit 85` 僅為一次性設定，不會寫入 `/etc/default/c640-battery-limit`，執行中的 daemon 與重新開機後的上限都不受影響；要持久化，請寫入該檔案並重啟服務（`sudo systemctl restart c640-battery-limit`），或執行 `./ec/install-ec.sh --enable-battery-limit 85`。
+
 ---
 
 ## ⌨️ 鍵盤頂排與 Search 鍵
