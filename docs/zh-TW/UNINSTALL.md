@@ -69,7 +69,8 @@ Fedora BLS/`grubby` 還原（僅還原與 QUICKSTART／第 9 節儲存一次的�
 sudo less /var/backups/chell/grubby-before.txt
 # 重新取得目前快照；若為空請停止（絕不 diff 過期資料）：
 sudo rm -f /var/backups/chell/grubby-current.txt
-if sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
+if sudo test -s /var/backups/chell/grubby-before.txt &&
+  sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
   [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
   mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
   sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
@@ -86,12 +87,13 @@ if sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
   # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
   #   sudo dracut --regenerate-all --force
 else
-  echo "Snapshot failed or is empty - aborting without changing the boot configuration." >&2
+  echo "STOP: baseline missing/empty or snapshot failed - no boot-config changes." >&2
   false
 fi
 ```
 
-若 `/var/backups/chell/grubby-current.txt` 缺失或為空，區塊會停止。不在基線中的
+若基線缺失或為空，或 `/var/backups/chell/grubby-current.txt` 缺失或為空，
+區塊會停止。不在基線中的
 條目（例如後來安裝的 kernel）沒有已記錄的變更前狀態——不要猜測；請與發行版
 預設值或自己的記錄比對，只編輯您能證明的內容。若基線檔案
 `/var/backups/chell/grubby-before.txt` 本身不存在，代表沒有任何已記錄的
@@ -112,10 +114,17 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # 你曾變更的同一個條目
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # 唯讀：絕不編輯
 token="nomodeset"   # 此還原唯一處理的參數
-struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
-if [ -n "$struct" ]; then
+if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
+  echo "STOP: cannot read $backup or $entry - nothing restored." >&2
+  false
+elif [ "$(sudo grep -c '^options' "$backup")" -gt 1 ] ||
+     [ "$(sudo grep -c '^options' "$entry")" -gt 1 ]; then
+  echo "STOP: $backup or $entry has more than one options line - fix it by hand." >&2
+  false
+elif [ -n "$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')" ]; then
   echo "STOP: $entry differs from the backup by more than the options line." >&2
   echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
+  false
 else
   old="$(sudo sed -n 's/^options //p' "$backup")"
   cur="$(sudo sed -n 's/^options //p' "$entry")"
@@ -131,10 +140,11 @@ else
   else
     echo "STOP: options differ by more than $token - reconcile by hand:" >&2
     printf '%s\n' "$d" >&2
-  fi
+    false
+  fi &&
+    grep -H '^options' "$entry" &&
+    sudo bootctl list
 fi
-grep -H '^options' "$entry"
-sudo bootctl list
 ```
 
 備份只寫入一次，因此絕不要整個條目複製回去：kernel 更新後備份可能已過期，
@@ -258,7 +268,7 @@ case "${was_enabled}-${was_active}" in
   enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
   disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
   disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
-  *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2 ;;
+  *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2; false ;;
 esac
 ```
 

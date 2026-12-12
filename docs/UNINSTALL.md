@@ -92,7 +92,8 @@ baseline saved once by QUICKSTART/§9; the baseline is never overwritten):
 sudo less /var/backups/chell/grubby-before.txt
 # refresh the current snapshot; stop if it is empty (never diff stale data):
 sudo rm -f /var/backups/chell/grubby-current.txt
-if sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
+if sudo test -s /var/backups/chell/grubby-before.txt &&
+  sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
   [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
   mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
   sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
@@ -109,12 +110,13 @@ if sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
   # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
   #   sudo dracut --regenerate-all --force
 else
-  echo "Snapshot failed or is empty - aborting without changing the boot configuration." >&2
+  echo "STOP: baseline missing/empty or snapshot failed - no boot-config changes." >&2
   false
 fi
 ```
 
-The block stops if `/var/backups/chell/grubby-current.txt` is missing or empty.
+The block stops if the baseline is missing or empty, or if
+`/var/backups/chell/grubby-current.txt` is missing or empty.
 Entries that are not in the baseline (e.g. a kernel installed later) have
 no recorded pre-change state - do not guess; compare with the distro
 defaults or your own record and edit only what you can justify. If
@@ -139,10 +141,17 @@ entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/
 entry="$entries/ENTRY_ID"   # same entry you changed
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
 token="nomodeset"   # the only token this undo touches
-struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
-if [ -n "$struct" ]; then
+if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
+  echo "STOP: cannot read $backup or $entry - nothing restored." >&2
+  false
+elif [ "$(sudo grep -c '^options' "$backup")" -gt 1 ] ||
+     [ "$(sudo grep -c '^options' "$entry")" -gt 1 ]; then
+  echo "STOP: $backup or $entry has more than one options line - fix it by hand." >&2
+  false
+elif [ -n "$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')" ]; then
   echo "STOP: $entry differs from the backup by more than the options line." >&2
   echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
+  false
 else
   old="$(sudo sed -n 's/^options //p' "$backup")"
   cur="$(sudo sed -n 's/^options //p' "$entry")"
@@ -158,10 +167,11 @@ else
   else
     echo "STOP: options differ by more than $token - reconcile by hand:" >&2
     printf '%s\n' "$d" >&2
-  fi
+    false
+  fi &&
+    grep -H '^options' "$entry" &&
+    sudo bootctl list
 fi
-grep -H '^options' "$entry"
-sudo bootctl list
 ```
 
 Backups are write-once, so never copy a whole entry back: after a kernel
@@ -307,7 +317,7 @@ case "${was_enabled}-${was_active}" in
   enabled-inactive)  sudo systemctl enable keyd && sudo systemctl stop keyd ;;
   disabled-active)   sudo systemctl disable keyd && sudo systemctl restart keyd ;;
   disabled-inactive) sudo systemctl stop keyd && sudo systemctl disable keyd ;;
-  *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2 ;;
+  *) echo "unexpected state ${was_enabled}-${was_active}; fix manually" >&2; false ;;
 esac
 ```
 

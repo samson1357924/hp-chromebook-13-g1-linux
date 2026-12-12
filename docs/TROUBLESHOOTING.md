@@ -649,8 +649,8 @@ sudo bootctl list
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # Type #1 entry only
 sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
-  sudo sed -i '/^options /s/ *nomodeset//g' "$entry"
-grep -H '^options' "$entry"
+  sudo sed -i '/^options /s/ *nomodeset//g' "$entry" &&
+  grep -H '^options' "$entry"
 ```
 
 Only if the saved copies prove **every** entry carries the token may
@@ -660,10 +660,8 @@ a failed backup aborts before any edit:
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
-  for f in "$entries"/*.conf; do
-    sudo sed -i '/^options /s/ *nomodeset//g' "$f" || break
-  done
-grep -H '^options' "$entries"/*.conf
+  sudo sed -i '/^options /s/ *nomodeset//g' "$entries"/*.conf &&
+  grep -H '^options' "$entries"/*.conf
 ```
 
 If an edit fails (for example an immutable entry), stop and restore
@@ -684,29 +682,39 @@ entry="$entries/ENTRY_ID"   # same entry as above
 backup_name="$(basename "$entry")"   # §9 ASPM: backup_name="aspm-$(basename "$entry")"
 token="nomodeset"                   # §9 ASPM: token="pcie_aspm=force"
 backup="/var/backups/chell/systemd-boot/$backup_name"   # read-only: never edit it
-if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
+if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
+  echo "STOP: cannot read $backup or $entry - nothing restored." >&2
+  false
+elif ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
   sudo diff -u "$backup" "$entry" >&2
   false
 else
   old="$(sudo sed -n 's/^options //p' "$backup")"
   cur="$(sudo sed -n 's/^options //p' "$entry")"
-  d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
-                  <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
-       | grep -E '^[+-][^+-]' || true)"
-  if [ "$d" = "-$token" ]; then
-    sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"   # removed by the repair: put it back
-  elif [ "$d" = "+$token" ]; then
-    sudo sed -i '/^options /s/ *'"$token"'//' "$entry"   # added by the experiment: remove it
-  elif [ -z "$d" ]; then
-    echo "Nothing to undo for $token."
+  if [ "$(printf '%s\n' "$old" | wc -l)" -eq 1 ] && [ "$(printf '%s\n' "$cur" | wc -l)" -eq 1 ]; then
+    d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
+                    <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
+         | grep -E '^[+-][^+-]' || true)"
+    if [ "$d" = "-$token" ]; then
+      sudo sed -i '/^options /s/$/ '"$token"'/' "$entry" &&   # removed by the repair: put it back
+        grep -H '^options' "$entry"
+    elif [ "$d" = "+$token" ]; then
+      sudo sed -i '/^options /s/ *'"$token"'//' "$entry" &&   # added by the experiment: remove it
+        grep -H '^options' "$entry"
+    elif [ -z "$d" ]; then
+      echo "Nothing to undo for $token."
+      grep -H '^options' "$entry"
+    else
+      echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+      printf '%s\n' "$d" >&2
+      false
+    fi
   else
-    echo "STOP: options differ by more than $token - reconcile by hand:" >&2
-    printf '%s\n' "$d" >&2
+    echo "STOP: more than one options line in $backup or $entry - reconcile by hand." >&2
     false
   fi
 fi
-grep -H '^options' "$entry"
 ```
 
 If the diff shows anything other than the `options` line, stop and
@@ -729,11 +737,19 @@ with the `aspm-` values (`backup_name="aspm-$(basename "$entry")"`,
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # the Type #1 entry you tested
 backup="/var/backups/chell/systemd-boot/aspm-$(basename "$entry")"
-sudo cp -a -n "$entry" "$backup" &&
-  [ -e "$backup" ] &&
-  ! grep -qw pcie_aspm=force <(sudo sed -n '/^options /p' "$entry") &&
-  sudo sed -i '/^options /s/$/ pcie_aspm=force/' "$entry"
-grep -H '^options' "$entry"
+if ! sudo cp -a -n "$entry" "$backup" || ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
+  echo "STOP: cannot read $backup or $entry - entry left unchanged." >&2
+  false
+elif [ "$(sudo sed -n '/^options /p' "$entry" | wc -l)" -ne 1 ]; then
+  echo "STOP: $entry does not have exactly one options line - reconcile by hand." >&2
+  false
+elif grep -qw pcie_aspm=force <(sudo sed -n '/^options /p' "$entry"); then
+  echo "STOP: pcie_aspm=force is already in $entry - not adding it twice." >&2
+  false
+else
+  sudo sed -i '/^options /s/$/ pcie_aspm=force/' "$entry" &&
+    grep -H '^options' "$entry"
+fi
 ```
 
 If `bootctl` reports no boot path and your ESP is at `/efi` or
@@ -895,6 +911,9 @@ your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     ```bash
     if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] && [ ! -L /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
       sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    else
+      echo "STOP: /etc/modprobe.d/99-hp-chell-psr-trial.conf still exists - restore it first; no rebuild done." >&2
+      false
     fi
     ```
 
@@ -906,7 +925,12 @@ your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
     sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
     grep i915.enable_psr= /proc/cmdline || true
     sudo cat /sys/module/i915/parameters/enable_psr
-    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then echo "trial file removed"; fi
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
+      echo "trial file removed"
+    else
+      echo "STOP: trial file still present - the restore did not complete." >&2
+      false
+    fi
     ```
 
     **Combined experiment (secondary, not an isolated PSR trial):**
