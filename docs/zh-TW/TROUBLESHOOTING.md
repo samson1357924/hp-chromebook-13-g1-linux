@@ -181,7 +181,7 @@
 ### 9. 頂排功能鍵（上一頁/重新整理/亮度/音量）按了無反應
 
 * **根本原因**：系統缺少 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` 掃描碼映射。
-  預設映射提供 Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量鍵，本身不產生 F1-F10。
+  預設映射提供 Back、Forward、Refresh、Fullscreen/F11、Overview/Scale、亮度、靜音與音量鍵，本身不產生 F1-F10。（#42 閘門：見下方「安裝被拒絕」）
 * **解決方法**：
 
   ```bash
@@ -360,3 +360,9 @@
   2. 該服務採用守護程式 (`battery-daemon 90`) 搭配 `sysinit.target` 開機提早啟動與 `systemd-sleep` 喚醒鉤子，
      主動下達 0 mA AC 旁路 (`idle` / `inhibit-charge`)，無需依賴 EC Sustainer 即可精準控電。
   3. 執行 `c640-ec-control status` 或 `ectool battery` 驗證（目前充電電流應為 `0 mA`）。
+
+---
+
+## 📌 其他 (Other)
+
+* **安裝被拒絕：「refusing to mutate unverified hardware」**：#42 DMI 閘門會阻擋系統變更，除非偵測到精確層級的 Chell DMI（`product_name` 為 Chell（任何廠商），或 `HP Chromebook 13 G1` 且廠商為 HP 家族錨定變體（包含 `HP`／`Hewlett-Packard` 前綴變體）；僅當 product 為空或泛用值時才以 board 判斷）；相關的 Lars／Glados 硬體（鍵盤除外）會被阻擋（見下）；診斷（`--check`）與解除安裝／還原仍可使用。若刻意要在其他機器上使用裝置專屬設定，請改用 `--allow-unverified` 或 `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`（例如 `./setup.sh --all --allow-unverified`）。只安裝鍵盤時，僅當 `sys_vendor`＋`product_name` 符合已出貨 hwdb 規則（Google 的 Chell／Glados／Lars／Dratini／Hatch；HP／Hewlett-Packard 的 Chell、`HP Chromebook 13 G1`、c640）才不需 opt-in——僅憑 board／family 判斷為 Lars／Glados 並不符合資格。`CROS_DMI_DIR` 測試替身視為模擬來源（非真實 DMI 來源），執行真實安裝同樣需要 `--allow-unverified`（dry-run 預覽則可免）。請將旗標放在 `sudo` 之後（`sudo ./setup.sh --all --allow-unverified`）；`VAR=1 sudo ...` 會被預設 sudoers 的 `env_reset` 剝除（請使用旗標，或 `sudo env VAR=1 ...`，例如 `sudo env CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 ./setup.sh --all`）。

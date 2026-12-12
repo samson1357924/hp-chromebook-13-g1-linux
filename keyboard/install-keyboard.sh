@@ -30,6 +30,7 @@ show_help() {
     echo "  --uninstall, -u    Uninstall top-row hwdb mapping and revert systemd-hwdb"
     echo "  --dry-run, -n      Preview changes without modifying files"
     echo "  --allow-unverified Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
+    echo "                     Keyboard-only needs no opt-in only when vendor+product match a shipped hwdb rule."
     echo "  --help, -h         Show this help message"
 }
 
