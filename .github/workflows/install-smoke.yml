@@ -96,18 +96,40 @@ jobs:
                 ;;
             esac
           done
+          present() { [ -f /etc/systemd/system/c640-battery-limit.service ]; }
           # Allowed verbs are exactly those used by ec/install-ec.sh
           # and lib/backup.sh (incl. its rollback subprocess calls):
-          # enable, disable, start, stop, restart, is-active,
+          # enable, disable, start, stop, restart, show, is-active,
           # is-enabled, cat, daemon-reload. Anything else fails.
           case "$cmd" in
             daemon-reload) exit 0 ;;
+            show)
+              if present; then
+                load=loaded
+                [ -e "$state/active" ] && active=active || active=inactive
+                [ -e "$state/enabled" ] && file_state=enabled || file_state=disabled
+              else
+                load=not-found
+                [ -e "$state/active" ] && active=active || active=inactive
+                [ -e "$state/enabled" ] && file_state=enabled || file_state=
+              fi
+              # Honor requested properties, in any order.
+              for a in "$@"; do
+                case "$a" in
+                  LoadState) echo "LoadState=$load" ;;
+                  ActiveState) echo "ActiveState=$active" ;;
+                  UnitFileState) echo "UnitFileState=$file_state" ;;
+                esac
+              done
+              exit 0
+              ;;
             is-active) [ -e "$state/active" ] ;;
             is-enabled) [ -e "$state/enabled" ] ;;
             enable) touch "$state/enabled"; case " $* " in *" --now "*) touch "$state/active" ;; esac; exit 0 ;;
             restart|start) touch "$state/active"; exit 0 ;;
-            stop) rm -f "$state/active"; exit 0 ;;
+            stop) present || exit 5; rm -f "$state/active"; exit 0 ;;
             disable)
+              present || exit 5
               rm -f "$state/enabled"
               case " $* " in *" --now "*) rm -f "$state/active" ;; esac
               exit 0
@@ -141,6 +163,22 @@ jobs:
           chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
           bash ec/install-ec.sh --install --dry-run
           bash ec/install-ec.sh --enable-battery-limit --dry-run
+
+      - name: Tools-Only Uninstall Is Idempotent (isolated container)
+        run: |
+          set -euo pipefail
+          dmi_tools="$(mktemp -d)"
+          printf 'Chell\n' > "$dmi_tools/board_name"
+          printf 'HP Chromebook 13 G1\n' > "$dmi_tools/product_name"
+          printf 'Hewlett-Packard\n' > "$dmi_tools/sys_vendor"
+          printf 'Chell\n' > "$dmi_tools/product_family"
+          export CROS_DMI_DIR="$dmi_tools"
+          useradd -m smoketoolsonly
+          DRY_RUN=0 USER=smoketoolsonly bash ec/install-ec.sh --install --allow-unverified
+          DRY_RUN=0 USER=smoketoolsonly bash ec/install-ec.sh --uninstall
+          DRY_RUN=0 USER=smoketoolsonly bash ec/install-ec.sh --uninstall
+          test ! -e /usr/local/bin/c640-ec-control
+          test ! -e /etc/systemd/system/c640-battery-limit.service
 
       - name: Install EC Tools (real root, simulates target system)
         run: |
