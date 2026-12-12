@@ -17,7 +17,7 @@
 # run against a fake `gh` shim on PATH driven by per-case state files;
 # the pre/postcheck fixtures exercise the releases/tags lookup, releases
 # list, release-assets list and asset-download endpoints (API asset
-# digest where present, otherwise download-and-hash, plus
+# digest where present and well-formed, otherwise download-and-hash, plus
 # label/state/duplicate guards). The Generate SHA256SUMS block also runs
 # once per pre/postcheck case to produce the local tarball/SHA256SUMS pair
 # those cases verify.
@@ -26,8 +26,10 @@
 # be identical after extraction normalization (CR stripped, whitespace-only
 # lines normalized); a structural parity assert fails on any drift. Only
 # the REQUIRE_BOTH_ASSETS env value differs, selecting the pre policy
-# (absent expected assets are allowed because publish will upload them)
-# vs the post policy (both assets must be present after publish).
+# (absent expected assets are allowed because publish will upload them,
+# and a draft release found via the releases list is accepted) vs the post
+# policy (both assets must be present after publish, and a release still
+# in draft state is rejected).
 # No network, no GitHub API and no real checkout are involved:
 # jq must be on PATH (the workflow Verify/Generate/pre/postcheck steps
 # use jq; GitHub ubuntu-latest runners ship it).
@@ -45,8 +47,10 @@
 # exact-payload SHA256SUMS generation / publish file list, and the
 # shared pre/post-upload asset-verification body (policy-switched by
 # REQUIRE_BOTH_ASSETS; the post-check requires both assets after
-# publish and fails closed when either is absent, divergent or
-# unverifiable).
+# publish, rejects a release still in draft state, and fails closed
+# when either asset is absent, divergent or unverifiable; the
+# pre-check accepts a draft release and reports absent assets as
+# pending upload).
 
 set -euo pipefail
 
@@ -565,8 +569,27 @@ run_determine_block_no_git() {
 # and generate cases. Results are picked up via CASE_DIR / STATE_DIR.
 setup_case_dir() {
     local name="$1"
+    # Conservative allowlist for the case name: a leading alphanumeric
+    # followed by alphanumerics, dot, underscore or hyphen only. This
+    # rejects '', '.', '..', absolute paths and any path separator or
+    # traversal segment before CASE_DIR is built; the sandbox-prefix
+    # check below remains as defense in depth.
+    case "$name" in
+        "" | *[!A-Za-z0-9._-]* | [!A-Za-z0-9]*)
+            echo "FAIL: setup_case_dir refuses unsafe case name (allowed: [A-Za-z0-9][A-Za-z0-9._-]*): '$name'" >&2
+            exit 1
+            ;;
+    esac
     CASE_DIR="$SANDBOX/cases/$name"
     STATE_DIR="$CASE_DIR/state"
+    case "$CASE_DIR" in
+        "${SANDBOX}"/cases/?*) ;;
+        *)
+            fail "setup_case_dir refuses unsafe CASE_DIR: $CASE_DIR"
+            return 1
+            ;;
+    esac
+    rm -rf -- "$CASE_DIR"
     mkdir -p "$CASE_DIR/release-assets" "$STATE_DIR"
     : > "$STATE_DIR/calls.log"
 }
@@ -803,8 +826,8 @@ if [ ! -f "$WORKFLOW" ]; then
     exit 1
 fi
 
-build_section="$(awk '{ sub(/\r$/, "") } /^  build-source:/ {in_section = 1} /^  publish-release:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
-publish_section="$(awk '{ sub(/\r$/, "") } /^  publish-release:/ {in_section = 1} in_section {print}' "$WORKFLOW")"
+build_section="$(awk '{ sub(/\r$/, "") } /^  build-source:/ {in_section = 1; print; next} in_section && /^  [A-Za-z0-9_-]+:/ {exit} in_section {print}' "$WORKFLOW")"
+publish_section="$(awk '{ sub(/\r$/, "") } /^  publish-release:/ {in_section = 1; print; next} in_section && /^  [A-Za-z0-9_-]+:/ {exit} in_section {print}' "$WORKFLOW")"
 header_section="$(awk '{ sub(/\r$/, "") } /^jobs:/ {exit} {print}' "$WORKFLOW")"
 header_comment_section="$(awk '{ sub(/\r$/, "") } /^#/ {print; next} {exit}' "$WORKFLOW")"
 publish_inputs_section="$(awk '{ sub(/\r$/, "") } /^      publish:/ {in_section = 1} /^      tag:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
@@ -847,6 +870,19 @@ assert_file_matches '^  publish-release:' "$WORKFLOW" "job key publish-release e
 assert_file_not_matches '^  build-deb:' "$WORKFLOW" "no build-deb job key"
 assert_file_not_matches '^  build-rpm:' "$WORKFLOW" "no build-rpm job key"
 assert_file_not_matches '^  build-arch:' "$WORKFLOW" "no build-arch job key"
+publish_job_followers="$(awk '{ sub(/\r$/, "") } /^  publish-release:/ {found = 1; next} found && /^  [A-Za-z0-9_-]+:/ {print}' "$WORKFLOW")"
+assert_eq "" "$publish_job_followers" "publish-release is the last job (no subsequent top-level job key)"
+assert_contains '- name: Verify existing release assets match local files' "$publish_section" "precheck step name stays inside publish-release"
+assert_contains '- name: Publish to GitHub Release' "$publish_section" "publish step name stays inside publish-release"
+assert_contains '- name: Verify published release assets match local files' "$publish_section" "postcheck step name stays inside publish-release"
+
+# Job-level semantics: the jobs themselves must not be allowed to fail
+# silently or be skipped. Anchored to exactly 4 spaces (jobs.<job> key
+# level); step-level keys are indented further. build-source must always
+# run and publish-release is gated only by its intended job-level if:.
+assert_not_matches '^    continue-on-error:' "$build_section" "build-source has no job-level continue-on-error:"
+assert_not_matches '^    continue-on-error:' "$publish_section" "publish-release has no job-level continue-on-error:"
+assert_not_matches '^    if:' "$build_section" "build-source has no job-level if:"
 
 assert_eq "$expected_gate" "$publish_if_line" "publish if exactly matches required gate expression"
 
@@ -1022,6 +1058,7 @@ assert_not_matches '\| git get-tar-commit-id' "$(cat "$VERIFY_BLOCK")" "verify b
 assert_file_contains 'check-ref-format' "$VERIFY_BLOCK" "verify block sentinel: git check-ref-format"
 assert_file_contains 'not a valid commit id' "$VERIFY_BLOCK" "verify block sentinel: embedded commit hex validation"
 assert_file_contains 'hp-chromebook-13-g1-linux-${TAG}' "$GEN_BLOCK" "generate block sentinel: expected tarball filename pattern"
+assert_file_contains 'git check-ref-format' "$GEN_BLOCK" "generate block sentinel: git check-ref-format"
 assert_file_contains '> SHA256SUMS.txt' "$GEN_BLOCK" "generate block sentinel: redirects to SHA256SUMS.txt"
 assert_file_not_contains 'assets=(' "$GEN_BLOCK" "generate block has no generic assets=( array"
 assert_file_not_contains 'nullglob' "$GEN_BLOCK" "generate block has no nullglob"
@@ -1030,6 +1067,9 @@ assert_file_contains 'releases/assets/' "$PRE_BLOCK" "precheck block sentinel: r
 assert_file_contains 'application/octet-stream' "$PRE_BLOCK" "precheck block sentinel: application/octet-stream"
 assert_file_contains '::error::' "$PRE_BLOCK" "precheck block sentinel: ::error::"
 assert_file_not_contains '-X' "$PRE_BLOCK" "precheck block has no -X"
+assert_file_not_contains '--method' "$PRE_BLOCK" "precheck block has no --method"
+assert_file_not_contains '--field' "$PRE_BLOCK" "precheck block has no --field"
+assert_file_not_contains '--raw-field' "$PRE_BLOCK" "precheck block has no --raw-field"
 assert_file_matches '^set -euo pipefail' "$POST_BLOCK" "postcheck block starts with set -euo pipefail"
 assert_file_not_contains '${{' "$POST_BLOCK" "postcheck block contains no GitHub expressions"
 assert_file_contains 'releases/tags/' "$POST_BLOCK" "postcheck block sentinel: releases/tags/"
@@ -1037,6 +1077,9 @@ assert_file_contains 'releases/assets/' "$POST_BLOCK" "postcheck block sentinel:
 assert_file_contains 'application/octet-stream' "$POST_BLOCK" "postcheck block sentinel: application/octet-stream"
 assert_file_contains '::error::' "$POST_BLOCK" "postcheck block sentinel: ::error::"
 assert_file_not_contains '-X' "$POST_BLOCK" "postcheck block has no -X"
+assert_file_not_contains '--method' "$POST_BLOCK" "postcheck block has no --method"
+assert_file_not_contains '--field' "$POST_BLOCK" "postcheck block has no --field"
+assert_file_not_contains '--raw-field' "$POST_BLOCK" "postcheck block has no --raw-field"
 
 if [ ! -s "$BUILD_BLOCK" ] || [ ! -s "$DET_BLOCK" ] || [ ! -s "$VERIFY_BLOCK" ] || [ ! -s "$GEN_BLOCK" ] || [ ! -s "$PRE_BLOCK" ] || [ ! -s "$POST_BLOCK" ]; then
     echo "FAIL: extraction failed; skipping executed cases" >&2
@@ -1909,7 +1952,7 @@ run_precheck_block "$VERIFY_TAG"
 assert_eq "0" "$PRE_RC" "A2 release with neither asset exits 0"
 assert_contains "existing asset ${VERIFY_ASSET_NAME} absent; publish will upload it" "$PRE_OUT_TEXT" "A2 reports tarball absent"
 assert_contains "existing asset SHA256SUMS.txt absent; publish will upload it" "$PRE_OUT_TEXT" "A2 reports sums absent"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A2 reports success line"
+assert_contains "Present existing release assets for ${VERIFY_TAG} match local files; missing assets will be uploaded by publish" "$PRE_OUT_TEXT" "A2 reports success line"
 
 # A3: tarball only, digest matches -> ok, no download.
 setup_precheck_case "a3"
@@ -1918,7 +1961,7 @@ pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR
 write_assets_page 1 "[${pre_entry_a}]"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "0" "$PRE_RC" "A3 tarball-only digest match exits 0"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A3 reports success line"
+assert_contains "Present existing release assets for ${VERIFY_TAG} match local files; missing assets will be uploaded by publish" "$PRE_OUT_TEXT" "A3 reports success line"
 assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A3 makes no asset download on the digest path"
 
 # A4: tarball only, digest mismatches -> abort, no download.
@@ -1939,7 +1982,7 @@ pre_entry_a="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_S
 write_assets_page 1 "[${pre_entry_a}]"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "0" "$PRE_RC" "A5 sums-only digest match exits 0"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A5 reports success line"
+assert_contains "Present existing release assets for ${VERIFY_TAG} match local files; missing assets will be uploaded by publish" "$PRE_OUT_TEXT" "A5 reports success line"
 assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A5 makes no asset download on the digest path"
 
 # A6: SHA256SUMS only, digest mismatches -> abort.
@@ -1999,7 +2042,7 @@ write_assets_page 1 "[${pre_entry_a}]"
 write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "0" "$PRE_RC" "A11 tarball-only null digest bytes match exits 0"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A11 reports success line"
+assert_contains "Present existing release assets for ${VERIFY_TAG} match local files; missing assets will be uploaded by publish" "$PRE_OUT_TEXT" "A11 reports success line"
 assert_file_contains 'releases/assets/101' "$STATE_DIR/calls.log" "A11 downloads the tarball asset"
 
 # A12: tarball only, null digest, downloaded bytes mismatch -> abort.
@@ -2021,7 +2064,7 @@ write_assets_page 1 "[${pre_entry_a}]"
 write_asset_bytes 102 "$CASE_DIR/release-assets/SHA256SUMS.txt"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "0" "$PRE_RC" "A13 sums-only null digest bytes match exits 0"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A13 reports success line"
+assert_contains "Present existing release assets for ${VERIFY_TAG} match local files; missing assets will be uploaded by publish" "$PRE_OUT_TEXT" "A13 reports success line"
 assert_file_contains 'releases/assets/102' "$STATE_DIR/calls.log" "A13 downloads the sums asset"
 
 # A14: both null digest, downloaded bytes match -> ok, two downloads.
@@ -2060,6 +2103,7 @@ write_assets_page 1 "[${pre_entry_a}]"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "1" "$PRE_RC" "A16 missing asset bytes exits 1"
 assert_contains "could not verify" "$PRE_OUT_TEXT" "A16 reports it could not verify"
+assert_not_contains "post-upload verification failed" "$PRE_OUT_TEXT" "A16 pre-check does not use the post-upload failure hint"
 
 # A17: null digest, truncated download (size field larger than bytes) -> abort.
 setup_precheck_case "a17"
@@ -2070,6 +2114,7 @@ write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "1" "$PRE_RC" "A17 truncated download exits 1"
 assert_contains "could not verify" "$PRE_OUT_TEXT" "A17 reports it could not verify"
+assert_not_contains "post-upload verification failed" "$PRE_OUT_TEXT" "A17 pre-check does not use the post-upload failure hint"
 
 # A18: malformed digest falls back to download; bytes match -> ok.
 setup_precheck_case "a18"
@@ -2079,7 +2124,7 @@ write_assets_page 1 "[${pre_entry_a}]"
 write_asset_bytes 101 "$CASE_DIR/release-assets/$VERIFY_ASSET_NAME"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "0" "$PRE_RC" "A18 malformed digest with matching bytes exits 0"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A18 reports success line"
+assert_contains "Present existing release assets for ${VERIFY_TAG} match local files; missing assets will be uploaded by publish" "$PRE_OUT_TEXT" "A18 reports success line"
 assert_file_contains 'releases/assets/101' "$STATE_DIR/calls.log" "A18 downloads the tarball asset"
 
 # A19: uppercase hex digest matches case-insensitively -> ok, no download.
@@ -2090,7 +2135,7 @@ pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR
 write_assets_page 1 "[${pre_entry_a}]"
 run_precheck_block "$VERIFY_TAG"
 assert_eq "0" "$PRE_RC" "A19 uppercase digest match exits 0"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A19 reports success line"
+assert_contains "Present existing release assets for ${VERIFY_TAG} match local files; missing assets will be uploaded by publish" "$PRE_OUT_TEXT" "A19 reports success line"
 assert_file_not_contains 'releases/assets/' "$STATE_DIR/calls.log" "A19 makes no asset download on the digest path"
 
 # A20: by-tag 404, list finds a draft release, tarball digest mismatches.
@@ -2194,6 +2239,7 @@ run_precheck_block "$VERIFY_TAG"
 assert_eq "1" "$PRE_RC" "A29 label-shadow exits 1"
 assert_contains "label-shadow" "$PRE_OUT_TEXT" "A29 reports the label-shadow"
 assert_contains "delete BOTH assets" "$PRE_OUT_TEXT" "A29 generic precheck error includes the delete-both-assets recovery"
+assert_not_contains "post-upload verification failed" "$PRE_OUT_TEXT" "A29 pre-check does not use the post-upload failure hint"
 
 # A30: tag failing the allowlist is rejected before any API call.
 setup_precheck_case "a30"
@@ -2265,6 +2311,22 @@ assert_contains "Existing release asset ${pre_asset_assets} matches local file" 
 assert_contains "Existing release assets for assets match local files" "$PRE_OUT_TEXT" "A38 reports success line"
 assert_file_contains 'releases/tags/assets' "$STATE_DIR/calls.log" "A38 resolves the release by tag"
 assert_file_contains 'releases/43/assets' "$STATE_DIR/calls.log" "A38 fetches assets from the by-tag release"
+
+# A39: the release assets span two pages: page 1 is a full page of 100
+# unrelated assets (forcing a second fetch), page 2 holds both expected
+# assets with matching digests. The verifier must not stop at page 1.
+setup_precheck_case "a39"
+write_release_by_tag "$(make_release_json 42 "$VERIFY_TAG" false false)"
+pre_junk_assets="$(jq -cn '[range(100) as $i | {id: (2000 + $i), name: ("junk-\($i).bin"), label: "", state: "uploaded", size: 1, digest: ("sha256:" + ("0" * 64))}]')"
+write_assets_page 1 "$pre_junk_assets"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 2 "[${pre_entry_a},${pre_entry_b}]"
+run_precheck_block "$VERIFY_TAG"
+assert_eq "0" "$PRE_RC" "A39 assets on page 2 after 100 junk assets exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$PRE_OUT_TEXT" "A39 reports success line"
+assert_file_contains 'releases/42/assets?per_page=100&page=1' "$STATE_DIR/calls.log" "A39 fetches assets page 1"
+assert_file_contains 'releases/42/assets?per_page=100&page=2' "$STATE_DIR/calls.log" "A39 fetches assets page 2"
 
 echo "== Post-upload published release asset cases =="
 
@@ -2358,17 +2420,31 @@ assert_contains "delete BOTH assets" "$POST_OUT_TEXT" "P8 generic error includes
 assert_contains "post-upload verification failed" "$POST_OUT_TEXT" "P8 post-upload hint labels the failure"
 
 # P9: by-tag 404, draft release found via list, both digests match ->
-# post-check passes.
+# the post-check still fails: Publish reported success, so a draft means
+# the release was never actually accepted/published (the pre-check keeps
+# accepting drafts, A21).
 setup_precheck_case "p9"
 write_releases_page 1 "[$(make_release_json 55 "$VERIFY_TAG" true false)]"
 pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
 pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
 write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
 run_postcheck_block "$VERIFY_TAG"
-assert_eq "0" "$POST_RC" "P9 draft via list both match after upload exits 0"
-assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$POST_OUT_TEXT" "P9 reports success line"
+assert_eq "1" "$POST_RC" "P9 draft via list after upload exits 1"
+assert_contains "Release ${VERIFY_TAG} is still a draft after upload (Publish reported success); refusing to accept it" "$POST_OUT_TEXT" "P9 reports draft rejection with the required message"
 assert_file_contains 'releases?per_page=100&page=1' "$STATE_DIR/calls.log" "P9 falls back to the releases list"
-assert_file_contains 'releases/55/assets' "$STATE_DIR/calls.log" "P9 fetches assets from the draft release id"
+assert_file_not_contains 'releases/55/assets' "$STATE_DIR/calls.log" "P9 rejects the draft before fetching its assets"
+
+# P9b: by-tag 404, non-draft release found via list, both digests match ->
+# post-check passes (the list-fallback success path still works).
+setup_precheck_case "p9b"
+write_releases_page 1 "[$(make_release_json 55 "$VERIFY_TAG" false false)]"
+pre_entry_a="$(make_asset_entry 101 "$VERIFY_ASSET_NAME" "" "uploaded" "$PRE_TAR_SIZE" "sha256:$PRE_LOCAL_TAR_SHA")"
+pre_entry_b="$(make_asset_entry 102 "SHA256SUMS.txt" "" "uploaded" "$PRE_LOCAL_SUMS_SIZE" "sha256:$PRE_LOCAL_SUMS_SHA")"
+write_assets_page 1 "[${pre_entry_a},${pre_entry_b}]"
+run_postcheck_block "$VERIFY_TAG"
+assert_eq "0" "$POST_RC" "P9b non-draft via list both match after upload exits 0"
+assert_contains "Existing release assets for ${VERIFY_TAG} match local files" "$POST_OUT_TEXT" "P9b reports success line"
+assert_file_contains 'releases/55/assets' "$STATE_DIR/calls.log" "P9b fetches assets from the release id"
 
 # P10: release exists but its asset list is empty -> fail on the first
 # expected asset (the tarball).
