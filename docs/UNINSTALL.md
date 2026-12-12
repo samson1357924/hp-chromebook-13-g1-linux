@@ -307,6 +307,17 @@ full-uninstall order handles them.
   bash ./scripts/fix-graphics.sh --uninstall
   ```
 
+Even a tools-only install includes the EC control utility; it is independent
+of the optional battery-limit service. Before removing the utility, the EC
+uninstaller restores battery charging and automatic fan control by calling
+the installed `/usr/local/bin/c640-ec-control` with the fixed targets
+`battery-full` and `fan-auto`. If the utility is absent (for example, on a
+repeated uninstall), that restoration step is skipped. If either restoration
+command fails, uninstall continues with cleanup but returns a partial-removal
+error. After removal, retry both restorations from the repository with
+`sudo ./scripts/c640-ec-control.sh battery-full` and
+`sudo ./scripts/c640-ec-control.sh fan-auto`.
+
 ## keyd Rollback (optional F1-F10 layer)
 
 The keyboard installer and `bash setup.sh --uninstall` only handle the `hwdb` file;

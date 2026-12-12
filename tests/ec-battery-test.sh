@@ -3357,14 +3357,67 @@ assert_rc_eq 0 "$RUN_RC" "installer --enable-battery-limit 085: rc0 normalized"
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer 085: success banner uses normalized 85"
 assert_contains "BATTERY_LIMIT=85" "$(cat "$env_file" 2> /dev/null || true)" "installer 085: EnvFile uses normalized 85"
 
-# Uninstall fixtures are hermetic: control is resolved from STUB_BIN and
-# execs the repo script with test seams; service/config/manifest state is
-# rooted below SANDBOX; getent maps the synthetic user to a sandbox home.
+# Uninstall runs a path-substituted copy in a sandbox repo layout. The
+# production fixed install path is changed only in that copy; lib remains a
+# symlink to the real repo. PATH is deliberately restricted and shadows the
+# utility name so regressions to PATH lookup are observable and safe.
 export FAKE_TEST_HOME="$SANDBOX/test-home"
 mkdir -p "$FAKE_TEST_HOME/.config/systemd/user"
+UNINSTALL_REPO="$SANDBOX/uninstall-repo"
+UNINSTALL_TARGET="$SANDBOX/installed/c640-ec-control"
+UNINSTALL_PATH="$UNINSTALL_REPO/ec/install-ec.sh"
+UNINSTALL_BIN="$SANDBOX/uninstall-bin"
+UNINSTALL_SHADOW="$SANDBOX/hostile-shadow"
+mkdir -p "$UNINSTALL_REPO/ec" "$(dirname "$UNINSTALL_TARGET")" "$UNINSTALL_BIN" "$UNINSTALL_SHADOW"
+for required_fake in sudo systemctl getent; do
+    if [ ! -x "$STUB_BIN/$required_fake" ]; then
+        echo "FAIL: missing executable fake $required_fake at $STUB_BIN/$required_fake" >&2
+        exit 1
+    fi
+    ln -s "$STUB_BIN/$required_fake" "$UNINSTALL_BIN/$required_fake" || {
+        echo "FAIL: could not install fake $required_fake in restricted uninstall PATH" >&2
+        exit 1
+    }
+done
+ln -s "$REPO_ROOT/lib" "$UNINSTALL_REPO/lib"
+UNINSTALL_PATH_TMP="$UNINSTALL_PATH.tmp"
+if ! sed "s|/usr/local/bin/c640-ec-control|$UNINSTALL_TARGET|g" \
+    "$REPO_ROOT/ec/install-ec.sh" > "$UNINSTALL_PATH_TMP"; then
+    echo "FAIL: could not generate path-substituted uninstall installer" >&2
+    exit 1
+fi
+if ! grep -qF -- "$UNINSTALL_TARGET" "$UNINSTALL_PATH_TMP" \
+    || grep -qF -- "/usr/local/bin/c640-ec-control" "$UNINSTALL_PATH_TMP"; then
+    echo "FAIL: uninstall installer path substitution missing or incomplete" >&2
+    exit 1
+fi
+if ! bash -n "$UNINSTALL_PATH_TMP"; then
+    echo "FAIL: generated uninstall installer has invalid shell syntax" >&2
+    exit 1
+fi
+if ! mv "$UNINSTALL_PATH_TMP" "$UNINSTALL_PATH"; then
+    echo "FAIL: could not atomically publish path-substituted uninstall installer" >&2
+    exit 1
+fi
+cat > "$UNINSTALL_TARGET" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$UNINSTALL_CONTROL_LOG"
+case "${UNINSTALL_CONTROL_FAIL:-}" in
+    "$1" | all) exit 1 ;;
+esac
+exit 0
+EOF
+chmod +x "$UNINSTALL_TARGET"
+cat > "$UNINSTALL_SHADOW/c640-ec-control" << 'EOF'
+#!/usr/bin/env bash
+printf 'HOSTILE %s\n' "$*" >> "$UNINSTALL_CONTROL_LOG"
+exit 0
+EOF
+chmod +x "$UNINSTALL_SHADOW/c640-ec-control"
+export UNINSTALL_CONTROL_LOG="$SANDBOX/uninstall-control.log"
 run_uninstaller() {
     RUN_RC=0
-    RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER=c640-sandbox-user bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+    RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl" PATH="$UNINSTALL_BIN:$UNINSTALL_SHADOW:/usr/bin:/bin" USER="${USER:-$(id -un)}" SUDO_USER=c640-sandbox-user bash "$UNINSTALL_PATH" --uninstall 2>&1)" || RUN_RC=$?
 }
 
 # A present service that fails disable still rolls back files and attempts
@@ -3413,15 +3466,15 @@ else
     fail "uninstall success: disable --now must clear enabled and active"
 fi
 
-# T1/T2: tools-only and repeated uninstall. Absent + inactive + not-enabled
+# T1/T2: missing utility and repeated uninstall. Absent + inactive + not-enabled
 # is the sole case that skips disable; daemon-reload still runs each time.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
 run_uninstaller
-assert_rc_eq 0 "$RUN_RC" "uninstall T1 tools-only absent: rc"
-assert_contains "unit is absent and inactive; skipping disable" "$RUN_OUT" "uninstall T1 tools-only absent: informational skip"
-assert_not_contains "systemctl disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T1 tools-only absent: disable skipped"
-assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T1 tools-only absent: reload always attempted"
+assert_rc_eq 0 "$RUN_RC" "uninstall T1 missing utility: rc"
+assert_contains "unit is absent and inactive; skipping disable" "$RUN_OUT" "uninstall T1 missing utility: informational skip"
+assert_not_contains "systemctl disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T1 missing utility: disable skipped"
+assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T1 missing utility: reload always attempted"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall T2 repeated absent: rc"
 assert_not_contains "systemctl disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T2 repeated absent: disable still skipped"
@@ -3499,14 +3552,58 @@ assert_rc_nonzero "$RUN_RC" "uninstall T7 disable failure: rc"
 assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall T7 disable failure: disable hint"
 assert_not_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall T7 disable failure: no reload hint"
 
-# T8: the actual control invocation comes from the test PATH wrapper and
-# is logged; no /usr/local host binary fallback is permitted.
+# T8: restricted PATH contains a hostile same-name shadow, but the exact
+# substituted installation target must receive both restoration commands.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
-: > "$FAKE_EC_CONTROL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall T8 control isolation: rc"
-assert_contains "c640-ec-control battery-full" "$(cat "$FAKE_EC_CONTROL_LOG")" "uninstall T8 control isolation: PATH wrapper invoked"
+assert_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T8 fixed target receives battery restoration"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T8 fixed target receives fan restoration"
+assert_not_contains "HOSTILE" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T8 PATH shadow never invoked"
+if [[ ":$UNINSTALL_BIN:$UNINSTALL_SHADOW:/usr/bin:/bin:" == *":/usr/local/bin:"* ]]; then
+    fail "uninstall T8 PATH must exclude /usr/local/bin"
+else
+    ok
+fi
+
+# Each restoration failure is partial, both commands are still attempted,
+# and guidance names the repository script usable after utility removal.
+for failed_mode in battery-full fan-auto all; do
+    reset_installer_bat_ok
+    reset_systemctl 0 0 0
+    : > "$UNINSTALL_CONTROL_LOG"
+    UNINSTALL_CONTROL_FAIL="$failed_mode" run_uninstaller
+    assert_rc_nonzero "$RUN_RC" "uninstall restore $failed_mode failure: rc"
+    assert_contains "partially removed" "$RUN_OUT" "uninstall restore $failed_mode failure: partial status"
+    assert_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall restore $failed_mode failure: actionable battery guidance"
+    assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall restore $failed_mode failure: actionable fan guidance"
+    assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall restore $failed_mode failure: no clean status"
+    assert_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall restore $failed_mode failure: battery attempted"
+    assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall restore $failed_mode failure: fan attempted"
+done
+unset UNINSTALL_CONTROL_FAIL
+
+# An existing non-executable fixed target is a partial failure, while a
+# genuinely absent target is allowed after the utility has been removed and
+# for repeated uninstall.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+chmod -x "$UNINSTALL_TARGET"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall non-executable installed utility: rc"
+assert_contains "exists but is not executable" "$RUN_OUT" "uninstall non-executable installed utility: diagnosis"
+assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall non-executable installed utility: guidance"
+chmod +x "$UNINSTALL_TARGET"
+rm -f "$UNINSTALL_TARGET"
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall absent installed utility: tolerated"
+assert_contains "is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)." "$RUN_OUT" "uninstall absent installed utility: explicit skip"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall absent utility: clean removal allowed"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall repeated absent installed utility: tolerated"
 
 echo ""
 echo "ec-battery tests: $PASS passed, $FAIL failed"
