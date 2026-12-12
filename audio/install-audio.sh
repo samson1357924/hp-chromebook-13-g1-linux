@@ -916,12 +916,22 @@ deploy_wireplumber() {
                     # Refresh the baseline in that case; an identical
                     # recreate (or an untracked first sighting, where
                     # force is equivalent) keeps force=0/first-wins.
-                    # Empty recorded backup (untracked, or corrupt
-                    # manifest) also selects force=1 — the aware call
-                    # then aborts loudly on a corrupt manifest before
-                    # anything is removed.
-                    local legacy_force=0 recorded_backup
-                    recorded_backup="$(manifest_recorded_backup_path "$legacy")"
+                    # Empty recorded backup with rc=0 (untracked)
+                    # also selects force=1; a corrupt/unreadable
+                    # manifest instead yields rc=2 from the reader
+                    # above, and that case skips this entry below
+                    # (legacy file left in place) rather than
+                    # reaching the aware call at all.
+                    local legacy_force=0 recorded_backup recorded_rc=0
+                    recorded_backup="$(manifest_recorded_backup_path "$legacy")" || recorded_rc=$?
+                    if [ "$recorded_rc" -eq 2 ]; then
+                        # Corrupt/unreadable manifest (rc=2, warning on
+                        # stderr): untracked cannot be assumed, so skip
+                        # this entry and leave the legacy file in place
+                        # (same failure posture as a failed backup).
+                        log_warn "  Cannot tell whether $legacy is tracked (manifest corrupt/unreadable); leaving it in place"
+                        continue
+                    fi
                     if [ -z "$recorded_backup" ]; then
                         legacy_force=1
                     elif [ ! -e "$recorded_backup" ] && [ ! -L "$recorded_backup" ]; then
