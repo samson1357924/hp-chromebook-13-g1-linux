@@ -6,7 +6,8 @@ Chell exposes `[s2idle] deep` (s2idle default, deep available; no hardware S0ix 
 - Modprobe: `power/modprobe.d/99-hp-chell-power.conf` (i915 psr/fbc/dc)
 - Lid: `power/systemd/logind.conf.d/99-hp-chell-lid.conf`
 - Battery limit: `ec/systemd/c640-battery-limit.service` (90% default,
-  configurable via `/etc/default/c640-battery-limit` `BATTERY_LIMIT=85`;
+  configurable via `/etc/default/c640-battery-limit` `BATTERY_LIMIT=85` —
+  restart a running daemon with `sudo systemctl restart c640-battery-limit`;
   enable via `./ec/install-ec.sh --enable-battery-limit 85`)
   — `Restart=always` covers crashes, not explicit `systemctl stop`
   (stop is intentional maintenance).
