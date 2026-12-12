@@ -17,36 +17,47 @@
 # -- so secrets/generated files must never be committed. The tracked tree
 # currently has .env.example but no .env, site/ or dist/ content. Re-runs
 # are byte-identical for a given commit and version/prefix with the same
-# git/zlib tooling (tar timestamps come from the committer; the ubuntu-24.04
-# label reduces, but does not freeze, image drift). publish-release attaches
-# the tarball plus SHA256SUMS to a Release.
+# git/zlib tooling (tar timestamps come from the archived commit's committer
+# date; the ubuntu-24.04 label reduces, but does not freeze, image drift).
+# publish-release (when its gate passes) attaches the tarball plus SHA256SUMS
+# to a GitHub Release.
 #
-# Publish semantics: a `v*` tag push always publishes. workflow_dispatch
-# publishes only with publish=true (dispatching a tag ref with publish=false/
-# the default builds only). Effective tag: the tag ref wins; on a branch
-# dispatch the tag input is used (required when publish=true); a non-empty tag
-# input conflicting with a tag ref fails closed.
+# The workflow and file names are kept unchanged to avoid churn; they now
+# describe a source release only.
+#
+# Publish semantics: a `v*` tag push always publishes (no input needed).
+# workflow_dispatch publishes only with publish=true (dispatching a tag ref
+# with publish=false/the default builds only). Effective tag: the tag ref
+# wins; on a branch dispatch with publish=true the tag input is used (and is
+# required); a non-empty tag input conflicting with a tag ref fails closed.
 #
 # Provenance: before uploading, the publish job verifies via the GitHub API
 # (peeling annotated tags) that the release tag points at the archived commit.
 # A missing tag is created no-force at the dispatched commit and re-verified;
 # an existing tag at a different commit fails -- tags are never retargeted.
-# target_commitish to softprops is now only a fallback hint (tag normally
-# pre-created/verified; the API ignores it for existing tags).
+# target_commitish to softprops is now only a fallback hint (Verify
+# unconditionally pre-creates/verifies the tag before this step, so in-flow
+# it is ignored for the existing tag). Verification is not atomic against
+# external tag/release mutation between Verify and upload (trusted-actor
+# residual).
 #
 # Caveats: (i) a tag/release created with the default GITHUB_TOKEN
 # does not trigger downstream tag-push workflows. (ii) Creating a NEW
 # tag from workflow_dispatch with the default token may fail with 403
-# "Resource not accessible by integration" for some older/non-default-branch
-# commits; in this workflow Verify's POST git/refs is the first ref-creation
-# attempt, and if it fails Verify's re-read fails and it exits before
-# upload. Separately, GitHub's Create/Update Release may return 404/403
-# when the resolved target adds/modifies .github/workflows/ relative
-# to the default branch, because GITHUB_TOKEN cannot be authorized
-# for workflows permission; that is softprops' release-creation/update
-# path and may surface after Verify passes. Primary flow: push a v* tag
-# yourself (normally from default-branch HEAD); do not add a broad PAT
-# to work around this. (iii) Re-running a publish whose assets exist
+# "Resource not accessible by integration" for some commits (notably
+# non-default-branch dispatches); in this workflow Verify's POST git/refs
+# is the first ref-creation attempt, and if it fails and the tag is still
+# missing, Verify's re-read fails and it exits before release upload.
+# Separately, GitHub's Create/Update Release may return 404/403 when the
+# resolved target adds/modifies .github/workflows/ relative to the default
+# branch, because GITHUB_TOKEN cannot be authorized for workflows
+# permission; that is softprops' release-creation/update path and may
+# surface after Verify passes. Primary flow: push a v* tag yourself
+# (normally from default-branch HEAD); do not add a broad PAT to work
+# around this (a tag push avoids the Verify POST issue; the softprops
+# workflows-permission check can still fail for a tag whose commit
+# diverges from the default branch with workflow changes). (iii) Re-running
+# a publish whose assets exist
 # succeeds without replacing them (overwrite_files: false skips existing
 # assets); delete the asset/release manually and re-run to re-upload.
 #
@@ -65,7 +76,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish assets to a GitHub Release. On workflow_dispatch, true is required to publish; false (the default) only builds the source tarball artifact. A v* tag push always publishes.'
+        description: 'Publish assets to a GitHub Release. On workflow_dispatch, true is required to publish; false (the default) only builds the source tarball artifact. A v* tag push always publishes (no input needed).'
         required: false
         type: boolean
         default: false
@@ -260,11 +271,11 @@ jobs:
 
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
-      # Authoritative tag resolution before any upload: an existing tag
-      # must peel to the archived commit; a missing tag is created
+      # Authoritative tag resolution before any release upload: an existing
+      # tag must peel to the archived commit; a missing tag is created
       # no-force at github.sha and then re-read. The API ignores
       # target_commitish for existing tags, so this is the provenance
-      # boundary before any upload.
+      # boundary before any release upload.
       - name: Verify release tag and artifact provenance
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -285,6 +296,11 @@ jobs:
 
           if [ -z "${GITHUB_REPOSITORY:-}" ]; then
             echo "::error::GITHUB_REPOSITORY is required to validate the release tag; refusing to publish" >&2
+            exit 1
+          fi
+
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'; refusing to publish" >&2
             exit 1
           fi
 
@@ -339,6 +355,31 @@ jobs:
             printf '%s' "${object_sha}"
           }
 
+          expected_asset="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          shopt -s nullglob dotglob
+          entries=(release-assets/*)
+          if [ "${#entries[@]}" -ne 1 ] || [ "${entries[0]}" != "release-assets/${expected_asset}" ] || [ ! -f "release-assets/${expected_asset}" ]; then
+            echo "::error::expected exactly release-assets/${expected_asset} in release-assets/, found: $(printf '%q' "${entries[*]:-none}")" >&2
+            exit 1
+          fi
+
+          if ! gzip -dc -- "release-assets/${expected_asset}" > "${embedded_tmp}"; then
+            echo "::error::Failed to decompress ${expected_asset} (possible truncated/corrupt tarball); refusing to publish" >&2
+            exit 1
+          fi
+          if ! embedded_commit="$(git get-tar-commit-id < "${embedded_tmp}")"; then
+            echo "::error::${expected_asset} does not embed a git commit id; refusing to publish" >&2
+            exit 1
+          fi
+          if ! [[ "${embedded_commit}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::Release asset ${expected_asset} embeds commit $(printf '%q' "${embedded_commit}"), which is not a valid commit id; refusing to publish" >&2
+            exit 1
+          fi
+          if [ "${embedded_commit}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::Release asset ${expected_asset} embeds commit $(printf '%q' "${embedded_commit}"), not ${EXPECTED_COMMIT}; refusing to publish" >&2
+            exit 1
+          fi
+
           remote_commit=""
           missing=0
           if remote_commit="$(resolve_tag_commit)"; then
@@ -369,27 +410,6 @@ jobs:
 
           if [ "${remote_commit}" != "${EXPECTED_COMMIT}" ]; then
             echo "::error::Release tag ${TAG} points at ${remote_commit} but this run archives ${EXPECTED_COMMIT}; refusing to publish" >&2
-            exit 1
-          fi
-
-          expected_asset="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
-          shopt -s nullglob dotglob
-          entries=(release-assets/*)
-          if [ "${#entries[@]}" -ne 1 ] || [ "${entries[0]}" != "release-assets/${expected_asset}" ] || [ ! -f "release-assets/${expected_asset}" ]; then
-            echo "::error::expected exactly release-assets/${expected_asset} in release-assets/, found: $(printf '%q' "${entries[*]:-none}")" >&2
-            exit 1
-          fi
-
-          if ! gzip -dc -- "release-assets/${expected_asset}" > "${embedded_tmp}"; then
-            echo "::error::Failed to decompress ${expected_asset} (possible truncated/corrupt tarball); refusing to publish" >&2
-            exit 1
-          fi
-          if ! embedded_commit="$(git get-tar-commit-id < "${embedded_tmp}")"; then
-            echo "::error::${expected_asset} does not embed a git commit id; refusing to publish" >&2
-            exit 1
-          fi
-          if [ "${embedded_commit}" != "${EXPECTED_COMMIT}" ]; then
-            echo "::error::Release asset ${expected_asset} embeds commit ${embedded_commit}, not ${EXPECTED_COMMIT}; refusing to publish" >&2
             exit 1
           fi
 
