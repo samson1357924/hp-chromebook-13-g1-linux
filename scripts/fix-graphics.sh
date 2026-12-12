@@ -163,14 +163,29 @@ graphics_manifest_file() {
 # when a record for the unit target exists; first match wins).
 # Exit 3 = manifest unparseable, exit 4 = a matching record is
 # malformed (was_enabled/was_active/was_existing not boolean).
-# Reads directly when the file is readable (or absent); falls back
-# to sudo python3 when the file exists but is unreadable.
+# Runner selection (Stage R4): direct python3 when the file is
+# readable or provably absent (manifest dir searchable and the
+# entry does not exist), else `sudo python3` when passwordless sudo
+# confirms the entry exists -- this covers a root-owned 0700
+# manifest dir, where a non-root caller's direct
+# os.path.exists() fails on EACCES and would otherwise silently
+# report "absent". Falls back to direct python3 when sudo cannot
+# confirm existence (residual: absent-on-EACCES can only occur
+# when sudo is unavailable).
 graphics_capture_manifest_service_state() {
     local manifest_file="$1"
     local target_service_file="$2"
+    local manifest_dir=""
+    manifest_dir="$(dirname "$manifest_file")"
     local -a py_runner=(python3)
-    if [ -f "$manifest_file" ] && [ ! -r "$manifest_file" ]; then
+    if [ -r "$manifest_file" ]; then
+        py_runner=(python3)
+    elif [ -d "$manifest_dir" ] && [ -x "$manifest_dir" ] && [ ! -e "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
+        py_runner=(python3)
+    elif sudo -n true 2> /dev/null && sudo -n test -e "$manifest_file" 2> /dev/null; then
         py_runner=(sudo python3)
+    else
+        py_runner=(python3)
     fi
     local capture_rc=0
     "${py_runner[@]}" - "$manifest_file" "$target_service_file" << 'PYEOF' || capture_rc=$?
@@ -725,6 +740,27 @@ install_autofix_service() {
     manifest_has_target "$service_file" || probe_rc=$?
     if [ "$probe_rc" -gt 1 ]; then
         log_error "manifest corrupt/unreadable (manifest_has_target rc=$probe_rc for $service_file); aborting before install."
+        return 1
+    fi
+
+    # Parse/shape preflight (Stage R4): validate the manifest with
+    # the capture helper BEFORE the first backup. Defence against
+    # the current lib, where a corrupt manifest folds to rc 1 in
+    # manifest_has_target (above) and backup_file_manifest_aware /
+    # manifest_add_entry would then RESET a NOT-JSON manifest to
+    # empty, destroying its bytes and other records while the
+    # install proceeded. Under the post-#40 lib the rc > 1 probe
+    # above already aborts, so this is belt-and-braces there, plus
+    # shape validation the probe cannot do (non-list
+    # services/records abort with capture rc 4). Captured values
+    # are discarded: the baseline block below re-captures after the
+    # unit backup, which adds the unit record.
+    local preflight_manifest_file=""
+    preflight_manifest_file="$(graphics_manifest_file)"
+    local preflight_cap_rc=0
+    graphics_capture_manifest_service_state "$preflight_manifest_file" "$service_file" > /dev/null || preflight_cap_rc=$?
+    if [ "$preflight_cap_rc" -ne 0 ]; then
+        log_error "install manifest corrupt/unreadable ($preflight_manifest_file, capture rc=$preflight_cap_rc); aborting before install."
         return 1
     fi
 
@@ -1630,6 +1666,22 @@ graphics_require_mutation_allowed || exit 1
 # helpers and are allowed to proceed without them.
 if [ "${DRY_RUN:-0}" != "1" ]; then
     graphics_require_backup_libs "install the graphics configuration" || exit 1
+    # Parse/shape preflight (Stage R4): validate the manifest with
+    # the capture helper before the diagnosis and the first backup
+    # below (GRUB), for the same current-lib fold reason as in
+    # install_autofix_service: a corrupt manifest would otherwise
+    # be reset to empty by the first backup's manifest_add_entry.
+    # Validation lives only in this non-dry-run branch: dry-run
+    # previews must not abort on a corrupt manifest (they preview
+    # with warns and never call the backup helpers).
+    # install_autofix_service re-validates on its own entry point.
+    default_preflight_manifest_file="$(graphics_manifest_file)"
+    default_preflight_cap_rc=0
+    graphics_capture_manifest_service_state "$default_preflight_manifest_file" "/etc/systemd/system/chell-cdclk-fix.service" > /dev/null || default_preflight_cap_rc=$?
+    if [ "$default_preflight_cap_rc" -ne 0 ]; then
+        log_error "install manifest corrupt/unreadable ($default_preflight_manifest_file, capture rc=$default_preflight_cap_rc); aborting before install."
+        exit 1
+    fi
 fi
 
 log_section "Graphics & Display Pipeline Diagnosis for Chell (HD515 i915)"

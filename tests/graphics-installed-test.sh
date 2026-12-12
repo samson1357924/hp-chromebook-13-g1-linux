@@ -2262,6 +2262,76 @@ assert_stub_contains "systemctl daemon-reload" "10f daemon-reload proceeds"
 assert_stub_contains "systemctl enable chell-cdclk-fix.service" "10f enable proceeds"
 assert_manifest_svc_record true true "10f seeded baseline unchanged (exactly one true/true, no re-snapshot/reinsert overwrite)"
 
+# 10g/10g2/10h Corrupt-manifest install preflight (Stage R4):
+#     a NOT-JSON manifest folds to rc 1 under the current lib's
+#     manifest_has_target, so the rc > 1 probe in §8.1 cannot see
+#     it; the parse/shape capture validation added before the
+#     first backup on both install entry points must abort there
+#     instead, leaving the manifest bytes untouched (the stub
+#     manifest_add_entry would otherwise reset NOT-JSON to empty,
+#     modelling the real lib). MANIFEST_HAS_TARGET_RC=1 models
+#     the current-lib fold. Seeding happens AFTER
+#     reset_install_state, which removes the manifest.
+# 10g --install-service with NOT-JSON manifest: capture rc 3.
+reset_install_state
+printf 'NOT JSON\n' > "$MANIFEST_JSON_FILE"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10g NOT-JSON --install-service preflight abort"
+assert_run_contains "install manifest corrupt/unreadable" "10g preflight wording"
+assert_run_contains "capture rc=3" "10g parse-validation capture rc"
+assert_run_contains "$MANIFEST_JSON_FILE" "10g preflight wording includes manifest path"
+assert_run_contains "aborting before install" "10g preflight abort wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "10g no success after preflight abort"
+assert_stub_absent "10g preflight before first backup: no sudo/manifest write at all"
+if printf 'NOT JSON\n' | cmp -s - "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "10g manifest bytes unchanged after preflight abort"
+fi
+
+# 10g2 --install-service with a shape-invalid manifest
+#     (services is an object, not a list): capture rc 4 abort,
+#     bytes unchanged.
+reset_install_state
+printf '%s\n' '{"version":"2.0","records":[],"services":{},"groups":[]}' > "$MANIFEST_JSON_FILE"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10g2 services-nonlist --install-service preflight abort"
+assert_run_contains "install manifest corrupt/unreadable" "10g2 preflight wording"
+assert_run_contains "capture rc=4" "10g2 shape-validation capture rc"
+assert_run_contains "aborting before install" "10g2 preflight abort wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "10g2 no success after preflight abort"
+assert_stub_absent "10g2 preflight before first backup: no sudo/manifest write at all"
+if printf '%s\n' '{"version":"2.0","records":[],"services":{},"groups":[]}' | cmp -s - "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "10g2 manifest bytes unchanged after preflight abort"
+fi
+
+# 10h Default install path (no subcommand) with NOT-JSON
+#     manifest: the default-path preflight fires after the
+#     backup-libs guard and before the diagnosis section / first
+#     GRUB backup, so the stub log stays empty and the diagnosis
+#     heading is never printed.
+reset_install_state
+printf 'NOT JSON\n' > "$MANIFEST_JSON_FILE"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10h NOT-JSON default-path preflight abort"
+assert_run_contains "install manifest corrupt/unreadable" "10h preflight wording"
+assert_run_contains "capture rc=3" "10h parse-validation capture rc"
+assert_run_contains "$MANIFEST_JSON_FILE" "10h preflight wording includes manifest path"
+assert_run_contains "aborting before install" "10h preflight abort wording"
+assert_run_not_contains "Graphics & Display Pipeline Diagnosis" "10h preflight before diagnosis section"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "10h no success after preflight abort"
+assert_stub_absent "10h preflight before first GRUB backup: no sudo/manifest write at all"
+if printf 'NOT JSON\n' | cmp -s - "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "10h manifest bytes unchanged after preflight abort"
+fi
+
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
