@@ -37,6 +37,10 @@ AVS_CMDLINE_FILE="${CROS_AVS_CMDLINE_FILE:-/proc/cmdline}"
 # by the hermetic tests.
 ASOUND_STATE="${CROS_ASOUND_STATE_FILE:-/var/lib/alsa/asound.state}"
 
+# Base for per-user runtime dirs ($CROS_RUNTIME_DIR_BASE/<uid>), normally
+# /run/user. Trusted-env test seam only: production default is /run/user.
+CROS_RUNTIME_DIR_BASE="${CROS_RUNTIME_DIR_BASE:-/run/user}"
+
 # UCM files that may carry the front-end PCM index for the Chell AVS cards.
 # Printed as a function so tests can override UCM_DST after sourcing.
 ucm_pcm_files() {
@@ -177,8 +181,8 @@ wpctl_as_real_user() {
     fi
     if [ "$real_user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
-        if [ "$euid" = "0" ] && [ -d "/run/user/0" ]; then
-            XDG_RUNTIME_DIR="/run/user/0" wpctl "$@" 2> /dev/null || true
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || true
             return 0
         fi
         return 1
@@ -187,12 +191,12 @@ wpctl_as_real_user() {
     case "$real_uid" in
         '' | *[!0-9]*) return 1 ;;
     esac
-    [ -d "/run/user/$real_uid" ] || return 1
+    [ -d "$CROS_RUNTIME_DIR_BASE/$real_uid" ] || return 1
     if [ "$real_user" = "$me" ]; then
-        XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl "$@" 2> /dev/null || true
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || true
     else
         [ "$noninteractive" = "1" ] && sudo_args=(-n)
-        sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl "$@" 2> /dev/null || true
+        sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || true
     fi
 }
 
@@ -218,17 +222,17 @@ wpctl_set_default_for_user() {
     esac
     if [ "$user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
-        if [ "$euid" = "0" ] && [ -d "/run/user/0" ]; then
-            XDG_RUNTIME_DIR="/run/user/0" wpctl set-default "$id" 2> /dev/null
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl set-default "$id" 2> /dev/null
             return $?
         fi
         return 1
     fi
-    [ -d "/run/user/$uid" ] || return 1
+    [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
     if [ "$user" = "$me" ]; then
-        XDG_RUNTIME_DIR="/run/user/$uid" wpctl set-default "$id" 2> /dev/null
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl set-default "$id" 2> /dev/null
     else
-        sudo -n -u "$user" env XDG_RUNTIME_DIR="/run/user/$uid" wpctl set-default "$id" 2> /dev/null
+        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl set-default "$id" 2> /dev/null
     fi
 }
 
@@ -378,17 +382,17 @@ wpctl_status_for_user() {
     esac
     if [ "$user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
-        if [ "$euid" = "0" ] && [ -d "/run/user/0" ]; then
-            XDG_RUNTIME_DIR="/run/user/0" wpctl "$@" 2> /dev/null || true
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || true
             return 0
         fi
         return 1
     fi
-    [ -d "/run/user/$uid" ] || return 1
+    [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
     if [ "$user" = "$me" ]; then
-        XDG_RUNTIME_DIR="/run/user/$uid" wpctl "$@" 2> /dev/null || true
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || true
     else
-        sudo -n -u "$user" env XDG_RUNTIME_DIR="/run/user/$uid" wpctl "$@" 2> /dev/null || true
+        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || true
     fi
 }
 
@@ -893,21 +897,21 @@ restart_pw_for_user() {
     esac
     if [ "$user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
-        if [ "$euid" = "0" ] && [ -d "/run/user/0" ]; then
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
             rc=0
-            XDG_RUNTIME_DIR="/run/user/0" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
             [ "$rc" -eq 0 ] && return 0
             return 1
         fi
         return 2
     fi
-    [ -d "/run/user/$uid" ] || return 2
+    [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 2
     me="$(id -un 2> /dev/null || true)"
     rc=0
     if [ "$user" = "$me" ]; then
-        XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
     else
-        sudo -n -u "$user" env XDG_RUNTIME_DIR="/run/user/$uid" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
+        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
     fi
     [ "$rc" -eq 0 ] && return 0
     return 1
@@ -1425,8 +1429,8 @@ deploy_wireplumber() {
     # masquerading as a sudo -n failure (empty output either way, but
     # only the sudo failure means the query never ran).
     local xdg_query_rc=0
-    if [ -n "$try_uid" ] && [ -d "/run/user/$try_uid" ]; then
-        queried_xdg="$(sudo -n -u "$real_user" env XDG_RUNTIME_DIR="/run/user/$try_uid" sh -c 'printenv XDG_CONFIG_HOME || true' 2> /dev/null)" || xdg_query_rc=$?
+    if [ -n "$try_uid" ] && [ -d "$CROS_RUNTIME_DIR_BASE/$try_uid" ]; then
+        queried_xdg="$(sudo -n -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" sh -c 'printenv XDG_CONFIG_HOME || true' 2> /dev/null)" || xdg_query_rc=$?
         if [ "$xdg_query_rc" -ne 0 ]; then
             log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
         elif [ -z "$queried_xdg" ]; then
