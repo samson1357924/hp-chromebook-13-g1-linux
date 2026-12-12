@@ -16,6 +16,13 @@ Chell exposes `[s2idle] deep` (s2idle default, deep available; no hardware S0ix 
   At startup the daemon snapshots its normalized limit in
   `/run/c640-battery-limit/limit`; resume evaluation requires this snapshot
   to match the config, so config edits or deletion take effect after restart.
+  The daemon also publishes its systemd invocation ID in
+  `/run/c640-battery-limit/invocation`. The installer verifies that this marker
+  belongs to the freshly restarted active, enabled service and that the exact
+  limit snapshot matches the requested percentage before claiming it is
+  effective. A missing/stale marker or mismatched limit fails installation;
+  inspect `systemctl cat c640-battery-limit.service` (including drop-ins) and
+  `journalctl -u c640-battery-limit` rather than removing local overrides.
   For a manual battery-full/idle mode, stop the service first, then issue
   the command (stopping itself restores automatic charging).
 - Keyboard backlight follow idle (opt-in): `power/kbd-follow-idle.sh` +

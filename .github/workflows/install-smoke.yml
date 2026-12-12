@@ -80,6 +80,7 @@ jobs:
           cat > /usr/local/bin/systemctl << 'STUBEOF'
           #!/bin/bash
           state=/tmp/c640-fake-systemctl-state
+          runtime=/run/c640-battery-limit
           mkdir -p "$state"
           printf 'systemctl %s\n' "$*" >> "$state/argv.log"
           cmd=""
@@ -104,6 +105,10 @@ jobs:
           case "$cmd" in
             daemon-reload) exit 0 ;;
             show)
+              invocation=""
+              if [ -e "$state/active" ] && [ -f "$state/invocation" ]; then
+                invocation="$(cat "$state/invocation")"
+              fi
               if present; then
                 load=loaded
                 [ -e "$state/active" ] && active=active || active=inactive
@@ -119,19 +124,72 @@ jobs:
                   LoadState) echo "LoadState=$load" ;;
                   ActiveState) echo "ActiveState=$active" ;;
                   UnitFileState) echo "UnitFileState=$file_state" ;;
+                  InvocationID)
+                    if [[ " $* " != *" --value "* ]]; then
+                      echo "InvocationID=$invocation"
+                    else
+                      echo "$invocation"
+                    fi
+                    ;;
                 esac
               done
               exit 0
               ;;
             is-active) [ -e "$state/active" ] ;;
             is-enabled) [ -e "$state/enabled" ] ;;
-            enable) touch "$state/enabled"; case " $* " in *" --now "*) touch "$state/active" ;; esac; exit 0 ;;
-            restart|start) touch "$state/active"; exit 0 ;;
-            stop) present || exit 5; rm -f "$state/active"; exit 0 ;;
+            enable)
+              touch "$state/enabled"
+              case " $* " in
+                *" --now "*)
+                  if [ ! -e "$state/active" ]; then
+                    "$0" start
+                  fi
+                  ;;
+              esac
+              exit 0
+              ;;
+            restart|start)
+              if [ "$cmd" = start ] && [ -e "$state/active" ]; then
+                exit 0
+              fi
+              rm -f "$runtime/limit" "$runtime/invocation"
+              touch "$state/active"
+              generation=0
+              if [ -f "$state/generation" ]; then
+                generation="$(cat "$state/generation")"
+              fi
+              generation=$((generation + 1))
+              printf '%s\n' "$generation" > "$state/generation"
+              invocation="$(printf '%032x' "$generation")"
+              printf '%s\n' "$invocation" > "$state/invocation"
+              if [ -f /etc/default/c640-battery-limit ]; then
+                limit="$(sed -n 's/^BATTERY_LIMIT=//p' /etc/default/c640-battery-limit | tail -n 1)"
+              else
+                limit=""
+              fi
+              if [ -f "$state/effective-limit" ]; then
+                limit="$(cat "$state/effective-limit")"
+              fi
+              if [ ! -e "$state/missing-publication" ]; then
+                mkdir -p "$runtime"
+                printf '%s\n' "$limit" > "$runtime/limit"
+                printf '%s\n' "$invocation" > "$runtime/invocation"
+              fi
+              exit 0
+              ;;
+            stop)
+              present || exit 5
+              rm -f "$state/active" "$runtime/limit" "$runtime/invocation"
+              exit 0
+              ;;
             disable)
               present || exit 5
               rm -f "$state/enabled"
-              case " $* " in *" --now "*) rm -f "$state/active" ;; esac
+              case " $* " in
+                *" --now "*)
+                  rm -f "$state/active" "$runtime/limit" "$runtime/invocation"
+                  ;;
+              esac
               exit 0
               ;;
             cat)
@@ -257,6 +315,13 @@ jobs:
           systemctl is-enabled c640-battery-limit.service
           systemctl is-active c640-battery-limit.service
           systemd-analyze verify /etc/systemd/system/c640-battery-limit.service
+          initial_invocation="$(systemctl show c640-battery-limit.service -p InvocationID --value)"
+          [[ "$initial_invocation" =~ ^[0-9a-f]{32}$ ]]
+          [ "$initial_invocation" != 00000000000000000000000000000000 ]
+          printf '90\n' > /tmp/c640-expected-limit
+          printf '%s\n' "$initial_invocation" > /tmp/c640-expected-invocation
+          sudo cmp /tmp/c640-expected-limit /run/c640-battery-limit/limit
+          sudo cmp /tmp/c640-expected-invocation /run/c640-battery-limit/invocation
           # Second run (unit already active from the first enable,
           # the pre-seeded steady state): the new limit must restart
           # the running daemon exactly once. argv.log is truncated
@@ -270,8 +335,55 @@ jobs:
             echo "::error::expected exactly one systemctl restart on second enable-battery-limit run, got $restart_lines (argv.log: $(cat /tmp/c640-fake-systemctl-state/argv.log))"
             exit 1
           fi
+          new_invocation="$(systemctl show c640-battery-limit.service -p InvocationID --value)"
+          [[ "$new_invocation" =~ ^[0-9a-f]{32}$ ]]
+          [ "$new_invocation" != "$initial_invocation" ]
+          printf '85\n' > /tmp/c640-expected-limit
+          printf '%s\n' "$new_invocation" > /tmp/c640-expected-invocation
+          sudo cmp /tmp/c640-expected-limit /run/c640-battery-limit/limit
+          sudo cmp /tmp/c640-expected-invocation /run/c640-battery-limit/invocation
           grep -qxF 'BATTERY_LIMIT=85' /etc/default/c640-battery-limit
           grep -qF 'ExecStop=-/usr/local/bin/c640-ec-control battery-full' /etc/systemd/system/c640-battery-limit.service
+
+          # These independent daemon publications must not be confused with
+          # the requested EnvironmentFile value or the battery-eval advisory.
+          # Flags live in the stub state directory, not in sudo's environment.
+          printf '90\n' > /tmp/c640-fake-systemctl-state/effective-limit
+          if override_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit 85 --allow-unverified 2>&1)"; then
+            printf '%s\n' "$override_out"
+            echo "::error::installer accepted an effective battery limit of 90 instead of 85"
+            exit 1
+          fi
+          printf '%s\n' "$override_out"
+          if ! printf '%s' "$override_out" | grep -qiF 'effective limit'; then
+            echo "::error::effective-limit mismatch must have an actionable diagnostic"
+            exit 1
+          fi
+          if grep -Fq 'Battery protection service and resume hook enabled!' <<< "$override_out" ||
+             grep -Fq 'daemon running with the new limit' <<< "$override_out"; then
+            echo "::error::effective-limit mismatch printed a success claim"
+            exit 1
+          fi
+          rm -f /tmp/c640-fake-systemctl-state/effective-limit
+          touch /tmp/c640-fake-systemctl-state/missing-publication
+          if missing_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit 85 --allow-unverified 2>&1)"; then
+            printf '%s\n' "$missing_out"
+            echo "::error::installer accepted a missing effective-limit publication"
+            exit 1
+          fi
+          test ! -e /run/c640-battery-limit/limit
+          test ! -e /run/c640-battery-limit/invocation
+          printf '%s\n' "$missing_out"
+          if ! printf '%s' "$missing_out" | grep -qiF 'effective limit'; then
+            echo "::error::missing effective-limit publication must have an actionable diagnostic"
+            exit 1
+          fi
+          if grep -Fq 'Battery protection service and resume hook enabled!' <<< "$missing_out" ||
+             grep -Fq 'daemon running with the new limit' <<< "$missing_out"; then
+            echo "::error::missing effective-limit publication printed a success claim"
+            exit 1
+          fi
+          rm -f /tmp/c640-fake-systemctl-state/missing-publication
 
       - name: "Assert Installed Layout Is Self-Sufficient (regression: missing libs)"
         run: |
