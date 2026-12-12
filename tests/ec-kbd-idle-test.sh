@@ -997,6 +997,15 @@ print("ok")
 PY
 )" "battery unit-file literal matches between enable_battery_service and the uninstall default"
 
+assert_eq "identical" "$(
+    if cmp -s "$REPO_ROOT/ec/systemd/user/kbd-backlight-follow-idle.service" \
+        "$REPO_ROOT/power/systemd/user/kbd-backlight-follow-idle.service"; then
+        echo identical
+    else
+        echo "differ: $REPO_ROOT/ec/systemd/user/kbd-backlight-follow-idle.service != $REPO_ROOT/power/systemd/user/kbd-backlight-follow-idle.service"
+    fi
+)" "unit copies $REPO_ROOT/ec/systemd/user/kbd-backlight-follow-idle.service and $REPO_ROOT/power/systemd/user/kbd-backlight-follow-idle.service are byte-identical"
+
 echo ""
 echo "ec kbd-idle tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1

@@ -24,7 +24,10 @@ MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 # writers validate the value against ^[a-z_][a-z0-9_-]*$ (root matches);
 # a malformed user field is treated like a malformed "components" field:
 # corrupt-abort for manifest writers/readers, per-record isolation on
-# rollback, and a warning from the dry-run validator.
+# rollback, and a warning from the dry-run validator. The "user" and
+# "state_unknown" fields are additive to the "2.0" schema; rollback with
+# pre-#47 code would misread a user record as a system record, so
+# downgrade rollback across this boundary is unsupported.
 
 manifest_has_target() {
     # $1=target; returns 0 if already tracked in the manifest, 1 if absent
