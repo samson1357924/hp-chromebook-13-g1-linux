@@ -23,6 +23,10 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 INSTALLER="$REPO_ROOT/ec/install-ec.sh"
 
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/ec-kbd-idle-test.XXXXXX")"
+if [ -z "${SANDBOX:-}" ] || [ ! -d "$SANDBOX" ]; then
+    echo "FAIL: mktemp did not create a sandbox directory (SANDBOX='${SANDBOX:-}')" >&2
+    exit 1
+fi
 trap 'rm -rf "$SANDBOX"' EXIT
 
 PASS=0
@@ -56,11 +60,41 @@ assert_contains() {
 }
 
 assert_not_contains() {
-    # $1=needle $2=file $3=message
+    # $1=needle $2=file $3=message; a missing target file is a failure,
+    # never a vacuous pass (n1: grep on a missing file must not pass)
+    if [ ! -f "$2" ]; then
+        fail "$3 (file missing: $2)"
+        return
+    fi
     if grep -qF -- "$1" "$2"; then
         fail "$3 (unexpected: $1)"
     else
         ok
+    fi
+}
+
+assert_before() {
+    # $1=earlier needle $2=later needle $3=file $4=message
+    local early="" later=""
+    early="$(grep -nF -- "$1" "$3" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    later="$(grep -nF -- "$2" "$3" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    if [ -n "$early" ] && [ -n "$later" ] && [ "$early" -lt "$later" ]; then
+        ok
+    else
+        fail "$4 (earlier '$1' line=${early:-absent}, later '$2' line=${later:-absent} in $3)"
+    fi
+}
+
+assert_before_last() {
+    # $1=earlier needle $2=later needle $3=file $4=message
+    # $1 must precede the LAST occurrence of $2 (not the first).
+    local early="" later=""
+    early="$(grep -nF -- "$1" "$3" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    later="$(grep -nF -- "$2" "$3" 2> /dev/null | tail -n 1 | cut -d: -f1)"
+    if [ -n "$early" ] && [ -n "$later" ] && [ "$early" -lt "$later" ]; then
+        ok
+    else
+        fail "$4 (earlier '$1' (first) line=${early:-absent}, later '$2' (last) line=${later:-absent} in $3)"
     fi
 }
 
@@ -96,6 +130,8 @@ done
 if [ -n "$target_user" ]; then
     STUB_SUDO_USER="$target_user"
     export STUB_SUDO_USER
+else
+    unset STUB_SUDO_USER
 fi
 exec "$@"
 EOF
@@ -111,7 +147,11 @@ if [ "$user_mode" = "1" ] && [ -e "$SANDBOX/bus-down" ]; then
     exit 1
 fi
 if [ "$user_mode" = "1" ]; then
-    user_key="${STUB_SUDO_USER:-alice}"
+    # Poison default (M2): a --user call that did not arrive via
+    # production `sudo -u <user>` has no STUB_SUDO_USER and must not
+    # fall back to alice state — it lands in state/poison-no-sudo so
+    # dropping the sudo -u prefix breaks the alice-state scenarios.
+    user_key="${STUB_SUDO_USER:-poison-no-sudo}"
 else
     user_key="system"
 fi
@@ -124,6 +164,22 @@ for a in "$@"; do
         *) if [ -z "$verb" ]; then verb="$a"; elif [ -z "$unit" ]; then unit="$a"; fi ;;
     esac
 done
+# Per-verb injected failures (inactive by default): the argv/env log
+# line above is already written, then the matching verb exits 3.
+# User verbs: enable|daemon-reload|disable|start|stop|cat (etc. by
+# exact verb match); system verbs: disable|daemon-reload|is-enabled
+# (etc. by exact verb match). Verb extraction above skips --user and
+# -* flags, so e.g. `systemctl --user enable --now <unit>` is verb
+# enable and `systemctl disable --now <unit>` is verb disable.
+if [ "$user_mode" = "1" ]; then
+    if [ -n "${STUB_FAIL_USER_VERB:-}" ] && [ "$verb" = "$STUB_FAIL_USER_VERB" ]; then
+        echo "stub systemctl: injected failure for user verb $verb" >&2
+        exit 3
+    fi
+elif [ -n "${STUB_FAIL_SYSTEM_VERB:-}" ] && [ "$verb" = "$STUB_FAIL_SYSTEM_VERB" ]; then
+    echo "stub systemctl: injected failure for system verb $verb" >&2
+    exit 3
+fi
 case "$verb" in
     cat)
         if [ "$user_mode" = "1" ]; then
@@ -194,6 +250,9 @@ EOF
 cat > "$CROS_EC_CONTROL_BIN" << 'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$SANDBOX/ec-control.log"
+if [ "${STUB_EC_CONTROL_FAIL:-0}" = "1" ]; then
+    exit 1
+fi
 exit 0
 EOF
 chmod +x "$SANDBOX/bin/sudo" "$SANDBOX/bin/systemctl" "$SANDBOX/bin/getent" \
@@ -229,8 +288,11 @@ reset_sandbox() {
         "${SANDBOX:?}/usr-local" "${SANDBOX:?}/etc" "${SANDBOX:?}/state"
     mkdir -p "$SANDBOX/backups" "$SANDBOX/manifest" "$SANDBOX/usr-local/bin" \
         "$SANDBOX/etc/systemd/system" "$SANDBOX/state/alice" "$SANDBOX/state/system" \
-        "$SANDBOX/state/root" "$SANDBOX/home/alice"
+        "$SANDBOX/state/root" "$SANDBOX/state/poison-no-sudo" "$SANDBOX/home/alice"
     rm -f "$SANDBOX/bus-down"
+    unset STUB_FAIL_USER_VERB STUB_FAIL_SYSTEM_VERB STUB_EC_CONTROL_FAIL STUB_SUDO_USER
+    CROS_EC_CONTROL_BIN="$SANDBOX/bin-ec/c640-ec-control"
+    export CROS_EC_CONTROL_BIN
     : > "$SANDBOX/systemctl.log"
     : > "$SANDBOX/sudo.log"
     : > "$SANDBOX/id.log"
@@ -283,6 +345,7 @@ assert_eq "0" "$rc" "S1: uninstall without opt-in succeeds"
 assert_eq "SENTINEL-UNIT" "$(cat "$ALICE_UNIT")" "S1: untracked pre-existing user unit untouched"
 assert_eq "SENTINEL-SCRIPT" "$(cat "$SCRIPT_DST")" "S1: untracked pre-existing script untouched"
 if [ -e "$SANDBOX/state/alice/enabled" ]; then ok; else fail "S1: pre-existing enabled state untouched"; fi
+if [ -e "$SANDBOX/state/alice/active" ]; then ok; else fail "S1: pre-existing active state untouched"; fi
 assert_not_contains "--user" "$SANDBOX/systemctl.log" "S1: uninstall makes no --user calls"
 assert_not_contains "c640-battery-limit" "$SANDBOX/systemctl.log" "S1: untracked battery service is not disabled"
 assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S1: no battery-full/fan-auto when battery-limit untracked"
@@ -293,6 +356,10 @@ assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S1: no battery-full/fan-auto wh
 # enabled state, and restores the pre-existing script
 # ---------------------------------------------------------------------------
 reset_sandbox
+# Expected alice uid from the stub id (real uid when a real alice
+# exists, else fake 1000), mirroring tests/rollback-test.sh. S2 has
+# no id.log assert, so the extra stub id.log entry is harmless.
+alice_uid="$(id -u alice)"
 mkdir -p "$(dirname "$ALICE_UNIT")" "$(dirname "$SCRIPT_DST")"
 printf 'ORIGINAL-UNIT\n' > "$ALICE_UNIT"
 printf 'ORIGINAL-SCRIPT\n' > "$SCRIPT_DST"
@@ -312,9 +379,12 @@ fi
 assert_eq "alice" "$(manifest_field "$ALICE_UNIT" user)" "S2: user unit record is user-scoped (alice)"
 svc_json="$(manifest_services)"
 if printf '%s' "$svc_json" | grep -qF '"was_enabled": true'; then ok; else fail "S2: service record captures was_enabled=true"; fi
+if printf '%s' "$svc_json" | grep -qF '"was_active": true'; then ok; else fail "S2: service record captures was_active=true"; fi
 if printf '%s' "$svc_json" | grep -qF '"user": "alice"'; then ok; else fail "S2: service record carries user=alice"; fi
+assert_contains "-u alice env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/$alice_uid systemctl --user enable" "$SANDBOX/sudo.log" "S2: enable uses the exact sudo -u alice env XDG_RUNTIME_DIR=/run/user/$alice_uid systemctl --user enable form"
 
 : > "$SANDBOX/systemctl.log"
+: > "$SANDBOX/sudo.log"
 : > "$SANDBOX/ec-control.log"
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall2.out" 2>&1
 rc=$?
@@ -324,6 +394,7 @@ if cmp -s "$SCRIPT_DST" "$SANDBOX/script.before"; then ok; else fail "S2: pre-ex
 if [ -e "$SANDBOX/state/alice/enabled" ]; then ok; else fail "S2: enabled state restored"; fi
 assert_contains "--user enable $UNIT_NAME" "$SANDBOX/systemctl.log" "S2: rollback re-enables via --user"
 assert_contains "--user start $UNIT_NAME" "$SANDBOX/systemctl.log" "S2: rollback restarts via --user"
+assert_contains "-u alice env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/$alice_uid systemctl --user enable" "$SANDBOX/sudo.log" "S2: rollback re-enable uses the exact sudo -u alice env XDG_RUNTIME_DIR=/run/user/$alice_uid form"
 
 # ---------------------------------------------------------------------------
 # Scenario 3: opt-in fresh -> uninstall removes unit+script and
@@ -335,6 +406,11 @@ DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable3.out" 2>&1
 rc=$?
 assert_eq "0" "$rc" "S3: fresh opt-in succeeds"
 if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then ok; else fail "S3: fresh opt-in installs unit+script"; fi
+if [ -f "$ALICE_UNIT" ]; then
+    assert_eq "644" "$(stat -c %a "$ALICE_UNIT")" "S3: installed unit mode is 644"
+else
+    fail "S3: installed unit missing, cannot check mode 644"
+fi
 if [ -e "$SANDBOX/state/alice/enabled" ] && [ -e "$SANDBOX/state/alice/active" ]; then
     ok
 else
@@ -372,6 +448,7 @@ DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable4.out" 2>&1
 cp "$ALICE_UNIT" "$SANDBOX/unit.deployed"
 cp "$SCRIPT_DST" "$SANDBOX/script.deployed"
 cp "$SANDBOX/manifest/install-manifest.json" "$SANDBOX/manifest.before"
+cp -a "$SANDBOX/backups" "$SANDBOX/backups.before"
 : > "$SANDBOX/systemctl.log"
 : > "$SANDBOX/ec-control.log"
 
@@ -387,6 +464,12 @@ else
     fail "S4: dry-run leaves the manifest unchanged"
 fi
 assert_eq "" "$(cat "$SANDBOX/systemctl.log")" "S4: dry-run makes no systemctl calls (no --user)"
+assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S4: dry-run runs no battery-full (ec-control log untouched)"
+if diff -r -q "$SANDBOX/backups.before" "$SANDBOX/backups" > /dev/null 2>&1; then
+    ok
+else
+    fail "S4: dry-run leaves backup files byte-unchanged"
+fi
 DRY_RUN=0
 
 # ---------------------------------------------------------------------------
@@ -409,7 +492,8 @@ assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S5: root uninstall runs no EC r
 # ---------------------------------------------------------------------------
 # Scenario 6: battery-full gating (E6) — tracked and currently
 # enabled battery-limit unit file -> battery-full runs
-# (best-effort); fan-auto never runs
+# (best-effort); fan-auto never runs; the battery disable precedes
+# the final (last) system daemon-reload
 # ---------------------------------------------------------------------------
 reset_sandbox
 printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
@@ -422,6 +506,7 @@ assert_eq "0" "$rc" "S6: uninstall with tracked battery-limit succeeds"
 assert_contains "battery-full" "$SANDBOX/ec-control.log" "S6: tracked battery-limit runs battery-full"
 assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S6: tracked battery service is disabled before rollback"
 assert_not_contains "fan-auto" "$SANDBOX/ec-control.log" "S6: fan-auto is never run from uninstall"
+assert_before_last "disable --now c640-battery-limit.service" "daemon-reload" "$SANDBOX/systemctl.log" "S6: battery disable precedes the final (last) system daemon-reload"
 
 # ---------------------------------------------------------------------------
 # Scenario 7: user bus unavailable at enable time -> enable fails
@@ -558,18 +643,314 @@ assert_eq "NORECORD" "$(manifest_field "$ALICE_UNIT" user)" "S11: missing-unit e
 assert_eq "" "$(cat "$DRYRUN_LOG")" "S11: missing-unit check runs before the dry-run gate (no preview)"
 
 # ---------------------------------------------------------------------------
+# Scenario 12: enable --now fails midway (M3) over a pre-existing
+# enabled+active unit -> rc=1 after daemon-reload, the remedy carries
+# both conditional clauses, the known capture is recorded (not
+# unknown), tracked files remain, and a clean rerun succeeds without
+# changing the first-wins service record. Between the failed enable
+# and the rerun the stub service state is mutated to disabled+inactive
+# so a recapture on rerun would yield F/F if first-wins dedup were
+# broken; the unchanged T/T record then genuinely pins first-wins.
+# ---------------------------------------------------------------------------
+reset_sandbox
+mkdir -p "$(dirname "$ALICE_UNIT")" "$(dirname "$SCRIPT_DST")"
+printf 'ORIGINAL-UNIT\n' > "$ALICE_UNIT"
+printf 'ORIGINAL-SCRIPT\n' > "$SCRIPT_DST"
+: > "$SANDBOX/state/alice/enabled"
+: > "$SANDBOX/state/alice/active"
+export STUB_FAIL_USER_VERB=enable
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable12.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S12: enable --now failure returns rc=1"
+assert_before "--user daemon-reload" "--user enable --now $UNIT_NAME" "$SANDBOX/systemctl.log" "S12: daemon-reload is attempted before enable"
+assert_contains "captured as unknown" "$ERROR_LOG" "S12: enable failure remedy states the captured-as-unknown condition"
+assert_contains "if capture succeeded, rollback will restore it" "$ERROR_LOG" "S12: enable failure remedy states rollback restores a known capture"
+svc_json="$(manifest_services)"
+if printf '%s' "$svc_json" | grep -qF '"was_enabled": true'; then ok; else fail "S12: service record captures was_enabled=true despite the enable failure"; fi
+if printf '%s' "$svc_json" | grep -qF '"was_active": true'; then ok; else fail "S12: service record captures was_active=true despite the enable failure"; fi
+if printf '%s' "$svc_json" | grep -qF 'state_unknown'; then fail "S12: known capture must not record state_unknown"; else ok; fi
+if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then ok; else fail "S12: tracked unit+script remain installed after the enable failure"; fi
+svc_before="$(manifest_services)"
+unset STUB_FAIL_USER_VERB
+# Mutate stub service state to disabled+inactive: a broken dedup
+# recapture on rerun would now yield F/F, so the svc_json equality
+# assert below genuinely pins the first-wins T/T record.
+rm -f "$SANDBOX/state/alice/enabled" "$SANDBOX/state/alice/active"
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable12rerun.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S12: rerun enable succeeds after clearing the injected failure"
+assert_eq "$svc_before" "$(manifest_services)" "S12: rerun leaves the first service record unchanged (first-wins)"
+
+# ---------------------------------------------------------------------------
+# Scenario 13: user daemon-reload fails -> rc=1, enable is not
+# attempted afterwards, the remedy is reported, tracked files remain
+# ---------------------------------------------------------------------------
+reset_sandbox
+export STUB_FAIL_USER_VERB=daemon-reload
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable13.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S13: user daemon-reload failure returns rc=1"
+assert_contains "--user daemon-reload" "$SANDBOX/systemctl.log" "S13: user daemon-reload was attempted"
+assert_not_contains "--user enable" "$SANDBOX/systemctl.log" "S13: enable is not attempted after the daemon-reload failure"
+assert_contains "if capture succeeded, rollback will restore it" "$ERROR_LOG" "S13: daemon-reload failure reports the rollback remedy"
+if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then ok; else fail "S13: tracked unit+script remain after the daemon-reload failure"; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 14: bus-down enable fails rc=1 with state_unknown recorded
+# (S7 pattern); a logged-in rerun succeeds but the service record
+# stays state_unknown (first-wins) while the stub service ends up
+# enabled and unit+script are present (M4a)
+# ---------------------------------------------------------------------------
+reset_sandbox
+: > "$SANDBOX/bus-down"
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable14.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S14: bus-down enable fails rc=1"
+svc_json="$(manifest_services)"
+if printf '%s' "$svc_json" | grep -qF '"state_unknown": true'; then ok; else fail "S14: bus-down capture records state_unknown"; fi
+
+rm -f "$SANDBOX/bus-down"
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable14rerun.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S14: rerun with the bus up succeeds"
+svc_json="$(manifest_services)"
+if printf '%s' "$svc_json" | grep -qF '"state_unknown": true'; then ok; else fail "S14: rerun keeps the state_unknown record (first-wins)"; fi
+if [ -e "$SANDBOX/state/alice/enabled" ]; then ok; else fail "S14: rerun leaves the stub service enabled"; fi
+if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then ok; else fail "S14: rerun leaves unit+script installed"; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 15: mixed pre-existing state, enabled-only (M1 ec side) ->
+# uninstall restores content byte-identical and re-enables + stops
+# (enable+stop), never disable/start. Log truncated before uninstall
+# so the negatives cover only the uninstall segment.
+# ---------------------------------------------------------------------------
+reset_sandbox
+mkdir -p "$(dirname "$ALICE_UNIT")" "$(dirname "$SCRIPT_DST")"
+printf 'ORIGINAL-UNIT\n' > "$ALICE_UNIT"
+printf 'ORIGINAL-SCRIPT\n' > "$SCRIPT_DST"
+cp "$ALICE_UNIT" "$SANDBOX/unit.before"
+cp "$SCRIPT_DST" "$SANDBOX/script.before"
+: > "$SANDBOX/state/alice/enabled"
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable15.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S15: enabled-only opt-in succeeds"
+
+: > "$SANDBOX/systemctl.log"
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall15.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S15: enabled-only uninstall succeeds"
+if cmp -s "$ALICE_UNIT" "$SANDBOX/unit.before"; then ok; else fail "S15: pre-existing unit content restored byte-identical"; fi
+if cmp -s "$SCRIPT_DST" "$SANDBOX/script.before"; then ok; else fail "S15: pre-existing script restored byte-identical"; fi
+assert_contains "--user enable $UNIT_NAME" "$SANDBOX/systemctl.log" "S15: rollback re-enables the was-enabled unit"
+assert_contains "--user stop $UNIT_NAME" "$SANDBOX/systemctl.log" "S15: rollback stops the was-inactive unit"
+assert_not_contains "--user disable $UNIT_NAME" "$SANDBOX/systemctl.log" "S15: rollback does not disable the was-enabled unit"
+assert_not_contains "--user start $UNIT_NAME" "$SANDBOX/systemctl.log" "S15: rollback does not start the was-inactive unit"
+
+# ---------------------------------------------------------------------------
+# Scenario 16: mixed pre-existing state, active-only (M1 ec side) ->
+# uninstall restores content byte-identical and disables + starts
+# (disable+start), never enable/stop. Log truncated before uninstall
+# so the negatives cover only the uninstall segment.
+# ---------------------------------------------------------------------------
+reset_sandbox
+mkdir -p "$(dirname "$ALICE_UNIT")" "$(dirname "$SCRIPT_DST")"
+printf 'ORIGINAL-UNIT\n' > "$ALICE_UNIT"
+printf 'ORIGINAL-SCRIPT\n' > "$SCRIPT_DST"
+cp "$ALICE_UNIT" "$SANDBOX/unit.before"
+cp "$SCRIPT_DST" "$SANDBOX/script.before"
+: > "$SANDBOX/state/alice/active"
+
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable16.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S16: active-only opt-in succeeds"
+
+: > "$SANDBOX/systemctl.log"
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall16.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S16: active-only uninstall succeeds"
+if cmp -s "$ALICE_UNIT" "$SANDBOX/unit.before"; then ok; else fail "S16: pre-existing unit content restored byte-identical"; fi
+if cmp -s "$SCRIPT_DST" "$SANDBOX/script.before"; then ok; else fail "S16: pre-existing script restored byte-identical"; fi
+assert_contains "--user disable $UNIT_NAME" "$SANDBOX/systemctl.log" "S16: rollback disables the was-disabled unit"
+assert_contains "--user start $UNIT_NAME" "$SANDBOX/systemctl.log" "S16: rollback starts the was-active unit"
+assert_not_contains "--user enable $UNIT_NAME" "$SANDBOX/systemctl.log" "S16: rollback does not enable the was-disabled unit"
+assert_not_contains "--user stop $UNIT_NAME" "$SANDBOX/systemctl.log" "S16: rollback does not stop the was-active unit"
+
+# ---------------------------------------------------------------------------
+# Scenario 17: corrupt manifest at uninstall -> rc=1 via rollback,
+# tracked battery gate skipped (rc=2 path: no battery-full, no
+# battery disable), aggregate error reported. The system enabled
+# state is seeded (as in S19/S20) so an rc2-as-tracked mutation would
+# reach the is-enabled gate and then battery-full, making the
+# no-battery-full/no-disable asserts discriminate the rc=2 check.
+# ---------------------------------------------------------------------------
+reset_sandbox
+printf '%s\n' 'NOT-VALID-JSON{{{' > "$SANDBOX/manifest/install-manifest.json"
+: > "$SANDBOX/state/system/enabled"
+: > "$SANDBOX/ec-control.log"
+
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall17.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S17: uninstall with corrupt manifest fails rc=1"
+assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S17: corrupt manifest skips battery-full (ec-control log empty)"
+assert_not_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S17: corrupt manifest does not disable the battery service"
+assert_contains "EC rollback failed; some files may need manual restoration." "$ERROR_LOG" "S17: corrupt-manifest rollback failure is reported in the aggregate error"
+
+# ---------------------------------------------------------------------------
+# Scenario 18: tracked battery-limit unit file but NOT currently
+# enabled (S6 setup without the enabled seed, unit file present) ->
+# uninstall rc=0, no battery-full, no battery disable, rollback
+# removes the tracked unit file
+# ---------------------------------------------------------------------------
+reset_sandbox
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+    "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+printf 'BATTERY-UNIT\n' > "$CROS_BATTERY_LIMIT_UNIT_FILE"
+
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall18.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S18: uninstall with tracked-but-disabled battery unit succeeds"
+assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S18: tracked-but-disabled battery unit runs no battery-full"
+assert_not_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S18: tracked-but-disabled battery unit is not disabled"
+if [ ! -e "$CROS_BATTERY_LIMIT_UNIT_FILE" ]; then ok; else fail "S18: rollback removes the tracked battery unit file"; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 19: tracked+enabled battery unit but the ec-control binary
+# is missing (CROS_EC_CONTROL_BIN seam) -> warn, battery-full skipped,
+# disable still attempted, uninstall rc=0
+# ---------------------------------------------------------------------------
+reset_sandbox
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+    "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+: > "$SANDBOX/state/system/enabled"
+CROS_EC_CONTROL_BIN="/nonexistent/ec-control"
+
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall19.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S19: uninstall succeeds when the ec-control binary is missing"
+assert_contains "/nonexistent/ec-control is missing or not executable" "$WARN_LOG" "S19: missing ec-control binary warns and skips battery-full"
+assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S19: battery disable is still attempted when the binary is missing"
+
+# ---------------------------------------------------------------------------
+# Scenario 20: battery-full itself fails (injected) -> warn, disable
+# still attempted, uninstall rc=0
+# ---------------------------------------------------------------------------
+reset_sandbox
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+    "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+: > "$SANDBOX/state/system/enabled"
+export STUB_EC_CONTROL_FAIL=1
+
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall20.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S20: battery-full failure does not fail uninstall"
+assert_contains "battery-full" "$SANDBOX/ec-control.log" "S20: battery-full is attempted (logged before the injected failure)"
+assert_contains "battery-full reset failed during uninstall" "$WARN_LOG" "S20: battery-full failure warns and continues"
+assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S20: battery disable is still attempted after the battery-full failure"
+
+# ---------------------------------------------------------------------------
+# Scenario 21: battery disable fails (injected system verb failure)
+# -> warn, uninstall rc=0, rollback still removes the tracked unit
+# ---------------------------------------------------------------------------
+reset_sandbox
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+    "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+printf 'BATTERY-UNIT\n' > "$CROS_BATTERY_LIMIT_UNIT_FILE"
+: > "$SANDBOX/state/system/enabled"
+export STUB_FAIL_SYSTEM_VERB=disable
+
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall21.out" 2>&1
+rc=$?
+assert_eq "0" "$rc" "S21: battery disable failure does not fail uninstall"
+assert_contains "Failed to disable c640-battery-limit.service during uninstall" "$WARN_LOG" "S21: battery disable failure warns and continues"
+assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S21: battery disable is attempted (logged before the injected failure)"
+if [ ! -e "$CROS_BATTERY_LIMIT_UNIT_FILE" ]; then ok; else fail "S21: rollback removes the tracked battery unit despite the disable failure"; fi
+
+# ---------------------------------------------------------------------------
+# Scenario 22: system daemon-reload failure aggregation. Happy
+# uninstall + reload failure -> rc=1 despite rollback success (the
+# tracked unit is removed). Corrupt manifest (rollback fails) +
+# reload failure -> rc=1 and the aggregate rollback-failed error is
+# still reported (set -e masking regression pin).
+# ---------------------------------------------------------------------------
+reset_sandbox
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+    "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+printf 'BATTERY-UNIT\n' > "$CROS_BATTERY_LIMIT_UNIT_FILE"
+: > "$SANDBOX/state/system/enabled"
+export STUB_FAIL_SYSTEM_VERB=daemon-reload
+
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall22.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S22: system daemon-reload failure makes uninstall rc=1 despite rollback success"
+assert_contains "Failed to reload systemd during EC uninstall" "$WARN_LOG" "S22: daemon-reload failure warns (captured into rc, not masked)"
+assert_contains "EC rollback failed; some files may need manual restoration." "$ERROR_LOG" "S22: daemon-reload failure surfaces in the aggregate error"
+if [ ! -e "$CROS_BATTERY_LIMIT_UNIT_FILE" ]; then ok; else fail "S22: rollback removed the tracked battery unit before the daemon-reload failure"; fi
+
+reset_sandbox
+printf '%s\n' 'NOT-VALID-JSON{{{' > "$SANDBOX/manifest/install-manifest.json"
+export STUB_FAIL_SYSTEM_VERB=daemon-reload
+
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall22b.out" 2>&1
+rc=$?
+assert_eq "1" "$rc" "S22: corrupt manifest plus daemon-reload failure returns rc=1"
+assert_contains "Failed to reload systemd during EC uninstall" "$WARN_LOG" "S22: daemon-reload failure is reported even when rollback already failed"
+assert_contains "EC rollback failed; some files may need manual restoration." "$ERROR_LOG" "S22: rollback-failed aggregate error is present when both rollback and reload fail"
+
+# ---------------------------------------------------------------------------
+# Scenario 23: dry-run enable. Valid -> preview only (rc=0, nothing
+# installed or recorded, no systemctl calls). Invalid username (S9
+# env) under dry-run -> rc=1 before the dry-run gate, nothing created.
+# ---------------------------------------------------------------------------
+reset_sandbox
+
+DRY_RUN=1 enable_kbd_follow_idle > "$SANDBOX/enable23.out" 2>&1
+rc=$?
+DRY_RUN=0
+assert_eq "0" "$rc" "S23: valid dry-run enable succeeds as a preview"
+if [ ! -e "$ALICE_UNIT" ]; then ok; else fail "S23: dry-run enable installs no user unit"; fi
+if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S23: dry-run enable installs no helper script"; fi
+assert_eq "NORECORD" "$(manifest_field "$ALICE_UNIT" user)" "S23: dry-run enable creates no manifest record"
+assert_eq "" "$(cat "$SANDBOX/systemctl.log")" "S23: dry-run enable makes no systemctl calls"
+assert_contains "record its service state" "$DRYRUN_LOG" "S23: dry-run enable logs the preview needle"
+
+reset_sandbox
+FAKE_USER="bad user"
+STUB_ID_UN="bad user"
+export STUB_ID_UN
+
+DRY_RUN=1 enable_kbd_follow_idle > "$SANDBOX/enable23invalid.out" 2>&1
+rc=$?
+DRY_RUN=0
+assert_eq "1" "$rc" "S23: invalid-user dry-run enable fails rc=1"
+if [ ! -e "$ALICE_UNIT" ]; then ok; else fail "S23: invalid-user dry-run enable creates no user unit"; fi
+if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S23: invalid-user dry-run enable creates no helper script"; fi
+
+# ---------------------------------------------------------------------------
 # Wiring: tracking precedes overwrite; enable uses the explicit-bus
 # form and is not swallowed by || true / unconditional success
 # ---------------------------------------------------------------------------
 assert_eq "ok" "$(
     python3 - "$INSTALLER" << 'PY'
 import sys
+def idx(text, needle, where):
+    try:
+        return text.index(needle)
+    except ValueError:
+        raise SystemExit(f"wiring: missing needle {needle!r} in {where} of install-ec.sh") from None
 t = open(sys.argv[1]).read()
 errors = []
-seg = t[t.index("enable_kbd_follow_idle() {"):]
-if not seg.index('backup_file_manifest_aware "$unit_dst" "ec" 0 "$real_user"') < seg.index('sudo -u "$real_user" install -D -m 0644 "$src_dir/$unit_name" "$unit_dst"'):
+seg = t[idx(t, "enable_kbd_follow_idle() {", "enable_kbd_follow_idle"):]
+backup_at = idx(seg, 'backup_file_manifest_aware "$unit_dst" "ec" 0 "$real_user"', "enable_kbd_follow_idle")
+install_at = idx(seg, 'sudo -u "$real_user" install -D -m 0644 "$src_dir/$unit_name" "$unit_dst"', "enable_kbd_follow_idle")
+if not backup_at < install_at:
     errors.append("user unit backup is not before the overwrite install")
-if not seg.index('manifest_add_service_user "$unit_name" "ec" "$real_user"') < seg.index('sudo -u "$real_user" install -D -m 0644 "$src_dir/$unit_name" "$unit_dst"'):
+capture_at = idx(seg, 'manifest_add_service_user "$unit_name" "ec" "$real_user"', "enable_kbd_follow_idle")
+if not capture_at < install_at:
     errors.append("user service capture is not before the overwrite install")
 if 'env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$real_uid" systemctl --user' not in seg:
     errors.append("enable does not use the explicit XDG_RUNTIME_DIR user bus form")
@@ -578,7 +959,7 @@ if '"${user_systemctl[@]}" enable --now "$unit_name"' not in seg:
 for line in seg.splitlines():
     if 'enable --now' in line and '||' in line:
         errors.append("enable --now failure is swallowed: " + line.strip())
-uninstall_seg = t[t.index("uninstall_ec_tools() {"):t.index('ACTION="install"')]
+uninstall_seg = t[idx(t, "uninstall_ec_tools() {", "uninstall_ec_tools"):idx(t, 'ACTION="install"', "uninstall_ec_tools")]
 if '"$ec_control_bin" fan-auto' in uninstall_seg:
     errors.append("uninstall still runs fan-auto")
 if 'sudo -u "$real_user" systemctl --user disable' in uninstall_seg:
@@ -589,6 +970,32 @@ if errors:
 print("ok")
 PY
 )" "enable/uninstall wiring for #47 tracking"
+
+assert_eq "ok" "$(
+    python3 - "$INSTALLER" << 'PY'
+import re, sys
+def idx(text, needle, where):
+    try:
+        return text.index(needle)
+    except ValueError:
+        raise SystemExit(f"wiring: missing needle {needle!r} in {where} of install-ec.sh") from None
+t = open(sys.argv[1]).read()
+enable_seg = t[idx(t, "enable_battery_service() {", "enable_battery_service"):idx(t, "uninstall_ec_tools() {", "uninstall_ec_tools")]
+uninstall_seg = t[idx(t, "uninstall_ec_tools() {", "uninstall_ec_tools"):idx(t, 'ACTION="install"', "uninstall_ec_tools")]
+m_enable = re.search(r'srv_dst="([^"]+)"', enable_seg)
+if not m_enable:
+    raise SystemExit("wiring: missing needle 'srv_dst=\"<unit-file>\"' battery unit-file literal in enable_battery_service() of install-ec.sh")
+m_uninstall = re.search(r"CROS_BATTERY_LIMIT_UNIT_FILE:-([^}]+)\}", uninstall_seg)
+if not m_uninstall:
+    raise SystemExit("wiring: missing needle 'CROS_BATTERY_LIMIT_UNIT_FILE:-<unit-file>}' battery unit-file default in uninstall_ec_tools() of install-ec.sh")
+enable_literal = m_enable.group(1)
+uninstall_literal = m_uninstall.group(1)
+if enable_literal != uninstall_literal:
+    print(f"battery unit-file literal mismatch: enable_battery_service srv_dst={enable_literal!r} != uninstall_ec_tools CROS_BATTERY_LIMIT_UNIT_FILE default={uninstall_literal!r}", file=sys.stderr)
+    sys.exit(1)
+print("ok")
+PY
+)" "battery unit-file literal matches between enable_battery_service and the uninstall default"
 
 echo ""
 echo "ec kbd-idle tests: $PASS passed, $FAIL failed"
