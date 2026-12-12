@@ -58,7 +58,7 @@
 
 ### 4. 系統音效無聲 — 只剩 `Dummy Output`（kernel >= 6.16 的 UCM PCM 索引錯配）
 
-* **檢查**：`wpctl status` 的 Sinks 只剩 `Dummy Output`（沒有 `* Built-in Speakers (SSM4567)`）；`pw-dump` 顯示每張 AVS 卡只有 `{off, pro-audio}`、作用中 profile 為 `off`；`aplay -D hw:SSM4567,1 ...` 以 ENOENT 失敗（此 ENOENT 在修復前後都會出現，因為 kernel >= 6.16 只暴露 device `0`，所以不能作為判別；請改看 `wpctl status` 與 UCM 的 `grep hw:\\${CardId},`）。kernel >= 6.16 起 SSM4567/NAU8825/DMIC 只暴露 PCM device `0`；HDMI 卡（`avs_hdaudio`）仍保有 device `0`-`2`（HDMI1-HDMI3）。
+* **檢查**：`wpctl status` 的 Sinks 只剩 `Dummy Output`（沒有 `* Built-in Speakers (SSM4567)`）；`pw-dump` 顯示每張 AVS 卡只有 `{off, pro-audio}`、作用中 profile 為 `off`；`aplay -D hw:SSM4567,1 ...` 以 ENOENT 失敗（此 ENOENT 在修復前後都會出現，因為 kernel >= 6.16 只暴露 device `0`，所以不能作為判別；請改看 `wpctl status` 與 UCM 的 `grep hw:\\${CardId},`）。kernel >= 6.16 起 SSM4567/NAU8825/DMIC 只暴露 PCM device `0`；HDMI 卡（`avs_hdaudio`）仍保有 device `0`-`2`（HDMI1-HDMI3）。下方的 device `0` 索引與 `speaker-test` 範例僅為新編號範例；舊編號下請使用 `aplay -l` 列出的 SSM4567 裝置（通常為 `,1`）。
 * **根本原因**：kernel >= 6.16 重新命名 AVS 卡（`AVS I2S SSM4567`、`AVS I2S NAU8825`、`AVS DMIC`、`AVS HDMI`）並重編 FE PCM 編號；發行版 UCM 仍引用 `hw:${CardId},1`（SSM4567/NAU8825）與 `,2`（DMIC），PipeWire 的 ACP 後端開不了 PCM、建不出 HiFi profile，所有卡停留在 profile `off`，沒有硬體 sink，PipeWire 只能退回靜音的 `Dummy Output`——應用程式「播放成功」卻無聲（exit 0）。完整鏈路見 [audio/docs/root-cause.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/root-cause.md)。
   * `alsaucm -c hw:SSM4567 dump text` 可能 exit 0 並顯示 `Verb.HiFi`，但 profile 仍建構失敗——解析成功**不代表** PCM 開得起來。
   * 次要：HDMI 與喇叭的優先權平手，由 `50-avs-chell.conf` 修正（喇叭 1500 > HDMI 500；主要在有帶音訊的螢幕時才影響）。
@@ -68,17 +68,17 @@
   sudo ./audio/install-audio.sh --install   # conf.d symlink + ,1/,2 -> ,0 + mixer + WirePlumber
   ./audio/diagnose-audio.sh
   wpctl status                              # 應見 Built-in Speakers (SSM4567) + Internal Digital Mic (DMIC)
-  speaker-test -D plughw:SSM4567,0 -c2 -l1
+  speaker-test -D plughw:SSM4567,0 -c2 -l1   # 僅新編號
   ```
 
-  > **`alsa-ucm-conf` 套件更新後請重跑安裝器**：更新會覆寫已修補的 UCM HiFi 檔，`,1`／`,2` 舊索引會回來。
+  > **`alsa-ucm-conf` 套件更新後請重跑安裝器**：更新會覆寫已修補的 UCM HiFi 檔，`,1`／`,2` 舊索引會回來。請先執行 `./audio/install-audio.sh --check`——新編號：重跑以重新修補；舊編號且 UCM 已為 `,0`：安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
   Chell 使用 Intel AVS（`snd_soc_avs`），不需要 SOF UCM（與 c640 的 `sof-rt5682` 不同）。
 
 ### 4.1 登入後喇叭音量極低或無聲
 
 * **根本原因**：登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定；重裝/重新開機後 `Left/Right Master` 也會重置到 `15/255 (-65dB)`、`DSP Volume` 回到 `0`，等效靜音但開關顯示 `[on]`。
 * **檢查**：`wpctl get-volume @DEFAULT_AUDIO_SINK@`（diagnose 腳本在低於 `0.2` 時警告）。
-* **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，再重跑 `sudo ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）。
+* **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，請先執行 `./audio/install-audio.sh --check`，再重跑 `sudo ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）——舊編號且 UCM 已為 `,0` 時安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
 
 ### 4.2 內建麥克風 (DMIC) 無聲或裝置消失
 
@@ -86,24 +86,29 @@
 * **檢查／解決方法**：
 
   ```bash
-  sudo ./audio/install-audio.sh --install      # 同時修 DMIC CapturePCM 索引
-  wpctl status                                 # Sources: Internal Digital Mic (DMIC)
-  arecord -D plughw:DMIC,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav
-  aplay -D plughw:SSM4567,0 /tmp/mic.wav       # 或用其他裝置檢視 WAV
+  ./audio/install-audio.sh --check          # 先行：偵測到的編號 + UCM 是否不符
+  sudo ./audio/install-audio.sh --install   # 同時修 DMIC CapturePCM 索引（新編號）
+  wpctl status                              # Sources: Internal Digital Mic (DMIC)
+  arecord -l                                # 記下列出的 DMIC 擷取裝置
+  aplay -l                                  # 記下列出的 SSM4567 播放裝置
+  arecord -D plughw:DMIC,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav   # 僅新編號；舊編號 DMIC 通常為 ,2——請用列出的裝置
+  aplay -D plughw:SSM4567,0 /tmp/mic.wav    # 僅新編號；舊編號 SSM4567 通常為 ,1——請用列出的裝置，或用其他裝置檢視 WAV
   ```
 
-  `dmesg` 的 DMIC NHLT 警告 `Endpoint format configuration not found` 無害。
+  若 `--check` 顯示舊編號且 UCM 已為 `,0`，安裝器會依設計中止——請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。`dmesg` 的 DMIC NHLT 警告 `Endpoint format configuration not found` 無害。
 
 ### 5. 耳機麥克風無聲
 
-* **解決方法**：`arecord -l` 檢查 `NAU8825` 擷取裝置；用 `wpctl status` 查看 Sources（來源清單）。
+* **解決方法**：`arecord -l` 檢查列出的 `NAU8825` 擷取裝置；用 `wpctl status` 查看 Sources（來源清單）。
 * **驗證**：`wpctl status` 的來源應為 **Headset Mic**（不是 DMIC）且未靜音，並直接測試擷取：
 
   ```bash
-  arecord -D plughw:NAU8825,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav
+  arecord -l   # 記下 NAU8825 擷取裝置
+  arecord -D plughw:NAU8825,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav   # 僅新編號
+  aplay -l   # 記下 NAU8825 播放裝置
   ```
 
-  若聲卡／profile 處於 off，請重跑第 4 節的安裝器（`sudo ./audio/install-audio.sh --install`）。
+  device `0` 範例僅適用於新編號；舊編號可能列出 device `1`——擷取與播放都請使用列出的裝置。若聲卡／profile 處於 off，請先執行 `./audio/install-audio.sh --check`；僅在偵測到的編號下屬於可修復的不符時，才重跑 `sudo ./audio/install-audio.sh --install`（新編號：陳舊的 `,1`／`,2`；舊編號：保留原廠 `,1`／`,2`）。舊編號但 UCM 已為 `,0` 時，安裝器會依設計中止——**不要**盲目重裝；請還原原廠 UCM（重新安裝 `alsa-ucm-conf` 或使用安裝器備份——見 [audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md) 的 obsolete 編號程序），或停用 `obsolete_card_names` 並重新開機，再依第 4 節重跑。
 
 ### 5.1 耳機插入後喇叭仍出聲，或無法自動切換
 

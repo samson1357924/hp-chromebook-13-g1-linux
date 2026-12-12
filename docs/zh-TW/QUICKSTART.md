@@ -47,15 +47,22 @@ chmod +x setup.sh
 ## 📝 安裝後事項
 
 1. **圖形**：若經由安全圖形模式安裝，請先執行 `./scripts/fix-graphics.sh` 以啟用 `i915` 加速。腳本範圍：它僅在 `nomodeset` 分支中、寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生（失敗會被容忍），而 `power/install-power.sh` 寫入相同 modprobe conf 但不做重建——因此請在所有檔案就位後，於每個發行版上手動完成：Fedora——先以 `sudo grubby --info=ALL | tee ~/chell-grubby-before.txt` 儲存，再以 `sudo grubby --update-kernel=ALL --remove-args="nomodeset"` 移除 `nomodeset`；Debian/Ubuntu、Arch 與 openSUSE——以 `sudo sed -i 's/ *nomodeset//g' /etc/default/grub` 從 `/etc/default/grub` 移除 `nomodeset`，再分別以 `sudo update-grub`／`sudo grub-mkconfig -o /boot/grub/grub.cfg`／`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` 重新產生；NixOS——在 `configuration.nix` 設定 `boot.kernelParams`；systemd-boot——編輯條目的 `options` 行。完整指令字面值與完整順序規則見 [疑難排解與避坑 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明。接著在所有檔案就位**後**執行**一次**最終 initramfs 重建（依發行版適用者：`sudo update-initramfs -u`／`sudo dracut --regenerate-all --force`／`sudo mkinitcpio -P`／`sudo nixos-rebuild switch`），驗證實際啟動條目已無 `nomodeset`，並**僅在**重新產生與重建都成功時才重新開機。重新開機後請驗證 `cat /proc/cmdline`（無 `nomodeset`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
-2. **音效**：在 kernel>=6.16（新編號）下，`aplay -l` 應顯示 `AVS I2S SSM4567`／
-   `AVS I2S NAU8825`（僅 PCM device `0`）／`AVS HDMI`（devices `0-2`），
-   `arecord -l` 應顯示 `AVS DMIC`（PCM device `0`）；快速試聽：
-   `speaker-test -D plughw:SSM4567,0 -c2 -l1`。舊編號（kernel<6.16 或
-   `obsolete_card_names=1`）下，請使用 `aplay -l` 顯示的裝置（通常為
+2. **音效**：請使用 `aplay -l`／`arecord -l` 實際列出的裝置。編號由安裝器依序
+   偵測：即時（live）的 `obsolete_card_names` 參數
+   （`/sys/module/snd_soc_avs/parameters/obsolete_card_names`）、明確的
+   cmdline／`modprobe` 設定（cmdline 優先於 `modprobe.d`）、再來才是
+   kernel >= 6.16 fallback——不是只看 kernel 版本。在新編號下，
+   `aplay -l` 應顯示 `AVS I2S SSM4567`／`AVS I2S NAU8825`（PCM device `0`）／
+   `AVS HDMI`（devices `0-2`），`arecord -l` 應顯示 `AVS DMIC`
+   （PCM device `0`）；快速試聽（新編號範例）：
+   `speaker-test -D plughw:SSM4567,0 -c2 -l1`。舊編號下（例如
+   kernel < 6.16 fallback 或 `obsolete_card_names=1`），請使用
+   `aplay -l` 顯示的裝置（SSM4567 通常為 device `1`，例如
    `plughw:SSM4567,1`）。兩種情形下 `wpctl status` 都應列出
-   `* Built-in Speakers (SSM4567)` 與 `Internal Digital Mic (DMIC)`——只剩
-   `Dummy Output` 表示 UCM PCM 索引修補缺失（請執行
-   `sudo ./audio/install-audio.sh --install`）。
+   `* Built-in Speakers (SSM4567)` 與 `Internal Digital Mic (DMIC)`；只有
+   `Dummy Output` 時，**可能**表示 UCM PCM 修補缺失或不符——請先執行
+   `./audio/install-audio.sh --check` 並參閱疑難排解第 4 節，再執行
+   `--install`。
 3. **EC 與電池**：執行 `./setup.sh --all`（或 `./setup.sh --ec`）後，EC 工具會安裝為
    `c640-ec-control`。`c640-ec-control status` 一律透過 sysfs 顯示電池；風扇與溫度
    僅在 ectool 存在時顯示（EC 安裝程式不會提供 ectool，除非您已將 ectool 放在

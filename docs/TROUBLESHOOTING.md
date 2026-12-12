@@ -73,7 +73,7 @@ This guide collects the most common problems encountered when installing and usi
 
 ### 4. No sound — only `Dummy Output` in `wpctl status` (kernel >= 6.16 UCM PCM index mismatch)
 
-* **Check**: `wpctl status` Sinks shows only `Dummy Output` instead of `* Built-in Speakers (SSM4567)`; `pw-dump` shows every AVS card with profiles `{off, pro-audio}` and active `off`; `aplay -D hw:SSM4567,1 ...` fails with ENOENT (this ENOENT is expected on both fixed and unfixed systems because kernel >= 6.16 exposes only device `0`, so it is not the discriminator — check `wpctl status` and `grep hw:\\${CardId},` in the UCM instead). Kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as PCM device `0` only; the HDMI card (`avs_hdaudio`) keeps devices `0`-`2` (HDMI1-HDMI3).
+* **Check**: `wpctl status` Sinks shows only `Dummy Output` instead of `* Built-in Speakers (SSM4567)`; `pw-dump` shows every AVS card with profiles `{off, pro-audio}` and active `off`; `aplay -D hw:SSM4567,1 ...` fails with ENOENT (this ENOENT is expected on both fixed and unfixed systems because kernel >= 6.16 exposes only device `0`, so it is not the discriminator — check `wpctl status` and `grep hw:\\${CardId},` in the UCM instead). Kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as PCM device `0` only; the HDMI card (`avs_hdaudio`) keeps devices `0`-`2` (HDMI1-HDMI3). The device `0` indices and the `speaker-test` example below are new-numbering examples; under legacy numbering use the `aplay -l` SSM4567 device (typically `,1`).
 * **Root cause**: kernel >= 6.16 renamed the AVS cards (`AVS I2S SSM4567`, `AVS I2S NAU8825`, `AVS DMIC`, `AVS HDMI`) and renumbered the front-end PCMs; the distro UCM still references `hw:${CardId},1` (SSM4567/NAU8825) and `,2` (DMIC), so PipeWire's ACP backend cannot open the PCM, no HiFi profile is built, all cards stay on profile `off`, no hardware sink exists and PipeWire falls back to the silent `Dummy Output` — apps "play" and exit 0. Full chain: [audio/docs/root-cause.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/root-cause.md).
   * `alsaucm -c hw:SSM4567 dump text` can exit 0 and print `Verb.HiFi` while the profile still fails — parsing OK is **not** proof the PCM opens.
   * Secondary: HDMI vs speakers priority tie, fixed by `50-avs-chell.conf` (speakers 1500 > HDMI 500; mainly matters when a display with audio is attached).
@@ -83,17 +83,17 @@ This guide collects the most common problems encountered when installing and usi
   sudo ./audio/install-audio.sh --install   # conf.d symlinks + ,1/,2 -> ,0 + mixers + WirePlumber
   ./audio/diagnose-audio.sh
   wpctl status                              # expect Built-in Speakers (SSM4567) + Internal Digital Mic (DMIC)
-  speaker-test -D plughw:SSM4567,0 -c2 -l1
+  speaker-test -D plughw:SSM4567,0 -c2 -l1   # new numbering only
   ```
 
-  > **After `alsa-ucm-conf` package updates, re-run the installer**: upgrades overwrite the patched UCM HiFi files and the stale `,1`/`,2` indices come back.
+  > **After `alsa-ucm-conf` package updates, re-run the installer**: upgrades overwrite the patched UCM HiFi files and the stale `,1`/`,2` indices come back. Run `./audio/install-audio.sh --check` first — new numbering: re-run to re-patch; legacy with UCM already `,0`: installer aborts by design, restore stock / disable obsolete per §5 instead of blindly re-running.
   Chell uses Intel AVS (`snd_soc_avs`) and needs no SOF UCM (unlike c640 `sof-rt5682`).
 
 ### 4.1 Speaker volume extremely low / silent after login
 
 * **Root cause**: WirePlumber restores its saved node volume on login (observed as low as `0.06`) and writes it to the `DSP Volume` mixer, overriding the installer value; after reinstall/reboot `Left/Right Master` also resets to `15/255 (-65dB)` and `DSP Volume` to `0` — effective mute with switches `[on]`.
 * **Check**: `wpctl get-volume @DEFAULT_AUDIO_SINK@` (the diagnose script warns below `0.2`).
-* **Solution**: `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` is the persistent knob; re-run `sudo ./audio/install-audio.sh --install` if the mixer itself was reset (sets `Left/Right Master 191`, `DSP 1500000000`, `alsactl store`).
+* **Solution**: `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` is the persistent knob; if the mixer itself was reset, run `./audio/install-audio.sh --check` first, then re-run `sudo ./audio/install-audio.sh --install` (sets `Left/Right Master 191`, `DSP 1500000000`, `alsactl store`) — legacy with UCM already `,0` aborts by design, so restore stock / disable obsolete per §5 instead of blindly re-running.
 
 ### 4.2 Internal microphone not working (DMIC) or device disappears
 
@@ -101,27 +101,42 @@ This guide collects the most common problems encountered when installing and usi
 * **Check / solution**:
 
   ```bash
-  sudo ./audio/install-audio.sh --install   # also fixes the DMIC CapturePCM index
+  ./audio/install-audio.sh --check          # first: detected numbering + UCM mismatch
+  sudo ./audio/install-audio.sh --install   # also fixes the DMIC CapturePCM index (new numbering)
   wpctl status                              # source: Internal Digital Mic (DMIC)
-  arecord -D plughw:DMIC,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav
-  aplay -D plughw:SSM4567,0 /tmp/mic.wav    # or inspect the WAV on another device
+  arecord -l                                # note the listed DMIC capture device
+  aplay -l                                  # note the listed SSM4567 playback device
+  arecord -D plughw:DMIC,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav   # new numbering only; legacy DMIC typically ,2 — use the listed device
+  aplay -D plughw:SSM4567,0 /tmp/mic.wav    # new numbering only; legacy SSM4567 typically ,1 — use the listed device, or inspect the WAV on another device
   ```
 
-  The DMIC NHLT warning `Endpoint format configuration not found` in `dmesg` is harmless.
+  If `--check` shows legacy numbering with UCM already `,0`, the installer aborts by design — restore stock / disable obsolete per §5 instead of blindly re-running. The DMIC NHLT warning `Endpoint format configuration not found` in `dmesg` is harmless.
 
 ### 5. Headset mic not working
 
-* **Solution**: `arecord -l` check `NAU8825` capture; check Sources in
-  `wpctl status`.
+* **Solution**: `arecord -l` check the listed `NAU8825` capture device;
+  check Sources in `wpctl status`.
 * **Verify**: the `wpctl status` source should be **Headset Mic** (not
   DMIC) and unmuted. Test capture directly:
 
   ```bash
-  arecord -D plughw:NAU8825,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav
+  arecord -l   # note the NAU8825 capture device
+  arecord -D plughw:NAU8825,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav   # new numbering only
+  aplay -l   # note the NAU8825 playback device
   ```
 
-  If the card/profile is off, rerun the §4 installer
-  (`sudo ./audio/install-audio.sh --install`).
+  The device `0` example is new numbering only; legacy numbering may list
+  NAU8825 at device `1` — use the listed device for both capture and
+  playback. If the card/profile is off, run
+  `./audio/install-audio.sh --check` first; rerun
+  `sudo ./audio/install-audio.sh --install` only for a mismatch repairable
+  under the detected numbering (new numbering: stale `,1`/`,2`; legacy
+  numbering: stock `,1`/`,2` kept). With legacy numbering but UCM already
+  `,0`, the installer aborts by design — do **not** blindly reinstall;
+  restore the stock UCM (reinstall `alsa-ucm-conf` or use the installer
+  backup — see the obsolete-numbering procedure in
+  [audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md))
+  or disable `obsolete_card_names` and reboot, then rerun per §4.
 
 ### 5.1 Headset plugged in but speakers keep playing (no auto-switch)
 

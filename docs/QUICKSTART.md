@@ -50,15 +50,23 @@ chmod +x setup.sh
    rule are in the canonical §9 note in the
    [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md). Then run **one**
    final initramfs rebuild (`sudo update-initramfs -u` / `sudo dracut --regenerate-all --force` / `sudo mkinitcpio -P` / `sudo nixos-rebuild switch`, as applicable for your distro) **after** all files are in place, verify the active boot entry no longer has `nomodeset`, and reboot **only if** regeneration and the rebuild both succeeded. After reboot verify `cat /proc/cmdline` (no `nomodeset`), `lsmod | grep i915`, and `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` (expect `0 0 0` when the shipped modprobe conf applies).
-2. **Audio**: On kernel>=6.16 (new numbering), `aplay -l` should show
-   `AVS I2S SSM4567` / `AVS I2S NAU8825` (PCM device `0` only) / `AVS HDMI`
-   (devices `0-2`), `arecord -l` should show `AVS DMIC` (PCM device `0`), and a
-   quick listen test is `speaker-test -D plughw:SSM4567,0 -c2 -l1`. With legacy
-   numbering (kernel<6.16 or `obsolete_card_names=1`), use the device `aplay -l`
-   shows (typically `plughw:SSM4567,1`). In either case, `wpctl status` should
-   list `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)` — only
-   `Dummy Output` means the UCM PCM index fix is missing (run
-   `sudo ./audio/install-audio.sh --install`).
+2. **Audio**: Use the devices `aplay -l` / `arecord -l` actually list.
+   Numbering is installer-detected, in order: the live `obsolete_card_names`
+   parameter (`/sys/module/snd_soc_avs/parameters/obsolete_card_names`), then
+   an explicit cmdline/`modprobe` setting (cmdline beats `modprobe.d`), then
+   the kernel >= 6.16 fallback — not kernel version alone. Under new
+   numbering, `aplay -l` should show `AVS I2S SSM4567` /
+   `AVS I2S NAU8825` (PCM device `0`) / `AVS HDMI` (devices `0-2`),
+   `arecord -l` should show `AVS DMIC` (PCM device `0`), and — as a
+   new-numbering example — a quick listen test is
+   `speaker-test -D plughw:SSM4567,0 -c2 -l1`. With legacy numbering (e.g.
+   kernel < 6.16 fallback or `obsolete_card_names=1`), use the device
+   `aplay -l` shows (SSM4567 typically device `1`, e.g.
+   `plughw:SSM4567,1`). In either case, `wpctl status` should list
+   `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`; only
+   `Dummy Output` **may** indicate a missing/mismatched UCM PCM fix — run
+   `./audio/install-audio.sh --check` and see Troubleshooting §4 before
+   `--install`.
 3. **EC & battery**: After `./setup.sh --all` (or `./setup.sh --ec`), the EC utility is
    installed as `c640-ec-control`. `c640-ec-control status` shows battery via
    sysfs always; fan and thermals only when ectool is present (the EC installer
