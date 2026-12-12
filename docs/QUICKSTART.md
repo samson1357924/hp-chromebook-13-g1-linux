@@ -59,7 +59,7 @@ fi
    the modprobe conf, and `power/install-power.sh` writes the same
    modprobe conf with no rebuild
    — so finish manually on every distro, with all files in place first:
-   Fedora — save the pre-change baseline once with the block above (it is never overwritten), then remove `nomodeset` with `sudo grubby --update-kernel=ALL --remove-args="nomodeset"`;
+   Fedora — save the pre-change baseline once with the block above (it is never overwritten), then remove `nomodeset` with `kernel="$(sudo grubby --default-kernel)" && sudo grubby --update-kernel="$kernel" --remove-args="nomodeset"` (one explicit entry only: re-apply after kernel updates; use `--update-kernel=ALL` only if you have your own record of `/etc/kernel/cmdline` and `GRUB_CMDLINE_LINUX`);
    Debian/Ubuntu, Arch and openSUSE — back up first, then chain the edit
    with regeneration, e.g. Debian/Ubuntu:
    `backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)"; [ ! -e "$backup" ] && sudo cp -a /etc/default/grub "$backup" && sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo update-initramfs -u`

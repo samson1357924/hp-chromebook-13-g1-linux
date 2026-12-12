@@ -116,17 +116,20 @@ fi
 
 The block stops if `/var/backups/chell/grubby-current.txt` is missing or empty.
 Entries that are not in the baseline (e.g. a kernel installed later) have
-nothing to restore. If `/var/backups/chell/grubby-before.txt` itself is
-missing, nothing was recorded: do not guess the old arguments; reconstruct
-them from your own record or the distro defaults, regenerate, and verify
-with `cat /proc/cmdline`.
+no recorded pre-change state - do not guess; compare with the distro
+defaults or your own record and edit only what you can justify. If
+`/var/backups/chell/grubby-before.txt` itself is missing, nothing was
+recorded: do not guess the old arguments; reconstruct them from your own
+record or the distro defaults, regenerate, and verify with
+`cat /proc/cmdline`.
 
-The per-entry restore above does not cover the shared default command line:
-also compare `/etc/kernel/cmdline` (Fedora/BLS) and `GRUB_CMDLINE_LINUX` in
-`/etc/default/grub` (Debian/GRUB) with your own pre-change record, and
-restore them if they changed (the repair procedure leaves a
-`/etc/default/grub.bak.*` backup); regenerate the bootloader and
-initramfs afterwards.
+The documented repair changes one explicit entry only, so it does not
+rewrite the shared default command line. If you used
+`--update-kernel=ALL` yourself, also compare `/etc/kernel/cmdline`
+(Fedora/BLS) and `GRUB_CMDLINE_LINUX` in `/etc/default/grub`
+(Debian/GRUB) with your own pre-change record, and restore them if they
+changed (the repair procedure leaves a `/etc/default/grub.bak.*` backup);
+regenerate the bootloader and initramfs afterwards.
 
 systemd-boot restore (selected entry only; the backup
 directory is created by the Troubleshooting §9 procedure):
@@ -135,18 +138,27 @@ directory is created by the Troubleshooting §9 procedure):
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # same entry you changed
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
+token="nomodeset"   # the only token this undo touches
 struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
 if [ -n "$struct" ]; then
   echo "STOP: $entry differs from the backup by more than the options line." >&2
   echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
 else
-  opt="$(sudo sed -n '/^options /p' "$backup")" &&
-    [ -n "$opt" ] &&
-    tmp="$(sudo mktemp "$entry.XXXXXX")" &&
-    sudo cp -a "$entry" "$tmp" &&
-    sudo sed -i '/^options /d' "$tmp" &&
-    printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
-    sudo mv "$tmp" "$entry"
+  old="$(sudo sed -n 's/^options //p' "$backup")"
+  cur="$(sudo sed -n 's/^options //p' "$entry")"
+  d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
+                  <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
+       | grep -E '^[+-][^+-]' || true)"
+  if [ "$d" = "-$token" ]; then
+    sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"
+  elif [ "$d" = "+$token" ]; then
+    sudo sed -i '/^options /s/ *'"$token"'//' "$entry"
+  elif [ -z "$d" ]; then
+    echo "Nothing to undo for $token."
+  else
+    echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+    printf '%s\n' "$d" >&2
+  fi
 fi
 grep -H '^options' "$entry"
 sudo bootctl list
@@ -154,10 +166,11 @@ sudo bootctl list
 
 Backups are write-once, so never copy a whole entry back: after a kernel
 update the backup may be stale and would revert `kernel=`/`initrd=`, not
-just `options`. The block above stops unless the only difference is the
-`options` line, restores only that line through a temporary file and
-`mv`, and never edits the backup. If it prints `STOP`, diff the two files,
-fix the entry by hand, and only then continue.
+just `options`. The block above stops unless the only structural difference
+is the `options` line, undoes only `nomodeset` (the one token it changed),
+and never writes the backup line back or edits the backup, so later
+additions such as `resume=` are preserved. If it prints `STOP`, diff the
+two files, fix the entry by hand, and only then continue.
 
 In the block, `ENTRY_ID` is the full entry file name shown by
 `bootctl list` (e.g. `arch.conf`), including its extension.

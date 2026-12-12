@@ -92,16 +92,17 @@ fi
 ```
 
 若 `/var/backups/chell/grubby-current.txt` 缺失或為空，區塊會停止。不在基線中的
-條目（例如後來安裝的 kernel）沒有可還原的內容。若基線檔案
+條目（例如後來安裝的 kernel）沒有已記錄的變更前狀態——不要猜測；請與發行版
+預設值或自己的記錄比對，只編輯您能證明的內容。若基線檔案
 `/var/backups/chell/grubby-before.txt` 本身不存在，代表沒有任何已記錄的
 內容可還原：不要猜測舊參數；請依自己的記錄或發行版預設值重建、重新產生，
 並以 `cat /proc/cmdline` 驗證。
 
-上述逐條目還原不涵蓋共用的預設命令列：也請將 `/etc/kernel/cmdline`
-（Fedora/BLS）與 `/etc/default/grub`（Debian/GRUB）中的
-`GRUB_CMDLINE_LINUX` 與您自己的變更前記錄比對，若有變更請還原（修復流程
-會留下 `/etc/default/grub.bak.*` 備份）；之後重新產生 bootloader 與
-initramfs。
+文件中記載的修復只變更一個明確條目，因此不會重寫共用的預設命令列。若您
+自行使用了 `--update-kernel=ALL`，也請將 `/etc/kernel/cmdline`（Fedora/BLS）
+與 `/etc/default/grub`（Debian/GRUB）中的 `GRUB_CMDLINE_LINUX` 與您自己的
+變更前記錄比對，若有變更請還原（修復流程會留下 `/etc/default/grub.bak.*`
+備份）；之後重新產生 bootloader 與 initramfs。
 
 systemd-boot
 還原（僅還原選定條目；備份目錄由疑難排解第 9 節流程建立）：
@@ -110,26 +111,36 @@ systemd-boot
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # 你曾變更的同一個條目
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # 唯讀：絕不編輯
+token="nomodeset"   # 此還原唯一處理的參數
 struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
 if [ -n "$struct" ]; then
   echo "STOP: $entry differs from the backup by more than the options line." >&2
   echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
 else
-  opt="$(sudo sed -n '/^options /p' "$backup")" &&
-    [ -n "$opt" ] &&
-    tmp="$(sudo mktemp "$entry.XXXXXX")" &&
-    sudo cp -a "$entry" "$tmp" &&
-    sudo sed -i '/^options /d' "$tmp" &&
-    printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
-    sudo mv "$tmp" "$entry"
+  old="$(sudo sed -n 's/^options //p' "$backup")"
+  cur="$(sudo sed -n 's/^options //p' "$entry")"
+  d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
+                  <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
+       | grep -E '^[+-][^+-]' || true)"
+  if [ "$d" = "-$token" ]; then
+    sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"
+  elif [ "$d" = "+$token" ]; then
+    sudo sed -i '/^options /s/ *'"$token"'//' "$entry"
+  elif [ -z "$d" ]; then
+    echo "Nothing to undo for $token."
+  else
+    echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+    printf '%s\n' "$d" >&2
+  fi
 fi
 grep -H '^options' "$entry"
 sudo bootctl list
 ```
 
 備份只寫入一次，因此絕不要整個條目複製回去：kernel 更新後備份可能已過期，
-會連 `kernel=`／`initrd=` 一起還原，而不只是 `options`。上方區塊僅在差異只
-有 `options` 行時才會繼續，經由暫存檔與 `mv` 只還原該行，且絕不編輯備份。
+會連 `kernel=`／`initrd=` 一起還原，而不只是 `options`。上方區塊僅在結構差異
+只有 `options` 行時才會繼續，且只還原 `nomodeset`（它唯一變更的參數），
+絕不把備份行寫回，也絕不編輯備份，因此後來新增的 `resume=` 等參數會保留。
 若顯示 `STOP`，請 diff 兩個檔案、手動修正該條目後再繼續。
 
 區塊中的 `ENTRY_ID` 是 `bootctl list` 顯示的完整條目檔名（例如

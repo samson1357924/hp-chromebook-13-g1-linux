@@ -39,7 +39,9 @@ backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
 
 **Fedora BLS example**: save the pre-change arguments first (the
 canonical baseline path is never overwritten; see §9); the repair is
-skipped if the baseline cannot be saved.
+skipped if the baseline cannot be saved. It changes only one explicit
+entry (the current default kernel), so re-apply it after kernel
+updates.
 
 ```bash
 if sudo install -d -m 700 /var/backups/chell &&
@@ -47,7 +49,10 @@ if sudo install -d -m 700 /var/backups/chell &&
      { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
        [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
        mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
-  sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
+  kernel="$(sudo grubby --default-kernel)" &&
+    sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
   false
@@ -408,17 +413,19 @@ are in the canonical §9 note below). After reboot, verify
      GRUB systems)** (append `pcie_aspm=force` to the `linux` line for
      that boot only); if it hangs, remove it there and boot normally. Only if a
      one-boot / one-sleep-cycle test actually helps, persist it via the
-     canonical note below (Fedora: `sudo grubby --update-kernel=DEFAULT --args="pcie_aspm=force"`
-     for the tested entry, never `ALL`;
+     canonical note below (Fedora: resolve the exact kernel path once as
+     shown in the canonical note and use
+     `sudo grubby --update-kernel="$kernel" --args="pcie_aspm=force"`;
+     never `DEFAULT` or `ALL`;
      Debian/Ubuntu/openSUSE/Arch: add it to `GRUB_CMDLINE_LINUX_DEFAULT` in
      `/etc/default/grub`, then regenerate and rebuild per the note; NixOS:
      add it to `boot.kernelParams`; systemd-boot: add it to the entry
      `options` line), verify the active boot entry, reboot only if
      generation and the initramfs rebuild both succeeded, and remeasure.
-     Removal: undo only that token the same way (Fedora:
-     `sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force"`),
-     regenerate and rebuild, reboot only if both succeeded, and remeasure.
-     Measure before/after in every case.
+     Removal: undo only that token the same way (Fedora: the same
+     recorded kernel path with `--remove-args="pcie_aspm=force"`; never
+     `DEFAULT`), regenerate and rebuild, reboot only if both succeeded,
+     and remeasure. Measure before/after in every case.
 
 **Distro boot-config note (canonical): this §9 note is the canonical
 procedure; the short forms in Quick Start step 1, §2 above and §11 below, and
@@ -510,29 +517,32 @@ if sudo install -d -m 700 /var/backups/chell &&
      { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
        [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
        mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
-  sudo grubby --update-kernel=ALL --remove-args="nomodeset"
-  sudo grubby --info=ALL | grep -E '^(kernel|args)='
-  sudo dracut --regenerate-all --force
+  kernel="$(sudo grubby --default-kernel)" &&
+    sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo dracut --regenerate-all --force
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
   false
 fi
 ```
 
-`--update-kernel=ALL` is persistent: it applies to all entries (and the
-saved defaults, and usually also updates `GRUB_CMDLINE_LINUX` /
-`/etc/kernel/cmdline`), whereas `DEFAULT` or an exact `kernel=` path
-changes a single entry only and is lost at the next kernel update.
-Restore **only your own** changes per the saved file, per token: re-add
-`nomodeset` only if the saved file had it and you removed it, and
-restore a single-entry removal via that exact kernel path, not `ALL`:
+`--update-kernel="$kernel"` changes one explicit BLS entry only: it
+does not rewrite the shared defaults (`/etc/kernel/cmdline`,
+`GRUB_CMDLINE_LINUX`), and the change is lost when a kernel update
+creates a new entry - re-apply it after kernel updates. Never use
+`ALL` here unless you have your own pre-change record of those shared
+defaults. Restore **only your own** changes per the saved file, per
+token: re-add `nomodeset` only if the saved file had it and you removed
+it, via that exact kernel path:
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt   # compare with the current entries
 sudo grubby --info=ALL | grep -E '^(kernel|args)='
-# Example for one entry that had nomodeset before (use its exact kernel= path):
+# Example for one entry that had nomodeset before (the exact kernel= path is required):
 kernel='/boot/vmlinuz-<version>'   # replace <version> with the exact kernel version
-sudo grubby --update-kernel="$kernel" --args="nomodeset"
+sudo grubby --update-kernel="$kernel" --args="nomodeset" &&
+  sudo grubby --info="$kernel" | grep -E '^(kernel|args)='
 ```
 
 On Silverblue/CoreOS (rpm-ostree) the repair is
@@ -546,34 +556,60 @@ test, behind this decision gate:
 Do this **only** if the one-boot test in item 4 above **actually
 helped** and you accept that forcing ASPM may lock the system up;
 otherwise stop here. Keep at least one known-good entry untouched as a
-fallback, target only the entry you tested (`--update-kernel=DEFAULT`
-or its exact `kernel=` path), and never use `ALL` for this experiment.
-Verify the current arguments of that entry first:
+fallback, target only the entry you tested, and never use `DEFAULT` or
+`ALL` for this experiment. The block below resolves the exact kernel
+path once, records it in `/var/backups/chell/aspm-kernel.txt`, and
+verifies that entry before and after the change:
 
 ```bash
-sudo grubby --info=DEFAULT | grep -E '^(kernel|args)='
-sudo grubby --update-kernel=DEFAULT --args="pcie_aspm=force" &&
-  sudo grubby --info=DEFAULT | grep -E '^(kernel|args)=' &&
-  sudo dracut --regenerate-all --force
+record=/var/backups/chell/aspm-kernel.txt
+sudo install -d -m 700 /var/backups/chell
+kernel="$(sudo grubby --default-kernel)"
+info="$(sudo grubby --info="$kernel" 2>/dev/null)"
+if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
+  echo "STOP: cannot resolve the exact kernel entry." >&2
+  false
+elif sudo test -e "$record"; then
+  echo "STOP: $record exists - finish the previous ASPM rollback first:" >&2
+  sudo cat "$record" >&2
+  false
+elif printf '%s\n' "$info" | grep -qw pcie_aspm=force; then
+  echo "pcie_aspm=force is already on $kernel - not adding it twice." >&2
+  false
+else
+  printf '%s\n' "$kernel" | sudo tee "$record" >/dev/null &&
+    printf '%s\n' "$info" | grep -E '^(kernel|args)=' &&
+    sudo grubby --update-kernel="$kernel" --args="pcie_aspm=force" &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo dracut --regenerate-all --force
+fi
 ```
 
-`DEFAULT` follows the default entry and can move at the next kernel
-update; an exact `kernel=` path pins the tested entry but is lost at
-the next kernel update. Reboot only if the grubby update and the
-initramfs rebuild both succeeded, verify the active boot entry, and
-remeasure. On Silverblue/CoreOS use
+The experiment records the exact kernel path in
+`/var/backups/chell/aspm-kernel.txt`, so the rollback cannot drift to a
+newer default at the next kernel update. Reboot only if the grubby
+update and the initramfs rebuild both succeeded, verify the active boot
+entry, and remeasure. On Silverblue/CoreOS use
 `sudo rpm-ostree kargs --append=pcie_aspm=force`.
 
-**Rollback of the ASPM experiment** (same entry only):
+**Rollback of the ASPM experiment** (same recorded entry only):
 
 ```bash
-sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force" &&
-  sudo grubby --info=DEFAULT | grep -E '^(kernel|args)=' &&
-  sudo dracut --regenerate-all --force
+record=/var/backups/chell/aspm-kernel.txt
+kernel="$(sudo cat "$record" 2>/dev/null)"
+if [ -z "$kernel" ] || ! sudo test -e "$kernel"; then
+  echo "STOP: no recorded kernel (or it no longer exists) - reconcile by hand; never re-resolve DEFAULT." >&2
+  false
+else
+  sudo grubby --update-kernel="$kernel" --remove-args="pcie_aspm=force" &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo dracut --regenerate-all --force &&
+    sudo rm -f "$record"
+fi
 ```
 
-If you targeted an exact `kernel=` path, repeat with that path instead
-of `DEFAULT`; on Silverblue/CoreOS use
+If the recorded kernel no longer exists, stop and reconcile by hand;
+never re-resolve `DEFAULT`. On Silverblue/CoreOS use
 `sudo rpm-ostree kargs --delete=pcie_aspm=force`. Reboot only if the
 rollback and the rebuild both succeeded, and remeasure.
 
@@ -637,29 +673,37 @@ diff-first procedure as the restore block below) before continuing.
 Backups are write-once, so never copy a whole entry back: after a
 kernel update the backup may be stale and would revert `kernel=`/
 `initrd=`, not just `options`. Redefine `entries` and `entry` if you are
-in a new shell, diff the read-only backup against the current entry
-(only the `options` line may differ), restore only that line, then
-verify:
+in a new shell and diff the read-only backup against the current entry:
+the block below undoes only the token this procedure changed, and if
+the options differ by anything else it stops and asks you to reconcile
+by hand (later additions such as `resume=` are preserved). Then verify:
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # same entry as above
-backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
+backup_name="$(basename "$entry")"   # §9 ASPM: backup_name="aspm-$(basename "$entry")"
+token="nomodeset"                   # §9 ASPM: token="pcie_aspm=force"
+backup="/var/backups/chell/systemd-boot/$backup_name"   # read-only: never edit it
 if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
   sudo diff -u "$backup" "$entry" >&2
   false
 else
-  opt="$(sudo sed -n '/^options /p' "$backup")"
-  if [ -z "$opt" ]; then
-    echo "STOP: no options line in the backup - nothing restored." >&2
-    false
+  old="$(sudo sed -n 's/^options //p' "$backup")"
+  cur="$(sudo sed -n 's/^options //p' "$entry")"
+  d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
+                  <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
+       | grep -E '^[+-][^+-]' || true)"
+  if [ "$d" = "-$token" ]; then
+    sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"   # removed by the repair: put it back
+  elif [ "$d" = "+$token" ]; then
+    sudo sed -i '/^options /s/ *'"$token"'//' "$entry"   # added by the experiment: remove it
+  elif [ -z "$d" ]; then
+    echo "Nothing to undo for $token."
   else
-    tmp="$(sudo mktemp "${entry}.XXXXXX")" &&
-      sudo cp -a "$entry" "$tmp" &&
-      sudo sed -i '/^options /d' "$tmp" &&
-      printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
-      sudo mv "$tmp" "$entry" || { sudo rm -f "$tmp"; false; }
+    echo "STOP: options differ by more than $token - reconcile by hand:" >&2
+    printf '%s\n' "$d" >&2
+    false
   fi
 fi
 grep -H '^options' "$entry"
@@ -669,21 +713,32 @@ If the diff shows anything other than the `options` line, stop and
 fix that entry by hand: the backup is stale for it.
 
 This per-entry restore does not cover the shared default command line:
-`--update-kernel=ALL` may also have changed `/etc/kernel/cmdline`
-(Fedora/BLS) or `GRUB_CMDLINE_LINUX` in `/etc/default/grub`
-(Debian/GRUB). Compare them with your own pre-change record and restore
-them if changed (the repair procedure leaves a write-once
-`/etc/default/grub.bak.*` backup), then regenerate the bootloader and
-initramfs.
+if you ran `--update-kernel=ALL` yourself, it may also have changed
+`/etc/kernel/cmdline` (Fedora/BLS) or `GRUB_CMDLINE_LINUX` in
+`/etc/default/grub` (Debian/GRUB). Compare them with your own
+pre-change record and restore them if changed (the repair procedure
+leaves a write-once `/etc/default/grub.bak.*` backup), then regenerate
+the bootloader and initramfs.
 
-For the §9 experiment only (after the one-boot test helped), append
-`pcie_aspm=force` the same way: back up the entry first, grep before
-editing and never add a duplicate token, and restore only the
-`options` line from `/var/backups/chell/systemd-boot/` (same
-diff-first procedure) to undo it. If `bootctl` reports no boot path
-and your ESP is at `/efi` or `/boot/efi`, use that prefix instead of the
-`/boot` fallback. Then run your
-distro's initramfs generator (e.g. `sudo update-initramfs -u`,
+For the §9 experiment only (after the one-boot test helped), save a
+distinct pre-experiment copy first, then reuse the restore block above
+with the `aspm-` values (`backup_name="aspm-$(basename "$entry")"`,
+`token="pcie_aspm=force"`); never reuse the `nomodeset` backup:
+
+```bash
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # the Type #1 entry you tested
+backup="/var/backups/chell/systemd-boot/aspm-$(basename "$entry")"
+sudo cp -a -n "$entry" "$backup" &&
+  [ -e "$backup" ] &&
+  ! grep -qw pcie_aspm=force <(sudo sed -n '/^options /p' "$entry") &&
+  sudo sed -i '/^options /s/$/ pcie_aspm=force/' "$entry"
+grep -H '^options' "$entry"
+```
+
+If `bootctl` reports no boot path and your ESP is at `/efi` or
+`/boot/efi`, use that prefix instead of the `/boot` fallback. Then run
+your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 `sudo dracut --regenerate-all --force`, or `sudo mkinitcpio -P`).
 
 ### 10. Closing the lid does not suspend
