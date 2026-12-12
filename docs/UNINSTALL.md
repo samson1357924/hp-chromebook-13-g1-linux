@@ -2,29 +2,253 @@
 
 # 🔄 Uninstallation & Rollback Guide (chell)
 
-All files installed via `setup.sh` are backed up to `/var/backups/cros-enablement/` with manifest.
+`bash setup.sh --uninstall` removes the components this project installed.
+Files changed by the installers are backed up to
+`/var/backups/cros-enablement/` with a manifest (`install-manifest.json` in
+`/var/lib/cros-enablement/`). Rollback restores the recorded file backups
+and recorded systemd service states when restoration succeeds (see the
+qualified notes below); it is not a whole-system snapshot.
+
+Before uninstalling, inspect what is recorded:
+
+```bash
+bash ./scripts/backup-restore.sh --list
+```
+
+Run uninstall as your normal user (the scripts use `sudo` internally) or
+with `sudo bash setup.sh --uninstall` from the same account you installed
+from. The scripts resolve the invoking user via `get_real_user()`, which
+prefers `SUDO_USER` but ignores it when it is `root`, so `sudo -i` from
+your account still counts as you. In a **root** shell with `SUDO_USER`
+unset (e.g. `su -` or console root), the invoking user is `root`: the
+user-session block still runs (as `root`) instead of being skipped, and
+`plugdev` removal is skipped for `root` (membership is kept).
 
 ## One-Click Full Uninstall
 
 ```bash
-./setup.sh --uninstall
+bash setup.sh --uninstall
 ```
 
-Removes:
-1. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`
-2. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest)
-3. Power/EC tweaks, `c640-battery-limit`-style daemon
-4. Restores original backups
+Removes: (list order is not execution order)
+
+1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest)
+2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
+   rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
+   database)
+3. Power tuning (logind settings)
+4. EC utilities, the battery-limit service (configured limit, default 90%,
+   valid 20-95) and the `c640-ec-sleep.sh` sleep/resume hook
+5. Graphics fix (nomodeset removal).
+   **Limitation: graphics uninstall restores/removes only the
+   manifest-recorded files (including a recorded `/etc/default/grub`) and
+   disables `chell-cdclk-fix.service`; power uninstall likewise rolls
+   back only recorded files (including the shared modprobe conf if power
+   owns its record); neither regenerates the bootloader configuration or
+   the initramfs, and manual Fedora BLS/`grubby` edits are not in the
+   manifest. After rollback has restored/removed the files, run one
+   final successful regeneration and initramfs rebuild per the canonical
+   §9 note in the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md)
+   (Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u -k all`;
+   Fedora: read the baseline with `sudo less /var/backups/chell/grubby-before.txt` (never re-save over it), restore only the exact entries/tokens that differ per entry (see the restore details after this list), then `sudo dracut --regenerate-all --force`;
+   openSUSE: `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`;
+   Arch: `sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`;
+   NixOS: restore `boot.kernelParams` / `boot.extraModprobeConfig` in `configuration.nix` + `sudo nixos-rebuild switch`;
+   systemd-boot: restore only the selected entry from `/var/backups/chell/systemd-boot/` (UKIs: `bootctl`/native tooling; no backup: no fabricated restore) + the distro initramfs rebuild), verify the active
+   boot entry, and reboot only if regeneration and the rebuild both
+   succeeded — until then a restored `nomodeset` or modprobe conf may
+   not be active. After reboot verify `cat /proc/cmdline` and `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`.**
+   The fallback cleanup afterwards also removes
+   `/usr/local/bin/chell-cdclk-fix.sh` and
+   `/etc/systemd/system/chell-cdclk-fix.service` unconditionally, so it can
+   delete a pre-existing copy that rollback had just restored, or one
+   rollback left intact because no backup was recorded. Check the command
+   output: `bash setup.sh --uninstall` does not fail or report an error if the
+   graphics step fails.
+6. Restores the recorded backups and recorded systemd service states
+   (`thermald`, `tlp`, `c640-battery-limit.service`, ...), and removes
+   `plugdev` memberships the installer added (memberships that pre-existed
+   are kept).
+
+   Rollback restores only the manifest-recorded file backups; normally a
+   reinstall keeps the earliest recorded backup, so rollback restores the
+   pre-project version. **Exception:** before re-patching a changed file
+   (e.g. audio UCM/PCM files after an `alsa-ucm-conf` or other package
+   upgrade, or a package-/user-replaced file) the installer refreshes that
+   backup, so rollback then restores the refreshed, newer package version.
+   Rollback covers only the recorded targets and recorded service states
+   when restoration succeeds — it is not an unconditional whole-system
+   snapshot, and untracked side effects are not covered. For `plugdev`,
+   uninstall removes membership only for the invoking user
+   (`get_real_user`, preferring `SUDO_USER`), and only if that user is the
+   one recorded at install and the installer added the membership (a
+   pre-existing membership is kept); it also requires that no other rule in
+   `/etc/udev/rules.d/` still references `GROUP="plugdev"`.
+
+Fedora BLS/`grubby` restore (only entries/tokens that differ from the
+baseline saved once by QUICKSTART/§9; the baseline is never overwritten):
+
+```bash
+sudo less /var/backups/chell/grubby-before.txt
+# refresh the current snapshot; stop if it is empty (never diff stale data):
+sudo rm -f /var/backups/chell/grubby-current.txt
+if sudo sh -c 'grubby --info=ALL > /var/backups/chell/grubby-current.txt.tmp &&
+  [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
+  mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
+  sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
+  # per entry, restore only the exact tokens that differ (never use
+  # --update-kernel=ALL to restore: it rewrites every entry):
+  sudo grubby --info=ALL | grep -E '^(kernel|args)='
+  kernel="/boot/vmlinuz-<version>"   # exact kernel= path of that entry
+  token="<token>"                   # exact argument to restore or remove
+  # Restore a token (choose ONE of the two commands, comment out the other):
+  sudo grubby --update-kernel="$kernel" --args="$token" &&
+    sudo grubby --info=ALL | grep -E '^(kernel|args)=' &&
+    sudo dracut --regenerate-all --force
+  # To remove a token instead:
+  # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
+  #   sudo dracut --regenerate-all --force
+else
+  echo "Snapshot failed or is empty - aborting without changing the boot configuration." >&2
+  false
+fi
+```
+
+The block stops if `/var/backups/chell/grubby-current.txt` is missing or empty.
+Entries that are not in the baseline (e.g. a kernel installed later) have
+nothing to restore. If `/var/backups/chell/grubby-before.txt` itself is
+missing, nothing was recorded: do not guess the old arguments; reconstruct
+them from your own record or the distro defaults, regenerate, and verify
+with `cat /proc/cmdline`.
+
+The per-entry restore above does not cover the shared default command line:
+also compare `/etc/kernel/cmdline` (Fedora/BLS) and `GRUB_CMDLINE_LINUX` in
+`/etc/default/grub` (Debian/GRUB) with your own pre-change record, and
+restore them if they changed (the repair procedure leaves a
+`/etc/default/grub.bak.*` backup); regenerate the bootloader and
+initramfs afterwards.
+
+systemd-boot restore (selected entry only; the backup
+directory is created by the Troubleshooting §9 procedure):
+
+```bash
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # same entry you changed
+backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
+struct="$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')"
+if [ -n "$struct" ]; then
+  echo "STOP: $entry differs from the backup by more than the options line." >&2
+  echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
+else
+  opt="$(sudo sed -n '/^options /p' "$backup")" &&
+    [ -n "$opt" ] &&
+    tmp="$(sudo mktemp "$entry.XXXXXX")" &&
+    sudo cp -a "$entry" "$tmp" &&
+    sudo sed -i '/^options /d' "$tmp" &&
+    printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
+    sudo mv "$tmp" "$entry"
+fi
+grep -H '^options' "$entry"
+sudo bootctl list
+```
+
+Backups are write-once, so never copy a whole entry back: after a kernel
+update the backup may be stale and would revert `kernel=`/`initrd=`, not
+just `options`. The block above stops unless the only difference is the
+`options` line, restores only that line through a temporary file and
+`mv`, and never edits the backup. If it prints `STOP`, diff the two files,
+fix the entry by hand, and only then continue.
+
+In the block, `ENTRY_ID` is the full entry file name shown by
+`bootctl list` (e.g. `arch.conf`), including its extension.
+
+The command prefers `bootctl --print-boot-path` (XBOOTLDR-aware), then
+falls back to `bootctl --print-esp-path`, then to `/boot`; if `bootctl`
+cannot report either and your ESP is mounted at `/efi` or `/boot/efi`,
+substitute that path instead.
+
+For UKIs (Type #2 entries) the command line is built into the `.efi`
+image: do not edit the entry or the UKI by hand; change
+`/etc/kernel/cmdline` (or your ukify/`kernel-install` config) and
+regenerate with `kernel-install`/your distro's tooling, verifying with
+`bootctl`. If no saved copy of that entry exists in
+`/var/backups/chell/systemd-boot/`, do not fabricate a restore: reconstruct
+the options from your own record or the distro defaults, regenerate, and
+verify with `sudo bootctl list` and `cat /proc/cmdline`.
+
+Full uninstall also removes the logind drop-in, so reboot before expecting
+the previous lid policy to be restored.
 
 ## Per-Module
 
-* **Keyboard only**: `./keyboard/install-keyboard.sh --uninstall`
-* **Audio only**: `./audio/install-audio.sh --uninstall`
-* **Power/EC only**: `./power/install-power.sh --uninstall` / `./ec/install-ec.sh --uninstall`
+Some files are shared between components (the power/graphics modprobe conf
+and the audio/power `50-disable-suspend.conf`) and are recorded under one
+component — the first installer to record a shared file owns its record (a
+later non-force reinstall keeps the original record/backup) — so per-module
+uninstall of the other component may leave the shared file in place; the
+full-uninstall order handles them.
+
+* **Audio only**:
+
+  ```bash
+  bash ./audio/install-audio.sh --uninstall
+  ```
+
+* **Keyboard only**:
+
+  ```bash
+  bash ./keyboard/install-keyboard.sh --uninstall
+  ```
+
+* **Power only** (logind settings, TLP settings, thermald
+  service enablement):
+
+    !!! warning
+        After removing the power module, reboot before expecting the lid
+        policy to change — do **not** run `systemctl restart systemd-logind`:
+        with an active desktop session that logs everyone out (the session
+        leader is lost during deserialization) and looks exactly like a
+        system crash (observed on HP Chromebook 13 G1, 2026-08-18).
+
+  ```bash
+  bash ./power/install-power.sh --uninstall
+  ```
+
+  After rollback, run one final successful bootloader regeneration and
+  initramfs rebuild per the canonical §9 note in the
+  [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md) (e.g.
+  Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u -k all`;
+  Fedora: `sudo dracut --regenerate-all --force`; Arch:
+  `sudo grub-mkconfig -o /boot/grub/grub.cfg && sudo mkinitcpio -P`),
+  verify the active boot entry, and reboot only if regeneration and the
+  rebuild both succeeded. Rollback restores only the recorded files: do
+  not re-run the install-time kernel-argument changes.
+
+* **EC only** (including the battery-limit service
+  `c640-battery-limit.service` (configured limit, default 90%, valid 20-95)
+  and `c640-ec-sleep.sh`):
+
+  ```bash
+  ./ec/install-ec.sh --uninstall
+  ```
+
+* **Graphics only** (**see the graphics limitation in the one-click list
+  above**; after rollback, run one final successful bootloader
+  regeneration and initramfs rebuild per Troubleshooting §9, and
+  reboot only if both succeeded; the shared modprobe conf may remain if it is
+  recorded under power, and if power later removes/restores it, run the
+  regeneration and rebuild again after that and reboot only if both
+  succeeded; Fedora BLS/`grubby`
+  edits are not in the manifest — restore only your own saved changes
+  per §9):
+
+  ```bash
+  bash ./scripts/fix-graphics.sh --uninstall
+  ```
 
 ## keyd Rollback (optional F1-F10 layer)
 
-The keyboard installer and `setup.sh --uninstall` only handle the `hwdb` file;
+The keyboard installer and `bash setup.sh --uninstall` only handle the `hwdb` file;
 the optional `keyd` config is managed separately. If you followed
 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md),
 use the snapshot path it printed (`/etc/keyd.bak.XXXXXXXX`) and the service
@@ -90,3 +314,25 @@ If a bad config makes typing unusable, keyd's panic sequence (hold
 restore files, and while the service stays enabled the bad config returns on
 the next start or boot. Keep a root shell or a second TTY open. X11 users may
 need to reapply `setxkbmap` after restarting keyd.
+
+## Battery-Limit Service Note
+
+`./ec/install-ec.sh --enable-battery-limit` installs and enables
+`c640-battery-limit.service`, holding the charge limit at the chosen value
+(default 90%; pass e.g. `85` for 85%) to extend battery life. It is removed
+by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
+
+!!! note
+    **State after uninstall**: when `/usr/local/bin/c640-ec-control` is still
+    present, uninstall runs `battery-full` (standard 100% full charging) and
+    `fan-auto` (automatic fan control) on a best-effort basis — `fan-auto`
+    additionally requires `ectool`. Verify afterwards with
+    `./scripts/c640-ec-control.sh status` (the installed copy may have been
+    removed). The `plugdev` group itself is not removed
+    (other components or distro packages may still need it) — only the
+    membership of the user recorded at install (the invoking user) is
+    removed, and only if the installer added it (a pre-existing membership
+    is kept) and no other rule in
+    `/etc/udev/rules.d/` still references `GROUP="plugdev"`. `/dev/cros_ec`
+    keeps its `0660` permissions until the device is replugged or the system
+    reboots.

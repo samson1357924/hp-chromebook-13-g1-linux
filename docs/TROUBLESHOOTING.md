@@ -4,101 +4,212 @@
 
 > **First install**: If the USB installer shows black screen, see [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md) - you must select **Ubuntu (safe graphics)** or add `nomodeset` via GRUB `e`.
 
+This guide collects the most common problems encountered when installing and using Linux on the **HP Chromebook 13 G1 (Google `chell`)**, and how to resolve them at the root cause.
+
+---
+
 ## 🖥️ Graphics & Display
 
 ### 1. Black screen when selecting "Try or Install Ubuntu" from USB
 
 * **Root cause**: `i915` KMS incompatible with chell's GOP/VBT on kernel 7.0
-* **Solution**: Use **Ubuntu (safe graphics)** or edit GRUB `linux` line to append `nomodeset`, then `Ctrl+x` boot. See `docs/pitfalls/01-safe-graphics-nomodeset.md`
+* **Solution**: Use **Ubuntu (safe graphics)** or edit GRUB `linux` line to append `nomodeset`, then `Ctrl+x` boot. See [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md).
 
 ### 2. After install still using simpledrm, no i915 (`lsmod | grep i915` empty)
 
 * **Root cause**: Installer left `nomodeset` in `/etc/default/grub` (`quiet splash nomodeset`)
-* **Solution**:
+* **Solution**: run the project script.
+
   ```bash
-  ./scripts/fix-graphics.sh
-  # or
-  sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo reboot
+  bash ./scripts/fix-graphics.sh
   ```
+
+**Debian/Ubuntu manual example only** (does not install the modprobe
+conf — see §11): back up `/etc/default/grub` first and abort the chain
+on the first failure.
+
+```bash
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo update-grub &&
+  sudo update-initramfs -u
+```
+
+**Fedora BLS example**: save the pre-change arguments first (the
+canonical baseline path is never overwritten; see §9); the repair is
+skipped if the baseline cannot be saved.
+
+```bash
+if sudo install -d -m 700 /var/backups/chell &&
+   sudo sh -c '[ -s /var/backups/chell/grubby-before.txt ] ||
+     { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
+       [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
+       mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
+  sudo grubby --update-kernel=ALL --remove-args="nomodeset" && sudo dracut --regenerate-all --force
+else
+  echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+  false
+fi
+```
+
+In its `nomodeset` branch the script attempts Debian/Arch GRUB
+regeneration and a Debian initramfs update, both tolerating failure
+(`|| true`), before writing the modprobe conf — so after the script or a
+manual edit, install/restore all
+files first, run **one** final successful regeneration and initramfs
+rebuild, verify the active boot entry, and reboot only if both
+succeeded (complete literals for openSUSE, Arch, NixOS and systemd-boot
+are in the canonical §9 note below). After reboot, verify
+`cat /proc/cmdline` shows no `nomodeset` and `lsmod | grep i915` shows
+`i915`.
 
 ### 3. `xrandr` shows only `None-1` / `simpledrm` / no backlight
 
-* **Solution**: Same as #2 - enable `i915`, then `ls /sys/class/backlight/` should appear.
+* **Check first**: confirm the primary driver really is `i915` and a
+  backlight device exists:
+  `lsmod | grep i915`,
+  `readlink /sys/class/drm/card*/device/driver`, and
+  `ls /sys/class/backlight/`.
+* **Solution**: Same as #2 - enable `i915`, then `ls /sys/class/backlight/`
+  should appear.
+* **Caveat**: `xrandr` only reflects X11 / XWayland outputs — under a
+  Wayland session it shows XWayland only, so `None-1`-only output there is
+  an X11-scoped symptom, not proof the Wayland compositor has no display;
+  rely on the driver/backlight checks above.
 
 ### 3.1 Black screen on boot with i915 loaded (CDCLK 337.5 MHz FIFO Underrun Trap)
 
-* **Symptom**: `i915` is loaded, display backlight is ON, SSH / GDM3 is fully running, but screen outputs no image (black). `dmesg` reports `[drm] *ERROR* CPU pipe A FIFO underrun`.
+* **Symptom**: `lsmod | grep i915` is normal (`i915` is loaded), display backlight is ON, and SSH / GDM3 and the GNOME Wayland session/background are running normally, but the physical panel (3200x1800@60Hz) outputs no image (black). `dmesg` reports `[drm] *ERROR* CPU pipe A FIFO underrun`.
 * **Root cause**: MrChromebox UEFI GOP starts the display at CDCLK = 337.5 MHz. Linux `i915` fastboot handover inherits the framebuffer without a modeset. Because 3200x1800 requires Pixel Clock 361.31 MHz ($> 337.5\text{ MHz}$), the pipe underruns on cold boot.
 * **Solution**:
   ```bash
   # Quick live recovery (triggers DPMS cycle / modeset to bump CDCLK to 450 MHz)
-  ./scripts/fix-graphics.sh --cycle-dpms
+  bash ./scripts/fix-graphics.sh --cycle-dpms
 
   # Permanent fix (ensures kernel params + installs startup auto-fix service)
-  sudo ./scripts/fix-graphics.sh
+  sudo bash ./scripts/fix-graphics.sh
   ```
 * **Deep-Dive**: See [docs/deep-dive/i915-graphics-cdclk.md](deep-dive/i915-graphics-cdclk.md) for full hardware analysis.
+
+---
 
 ## 🔊 Audio (AVS SSM4567 / NAU8825 / DMIC)
 
 ### 4. No sound — only `Dummy Output` in `wpctl status` (kernel >= 6.16 UCM PCM index mismatch)
 
-* **Check**: `wpctl status` Sinks shows only `Dummy Output` instead of `* Built-in Speakers (SSM4567)`; `pw-dump` shows every AVS card with profiles `{off, pro-audio}` and active `off`; `aplay -D hw:SSM4567,1 ...` fails with ENOENT (this ENOENT is expected on both fixed and unfixed systems because kernel >= 6.16 exposes only device `0`, so it is not the discriminator — check `wpctl status` and `grep hw:\\${CardId},` in the UCM instead). Kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as PCM device `0` only; the HDMI card (`avs_hdaudio`) keeps devices `0`-`2` (HDMI1-HDMI3).
+* **Check**: `wpctl status` Sinks shows only `Dummy Output` instead of `* Built-in Speakers (SSM4567)`; `pw-dump` shows every AVS card with profiles `{off, pro-audio}` and active `off`; `aplay -D hw:SSM4567,1 ...` fails with ENOENT (this ENOENT is expected on both fixed and unfixed systems because kernel >= 6.16 exposes only device `0`, so it is not the discriminator — check `wpctl status` and `grep hw:\\${CardId},` in the UCM instead). Kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as PCM device `0` only; the HDMI card (`avs_hdaudio`) keeps devices `0`-`2` (HDMI1-HDMI3). The device `0` indices and the `speaker-test` example below are new-numbering examples; under legacy numbering use the `aplay -l` SSM4567 device (typically `,1`).
 * **Root cause**: kernel >= 6.16 renamed the AVS cards (`AVS I2S SSM4567`, `AVS I2S NAU8825`, `AVS DMIC`, `AVS HDMI`) and renumbered the front-end PCMs; the distro UCM still references `hw:${CardId},1` (SSM4567/NAU8825) and `,2` (DMIC), so PipeWire's ACP backend cannot open the PCM, no HiFi profile is built, all cards stay on profile `off`, no hardware sink exists and PipeWire falls back to the silent `Dummy Output` — apps "play" and exit 0. Full chain: [audio/docs/root-cause.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/root-cause.md).
   * `alsaucm -c hw:SSM4567 dump text` can exit 0 and print `Verb.HiFi` while the profile still fails — parsing OK is **not** proof the PCM opens.
   * Secondary: HDMI vs speakers priority tie, fixed by `50-avs-chell.conf` (speakers 1500 > HDMI 500; mainly matters when a display with audio is attached).
 * **Solution**:
 
   ```bash
-  sudo ./audio/install-audio.sh --install   # conf.d symlinks + ,1/,2 -> ,0 + mixers + WirePlumber
-  ./audio/diagnose-audio.sh
+  sudo bash ./audio/install-audio.sh --install   # conf.d symlinks + ,1/,2 -> ,0 + mixers + WirePlumber
+  bash ./audio/diagnose-audio.sh
   wpctl status                              # expect Built-in Speakers (SSM4567) + Internal Digital Mic (DMIC)
-  speaker-test -D plughw:SSM4567,0 -c2 -l1
+  speaker-test -D plughw:SSM4567,0 -c2 -l1   # new numbering only
   ```
 
-  > **After `alsa-ucm-conf` package updates, re-run the installer**: upgrades overwrite the patched UCM HiFi files and the stale `,1`/`,2` indices come back.
+  > **After `alsa-ucm-conf` package updates, re-run the installer**: upgrades overwrite the patched UCM HiFi files and the stale `,1`/`,2` indices come back. Run `bash ./audio/install-audio.sh --check` first — new numbering: re-run to re-patch; legacy with UCM already `,0`: installer aborts by design, restore stock / disable obsolete per §5 instead of blindly re-running.
   Chell uses Intel AVS (`snd_soc_avs`) and needs no SOF UCM (unlike c640 `sof-rt5682`).
 
 ### 4.1 Speaker volume extremely low / silent after login
 
 * **Root cause**: WirePlumber restores its saved node volume on login (observed as low as `0.06`) and writes it to the `DSP Volume` mixer, overriding the installer value; after reinstall/reboot `Left/Right Master` also resets to `15/255 (-65dB)` and `DSP Volume` to `0` — effective mute with switches `[on]`.
 * **Check**: `wpctl get-volume @DEFAULT_AUDIO_SINK@` (the diagnose script warns below `0.2`).
-* **Solution**: `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` is the persistent knob; re-run `sudo ./audio/install-audio.sh --install` if the mixer itself was reset (sets `Left/Right Master 191`, `DSP 1500000000`, `alsactl store`).
+* **Solution**: `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` is the persistent knob; if the mixer itself was reset, run `bash ./audio/install-audio.sh --check` first, then re-run `sudo bash ./audio/install-audio.sh --install` (sets `Left/Right Master 191`, `DSP 1500000000`, `alsactl store`) — legacy with UCM already `,0` aborts by design, so restore stock / disable obsolete per §5 instead of blindly re-running.
 
-### 4.2 Internal microphone not working (DMIC)
+### 4.2 Internal microphone not working (DMIC) or device disappears
 
 * **Root cause**: same UCM PCM index mismatch — DMIC capture references `hw:${CardId},2` while kernel >= 6.16 exposes device `0`; the installer rewrites `,2` -> `,0` as well.
 * **Check / solution**:
 
   ```bash
-  sudo ./audio/install-audio.sh --install   # also fixes the DMIC CapturePCM index
+  bash ./audio/install-audio.sh --check          # first: detected numbering + UCM mismatch
+  sudo bash ./audio/install-audio.sh --install   # also fixes the DMIC CapturePCM index (new numbering)
   wpctl status                              # source: Internal Digital Mic (DMIC)
-  arecord -D plughw:DMIC,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav
-  aplay -D plughw:SSM4567,0 /tmp/mic.wav    # or inspect the WAV on another device
+  arecord -l                                # note the listed DMIC capture device
+  aplay -l                                  # note the listed SSM4567 playback device
+  arecord -D plughw:DMIC,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav   # new numbering only; legacy DMIC typically ,2 — use the listed device
+  aplay -D plughw:SSM4567,0 /tmp/mic.wav    # new numbering only; legacy SSM4567 typically ,1 — use the listed device, or inspect the WAV on another device
   ```
 
-  The DMIC NHLT warning `Endpoint format configuration not found` in `dmesg` is harmless.
+  If `--check` shows legacy numbering with UCM already `,0`, the installer aborts by design — restore stock / disable obsolete per §5 instead of blindly re-running. The DMIC NHLT warning `Endpoint format configuration not found` in `dmesg` is harmless.
 
 ### 5. Headset mic not working
 
-* **Solution**: `arecord -l` check `NAU8825` capture; `wpctl status` sources
+* **Solution**: `arecord -l` check the listed `NAU8825` capture device;
+  check Sources in `wpctl status`.
+* **Verify**: the `wpctl status` source should be **Headset Mic** (not
+  DMIC) and unmuted. Test capture directly:
+
+  ```bash
+  arecord -l   # note the NAU8825 capture device
+  arecord -D plughw:NAU8825,0 -d2 -f S16_LE -r48000 -c2 /tmp/mic.wav   # new numbering only
+  aplay -l   # note the NAU8825 playback device
+  ```
+
+  The device `0` example is new numbering only; legacy numbering may list
+  NAU8825 at device `1` — use the listed device for both capture and
+  playback. If the card/profile is off, run
+  `bash ./audio/install-audio.sh --check` first; rerun
+  `sudo bash ./audio/install-audio.sh --install` only for a mismatch repairable
+  under the detected numbering (new numbering: stale `,1`/`,2`; legacy
+  numbering: stock `,1`/`,2` kept). With legacy numbering but UCM already
+  `,0`, the installer aborts by design — do **not** blindly reinstall;
+  restore the stock UCM (reinstall `alsa-ucm-conf` or use the installer
+  backup — see the obsolete-numbering procedure in
+  [audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md))
+  or disable `obsolete_card_names` and reboot, then rerun per §4.
+
+### 5.1 Headset plugged in but speakers keep playing (no auto-switch)
+
+* **Solution**: Restart the current user's WirePlumber service (first try):
+
+  ```bash
+  systemctl --user restart wireplumber
+  ```
+
+* **Verify**: `wpctl status` should show Headphones as the default sink.
+  Also check jack detection (`amixer -c NAU8825` — look for the Jack /
+  Headphone switch). Auto-switching is **not fully verified** on this
+  hardware, so a manual `wpctl set-default <Headphones-id>` may be needed.
+
+### 5.2 Audio muted after suspend/resume
+
+* **Solution**:
+
+  ```bash
+  systemctl --user restart pipewire wireplumber
+  ```
+
+* **Verify**: check `wpctl status` / run `bash ./audio/diagnose-audio.sh`. If
+  still muted, recheck the §4.1 mixer values (`Left/Right Master`,
+  `DSP Volume`).
 
 ---
 
 ## ⌨️ Keyboard
 
-### 6. Top-row ChromeOS keys not mapped
+### 6. Top-row ChromeOS keys (Back / Refresh / Brightness / Volume) not mapped
 
-* **Solution**: `./setup.sh --keyboard` installs
-  `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`. The default `systemd-hwdb`
-  mapping provides ChromeOS/media actions (Back, Forward, Refresh,
-  Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it does **not**
-  emit F1-F10 by itself.
+* **Root cause**: The system is missing the
+  `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` scancode mapping. The default
+  `systemd-hwdb` mapping provides ChromeOS/media actions (Back, Forward,
+  Refresh, Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it
+  does **not** emit F1-F10 by itself.
+* **Solution**:
 
-### 6.1 Need F1-F10 from the top row, or Delete from Search+Backspace?
+  ```bash
+  bash ./setup.sh --keyboard
+  ```
+
+### 6.1 Need F1-F10 from the top row, or Delete from Search+Backspace, or set Search to tap CapsLock / hold Super/Meta?
 
 * **Solution**: The default `hwdb` mapping (item 6) is a prerequisite: install it
-  first with `./setup.sh --keyboard`, because the `keyd` config binds hwdb key
+  first with `bash ./setup.sh --keyboard`, because the `keyd` config binds hwdb key
   names. Then follow the canonical `keyd` procedure in
   [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md):
   read-only inspection, decision gate (for a new install, an existing
@@ -168,12 +279,678 @@
 
 ### 7. `/dev/cros_ec` missing
 
-* **Check**: `ls -l /dev/cros_ec` should be `crw-------` (MrChromebox 2606.1 OK)
-* **Solution**: Ensure MrChromebox UEFI, not stock ChromeOS firmware
+* **Check**: `ls -l /dev/cros_ec`. On stock permissions it may be
+  `crw-------` root-only — use `sudo ectool` in that case. After
+  `./ec/install-ec.sh` expect `crw-rw----+` root `plugdev` (mode `0660`;
+  the trailing `+` is the `uaccess` ACL from the installed udev rule, not
+  part of the mode).
+* **Solution**: Ensure MrChromebox UEFI, not stock ChromeOS firmware.
+* **If the node is missing entirely**, check before assuming firmware:
+  `lsmod | grep cros_ec`, `dmesg | grep cros_ec`, and the
+  `/sys/class/chromeos/cros_ec` binding.
+
+### 8. Battery charges past the chosen limit (90% default) or `ERROR: Old EC doesn't support sustainer`
+
+* **Symptom**: `ectool chargecontrol normal 80 90` prints
+  `ERROR: Old EC doesn't support sustainer`, or the battery charges past
+  your chosen limit (90% by default; pass e.g. `85` if you want 85%)
+  after a reboot or suspend/resume.
+* **Root cause**: Chell EC v1 firmware (`chell_v1.9.425`) only supports the
+  basic charge states (`normal`, `idle`, `discharge`) — there is no
+  sustainer algorithm that holds a charge percentage range in firmware.
+  Enforcement is userspace polling: the daemon polls every 30 s while
+  awake, and the sleep hook re-evaluates once on resume. Transient
+  windows therefore remain: (a) at boot, before the daemon starts;
+  (b) **during sleep itself** when suspending on AC below the limit —
+  the last awake evaluation selected `auto`/`normal`, userspace is
+  frozen during sleep, and the EC can keep charging in `normal` past
+  the limit until the resume hook inhibits it (e.g. suspending at
+  80% against an 85% limit); and (c) at resume, until the post hook
+  re-evaluates. If suspending already at/above the limit, the last
+  awake evaluation selected `inhibit-charge`/`idle`; that carried-in
+  state is what the resume hook re-asserts on wake (per that
+  evaluation, not an absolute sysfs guarantee).
+* **Solution**: Enable the project's battery-limit service and sleep hook
+  (valid range 20–95, default 90):
+
+  ```bash
+  ./ec/install-ec.sh --enable-battery-limit   # default 90%; pass e.g. 85 for 85%
+  ```
+
+  The service (`WantedBy=multi-user.target`) runs
+  `c640-ec-control battery-daemon` (limit read from
+  `/etc/default/c640-battery-limit` at startup) and starts at
+  `multi-user.target` — there is a brief pre-daemon window at boot before
+  the daemon starts. `c640-ec-sleep.sh` re-evaluates once on resume via
+  the system-sleep post hook, reading the percentage fresh from
+  `/etc/default/c640-battery-limit`; this ends overshoot after wake but
+  cannot undo charging that crossed the limit during sleep. It attempts
+  the AC bypass (`idle` / `inhibit-charge`) without relying on EC
+  sustainer (best-effort, see verification note).
+* **Changing the threshold later**: if the service is already running,
+  re-running `--enable-battery-limit <pct>` updates
+  `/etc/default/c640-battery-limit` and runs a one-shot `battery-eval`,
+  but `enable --now` does **not** restart the running daemon. The daemon
+  keeps the old percentage it read at start (its loop is 30 s) and can
+  re-enable charging within 30 s, while the resume hook reads the new
+  file — the two then disagree. After changing the threshold, a restart
+  is **required**:
+
+  ```bash
+  sudo systemctl restart c640-battery-limit.service
+  journalctl -u c640-battery-limit   # verify the startup limit
+  cat /sys/class/power_supply/BAT0/charge_behaviour
+  ```
+
+  `c640-ec-control status` prints no charging current, so do not look
+  for one there. With AC connected and capacity at/above the limit,
+  `charge_behaviour` should show `[inhibit-charge]` (on battery it
+  resets to `auto`/`normal`). Enforcement is best-effort and silently
+  ignores failures on each channel independently: an absent
+  `charge_behaviour` file, a failed sysfs write, or missing/failing
+  `ectool` is ignored (one channel being unavailable may still work
+  via the other). If the file is absent or does not show
+  `[inhibit-charge]` on AC at/above the limit, do not assume the
+  limit is enforced. Note `battery-limit` / `battery-eval` are
+  one-shot evaluations of the current AC/capacity only — they do not
+  monitor, and an active daemon overrides them on its next loop.
+
+### 9. Lid closed overnight drains more than 5–8% in sleep
+
+* **Context**: Chell exposes `[s2idle] deep` (s2idle is the default, deep
+  is available) with **no hardware S0ix** Modern Standby — see
+  [power-and-suspend.md](deep-dive/power-and-suspend.md). Do not assume a
+  guaranteed Package C10 (SLP_S0#) root cause, and do not assume ASPM is
+  the fault: measure first, then change one thing at a time.
+
+  1. **Diagnostics first** — record a baseline drain (battery % before and
+     after a comparable lid-closed period), then check:
+
+     ```bash
+     bash ./scripts/check-s0ix.sh
+     bash ./power/install-power.sh --check
+     cat /sys/power/mem_sleep
+     cat /sys/module/pcie_aspm/parameters/policy
+     iw phy                     # find the phy name if phy0 is wrong
+     iw phy phy0 wowlan show
+     ```
+
+     `iw` may need installing from your distro's packages. Note the
+     shipped TLP profile already sets `PCIE_ASPM_ON_BAT=powersupersave`
+     (`power/tlp/99-hp-chell.conf`), so ASPM on battery is normally
+     already at its most aggressive setting.
+
+  2. **Disable Wi-Fi wake** (Intel 7265 WoWLAN):
+
+     ```bash
+     sudo iw phy phy0 wowlan disable
+     ```
+
+     This is **runtime-only**: it resets on reboot and on interface
+     reset, so reapply it after rebooting, or persist it via your
+     network manager. Remeasure the drain after this change alone.
+
+  3. **Ensure a power daemon is active**: `bash ./setup.sh --power` on
+     Debian/Fedora/Arch/openSUSE families tries to install `thermald` +
+     `tlp` and enable them with `--now` (enable failures are ignored);
+     on NixOS/unsupported distros it does not install packages (install
+     them declaratively/manually) though the config files are still
+     deployed. Verify with `systemctl is-active thermald tlp` —
+     `bash ./power/install-power.sh --check` warns about an inactive
+     `thermald` but does not report an inactive `tlp` or
+     `power-profiles-daemon`. Use `power-profiles-daemon` **or** TLP,
+     not both.
+
+  4. **Last-resort experiment only — `pcie_aspm=force`**: forcing ASPM
+     may cause system lockups (kernel documentation), so do not persist
+     it unconditionally and do not assume it will fix the drain or
+     reach C10. Test it with a **temporary one-boot edit (GRUB `e` menu on
+     GRUB systems)** (append `pcie_aspm=force` to the `linux` line for
+     that boot only); if it hangs, remove it there and boot normally. Only if a
+     one-boot / one-sleep-cycle test actually helps, persist it via the
+     canonical note below (Fedora: `sudo grubby --update-kernel=DEFAULT --args="pcie_aspm=force"`
+     for the tested entry, never `ALL`;
+     Debian/Ubuntu/openSUSE/Arch: add it to `GRUB_CMDLINE_LINUX_DEFAULT` in
+     `/etc/default/grub`, then regenerate and rebuild per the note; NixOS:
+     add it to `boot.kernelParams`; systemd-boot: add it to the entry
+     `options` line), verify the active boot entry, reboot only if
+     generation and the initramfs rebuild both succeeded, and remeasure.
+     Removal: undo only that token the same way (Fedora:
+     `sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force"`),
+     regenerate and rebuild, reboot only if both succeeded, and remeasure.
+     Measure before/after in every case.
+
+**Distro boot-config note (canonical): this §9 note is the canonical
+procedure; the short forms in Quick Start step 1, §2 above and §11 below, and
+[UNINSTALL.md](UNINSTALL.md) link here.**
+
+* **Order rule — all files first, then one final rebuild:** install or
+  restore **all** files first (the modprobe conf **and** the kernel
+  arguments), then run **one** final successful bootloader regeneration
+  **and** initramfs rebuild, verify the active boot entry, and
+  reboot **only if both succeeded** (the scripts' `|| true` attempts do not
+  count as success). After reboot, verify: `cat /proc/cmdline` (no
+  `nomodeset`; `pcie_aspm=force` only if you persisted that §9
+  experiment), `lsmod | grep i915`, and
+  `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`
+  (expect `0 0 0` when the shipped modprobe conf applies).
+* **Script scope:** in its `nomodeset` branch `fix-graphics.sh` attempts
+  Debian/Arch GRUB regeneration and a Debian initramfs update, both
+  tolerating failure (`|| true`), and it writes the modprobe conf
+  **after** those attempts;
+  `power/install-power.sh` writes the same modprobe conf with **no**
+  rebuild at all — so a manual final rebuild (below) is required even
+  after a "successful" script run, once every file is in place.
+
+**Debian/Ubuntu:**
+
+```bash
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo update-grub &&
+  sudo update-initramfs -u
+```
+
+For the §9 experiment, instead add `pcie_aspm=force` to
+`GRUB_CMDLINE_LINUX_DEFAULT` in `/etc/default/grub` (and remove only
+that token there to undo it) **after the same backup**, then regenerate
+and rebuild as above.
+
+**openSUSE (traditional GRUB, no BLS):**
+
+```bash
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo grub2-mkconfig -o /boot/grub2/grub.cfg &&
+  sudo dracut --regenerate-all --force
+```
+
+Add/remove `pcie_aspm=force` via `GRUB_CMDLINE_LINUX_DEFAULT` as for
+Debian/Ubuntu above (after the same backup).
+
+**Arch:**
+
+```bash
+backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
+  [ ! -e "$backup" ] &&
+  sudo cp -a /etc/default/grub "$backup" &&
+  sudo sed -i 's/ *nomodeset//g' /etc/default/grub &&
+  sudo grub-mkconfig -o /boot/grub/grub.cfg &&
+  sudo mkinitcpio -P
+```
+
+If you use dracut on Arch instead of mkinitcpio, run
+`sudo dracut --regenerate-all --force` instead of the `mkinitcpio`
+line. Add/remove `pcie_aspm=force` via `GRUB_CMDLINE_LINUX_DEFAULT`
+(after the same backup).
+
+**Fedora (traditional BLS): kernel arguments are per-BLS-entry via `grubby`**
+
+Plain `grub2-mkconfig` alone is **not reliable** here: it may leave the
+BLS entries unchanged unless `--update-bls-cmdline` is supported and
+passed through, and a rewrite from `GRUB_CMDLINE_LINUX` can drop
+grubby-only arguments — so run `grubby` **last** and verify. Save the
+current arguments first (BLS/`grubby` edits, including manual ones, are
+**not** in the install manifest). This baseline is written once and
+never overwritten; read it with
+`sudo less /var/backups/chell/grubby-before.txt`. Any later/current
+snapshot goes to a different file, e.g.
+`/var/backups/chell/grubby-current.txt`.
+
+**(a) Normal graphics repair** (remove `nomodeset`, verify, rebuild;
+the repair is skipped if the baseline cannot be saved):
+
+```bash
+if sudo install -d -m 700 /var/backups/chell &&
+   sudo sh -c '[ -s /var/backups/chell/grubby-before.txt ] ||
+     { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
+       [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
+       mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
+  sudo grubby --update-kernel=ALL --remove-args="nomodeset"
+  sudo grubby --info=ALL | grep -E '^(kernel|args)='
+  sudo dracut --regenerate-all --force
+else
+  echo "Baseline was not saved - aborting without changing kernel arguments." >&2
+  false
+fi
+```
+
+`--update-kernel=ALL` is persistent: it applies to all entries (and the
+saved defaults, and usually also updates `GRUB_CMDLINE_LINUX` /
+`/etc/kernel/cmdline`), whereas `DEFAULT` or an exact `kernel=` path
+changes a single entry only and is lost at the next kernel update.
+Restore **only your own** changes per the saved file, per token: re-add
+`nomodeset` only if the saved file had it and you removed it, and
+restore a single-entry removal via that exact kernel path, not `ALL`:
+
+```bash
+sudo less /var/backups/chell/grubby-before.txt   # compare with the current entries
+sudo grubby --info=ALL | grep -E '^(kernel|args)='
+# Example for one entry that had nomodeset before (use its exact kernel= path):
+kernel='/boot/vmlinuz-<version>'   # replace <version> with the exact kernel version
+sudo grubby --update-kernel="$kernel" --args="nomodeset"
+```
+
+On Silverblue/CoreOS (rpm-ostree) the repair is
+`sudo rpm-ostree kargs --delete=nomodeset`; reboot only if the kargs
+change succeeded and verify with `rpm-ostree kargs` and
+`cat /proc/cmdline`.
+
+**(b) OPTIONAL ASPM experiment** — only after a successful one-boot
+test, behind this decision gate:
+
+Do this **only** if the one-boot test in item 4 above **actually
+helped** and you accept that forcing ASPM may lock the system up;
+otherwise stop here. Keep at least one known-good entry untouched as a
+fallback, target only the entry you tested (`--update-kernel=DEFAULT`
+or its exact `kernel=` path), and never use `ALL` for this experiment.
+Verify the current arguments of that entry first:
+
+```bash
+sudo grubby --info=DEFAULT | grep -E '^(kernel|args)='
+sudo grubby --update-kernel=DEFAULT --args="pcie_aspm=force" &&
+  sudo grubby --info=DEFAULT | grep -E '^(kernel|args)=' &&
+  sudo dracut --regenerate-all --force
+```
+
+`DEFAULT` follows the default entry and can move at the next kernel
+update; an exact `kernel=` path pins the tested entry but is lost at
+the next kernel update. Reboot only if the grubby update and the
+initramfs rebuild both succeeded, verify the active boot entry, and
+remeasure. On Silverblue/CoreOS use
+`sudo rpm-ostree kargs --append=pcie_aspm=force`.
+
+**Rollback of the ASPM experiment** (same entry only):
+
+```bash
+sudo grubby --update-kernel=DEFAULT --remove-args="pcie_aspm=force" &&
+  sudo grubby --info=DEFAULT | grep -E '^(kernel|args)=' &&
+  sudo dracut --regenerate-all --force
+```
+
+If you targeted an exact `kernel=` path, repeat with that path instead
+of `DEFAULT`; on Silverblue/CoreOS use
+`sudo rpm-ostree kargs --delete=pcie_aspm=force`. Reboot only if the
+rollback and the rebuild both succeeded, and remeasure.
+
+**NixOS:**
+
+Set kernel parameters and modprobe options declaratively in
+`configuration.nix` — `boot.kernelParams` (e.g. `pcie_aspm=force` for
+the §9 experiment; simply do not list `nomodeset`) and
+`boot.extraModprobeConfig` with the shipped lines
+`options i915 enable_psr=0 enable_fbc=0 enable_dc=0` and
+`options iwlwifi power_save=1 uapsd_disable=0` — then run
+`sudo nixos-rebuild switch`. Do not persist these via hand-edited
+`/etc/default/grub` or `/etc/modprobe.d`; removal is deleting the
+tokens/lines in `configuration.nix` and running
+`sudo nixos-rebuild switch` again.
+
+**systemd-boot:**
+
+`sudo bootctl list` shows the entry paths and types. Type #1 entries are
+the mutable text files under `$entries/*.conf` (their
+`options` line can be edited); Type #2 entries are UKIs/generated
+`.efi` images whose command line is built into the image — never edit
+those, change `/etc/kernel/cmdline` (or your ukify/kernel-install
+config) and regenerate with `kernel-install`/your distro's tooling,
+verifying with `bootctl`.
+
+Back up the selected entry first and edit it only if the copy succeeded.
+`entries` resolves the boot partition in this order: the boot path
+(`bootctl --print-boot-path`; XBOOTLDR when present, otherwise the ESP),
+then the ESP (`bootctl --print-esp-path`), then `/boot` as a last resort.
+Replace `ENTRY_ID` with the full entry file name from `bootctl list`
+(e.g. `arch.conf`), including its extension:
+
+```bash
+sudo install -d -m 700 /var/backups/chell/systemd-boot
+sudo bootctl list
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # Type #1 entry only
+sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
+  sudo sed -i '/^options /s/ *nomodeset//g' "$entry"
+grep -H '^options' "$entry"
+```
+
+Only if the saved copies prove **every** entry carries the token may
+you apply the same edit to all Type #1 entries; copy them all first so
+a failed backup aborts before any edit:
+
+```bash
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
+  for f in "$entries"/*.conf; do
+    sudo sed -i '/^options /s/ *nomodeset//g' "$f" || break
+  done
+grep -H '^options' "$entries"/*.conf
+```
+
+If an edit fails (for example an immutable entry), stop and restore
+only the `options` lines of the entries you already changed (same
+diff-first procedure as the restore block below) before continuing.
+
+Backups are write-once, so never copy a whole entry back: after a
+kernel update the backup may be stale and would revert `kernel=`/
+`initrd=`, not just `options`. Redefine `entries` and `entry` if you are
+in a new shell, diff the read-only backup against the current entry
+(only the `options` line may differ), restore only that line, then
+verify:
+
+```bash
+entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
+entry="$entries/ENTRY_ID"   # same entry as above
+backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # read-only: never edit it
+if ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
+  echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
+  sudo diff -u "$backup" "$entry" >&2
+  false
+else
+  opt="$(sudo sed -n '/^options /p' "$backup")"
+  if [ -z "$opt" ]; then
+    echo "STOP: no options line in the backup - nothing restored." >&2
+    false
+  else
+    tmp="$(sudo mktemp "${entry}.XXXXXX")" &&
+      sudo cp -a "$entry" "$tmp" &&
+      sudo sed -i '/^options /d' "$tmp" &&
+      printf '%s\n' "$opt" | sudo tee -a "$tmp" >/dev/null &&
+      sudo mv "$tmp" "$entry" || { sudo rm -f "$tmp"; false; }
+  fi
+fi
+grep -H '^options' "$entry"
+```
+
+If the diff shows anything other than the `options` line, stop and
+fix that entry by hand: the backup is stale for it.
+
+This per-entry restore does not cover the shared default command line:
+`--update-kernel=ALL` may also have changed `/etc/kernel/cmdline`
+(Fedora/BLS) or `GRUB_CMDLINE_LINUX` in `/etc/default/grub`
+(Debian/GRUB). Compare them with your own pre-change record and restore
+them if changed (the repair procedure leaves a write-once
+`/etc/default/grub.bak.*` backup), then regenerate the bootloader and
+initramfs.
+
+For the §9 experiment only (after the one-boot test helped), append
+`pcie_aspm=force` the same way: back up the entry first, grep before
+editing and never add a duplicate token, and restore only the
+`options` line from `/var/backups/chell/systemd-boot/` (same
+diff-first procedure) to undo it. If `bootctl` reports no boot path
+and your ESP is at `/efi` or `/boot/efi`, use that prefix instead of the
+`/boot` fallback. Then run your
+distro's initramfs generator (e.g. `sudo update-initramfs -u`,
+`sudo dracut --regenerate-all --force`, or `sudo mkinitcpio -P`).
+
+### 10. Closing the lid does not suspend
+
+* **Solution**: Confirm `/etc/systemd/logind.conf.d/99-hp-chell-lid.conf`
+  (installed by `bash ./power/install-power.sh`), or `/etc/systemd/logind.conf`,
+  sets:
+
+  ```ini
+  [Login]
+  HandleLidSwitch=suspend
+  HandleLidSwitchExternalPower=suspend
+  HandleLidSwitchDocked=ignore
+  LidSwitchIgnoreInhibited=yes
+  ```
+
+  The shipped drop-in also sets `HandleLidSwitchDocked=ignore` and
+  `LidSwitchIgnoreInhibited=yes` (the last two lines above). On NixOS,
+  set `services.logind` `lidSwitch` in `configuration.nix` and
+  rebuild/reboot instead of editing the generated `/etc` files.
+
+  > **After changing logind settings, reboot — do not run
+  > `systemctl restart systemd-logind`**: restarting `systemd-logind` during
+  > an active desktop session logs out every logged-in user (the session
+  > leader is lost during deserialization, the GNOME session collapses and it
+  > looks like a system crash). The new setting takes effect at the next
+  > boot only, so reboot (save your work first). Logging out of the
+  > desktop and back in is **not** enough: it does not restart the
+  > system `systemd-logind`.
+
+  ```bash
+  # Do not do this:
+  # sudo systemctl restart systemd-logind
+
+  # Do this instead — the lid rule takes effect after reboot:
+  sudo systemctl reboot
+  ```
+
+  *(Observed 2026-08-18 on HP Chromebook 13 G1: restarting systemd-logind
+  triggered a full logout storm that looked like a system crash.)*
+
+### 11. Black screen after opening the lid (needs a keypress/tap to light up)
+
+* **Symptom**: After lid suspend (sleep mode `[s2idle] deep` — s2idle is
+  the default, deep is available; system has resumed, `PM: suspend exit`)
+  the panel stays **black** until a
+  keypress or tap. Input reaches the lock screen normally — not a crash.
+* **Root cause candidates (2026-08-18)**:
+  1. **GNOME user layer re-blackens the screen** (most likely, matches the
+     "keypress recovers it" symptom): `gsd-power` turns the panel off during
+     suspend; the screen-shield lock animation stalls while the display is
+     off and, on resume, completes and the power plugin turns the screen
+     **off again** (GNOME/mutter#4111, candidate fix gnome-shell!3742 — not
+     yet merged).
+  2. **Skylake i915 PSR resume bug** (drm/i915) or a kernel 7.0 eDP backlight
+     regression (drm/i915/kernel#16791, #16825) — less likely, as those would
+     not recover on keypress.
+* **Project mitigation**: `power/install-power.sh` deploys the modprobe
+    tuning `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` as a candidate
+    fix for suspend/resume black screens. Installed and rebooted on this unit
+    2026-08-19, it did **not** resolve the local lid-open black screen (a
+    keypress is still needed — the project treats this as a known
+    limitation, not verified behaviour).
+
+    **Primary — one-variable PSR-only trial:** test the PSR candidate
+    alone with a trial file containing **only**
+    `options i915 enable_psr=0`. The wholesale shipped conf also sets
+    FBC/DC and iwlwifi, so a change (or no change) after copying it
+    wholesale cannot be attributed to PSR alone.
+
+    Inspect the baseline first — record what is already in effect
+    before adding the trial file:
+
+    ```bash
+    sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
+    grep i915.enable_psr= /proc/cmdline || true
+    sudo cat /sys/module/i915/parameters/enable_psr
+    ```
+
+    Record the `enable_psr` baseline from the sysfs read above: if it
+    is already `0`, this trial adds nothing. On NixOS, use
+    `boot.extraModprobeConfig` in `configuration.nix` instead of
+    `/etc/modprobe.d` (see the canonical §9 note).
+
+    Create the trial file only if it does not exist yet and PSR is not
+    already off. This guard never overwrites an existing file or a
+    dangling symlink:
+
+    ```bash
+    trial=/etc/modprobe.d/99-hp-chell-psr-trial.conf
+    psr=/sys/module/i915/parameters/enable_psr
+    val="$(sudo cat "$psr" 2>/dev/null)"
+    if [ -e "$trial" ] || [ -L "$trial" ]; then
+      echo "STOP: $trial already exists - run the Restore block first if it is from an earlier trial, otherwise inspect or remove it by hand." >&2
+      false
+    elif [ ! -e "$psr" ]; then
+      echo "STOP: $psr is missing - is i915 loaded? Nothing written." >&2
+      false
+    elif [ "$val" = 0 ]; then
+      echo "STOP: enable_psr is already 0 - the trial adds nothing." >&2
+      false
+    elif [ -z "$val" ]; then
+      echo "STOP: could not read $psr - nothing written." >&2
+      false
+    elif [ "$val" != -1 ] && [ "$val" != 1 ] && [ "$val" != 2 ]; then
+      echo "STOP: unexpected enable_psr value '$val' - nothing written." >&2
+      false
+    else
+      printf '%s\n' 'options i915 enable_psr=0' | sudo tee "$trial" >/dev/null &&
+        sudo chmod 0644 "$trial"
+    fi
+    ```
+
+    Then run ONE final successful initramfs rebuild with your
+    distro's generator AFTER placing the file (canonical §9 note;
+    Debian/Ubuntu example below). Reboot manually only if it
+    succeeded, then continue with the checks after reboot:
+
+    ```bash
+    sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    ```
+
+    After reboot, verify the trial actually took effect:
+
+    ```bash
+    sudo cat /sys/module/i915/parameters/enable_psr
+    grep i915.enable_psr= /proc/cmdline || true
+    ```
+
+    Expect `0` from the sysfs read. The cmdline grep is unchanged by
+    this trial (it only sets a modprobe option): a cmdline
+    `i915.enable_psr=` value or a later-sorting modprobe file can
+    override the trial file, so if sysfs is not `0` the result says
+    nothing about PSR — resolve that conflict first. Other i915
+    parameters set by other files still apply.
+
+    **Restore:** confirm the trial file still contains exactly what
+    this trial wrote, then remove it:
+
+    ```bash
+    trial=/etc/modprobe.d/99-hp-chell-psr-trial.conf
+    if [ "$(cat "$trial" 2>/dev/null)" = 'options i915 enable_psr=0' ]; then
+      sudo rm -f "$trial"
+    else
+      echo "STOP: $trial is not the file this trial created - inspect it by hand." >&2
+      false
+    fi
+    ```
+
+    Then rebuild the initramfs AGAIN (your distro's generator, per
+    §9). This block is safe to re-run on its own if the rebuild fails;
+    reboot manually only after it succeeded:
+
+    ```bash
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] && [ ! -L /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
+      sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    fi
+    ```
+
+    After reboot, compare with the baseline: the trial file must be
+    gone, the modprobe listing must match what you recorded at the
+    start, and sysfs must be back at the recorded value:
+
+    ```bash
+    sudo grep -RHE '^[[:space:]]*options[[:space:]]+i915([[:space:]]|$)' /etc/modprobe.d/ 2>/dev/null || true
+    grep i915.enable_psr= /proc/cmdline || true
+    sudo cat /sys/module/i915/parameters/enable_psr
+    if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then echo "trial file removed"; fi
+    ```
+
+    **Combined experiment (secondary, not an isolated PSR trial):**
+    the shipped conf remains available as a combined experiment — it
+    also sets FBC/DC and iwlwifi
+    (`options iwlwifi power_save=1 uapsd_disable=0`), so any change
+    cannot be attributed to PSR alone. If you try it wholesale, back
+    up the existing destination first (the suffix is not `.conf`, so
+    modprobe ignores the backup): a manual `install -D` is not
+    manifest-tracked, so `--uninstall` will not restore it, and the
+    write below is skipped if the backup fails:
+
+    ```bash
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    backup="$dest.bak.$(date +%Y%m%d%H%M%S).$$"   # note this path for the undo step
+    if [ -e "$backup" ] || [ -L "$backup" ]; then
+      echo "STOP: $backup already exists - not overwriting it." >&2
+      false
+    elif [ -e "$dest" ] || [ -L "$dest" ]; then
+      if sudo cp -a "$dest" "$backup"; then
+        sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf "$dest"
+      else
+        echo "STOP: backup failed - $dest left unchanged." >&2
+        false
+      fi
+    else
+      sudo install -D -m 0644 power/modprobe.d/99-hp-chell-power.conf "$dest"
+    fi
+    ```
+
+    Then run the final rebuild per §9 (Debian/Ubuntu example below)
+    and reboot only if it succeeded:
+
+    ```bash
+    sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    ```
+
+    To undo, restore the recorded backup, rebuild the initramfs
+    again, and reboot only if that rebuild succeeded:
+
+    ```bash
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    backup="$dest.bak.<timestamp>.<pid>"   # the path noted at backup time
+    if [ -e "$backup" ]; then
+      sudo cp -a "$backup" "$dest" &&
+        sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    else
+      echo "STOP: $backup not found - not touching $dest." >&2
+      false
+    fi
+    ```
+
+    Only if no backup was made (the destination did not exist before
+    the experiment): remove the file this experiment installed. The
+    content check keeps you from deleting something else, and the
+    removal needs its own rebuild:
+
+    ```bash
+    dest=/etc/modprobe.d/99-hp-chell-power.conf
+    if [ "$(cat "$dest" 2>/dev/null)" = "$(cat power/modprobe.d/99-hp-chell-power.conf)" ]; then
+      sudo rm -f "$dest" &&
+        sudo update-initramfs -u   # Debian/Ubuntu example — see §9 distro note
+    else
+      echo "STOP: $dest does not match the shipped conf - inspect it by hand." >&2
+      false
+    fi
+    ```
+
+    Then reboot only if the rebuild succeeded and re-run the baseline
+    i915 listing to verify.
+
+    Note `bash ./power/install-power.sh` additionally tries to
+    install/enable `tlp` + `thermald` (supported families; see §9),
+    deploys the TLP profile, the lid drop-in, and the
+    WirePlumber anti-pop rule — it changes many variables, so it is not an
+    isolated PSR trial. Its modprobe deployment is
+    manifest-tracked and backed up.
+
+    !!! note
+        The shipped `99-hp-chell-power.conf` simply omits the
+        upstream-removed (>= 7.0) `iwlwifi d0i3_disable` option — do not
+        re-add it. The installer copies the file unchanged on all kernels;
+        there is no kernel-conditional removal (see the header comment in
+        that file).
+* **If the panel is still black with `enable_psr=0`**: try
+  `MUTTER_DEBUG_FORCE_KMS_MODE=simple` in `/etc/environment` (isolates the
+  atomic-KMS resume path, see drm/i915/kernel#16825), or watch for a
+  post-resume screen-off event with
+  `busctl monitor org.gnome.SettingsDaemon.Power` (would confirm the
+  user-layer re-blackening hypothesis). Report to GNOME/mutter#4111.
 
 ---
 
 ## 📌 Other
 
-* **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind, reload `sudo modprobe iwlwifi`
-* **More**: See `docs/pitfalls/01-safe-graphics-nomodeset.md`
+* **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind;
+  after disconnecting, reload with
+  `sudo modprobe -r iwlmvm iwlwifi && sudo modprobe iwlmvm`, or reboot.
+* **Fingerprint**: HP Chromebook 13 G1 has no fingerprint sensor (see
+  [COMPATIBILITY.md](COMPATIBILITY.md)); this repo ships no fingerprint
+  installer, and c640-only fingerprint docs/code do not apply to chell.
+* **More**: See [PITFALL-01: Safe Graphics / nomodeset](pitfalls/01-safe-graphics-nomodeset.md)
