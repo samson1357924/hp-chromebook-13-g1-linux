@@ -48,6 +48,7 @@ export FAKE_SYSTEMCTL_LOG="$SANDBOX/systemctl-argv.log"
 export FAKE_SYSTEMCTL_ROOT="$SANDBOX/fakeroot"
 export FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
 export FAKE_SYSTEMCTL_FAIL=""
+export FAKE_SYSTEMCTL_CRASH_AFTER_START=0
 export FAKE_ECTOOL_LOG="$SANDBOX/ectool.log"
 export FAKE_ECTOOL_MODE=ok
 export FAKE_ECTOOL_MODE_FILE="$SANDBOX/ectool-mode"
@@ -138,9 +139,11 @@ printf 'systemctl %s\n' "$*" >> "${FAKE_SYSTEMCTL_LOG:-$state/argv.log}"
 cmd=""
 unit=""
 now=0
+quiet=0
 for a in "$@"; do
     case "$a" in
         --now) now=1 ;;
+        --quiet) quiet=1 ;;
         -*) ;;
         *)
             if [ -z "$cmd" ]; then
@@ -156,9 +159,8 @@ snapshot_pct() {
     if [ -n "$root" ] && [ -f "$f" ]; then
         v=$(grep '^BATTERY_LIMIT=' "$f" 2> /dev/null | tail -n 1 | cut -d= -f2- || true)
     fi
-    if [ -n "$v" ]; then
-        printf '%s\n' "$v" > "$state/pct"
-    fi
+    # Empty/missing EnvFile snapshots the default limit (90).
+    printf '%s\n' "${v:-90}" > "$state/pct"
 }
 bump_gen() {
     local g
@@ -169,6 +171,11 @@ bump_gen() {
     printf '%s\n' "$((g + 1))" > "$state/gen"
     snapshot_pct
     touch "$state/active"
+    # Crash-after-start injection: the (re)start reports success
+    # (gen bumped, snapshot taken) but the unit immediately dies.
+    if [ "${FAKE_SYSTEMCTL_CRASH_AFTER_START:-0}" = "1" ]; then
+        rm -f "$state/active"
+    fi
 }
 if [ -n "${FAKE_SYSTEMCTL_FAIL:-}" ] && [ "$FAKE_SYSTEMCTL_FAIL" = "$cmd" ]; then
     exit 1
@@ -199,23 +206,36 @@ case "$cmd" in
         exit 0
         ;;
     disable)
-        rm -f "$state/active" "$state/enabled"
+        # Faithful systemd: disable always clears enabled, but
+        # only stops (clears active) with --now.
+        rm -f "$state/enabled"
+        if [ "$now" -eq 1 ]; then
+            rm -f "$state/active"
+        fi
         exit 0
         ;;
     is-active)
         if [ -e "$state/active" ]; then
-            echo active
+            if [ "$quiet" -eq 0 ]; then
+                echo active
+            fi
             exit 0
         fi
-        echo inactive
-        exit 1
+        if [ "$quiet" -eq 0 ]; then
+            echo inactive
+        fi
+        exit 3
         ;;
     is-enabled)
         if [ -e "$state/enabled" ]; then
-            echo enabled
+            if [ "$quiet" -eq 0 ]; then
+                echo enabled
+            fi
             exit 0
         fi
-        echo disabled
+        if [ "$quiet" -eq 0 ]; then
+            echo disabled
+        fi
         exit 1
         ;;
     cat)
@@ -249,10 +269,12 @@ cat > "$STUB_BIN/sudo" << 'EOF'
 # sidecar both move, exit 0), cache-fail (display moves, truth stays,
 # exit 1 -- the cros_charge-control cached-current_behaviour trap),
 # or silent-ignore (exit 0, display + truth unchanged);
-# install/sed/cp/tee/mkdir targets
-# under /etc, /usr/local or /usr/lib are remapped into
-# $FAKE_SYSTEMCTL_ROOT (hermetic installer runs); account/udev/chmod
-# tools are no-ops; everything else execs for real.
+# install/sed/cp/tee/mkdir/grep/test/rm targets under /etc,
+# /usr/local or /usr/lib are remapped into $FAKE_SYSTEMCTL_ROOT
+# (hermetic installer runs, incl. EnvFile readback via sudo grep);
+# chmod on such targets execs the real chmod on the remapped path
+# (other targets stay no-ops for host safety); account/udev tools
+# are no-ops; everything else execs for real.
 cmd="${1:-}"
 case "$cmd" in
     /usr/local/bin/c640-ec-control)
@@ -272,7 +294,25 @@ case "$cmd" in
         fi
         exec systemctl "$@"
         ;;
-    groupadd | usermod | gpasswd | udevadm | chmod)
+    chmod)
+        args=("$@")
+        remapped=0
+        idx=0
+        while [ "$idx" -lt "${#args[@]}" ]; do
+            case "${args[$idx]}" in
+                /etc/* | /usr/local/* | /usr/lib/*)
+                    args[$idx]="${FAKE_SYSTEMCTL_ROOT:-}${args[$idx]}"
+                    remapped=1
+                    ;;
+            esac
+            idx=$((idx + 1))
+        done
+        if [ "$remapped" = "1" ]; then
+            exec "${args[@]}"
+        fi
+        exit 0
+        ;;
+    groupadd | usermod | gpasswd | udevadm)
         exit 0
         ;;
     tee)
@@ -291,6 +331,18 @@ case "$cmd" in
                     exit 1
                 fi
                 printf 'tee charge_behaviour %s\n' "$want" >> "${FAKE_SUDO_TEE_LOG:-/dev/null}" 2> /dev/null || true
+                # Hermeticity guard: only sandbox targets (under
+                # $C640_BAT0_DIR) are simulated. A host-installed
+                # c640-ec-control predating the C640_* seams hardcodes
+                # /sys/.../charge_behaviour; consume its write as a
+                # no-op success without touching the real file.
+                case "$target" in
+                    "${C640_BAT0_DIR:-/nonexistent-c640-bat0}"/*) ;;
+                    *)
+                        printf '%s\n' "$want"
+                        exit 0
+                        ;;
+                esac
                 tee_mode="${FAKE_SUDO_TEE_MODE:-ok}"
                 if [ -n "${FAKE_SUDO_TEE_MODE_FILE:-}" ] && [ -f "$FAKE_SUDO_TEE_MODE_FILE" ]; then
                     tee_mode=$(cat "$FAKE_SUDO_TEE_MODE_FILE" 2> /dev/null || echo "$tee_mode")
@@ -355,7 +407,7 @@ case "$cmd" in
         esac
         exec "${args[@]}"
         ;;
-    install | sed | cp)
+    install | sed | cp | grep | test | rm)
         args=("$@")
         last_idx=$(( ${#args[@]} - 1 ))
         last="${args[$last_idx]}"
@@ -480,18 +532,35 @@ stop_daemon() {
 }
 
 reset_systemctl() {
-    # $1=active(1/0)
+    # Legacy: $1=1 => enabled+active, $1=0 => neither.
+    # Explicit: $1=enabled(1/0) $2=active(1/0) seeds any combination
+    # (e.g. "0 1" active-but-disabled, "1 0" enabled-but-inactive).
+    # Gen semantics: active-seeded => gen 1 with the snapshot taken
+    # from the seeded EnvFile; otherwise gen 0.
+    local seeded_enabled=0 seeded_active=0 seeded_pct=""
+    if [ "$#" -ge 2 ]; then
+        seeded_enabled="$1"
+        seeded_active="$2"
+    elif [ "$1" = "1" ]; then
+        seeded_enabled=1
+        seeded_active=1
+    fi
     rm -rf "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT"
     mkdir -p "$FAKE_SYSTEMCTL_STATE_DIR" "$FAKE_SYSTEMCTL_ROOT/etc/default"
     printf 'BATTERY_LIMIT=90\n' > "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
-    printf '90\n' > "$FAKE_SYSTEMCTL_STATE_DIR/pct"
+    seeded_pct=$(grep '^BATTERY_LIMIT=' "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null | tail -n 1 | cut -d= -f2- || true)
+    printf '%s\n' "${seeded_pct:-90}" > "$FAKE_SYSTEMCTL_STATE_DIR/pct"
     : > "$FAKE_SYSTEMCTL_LOG"
     FAKE_SYSTEMCTL_FAIL=""
-    if [ "$1" = "1" ]; then
+    FAKE_SYSTEMCTL_CRASH_AFTER_START=0
+    if [ "$seeded_active" = "1" ]; then
         printf '1\n' > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
-        touch "$FAKE_SYSTEMCTL_STATE_DIR/enabled" "$FAKE_SYSTEMCTL_STATE_DIR/active"
+        touch "$FAKE_SYSTEMCTL_STATE_DIR/active"
     else
         printf '0\n' > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
+    fi
+    if [ "$seeded_enabled" = "1" ]; then
+        touch "$FAKE_SYSTEMCTL_STATE_DIR/enabled"
     fi
 }
 
@@ -1363,6 +1432,7 @@ fi
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer 90->85 on active daemon: success claim"
 assert_contains "BATTERY_LIMIT=85" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null || true)" "installer 90->85 on active daemon: config written"
 assert_not_contains "c640-ec-control battery-eval" "$RUN_OUT" "installer: advisory battery-eval silent on success (no masking one-shot output)"
+assert_contains "one-shot evaluation only" "$RUN_OUT" "installer: install_ec_tools example carries one-shot caveat"
 
 reset_installer_bat_ok
 reset_systemctl 1
@@ -1403,9 +1473,10 @@ export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
 reset_systemctl 1
 run_installer_battery 85
 assert_rc_eq 0 "$RUN_RC" "installer advisory-eval fail: rc stays 0"
-assert_contains "Charge state NOT yet confirmed" "$RUN_OUT" "installer advisory-eval fail: not-yet-confirmed warning"
+assert_contains "Advisory check did not confirm charge state" "$RUN_OUT" "installer advisory-eval fail: neutral advisory warning"
 assert_contains "journalctl -u c640-battery-limit" "$RUN_OUT" "installer advisory-eval fail: journal pointer"
 assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer advisory-eval fail: success claim still printed"
+assert_contains "charge state NOT yet confirmed by advisory check; daemon running with new limit and retrying" "$RUN_OUT" "installer advisory-eval fail: success banner carries advisory suffix"
 assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer advisory-eval fail: daemon restarted with new limit (gen 2)"
 if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
     ok
@@ -1419,10 +1490,308 @@ reset_systemctl 0
 FAKE_SYSTEMCTL_FAIL=enable
 run_installer_battery 85
 assert_rc_nonzero "$RUN_RC" "installer enable-fail injection: rc"
-assert_contains "daemon not started with the new limit" "$RUN_OUT" "installer enable-fail injection: honest error"
+assert_contains "service not enabled" "$RUN_OUT" "installer enable-fail injection: honest not-enabled error"
+assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RUN_OUT" "installer enable-fail injection: manual enable hint"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer enable-fail injection: no success claim"
 assert_rc_eq 0 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer enable-fail injection: generation unchanged"
+assert_rc_eq 0 "$(restart_count)" "installer enable-fail injection: no restart issued"
 FAKE_SYSTEMCTL_FAIL=""
+
+# ---------------------------------------------------------------------------
+# 5b. Stage 3: enablement order, EnvFile normalization, preflight,
+# wrapped mutations, settle verify, percent parsing, uninstall honesty
+# ---------------------------------------------------------------------------
+
+# D8: --help for --battery-limit must not claim "next enable" only.
+RUN_RC=0
+RUN_OUT="$(bash "$REPO_ROOT/ec/install-ec.sh" --help 2>&1)" || RUN_RC=$?
+assert_rc_eq 0 "$RUN_RC" "installer --help (Stage3): rc"
+assert_contains "implies --enable-battery-limit: enables service, or restarts running daemon with new limit" "$RUN_OUT" "installer --help (Stage3): --battery-limit implies enable/restart"
+assert_not_contains "for next enable" "$RUN_OUT" "installer --help (Stage3): no next-enable wording"
+assert_not_contains "if service not yet enabled" "$RUN_OUT" "installer --help (Stage3): no conditional-enable wording"
+
+# Fake systemctl semantics: disable clears enabled always, active
+# only with --now; is-active inactive is rc 3; --quiet suppresses
+# both is-active and is-enabled output.
+reset_systemctl 1
+RUN_RC=0
+PATH="$STUB_BIN:$PATH" systemctl disable c640-battery-limit.service || RUN_RC=$?
+assert_rc_eq 0 "$RUN_RC" "fake disable without --now: rc"
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "fake disable without --now: enabled must clear, active must stay"
+fi
+RUN_RC=0
+PATH="$STUB_BIN:$PATH" systemctl disable --now c640-battery-limit.service || RUN_RC=$?
+assert_rc_eq 0 "$RUN_RC" "fake disable --now: rc"
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "fake disable --now: active must clear"
+fi
+reset_systemctl 0
+RUN_RC=0
+quiet_out="$(PATH="$STUB_BIN:$PATH" systemctl is-active --quiet c640-battery-limit.service 2>&1)" || RUN_RC=$?
+assert_rc_eq 3 "$RUN_RC" "fake is-active --quiet inactive: rc3"
+assert_rc_eq "" "$quiet_out" "fake is-active --quiet inactive: output suppressed"
+RUN_RC=0
+quiet_out="$(PATH="$STUB_BIN:$PATH" systemctl is-enabled --quiet c640-battery-limit.service 2>&1)" || RUN_RC=$?
+assert_rc_eq 1 "$RUN_RC" "fake is-enabled --quiet disabled: rc1"
+assert_rc_eq "" "$quiet_out" "fake is-enabled --quiet disabled: output suppressed"
+reset_systemctl 0
+rm -f "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+RUN_RC=0
+PATH="$STUB_BIN:$PATH" systemctl enable --now c640-battery-limit.service || RUN_RC=$?
+assert_rc_eq 0 "$RUN_RC" "fake snapshot with missing EnvFile: rc"
+assert_rc_eq 90 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "fake snapshot with missing EnvFile: defaults to 90"
+
+# #2: active-but-disabled unit is re-enabled, then restarted once.
+reset_installer_bat_ok
+reset_systemctl 0 1
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer active+disabled: rc"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ]; then
+    ok
+else
+    fail "installer active+disabled: unit must be enabled after install"
+fi
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer active+disabled: generation 2 (seeded start + one restart)"
+assert_rc_eq 1 "$(restart_count)" "installer active+disabled: exactly one restart"
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer active+disabled: state/pct expected exactly 85"
+fi
+assert_contains "systemctl enable c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "installer active+disabled: argv has enable"
+assert_contains "systemctl restart c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "installer active+disabled: argv has restart"
+assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer active+disabled: success claim"
+
+# #2 failure: enable failure on an active+disabled unit must not
+# issue any restart.
+reset_installer_bat_ok
+reset_systemctl 0 1
+FAKE_SYSTEMCTL_FAIL=enable
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer active+disabled enable-fail: rc"
+assert_contains "service not enabled" "$RUN_OUT" "installer active+disabled enable-fail: honest error"
+assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RUN_OUT" "installer active+disabled enable-fail: manual enable hint"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer active+disabled enable-fail: no success claim"
+assert_rc_eq 0 "$(restart_count)" "installer active+disabled enable-fail: no restart issued"
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer active+disabled enable-fail: generation unchanged"
+FAKE_SYSTEMCTL_FAIL=""
+
+# Inactive-but-enabled unit starts at generation 1 (no restart).
+reset_installer_bat_ok
+reset_systemctl 1 0
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer inactive+enabled: rc"
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer inactive+enabled: generation 1 from enable --now"
+assert_rc_eq 0 "$(restart_count)" "installer inactive+enabled: no restart"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ]; then
+    ok
+else
+    fail "installer inactive+enabled: unit must end up active and enabled"
+fi
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer inactive+enabled: state/pct expected exactly 85"
+fi
+
+# daemon-reload failure: honest partial error, no restart, no success.
+reset_installer_bat_ok
+reset_systemctl 1
+FAKE_SYSTEMCTL_FAIL=daemon-reload
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer daemon-reload-fail: rc"
+assert_contains "daemon-reload failed" "$RUN_OUT" "installer daemon-reload-fail: honest error"
+assert_contains "re-run installer or manually: sudo systemctl daemon-reload" "$RUN_OUT" "installer daemon-reload-fail: recovery hint"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer daemon-reload-fail: no success claim"
+assert_rc_eq 0 "$(restart_count)" "installer daemon-reload-fail: no restart issued"
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer daemon-reload-fail: generation unchanged"
+FAKE_SYSTEMCTL_FAIL=""
+
+# EnvFile normalization: seeded file has no trailing newline, an
+# indented BATTERY_LIMIT=999 duplicate, a stale canonical line and
+# mode 0600. After install: exactly one canonical line, no 999,
+# mode 0644, and the restarted daemon snapshots 85.
+reset_installer_bat_ok
+reset_systemctl 1
+env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+printf '# c640 battery limit\n  BATTERY_LIMIT=999\nBATTERY_LIMIT=90' > "$env_file"
+chmod 0600 "$env_file"
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer EnvFile seed: rc"
+canonical_lines="$(grep -c '^BATTERY_LIMIT=85$' "$env_file" 2> /dev/null || true)"
+assert_rc_eq 1 "$canonical_lines" "installer EnvFile seed: exactly one canonical BATTERY_LIMIT=85 line"
+total_lines="$(grep -c -E '^[[:space:]]*BATTERY_LIMIT=' "$env_file" 2> /dev/null || true)"
+assert_rc_eq 1 "$total_lines" "installer EnvFile seed: exactly one BATTERY_LIMIT line total"
+assert_not_contains "999" "$(cat "$env_file" 2> /dev/null || true)" "installer EnvFile seed: indented 999 duplicate stripped"
+mode_val="$(stat -c %a "$env_file" 2> /dev/null || true)"
+assert_rc_eq "644" "$mode_val" "installer EnvFile seed: mode normalized to 0644"
+assert_rc_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer EnvFile seed: generation 2 after restart"
+if [ "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" = "85" ]; then
+    ok
+else
+    fail "installer EnvFile seed: state/pct expected exactly 85"
+fi
+
+# Missing sources: a copied ec+lib tree minus systemd sources must
+# refuse before any config mutation (install_ec_tools may run, the
+# battery enable must not touch the unit or the EnvFile).
+reset_installer_bat_ok
+reset_systemctl 1
+env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+missing_tree="$SANDBOX/missing-src-tree"
+mkdir -p "$missing_tree/ec" "$missing_tree/lib" "$missing_tree/scripts"
+cp -a "$REPO_ROOT/ec/." "$missing_tree/ec/"
+rm -rf "$missing_tree/ec/systemd"
+cp -a "$REPO_ROOT/lib/." "$missing_tree/lib/"
+cp "$REPO_ROOT/scripts/c640-ec-control.sh" "$missing_tree/scripts/"
+RUN_RC=0
+RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='' bash "$missing_tree/ec/install-ec.sh" --enable-battery-limit 85 2>&1)" || RUN_RC=$?
+assert_rc_nonzero "$RUN_RC" "installer missing-src: rc"
+assert_contains "not found; refusing partial install" "$RUN_OUT" "installer missing-src: preflight refusal"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer missing-src: no success claim"
+if [ "$(cat "$env_file" 2> /dev/null || true)" = "BATTERY_LIMIT=90" ]; then
+    ok
+else
+    fail "installer missing-src: EnvFile must be unmutated (expected BATTERY_LIMIT=90)"
+fi
+if [ ! -e "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service" ]; then
+    ok
+else
+    fail "installer missing-src: unit file must not be installed"
+fi
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer missing-src: generation unchanged"
+
+# Crash-after-start: (re)start reports rc 0 but the unit dies; the
+# settle verify must fail the install with manual guidance.
+reset_installer_bat_ok
+reset_systemctl 0
+FAKE_SYSTEMCTL_CRASH_AFTER_START=1
+run_installer_battery 85
+FAKE_SYSTEMCTL_CRASH_AFTER_START=0
+assert_rc_nonzero "$RUN_RC" "installer crash-after-start: rc"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer crash-after-start: no success claim"
+assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RUN_OUT" "installer crash-after-start: manual enable guidance"
+assert_contains "restart manually: sudo systemctl restart c640-battery-limit" "$RUN_OUT" "installer crash-after-start: manual restart guidance"
+assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer crash-after-start: start bumped generation before dying"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "installer crash-after-start: unit enabled but not active"
+fi
+
+# Huge digit strings are rejected by length before arithmetic and
+# must not fall through to Unknown option; config stays untouched.
+reset_installer_bat_ok
+reset_systemctl 1
+env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+run_installer_battery 99999999999999999999
+assert_rc_eq 1 "$RUN_RC" "installer huge --enable-battery-limit: rc1"
+assert_contains "--enable-battery-limit argument must be 20-95" "$RUN_OUT" "installer huge --enable-battery-limit: range error"
+assert_not_contains "Unknown option:" "$RUN_OUT" "installer huge --enable-battery-limit: no fall-through to unknown option"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer huge --enable-battery-limit: no success claim"
+if [ "$(cat "$env_file" 2> /dev/null || true)" = "BATTERY_LIMIT=90" ]; then
+    ok
+else
+    fail "installer huge --enable-battery-limit: EnvFile must be untouched"
+fi
+RUN_RC=0
+RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='' bash "$REPO_ROOT/ec/install-ec.sh" --battery-limit 99999999999999999999 2>&1)" || RUN_RC=$?
+assert_rc_eq 1 "$RUN_RC" "installer huge --battery-limit: rc1"
+assert_contains "--battery-limit must be 20-95" "$RUN_OUT" "installer huge --battery-limit: range error"
+assert_not_contains "Unknown option:" "$RUN_OUT" "installer huge --battery-limit: no unknown-option fall-through"
+if [ "$(cat "$env_file" 2> /dev/null || true)" = "BATTERY_LIMIT=90" ]; then
+    ok
+else
+    fail "installer huge --battery-limit: EnvFile must be untouched"
+fi
+
+# Leading zeros normalize to decimal downstream (085 -> 85).
+reset_installer_bat_ok
+reset_systemctl 0
+run_installer_battery 085
+assert_rc_eq 0 "$RUN_RC" "installer --enable-battery-limit 085: rc0 normalized"
+assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer 085: success banner uses normalized 85"
+assert_contains "BATTERY_LIMIT=85" "$(cat "$env_file" 2> /dev/null || true)" "installer 085: EnvFile uses normalized 85"
+
+# B-N9 uninstall honesty. Hermeticity: reset_installer_bat_ok exports
+# the C640_* seams; in this harness env /usr/local/bin/c640-ec-control
+# EXISTS (an older host build predating those seams, which hardcodes
+# /sys/... paths — the fake-sudo tee guard above turns its
+# charge_behaviour writes into no-ops, and its ectool calls resolve
+# to the PATH stub), while in other envs the [ -x ] check simply
+# skips the block; either way the block is `|| true` in prod. The
+# sandbox manifest/backup dirs are cleared so rollback_component
+# cannot touch host paths, and fake sudo remaps the rm of
+# /usr/local/bin/kbd-follow-idle.sh into the fakeroot. The plain
+# `rm -f "$user_sd"` of the kbd user service is NOT remapped, so the
+# uninstall cases pin SUDO_USER=c640-nonexistent-test-user: get_real_user
+# (lib/distro.sh) prefers a non-root $SUDO_USER over $USER, and getent
+# passwd for that nonexistent user is empty (rc 2), so $user_sd is
+# /.config/systemd/user/kbd-backlight-follow-idle.service (absent). The
+# sudo -u "$real_user" systemctl --user calls go through fake sudo and
+# fail harmlessly (exec -u rc 2, || true), and remove_group_membership
+# returns 0 with no sandbox manifest. USER stays set to the host user
+# on purpose, proving SUDO_USER precedence keeps the host home away.
+reset_installer_bat_ok
+reset_systemctl 1
+rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+FAKE_SYSTEMCTL_FAIL=disable
+RUN_RC=0
+RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall disable-fail: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail: honest partial-removal error"
+assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail: manual disable command named"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail: no clean removed claim"
+
+# daemon-reload failure on uninstall is captured too (not a bare
+# set -e exit): the honest partial-removal guidance still prints.
+reset_installer_bat_ok
+reset_systemctl 1
+rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+FAKE_SYSTEMCTL_FAIL=daemon-reload
+RUN_RC=0
+RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall daemon-reload-fail: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall daemon-reload-fail: honest partial-removal error"
+assert_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall daemon-reload-fail: daemon-reload guidance named"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall daemon-reload-fail: no clean removed claim"
+
+# Rollback failure (corrupt manifest -> rollback python rc 1) is
+# captured the same way and still reaches the partial-removal message.
+reset_installer_bat_ok
+reset_systemctl 1
+rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+printf 'not json\n' > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
+RUN_RC=0
+RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+assert_rc_nonzero "$RUN_RC" "uninstall rollback-fail: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall rollback-fail: honest partial-removal error"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall rollback-fail: no clean removed claim"
+
+# Successful uninstall keeps the clean success claim.
+reset_installer_bat_ok
+reset_systemctl 1
+rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+mkdir -p "$CROS_ENABLEMENT_MANIFEST_DIR" "$CROS_ENABLEMENT_BACKUP_DIR"
+RUN_RC=0
+RUN_OUT="$(PATH="$STUB_BIN:$PATH" USER="${USER:-$(id -un)}" SUDO_USER='c640-nonexistent-test-user' bash "$REPO_ROOT/ec/install-ec.sh" --uninstall 2>&1)" || RUN_RC=$?
+assert_rc_eq 0 "$RUN_RC" "uninstall success: rc"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall success: clean removed claim preserved"
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall success: disable --now must clear enabled and active"
+fi
 
 echo ""
 echo "ec-battery tests: $PASS passed, $FAIL failed"

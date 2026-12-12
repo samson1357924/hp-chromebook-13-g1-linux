@@ -18,13 +18,30 @@ source "$ROOT_DIR/lib/backup.sh"
 # type -t guards in install_ec_tools and the EC sub-installers (#42).
 source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
+# Print the normalized (decimal) battery-limit percentage for $1, or
+# return 1. The length-bounded digit regex runs BEFORE any arithmetic
+# test: a huge digit string would overflow [ -lt ]/[ -gt ] (rc 2,
+# which an || chain can misread as a range failure pass). The 10#
+# prefix then forces decimal so leading zeros are never octal.
+battery_pct_normalize() {
+    local raw="${1:-}"
+    if ! [[ "$raw" =~ ^[0-9]{1,3}$ ]]; then
+        return 1
+    fi
+    local norm=$((10#$raw))
+    if [ "$norm" -lt 20 ] || [ "$norm" -gt 95 ]; then
+        return 1
+    fi
+    printf '%s\n' "$norm"
+}
+
 show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
     echo "Options:"
     echo "  --install, -i                Install c640-ec-control utility (default)"
     echo "  --enable-battery-limit [PCT] Enable automatic battery protection service and sleep hook (default 90, range 20-95)"
-    echo "  --battery-limit PCT          Set battery limit for next enable (implies --enable-battery-limit if service not yet enabled)"
+    echo "  --battery-limit PCT          Set battery limit (implies --enable-battery-limit: enables service, or restarts running daemon with new limit)"
     echo "  --enable-kbd-follow-idle     Enable optional keyboard backlight follow-screen-dim (user service, opt-in)"
     echo "  --uninstall, -u              Uninstall EC tools and services"
     echo "  --dry-run, -n                Preview steps without execution"
@@ -138,11 +155,11 @@ install_ec_tools() {
     log_section "c640-ec-control installed successfully! 🔋"
     echo "You can now run:"
     echo "    c640-ec-control status            # (legacy name, kept for compatibility)"
-    echo "    c640-ec-control battery-limit 90  # binary retains c640 prefix for backward compat"
+    echo "    c640-ec-control battery-limit 90  # binary retains c640 prefix for backward compat; one-shot evaluation only — does not persist (use install-ec.sh --enable-battery-limit PCT to persist)"
 }
 
 enable_battery_service() {
-    local pct="${1:-90}"
+    local pct_raw="${1:-90}"
     # Mutation gate (#42, defense in depth; see install_ec_tools): exact
     # Chell only, unless --allow-unverified or DRY_RUN. Missing helper
     # fails closed.
@@ -151,8 +168,9 @@ enable_battery_service() {
         return 1
     fi
     syscheck_require_mutation_allowed ec || return 1
-    if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
-        log_error "Battery limit must be 20-95 (got: $pct)."
+    local pct=""
+    if ! pct="$(battery_pct_normalize "$pct_raw")"; then
+        log_error "Battery limit must be 20-95 (got: $pct_raw)."
         exit 1
     fi
     log_section "Enabling ${pct}% Battery Protection Service & Sleep Hook"
@@ -161,77 +179,149 @@ enable_battery_service() {
     local sleep_dst="/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
     local sleep_src="$SCRIPT_DIR/systemd/c640-ec-sleep.sh"
     local default_file="/etc/default/c640-battery-limit"
+    local canonical_count=""
+    local total_count=""
+    local verify_ok=1
+    local advisory_ok=1
+    local success_suffix=""
 
-    # Deploy system-sleep hook for instant resume protection
-    if [ -f "$sleep_src" ]; then
-        backup_file_manifest_aware "$sleep_dst" "ec"
-        if [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Install -D -m 0755 $sleep_src -> $sleep_dst"
-        else
-            sudo install -D -m 0755 "$sleep_src" "$sleep_dst"
-            log_success "Installed $sleep_dst (resume hook)"
-        fi
+    # Preflight BEFORE any backup/mutation: both sources must exist,
+    # so a broken tree can never leave a partial install behind.
+    if [ ! -f "$srv_src" ]; then
+        log_error "Battery service unit $srv_src not found; refusing partial install"
+        return 1
+    fi
+    if [ ! -f "$sleep_src" ]; then
+        log_error "Sleep hook $sleep_src not found; refusing partial install"
+        return 1
     fi
 
-    if [ -f "$srv_src" ]; then
-        backup_file_manifest_aware "$srv_dst" "ec"
-        backup_file_manifest_aware "$default_file" "ec"
-        if [ "${DRY_RUN:-0}" = "1" ]; then
-            log_dryrun "Deploy and enable $srv_dst with BATTERY_LIMIT=$pct"
-            log_dryrun "Write BATTERY_LIMIT=$pct to $default_file"
-        else
-            sudo install -D -m 0644 "$srv_src" "$srv_dst"
-            # Preserve existing comments; update or add BATTERY_LIMIT
-            if [ -f "$default_file" ] && grep -q "^BATTERY_LIMIT=" "$default_file" 2> /dev/null; then
-                sudo sed -i "s/^BATTERY_LIMIT=.*/BATTERY_LIMIT=$pct/" "$default_file"
-            else
-                echo "BATTERY_LIMIT=$pct" | sudo tee -a "$default_file" > /dev/null
-            fi
-            # Ensure service reads the new limit. The daemon captures
-            # BATTERY_LIMIT at startup (ExecStart argument), and
-            # `enable --now` does not restart an already-active unit,
-            # so restart when active; otherwise that daemon keeps
-            # enforcing the old percentage while the resume hook reads
-            # the new file. The (re)started daemon evaluates
-            # immediately at startup; the advisory battery-eval after
-            # the is-active verify below is observability only and
-            # never gates install success.
-            manifest_add_service "c640-battery-limit.service" "ec"
-            sudo systemctl daemon-reload
-            if systemctl is-active --quiet c640-battery-limit.service; then
-                if ! sudo systemctl restart c640-battery-limit.service; then
-                    log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; restart manually: systemctl restart c640-battery-limit"
-                    return 1
-                fi
-            elif ! sudo systemctl enable --now c640-battery-limit.service; then
-                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; start manually: systemctl enable --now c640-battery-limit"
-                return 1
-            fi
-            if ! systemctl is-active --quiet c640-battery-limit.service; then
-                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon is not running with the new limit; restart manually: systemctl restart c640-battery-limit"
-                return 1
-            fi
-            # Advisory only: surface whether a backend confirms the
-            # charge state right now. The daemon keeps retrying even
-            # if this fails, so it must not fail the install.
-            if ! sudo /usr/local/bin/c640-ec-control battery-eval "$pct"; then
-                log_warn "Charge state NOT yet confirmed by any backend at install time; the daemon is running with the new limit and will keep retrying — see journalctl -u c640-battery-limit"
-            fi
-            log_success "${pct}% Battery protection service and resume hook enabled! (BATTERY_LIMIT=$pct in $default_file; daemon running with the new limit)"
-            log_info "Check: cat /sys/class/power_supply/BAT0/charge_behaviour (expect [inhibit-charge] when >=${pct}%)"
-            log_info "If charging past ${pct}%, discharge below ${pct}% then re-plug to test inhibit."
+    # Deploy system-sleep hook for instant resume protection
+    backup_file_manifest_aware "$sleep_dst" "ec"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Install -D -m 0755 $sleep_src -> $sleep_dst"
+    else
+        if ! sudo install -D -m 0755 "$sleep_src" "$sleep_dst"; then
+            log_error "Resume hook not installed to $sleep_dst; partial install — re-run installer or manually: sudo install -D -m 0755 $sleep_src $sleep_dst"
+            return 1
         fi
+        log_success "Installed $sleep_dst (resume hook)"
+    fi
+
+    backup_file_manifest_aware "$srv_dst" "ec"
+    backup_file_manifest_aware "$default_file" "ec"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Deploy and enable $srv_dst with BATTERY_LIMIT=$pct"
+        log_dryrun "Write BATTERY_LIMIT=$pct to $default_file"
+    else
+        if ! sudo install -D -m 0644 "$srv_src" "$srv_dst"; then
+            log_error "Battery service unit not installed to $srv_dst; partial install — re-run installer or manually: sudo install -D -m 0644 $srv_src $srv_dst"
+            return 1
+        fi
+        # Normalize the EnvFile: strip EVERY existing BATTERY_LIMIT
+        # line (including indented/duplicated ones the old ^-anchored
+        # sed missed), then append exactly one canonical line. The
+        # leading newline kills glue onto a last line that lacks a
+        # trailing newline. Readback goes through sudo grep so this
+        # also works when sudo remaps the path (test harness).
+        if sudo test -f "$default_file"; then
+            if ! sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT=/d' "$default_file"; then
+                log_error "BATTERY_LIMIT=$pct not written to $default_file (existing entries could not be removed); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file"
+                return 1
+            fi
+        fi
+        if ! printf '\nBATTERY_LIMIT=%s\n' "$pct" | sudo tee -a "$default_file" > /dev/null; then
+            log_error "BATTERY_LIMIT=$pct not written to $default_file; partial install — re-run installer or manually: printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file"
+            return 1
+        fi
+        if ! sudo chmod 0644 "$default_file"; then
+            log_error "BATTERY_LIMIT=$pct written to $default_file but mode could not be set to 0644; partial install — re-run installer or manually: sudo chmod 0644 $default_file"
+            return 1
+        fi
+        canonical_count="$(sudo grep -c -E "^BATTERY_LIMIT=${pct}$" "$default_file" 2> /dev/null || true)"
+        total_count="$(sudo grep -c -E '^[[:space:]]*BATTERY_LIMIT=' "$default_file" 2> /dev/null || true)"
+        if [ "$canonical_count" != "1" ] || [ "$total_count" != "1" ]; then
+            log_error "BATTERY_LIMIT=$pct written to $default_file but readback found canonical=$canonical_count total=$total_count (expected 1/1); partial install — re-run installer or manually: sudo sed -i -E '/^[[:space:]]*BATTERY_LIMIT=/d' $default_file && printf '\nBATTERY_LIMIT=$pct\n' | sudo tee -a $default_file && sudo chmod 0644 $default_file"
+            return 1
+        fi
+        # Record pre-install service state BEFORE enabling: the
+        # manifest is first-record-wins, so was_enabled/was_active
+        # must snapshot the state before this install enables the
+        # unit, or rollback would restore the wrong state.
+        manifest_add_service "c640-battery-limit.service" "ec"
+        if ! sudo systemctl daemon-reload; then
+            log_error "BATTERY_LIMIT=$pct written to $default_file but daemon-reload failed; partial install — re-run installer or manually: sudo systemctl daemon-reload"
+            return 1
+        fi
+        # Always enable: an active-but-disabled unit must not survive
+        # install (it would not start on next boot). Plain enable
+        # does not start yet; the branch below (re)starts with the
+        # new limit. No restart is issued if this enable fails.
+        if ! sudo systemctl enable c640-battery-limit.service; then
+            log_error "BATTERY_LIMIT=$pct written to $default_file but service not enabled; enable manually: sudo systemctl enable c640-battery-limit"
+            return 1
+        fi
+        # Ensure service reads the new limit. The daemon captures
+        # BATTERY_LIMIT at startup (ExecStart argument), and
+        # `enable --now` does not restart an already-active unit,
+        # so restart when active; otherwise that daemon keeps
+        # enforcing the old percentage while the resume hook reads
+        # the new file. The (re)started daemon evaluates
+        # immediately at startup; the advisory battery-eval after
+        # the settle verify below is observability only and
+        # never gates install success.
+        if systemctl is-active --quiet c640-battery-limit.service; then
+            if ! sudo systemctl restart c640-battery-limit.service; then
+                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; restart manually: systemctl restart c640-battery-limit"
+                return 1
+            fi
+        elif ! sudo systemctl enable --now c640-battery-limit.service; then
+            log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; start manually: systemctl enable --now c640-battery-limit"
+            return 1
+        fi
+        # Settle, then verify BOTH running and enabled before any
+        # success claim: a unit that crashes right after start
+        # reports rc 0 from (re)start but is not actually running.
+        sleep 2
+        verify_ok=1
+        systemctl is-active --quiet c640-battery-limit.service || verify_ok=0
+        systemctl is-enabled --quiet c640-battery-limit.service || verify_ok=0
+        if [ "$verify_ok" != "1" ]; then
+            log_error "BATTERY_LIMIT=$pct written to $default_file but daemon is not running and enabled with the new limit after (re)start; enable manually: sudo systemctl enable c640-battery-limit; restart manually: sudo systemctl restart c640-battery-limit"
+            return 1
+        fi
+        # Advisory only: surface whether a backend confirms the
+        # charge state right now. The daemon keeps retrying even
+        # if this fails, so it warns (with a success-banner suffix)
+        # but must not fail the install.
+        if ! sudo /usr/local/bin/c640-ec-control battery-eval "$pct"; then
+            advisory_ok=0
+            log_warn "Advisory check did not confirm charge state at install time; the daemon is running with the new limit and will keep retrying — see journalctl -u c640-battery-limit"
+        fi
+        if [ "$advisory_ok" != "1" ]; then
+            success_suffix=" (charge state NOT yet confirmed by advisory check; daemon running with new limit and retrying)"
+        fi
+        log_success "${pct}% Battery protection service and resume hook enabled! (BATTERY_LIMIT=$pct in $default_file; daemon running with the new limit)${success_suffix}"
+        log_info "Check: cat /sys/class/power_supply/BAT0/charge_behaviour (expect [inhibit-charge] once ON AC at/above ${pct}% if kernel exposes charge_behaviour)"
+        log_info "If charging past ${pct}%, discharge below ${pct}% then re-plug to test inhibit."
     fi
 }
 
 uninstall_ec_tools() {
     log_section "Uninstalling ChromeOS EC Utilities"
+    local disable_failed=0
+    local rollback_failed=0
+    local daemon_reload_failed=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
         if [ -x "/usr/local/bin/c640-ec-control" ]; then
             /usr/local/bin/c640-ec-control battery-full 2> /dev/null || true
             /usr/local/bin/c640-ec-control fan-auto 2> /dev/null || true
         fi
-        sudo systemctl disable --now c640-battery-limit.service 2> /dev/null || true
+        # Capture the result (no silent swallow): on failure we keep
+        # rolling back the files, then report a partial removal.
+        if ! sudo systemctl disable --now c640-battery-limit.service; then
+            disable_failed=1
+        fi
         # Optional kbd follow idle cleanup (user service, not tracked in manifest)
         local real_user
         real_user="$(get_real_user)"
@@ -244,13 +334,21 @@ uninstall_ec_tools() {
         fi
     fi
 
-    rollback_component "ec"
+    # Capture rollback/daemon-reload too: under set -e a bare call here
+    # would exit before the partial-removal guidance below. The ||
+    # context also suppresses set -e inside rollback_component, so its
+    # cleanup steps still run after an internal failure.
+    rollback_component "ec" || rollback_failed=1
     remove_group_membership "plugdev" "$(get_real_user)" "ec"
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        sudo systemctl daemon-reload
+        sudo systemctl daemon-reload || daemon_reload_failed=1
         # Reload user daemon if kbd follow was enabled
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
+    fi
+    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ]; then
+        log_error "EC utilities partially removed (disable/rollback/daemon-reload may have failed): disable manually: sudo systemctl disable --now c640-battery-limit.service; sudo systemctl daemon-reload"
+        return 1
     fi
     log_success "EC utilities removed."
 }
@@ -268,13 +366,17 @@ while [ $# -gt 0 ]; do
             ;;
         --enable-battery-limit)
             ENABLE_BATTERY=1
-            # Optional numeric argument 20-95
+            # Optional numeric argument 20-95. Any all-digits $2 is
+            # consumed and validated (length-bounded regex before
+            # arithmetic), so a huge digit string errors here
+            # instead of falling through to "Unknown option". A
+            # non-numeric $2 is left for the next loop iteration
+            # (no-arg default behavior).
             if [ -n "${2:-}" ] && [[ "$2" =~ ^[0-9]+$ ]]; then
-                if [ "$2" -lt 20 ] || [ "$2" -gt 95 ]; then
+                if ! BATTERY_PCT="$(battery_pct_normalize "$2")"; then
                     log_error "--enable-battery-limit argument must be 20-95 (got: $2)"
                     exit 1
                 fi
-                BATTERY_PCT="$2"
                 shift
             fi
             shift
@@ -284,11 +386,10 @@ while [ $# -gt 0 ]; do
                 log_error "--battery-limit requires a numeric argument 20-95"
                 exit 1
             fi
-            if [ "$2" -lt 20 ] || [ "$2" -gt 95 ]; then
+            if ! BATTERY_PCT="$(battery_pct_normalize "$2")"; then
                 log_error "--battery-limit must be 20-95 (got: $2)"
                 exit 1
             fi
-            BATTERY_PCT="$2"
             ENABLE_BATTERY=1
             shift 2
             ;;
