@@ -19,7 +19,14 @@ source "$ROOT_DIR/lib/backup.sh"
 source "$ROOT_DIR/lib/syscheck.sh" || true
 
 UCM_DST="/usr/share/alsa/ucm2"
-WP_DST="/etc/wireplumber/wireplumber.conf.d"
+# WP_DST derives from the shared suspend-config target so its default
+# cannot drift from power's. Legacy compat: tests/callers may override
+# WP_DST after sourcing; the --check listing and the AVS deploy always
+# follow the current WP_DST, and deploy_wireplumber deploys the suspend
+# config under an overridden WP_DST too (see _WP_DST_AT_SOURCE below).
+# An unmodified WP_DST deploys the suspend config to the shared target.
+WP_DST="$(dirname "$CHELL_SHARED_WP_SUSPEND_TARGET")"
+_WP_DST_AT_SOURCE="$WP_DST"
 WP_SRC_DISABLE="$ROOT_DIR/power/wireplumber/50-disable-suspend.conf"
 WP_SRC_AVS="$SCRIPT_DIR/wireplumber/50-avs-chell.conf"
 
@@ -653,15 +660,26 @@ fix_mixers() {
 
 deploy_wireplumber() {
     log_info "Deploying WirePlumber configs ..."
+    local fail=0
     for src in "$WP_SRC_AVS" "$WP_SRC_DISABLE"; do
         if [ ! -f "$src" ]; then
             log_warn "  Source missing: $src"
+            fail=1
             continue
         fi
         local dst
-        dst="$WP_DST/$(basename "$src")"
+        if [ "$src" = "$WP_SRC_DISABLE" ]; then
+            if [ "$WP_DST" != "${_WP_DST_AT_SOURCE:-}" ]; then
+                dst="$WP_DST/50-disable-suspend.conf"
+            else
+                dst="$CHELL_SHARED_WP_SUSPEND_TARGET"
+            fi
+        else
+            dst="$WP_DST/$(basename "$src")"
+        fi
         if ! backup_file_manifest_aware "$dst" "audio"; then
             log_error "  Failed to back up $dst; not deploying it"
+            fail=1
             continue
         fi
         if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -670,6 +688,7 @@ deploy_wireplumber() {
             log_success "  Installed: $dst"
         else
             log_error "  Failed to install: $dst"
+            fail=1
         fi
     done
     # Clean up legacy per-user WirePlumber override that shadows /etc (review finding)
@@ -705,6 +724,7 @@ deploy_wireplumber() {
             fi
         done
     fi
+    return "$fail"
 }
 
 install_audio() {
@@ -726,7 +746,10 @@ install_audio() {
     fi
 
     log_step 2 5 "Deploying WirePlumber configs..."
-    deploy_wireplumber
+    if ! deploy_wireplumber; then
+        log_error "WirePlumber configs could not be deployed; aborting install."
+        return 1
+    fi
 
     log_step 3 5 "Initializing ALSA controls..."
     if [ "${DRY_RUN:-0}" = "1" ]; then

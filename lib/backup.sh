@@ -514,7 +514,7 @@ manifest_add_entry() {
     # $1=target $2=component $3=was_existing $4=backup_path [$5=force refresh] [$6=require-existing]
     # With $6=1 the write only merges into an already-tracked record:
     # if no record for $1 exists when the python writer re-reads the
-    # manifest it exits rc=3 before any write (and this wrapper returns
+    # manifest it exits rc=3 before any manifest write (and this wrapper returns
     # 3), instead of creating a new record. Default $6=0 creates a
     # record as before. Other writer failures return 1 as before.
     # Records are keyed by target and reference-counted by component: if the

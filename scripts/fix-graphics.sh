@@ -10,6 +10,13 @@ source "$ROOT_DIR/lib/logger.sh" 2> /dev/null || true
 # shellcheck source=../lib/backup.sh
 source "$ROOT_DIR/lib/backup.sh" 2> /dev/null || true
 
+# Test seams (defaults are the production paths): hermetic tests point the
+# GRUB/cmdline and autofix service/script targets at sandbox files.
+GRUB_FILE="${CROS_ENABLEMENT_GRUB_FILE:-/etc/default/grub}"
+CMDLINE_FILE="${CROS_ENABLEMENT_CMDLINE_FILE:-/proc/cmdline}"
+CDCLK_SERVICE_FILE="${CROS_ENABLEMENT_CDCLK_SERVICE_FILE:-/etc/systemd/system/chell-cdclk-fix.service}"
+CDCLK_SCRIPT_FILE="${CROS_ENABLEMENT_CDCLK_SCRIPT_FILE:-/usr/local/bin/chell-cdclk-fix.sh}"
+
 get_cdclk_khz() {
     local f val
     for f in /sys/kernel/debug/dri/0/i915_cdclk_info /sys/kernel/debug/dri/1/i915_cdclk_info /sys/kernel/debug/dri/*/i915_cdclk_info; do
@@ -79,8 +86,8 @@ cycle_dpms() {
 
 install_autofix_service() {
     log_section "Installing Chell CDCLK Auto-Fix Service"
-    local service_file="/etc/systemd/system/chell-cdclk-fix.service"
-    local installed_script="/usr/local/bin/chell-cdclk-fix.sh"
+    local service_file="$CDCLK_SERVICE_FILE"
+    local installed_script="$CDCLK_SCRIPT_FILE"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would backup file: $installed_script (if exists)"
@@ -136,8 +143,18 @@ uninstall_graphics() {
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would disable chell-cdclk-fix.service and rollback graphics component"
-        log_dryrun "Would remove /usr/local/bin/chell-cdclk-fix.sh and /etc/systemd/system/chell-cdclk-fix.service if untracked"
+        log_dryrun "Would remove $CDCLK_SCRIPT_FILE and $CDCLK_SERVICE_FILE if untracked"
         return 0
+    fi
+
+    # A missing/incomplete lib/backup.sh must not masquerade as a
+    # successful uninstall (or trigger fallback removals): fail loudly
+    # without touching anything. log_error may itself be undefined when
+    # the logger failed to load, hence the printf fallback.
+    if ! command -v manifest_has_target > /dev/null 2>&1 || ! command -v rollback_component > /dev/null 2>&1; then
+        local _uninstall_lib_msg="lib/backup.sh failed to load or is incomplete (manifest_has_target/rollback_component unavailable); refusing to uninstall graphics without rollback coverage. Repair the checkout and rerun the uninstall."
+        log_error "$_uninstall_lib_msg" || printf 'ERROR: %s\n' "$_uninstall_lib_msg" >&2
+        return 1
     fi
 
     # Disable service before rollback so manifest service state can be restored
@@ -147,15 +164,138 @@ uninstall_graphics() {
         sudo systemctl stop chell-cdclk-fix.service 2> /dev/null || true
     fi
 
-    # Rollback tracked files via manifest (grub, modprobe, service, script)
-    if command -v rollback_component > /dev/null 2>&1; then
-        rollback_component "graphics" 2> /dev/null || true
+    # Capture tracked-ness BEFORE rollback: the fallback cleanup below may
+    # only remove files that were untracked at this point. A tracked file
+    # is restored/removed by rollback_component itself (per was_existing),
+    # and rc>1 (corrupt/unreadable manifest) is treated as
+    # tracked/unknown so the fallback never deletes a file whose
+    # ownership is unclear.
+    local script_tracked_rc=0
+    local service_tracked_rc=0
+    manifest_has_target "$CDCLK_SCRIPT_FILE" || script_tracked_rc=$?
+    manifest_has_target "$CDCLK_SERVICE_FILE" || service_tracked_rc=$?
+
+    # Pending-uninstall marker (retry hazard): rollback persists its
+    # successful records (dropping them) even when the overall rollback
+    # fails, so on a RETRY a restored original looks untracked and the
+    # fallback below would rm it. The marker records the targets that
+    # were tracked when an uninstall first started; it is read into
+    # memory here, rewritten as union(pre-existing, currently tracked),
+    # and cleared only on the full-success path. Any failure return
+    # retains it, so a retry never fallback-deletes a restored original.
+    # If the marker cannot be written and tracked targets are at stake
+    # (marker_content non-empty) we abort BEFORE rollback: continuing
+    # would reopen the retry-deletes-originals hazard for failures
+    # uncorrelated with manifest access (e.g. the marker path is a
+    # directory). The systemctl disable/stop above has already run by
+    # this point, but it is idempotent, so aborting here is safe. With
+    # nothing tracked and no pre-existing entries there is no retry
+    # hazard, so a marker-write failure only warns and continues.
+    local pending_marker="${MANIFEST_DIR:-}/graphics-uninstall-pending"
+    local preexisting_marker_entries=""
+    if [ -n "${MANIFEST_DIR:-}" ] && [ -f "$pending_marker" ]; then
+        preexisting_marker_entries="$(sudo cat "$pending_marker" 2> /dev/null || true)"
+    fi
+    local marker_content="$preexisting_marker_entries"
+    if [ "$script_tracked_rc" -eq 0 ] && ! printf '%s\n' "$marker_content" | grep -Fxq -- "$CDCLK_SCRIPT_FILE"; then
+        marker_content="${marker_content:+$marker_content
+}$CDCLK_SCRIPT_FILE"
+    fi
+    if [ "$service_tracked_rc" -eq 0 ] && ! printf '%s\n' "$marker_content" | grep -Fxq -- "$CDCLK_SERVICE_FILE"; then
+        marker_content="${marker_content:+$marker_content
+}$CDCLK_SERVICE_FILE"
+    fi
+    local marker_write_rc=0
+    if [ -z "${MANIFEST_DIR:-}" ]; then
+        marker_write_rc=1
+    fi
+    if [ "$marker_write_rc" -eq 0 ]; then
+        sudo mkdir -p "$MANIFEST_DIR" 2> /dev/null || marker_write_rc=$?
+    fi
+    if [ "$marker_write_rc" -eq 0 ]; then
+        printf '%s\n' "$marker_content" | sudo tee "$pending_marker" > /dev/null 2> /dev/null || marker_write_rc=$?
+    fi
+    if [ "$marker_write_rc" -ne 0 ]; then
+        if [ -n "$marker_content" ]; then
+            log_error "Could not write pending-uninstall marker $pending_marker; cannot record pending-uninstall state for tracked targets, aborting before rollback. Fix the marker path/permissions and rerun the uninstall."
+            return 1
+        fi
+        log_warn "Could not write pending-uninstall marker $pending_marker; continuing uninstall without retry protection for restored originals (fix manifest directory permissions and rerun if the uninstall fails)."
+    fi
+    local script_in_preexisting_marker=0
+    local service_in_preexisting_marker=0
+    case "
+$preexisting_marker_entries
+" in
+        *"
+$CDCLK_SCRIPT_FILE
+"*) script_in_preexisting_marker=1 ;;
+    esac
+    case "
+$preexisting_marker_entries
+" in
+        *"
+$CDCLK_SERVICE_FILE
+"*) service_in_preexisting_marker=1 ;;
+    esac
+
+    # Rollback tracked files via manifest (grub, modprobe, service, script).
+    # Stderr is deliberately not suppressed, and a failure aborts before
+    # the fallback cleanup or any success line: the tracked files stay in
+    # place so a rerun can retry the rollback.
+    local rollback_rc=0
+    rollback_component "graphics" || rollback_rc=$?
+    if [ "$rollback_rc" -ne 0 ]; then
+        log_error "Graphics rollback failed (rc=$rollback_rc); not removing tracked script/service files. Fix the error above and rerun the uninstall to retry."
+        return "$rollback_rc"
     fi
 
-    # Fallback cleanup for files not tracked by old manifests
-    sudo rm -f /usr/local/bin/chell-cdclk-fix.sh 2> /dev/null || true
-    sudo rm -f /etc/systemd/system/chell-cdclk-fix.service 2> /dev/null || true
+    # Fallback cleanup for files that were untracked before rollback
+    # (e.g. left behind by old manifests with no record) AND absent from
+    # the pre-existing pending marker. Tracked files (rc=0) were already
+    # restored/removed above and must not be deleted here; a file in the
+    # pre-existing marker was tracked when an earlier (failed) uninstall
+    # started, so on this retry it may be a restored original whose
+    # record was already dropped by that rollback. Unknown
+    # tracked-ness (rc>1) warns and leaves the file, as does a failed
+    # fallback rm: both set unknown so the run cannot report success.
+    local unknown=0
+    if [ "$script_tracked_rc" -eq 1 ]; then
+        if [ "$script_in_preexisting_marker" -eq 1 ]; then
+            log_info "Leaving $CDCLK_SCRIPT_FILE in place: it was tracked when a previous uninstall attempt started (pending marker), so it may be a restored original."
+        elif ! sudo rm -f "$CDCLK_SCRIPT_FILE" 2> /dev/null; then
+            unknown=1
+            log_warn "Could not remove untracked $CDCLK_SCRIPT_FILE; leaving it in place."
+        fi
+    elif [ "$script_tracked_rc" -gt 1 ]; then
+        unknown=1
+        log_warn "Could not confirm whether $CDCLK_SCRIPT_FILE is tracked (manifest check rc=$script_tracked_rc); leaving it in place."
+    fi
+    if [ "$service_tracked_rc" -eq 1 ]; then
+        if [ "$service_in_preexisting_marker" -eq 1 ]; then
+            log_info "Leaving $CDCLK_SERVICE_FILE in place: it was tracked when a previous uninstall attempt started (pending marker), so it may be a restored original."
+        elif ! sudo rm -f "$CDCLK_SERVICE_FILE" 2> /dev/null; then
+            unknown=1
+            log_warn "Could not remove untracked $CDCLK_SERVICE_FILE; leaving it in place."
+        fi
+    elif [ "$service_tracked_rc" -gt 1 ]; then
+        unknown=1
+        log_warn "Could not confirm whether $CDCLK_SERVICE_FILE is tracked (manifest check rc=$service_tracked_rc); leaving it in place."
+    fi
     sudo systemctl daemon-reload 2> /dev/null || true
+    if [ "$rollback_rc" -ne 0 ] || [ "$unknown" -ne 0 ]; then
+        log_error "Graphics uninstall incomplete: some script/service files were left in place because their tracked-ness could not be confirmed or they could not be removed. Fix the install manifest (see warnings above) and rerun the uninstall."
+        return 1
+    fi
+    # Full success only: clear the pending marker before reporting it.
+    # Guarded on MANIFEST_DIR so an empty value cannot turn this into
+    # "rm -f /graphics-uninstall-pending". A clear failure only warns:
+    # a stale marker is the fail-safe direction (a future retry leaves
+    # restored originals in place rather than deleting them), so the
+    # success result is unchanged.
+    if [ -n "${MANIFEST_DIR:-}" ] && ! sudo rm -f "$pending_marker" 2> /dev/null; then
+        log_warn "Could not clear pending-uninstall marker $pending_marker; a stale marker remains, which only makes a future uninstall retry leave restored originals in place. Remove it manually or rerun the uninstall."
+    fi
     log_success "Graphics fix uninstalled."
 }
 
@@ -246,11 +386,11 @@ case "$ACTION" in
 esac
 
 log_section "Graphics & Display Pipeline Diagnosis for Chell (HD515 i915)"
-echo "Current cmdline: $(cat /proc/cmdline 2> /dev/null | tr ' ' '\n' | grep -E 'nomodeset|quiet|i915' || true)"
-if [ -f /etc/default/grub ]; then
-    echo "GRUB file: $(grep GRUB_CMDLINE_LINUX_DEFAULT /etc/default/grub 2>&1 | head -1)"
+echo "Current cmdline: $(cat "$CMDLINE_FILE" 2> /dev/null | tr ' ' '\n' | grep -E 'nomodeset|quiet|i915' || true)"
+if [ -f "$GRUB_FILE" ]; then
+    echo "GRUB file: $(grep GRUB_CMDLINE_LINUX_DEFAULT "$GRUB_FILE" 2>&1 | head -1)"
 else
-    echo "GRUB file: (not found - /etc/default/grub missing)"
+    echo "GRUB file: (not found - $GRUB_FILE missing)"
 fi
 echo "Driver now: $(readlink /sys/class/drm/card*/device/driver 2>&1 | head -1 | xargs basename 2> /dev/null || echo none)"
 
@@ -259,10 +399,74 @@ if [ -n "$cdclk_khz" ] && [ "$cdclk_khz" -gt 0 ] 2> /dev/null; then
     echo "Current CDCLK: ${cdclk_khz} kHz (Required: >= 361310 kHz / 450 MHz)"
 fi
 
-# 1. Check and fix nomodeset
-GRUB_FILE="/etc/default/grub"
+# 1. Check and configure modprobe parameters. This block runs before the
+# GRUB edit below (the two blocks share no variables) so a failure here —
+# in particular a dependency-registration failure in the skip branch —
+# aborts with GRUB untouched instead of leaving a half-applied config.
+MODPROBE_CONF="$CHELL_SHARED_MODPROBE_TARGET"
+# NOTE (shared ownership, lib/backup.sh refcounts manifest owners): power
+# deploys this same file. Deploying it below registers "graphics" as a
+# co-owner of the record. If it already exists with enable_psr=0 (e.g.
+# power deployed it first), the else branch below registers "graphics" as
+# a dependency co-owner ONLY when the file is already tracked in the
+# manifest, so a later power-only uninstall keeps the file graphics
+# depends on until graphics also rolls back. An untracked file with
+# correct content stays unclaimed (user-owned; graphics did not deploy
+# it, and claiming it would make a graphics uninstall remove it).
+if ! command -v register_dependency_if_tracked > /dev/null 2>&1; then
+    _graphics_guard_msg="register_dependency_if_tracked unavailable (lib/backup.sh failed to load or is incomplete); aborting before modifying GRUB or ${MODPROBE_CONF:-(unset)}. Repair the checkout and rerun fix-graphics."
+    log_error "$_graphics_guard_msg" || printf 'ERROR: %s\n' "$_graphics_guard_msg" >&2
+    exit 1
+fi
+if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
+    log_info "Configuring i915 tuning in $MODPROBE_CONF..."
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would backup file: $MODPROBE_CONF (if exists)"
+        log_dryrun "Would record in manifest: [graphics] $MODPROBE_CONF"
+        log_dryrun "Install -D -m 0644 $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf -> $MODPROBE_CONF (or embedded options)"
+    else
+        # Bare call: a failure aborts here (set -e), before the GRUB edit.
+        backup_file_manifest_aware "$MODPROBE_CONF" "graphics"
+        sudo mkdir -p "$(dirname "$MODPROBE_CONF")"
+        # Prefer source file if present, else embedded fallback
+        if [ -f "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" ]; then
+            sudo install -D -m 0644 "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF"
+        else
+            sudo bash -c "cat > '$MODPROBE_CONF'" << 'CONF_EOF'
+# HP Chromebook 13 G1 (Chell) Graphics & Wireless Tuning
+options i915 enable_psr=0 enable_fbc=0 enable_dc=0
+options iwlwifi power_save=1 uapsd_disable=0
+CONF_EOF
+            sudo chmod 644 "$MODPROBE_CONF"
+        fi
+        log_success "Installed $MODPROBE_CONF"
+    fi
+else
+    # File already has the correct content (typically deployed by power):
+    # register dependency ownership only if it is already tracked, so
+    # power's uninstall cannot remove the file out from under graphics.
+    # register_dependency_if_tracked returns 0 when registered, 1 for an
+    # untracked (user-owned) file that stays unclaimed, and >=2 when the
+    # manifest cannot be trusted for this target or the registration
+    # write failed. Those failures are fatal here — before the GRUB
+    # edit — rather than best-effort bookkeeping to warn past.
+    register_rc=0
+    register_dependency_if_tracked "$MODPROBE_CONF" graphics || register_rc=$?
+    if [ "$register_rc" -eq 1 ]; then
+        log_info "$MODPROBE_CONF is untracked (user-owned); leaving it unclaimed (graphics did not deploy it)."
+    elif [ "$register_rc" -ge 2 ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "Could not register graphics dependency ownership for $MODPROBE_CONF (rc=$register_rc); dry-run preview only; a real run would abort here. Fix or repair the install manifest (see error above), then rerun fix-graphics."
+        else
+            log_error "Could not register graphics dependency ownership for $MODPROBE_CONF (rc=$register_rc); aborting before modifying GRUB. Fix or repair the install manifest (see error above), then rerun fix-graphics."
+            exit 1
+        fi
+    fi
+fi
+
+# 2. Check and fix nomodeset
 has_nomodeset=0
-if grep -q "nomodeset" /proc/cmdline 2> /dev/null; then
+if grep -q "nomodeset" "$CMDLINE_FILE" 2> /dev/null; then
     has_nomodeset=1
 elif [ -f "$GRUB_FILE" ] && grep -q "nomodeset" "$GRUB_FILE" 2> /dev/null; then
     has_nomodeset=1
@@ -286,63 +490,6 @@ if [ "$has_nomodeset" = "1" ]; then
     fi
 fi
 
-# 2. Check and configure modprobe parameters
-MODPROBE_CONF="/etc/modprobe.d/99-hp-chell-power.conf"
-# NOTE (shared ownership, lib/backup.sh refcounts manifest owners): power
-# deploys this same file. Deploying it below registers "graphics" as a
-# co-owner of the record. If it already exists with enable_psr=0 (e.g.
-# power deployed it first), the else branch below registers "graphics" as
-# a dependency co-owner ONLY when the file is already tracked in the
-# manifest, so a later power-only uninstall keeps the file graphics
-# depends on until graphics also rolls back. An untracked file with
-# correct content stays unclaimed (user-owned; graphics did not deploy
-# it, and claiming it would make a graphics uninstall remove it).
-if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
-    log_info "Configuring i915 tuning in $MODPROBE_CONF..."
-    if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would backup file: $MODPROBE_CONF (if exists)"
-        log_dryrun "Would record in manifest: [graphics] $MODPROBE_CONF"
-        log_dryrun "Install -D -m 0644 $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf -> $MODPROBE_CONF (or embedded options)"
-    else
-        backup_file_manifest_aware "$MODPROBE_CONF" "graphics"
-        sudo mkdir -p "$(dirname "$MODPROBE_CONF")"
-        # Prefer source file if present, else embedded fallback
-        if [ -f "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" ]; then
-            sudo install -D -m 0644 "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF"
-        else
-            sudo bash -c "cat > '$MODPROBE_CONF'" << 'CONF_EOF'
-# HP Chromebook 13 G1 (Chell) Graphics & Wireless Tuning
-options i915 enable_psr=0 enable_fbc=0 enable_dc=0
-options iwlwifi power_save=1 uapsd_disable=0
-CONF_EOF
-            sudo chmod 644 "$MODPROBE_CONF"
-        fi
-        log_success "Installed $MODPROBE_CONF"
-    fi
-else
-    # File already has the correct content (typically deployed by power):
-    # register dependency ownership only if it is already tracked, so
-    # power's uninstall cannot remove the file out from under graphics.
-    # backup_file_manifest_aware on a tracked target only appends the
-    # "graphics" co-owner (no re-backup, no redeploy; dry-run-safe).
-    # Best-effort: dependency registration is manifest bookkeeping for a
-    # file graphics did not deploy, and the graphics config itself is
-    # already correct in place — failing the whole install (possibly
-    # after the GRUB edit above) over bookkeeping would leave the system
-    # half-configured, so warn and continue instead. rc=1 (untracked
-    # user file) stays unclaimed; rc>1 means a corrupt/unreadable
-    # manifest, which power's own uninstall will fail loudly on.
-    modprobe_has_rc=0
-    manifest_has_target "$MODPROBE_CONF" || modprobe_has_rc=$?
-    if [ "$modprobe_has_rc" -eq 0 ]; then
-        if ! backup_file_manifest_aware "$MODPROBE_CONF" "graphics"; then
-            log_warn "Could not register graphics dependency ownership for $MODPROBE_CONF; continuing. A power uninstall may remove/restore this file; rerun fix-graphics to retry registration."
-        fi
-    elif [ "$modprobe_has_rc" -gt 1 ]; then
-        log_warn "Could not check install manifest (rc=$modprobe_has_rc) to register graphics dependency ownership for $MODPROBE_CONF; continuing. Fix or remove the corrupt manifest manually."
-    fi
-fi
-
 # 3. Check CDCLK frequency status
 if [ -n "$cdclk_khz" ] && [ "$cdclk_khz" -lt 400000 ] 2> /dev/null; then
     log_warn "CDCLK is ${cdclk_khz} kHz (< 450 MHz target). Triggering DPMS cycle..."
@@ -356,7 +503,7 @@ else
 fi
 
 # 4. Prompt / enable persistent service
-if [ ! -f "/etc/systemd/system/chell-cdclk-fix.service" ]; then
+if [ ! -f "$CDCLK_SERVICE_FILE" ]; then
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would install chell-cdclk-fix.service (not present)"
     else

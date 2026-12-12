@@ -99,7 +99,7 @@ run_graphics() {
 
 run_graphics_uninstall() {
     make_executable "$SCRIPT_DIR/scripts/fix-graphics.sh"
-    "$SCRIPT_DIR/scripts/fix-graphics.sh" --uninstall || true
+    "$SCRIPT_DIR/scripts/fix-graphics.sh" --uninstall
 }
 
 run_check() {
