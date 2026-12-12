@@ -2039,8 +2039,8 @@ assert_rc_eq 2 "${failing_count:-0}" "stage6 fail10: exactly 2 failing lines (en
 reset_bat
 set_cap 50
 set_behaviour "[auto] inhibit-charge"
-rm -f "$SANDBOX/no-ectool"
-C640_ECTOOL_BIN="$SANDBOX/no-ectool"
+rm -f "$SANDBOX/ectool"
+C640_ECTOOL_BIN="$SANDBOX/ectool"
 start_daemon 85 1 "$SANDBOX/daemon-stage5-late.out"
 if wait_for_grep "Battery charge control degraded" "$SANDBOX/daemon-stage5-late.out" 10; then
     ok
@@ -2049,8 +2049,8 @@ else
 fi
 warn_count="$(grep -c -F 'ectool binary not found' "$SANDBOX/daemon-stage5-late.out" 2> /dev/null || true)"
 assert_rc_eq 1 "${warn_count:-0}" "stage5 late-ectool: missing warning once before stub appears"
-cp "$STUB_BIN/ectool" "$SANDBOX/no-ectool"
-chmod +x "$SANDBOX/no-ectool"
+cp "$STUB_BIN/ectool" "$SANDBOX/ectool"
+chmod +x "$SANDBOX/ectool"
 if wait_for_grep "ectool found; direct EC controls available." "$SANDBOX/daemon-stage5-late.out" 10; then
     ok
 else
