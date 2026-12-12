@@ -8,7 +8,7 @@
 `setup.sh` 或各子模組安裝的檔案均備份至 `/var/backups/cros-enablement/`，
 並以 `/var/lib/cros-enablement/install-manifest.json` 清單記錄。還原僅涵蓋
 清單中已記錄的檔案備份與 systemd 服務狀態，且以還原成功為限（詳見下方
-資格說明）；並非整機快照。
+限制說明）；並非整機快照。
 
 解除安裝前，請先檢查已記錄的內容：
 

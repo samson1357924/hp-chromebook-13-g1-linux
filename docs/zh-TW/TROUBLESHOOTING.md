@@ -72,7 +72,7 @@ fi
 
 ---
 
-## 🔊 音效問題 (Audio)
+## 🔊 音效問題 (Audio: AVS SSM4567 / NAU8825 / DMIC)
 
 ### 4. 系統音效無聲 — 只剩 `Dummy Output`（kernel >= 6.16 的 UCM PCM 索引錯配）
 
@@ -178,7 +178,7 @@ fi
 
 ### 7. `/dev/cros_ec` 缺失
 
-* **檢查**：`ls -l /dev/cros_ec`。原廠權限下它可能是 `crw-------` 僅 root 可讀寫——此時請使用 `sudo ectool`。執行 `./ec/install-ec.sh` 之後應為 `crw-rw----+`、屬主 root、屬組 `plugdev`（模式 `0660`；結尾的 `+` 是 udev 規則賦予的 `uaccess` ACL，不屬於模式本身）。
+* **檢查**：`ls -l /dev/cros_ec`。預設權限下它可能是 `crw-------` 僅 root 可讀寫——此時請使用 `sudo ectool`。執行 `./ec/install-ec.sh` 之後應為 `crw-rw----+`、屬主 root、屬組 `plugdev`（模式 `0660`；結尾的 `+` 是 udev 規則賦予的 `uaccess` ACL，不屬於模式本身）。
 * **解決方法**：確認使用 MrChromebox UEFI，而非原廠 ChromeOS 韌體。
 * **若節點完全缺失**，先檢查再假設韌體問題：`lsmod | grep cros_ec`、`dmesg | grep cros_ec`，以及 `/sys/class/chromeos/cros_ec` 綁定。
 
@@ -197,7 +197,7 @@ fi
      ./ec/install-ec.sh --enable-battery-limit   # 預設 90%；想要 85% 請改為 --enable-battery-limit 85
      ```
 
-  2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作。`c640-ec-sleep.sh` 經由 system-sleep post 鉤子在喚醒時重新評估一次，並即時讀取 `/etc/default/c640-battery-limit` 的最新百分比；這能結束喚醒後的超充，但無法復原睡眠期間已跨過上限的充電。它會嘗試在不依賴 EC Sustainer 的情況下下達 AC 旁路 (`idle` / `inhibit-charge`)（盡力而為，見下方驗證說明）。
+  2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`c640-ec-control battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作。`c640-ec-sleep.sh` 經由 system-sleep post 鉤子在喚醒時重新評估一次，並即時讀取 `/etc/default/c640-battery-limit` 的最新百分比；這能結束喚醒後的超充，但無法復原睡眠期間已跨過上限的充電。它會嘗試在不依賴 EC Sustainer 的情況下下達 AC 旁路 (`idle` / `inhibit-charge`)（盡力而為，見下方驗證說明）。
   3. **之後更改門檻**：若服務已在執行，重跑 `--enable-battery-limit <pct>` 只會更新 `/etc/default/c640-battery-limit` 並執行一次 one-shot `battery-eval`，`enable --now` **不會**重啟執行中的守護程式。守護程式會繼續使用啟動時讀到的舊百分比（迴圈為 30 秒），可能在 30 秒內重新啟用充電，而喚醒鉤子讀的是新檔案——兩者因此不一致。更改門檻後**必須**重啟：
 
      ```bash
@@ -405,11 +405,11 @@ grep -H '^options' "$entry"
 
   隨附的 drop-in 也另外設定了 `HandleLidSwitchDocked=ignore` 與 `LidSwitchIgnoreInhibited=yes`（即上方最後兩行）。在 NixOS 上，請在 `configuration.nix` 設定 `services.logind` 的 `lidSwitch` 並 rebuild／重新開機，不要編輯產生的 `/etc` 檔案。
 
-* **⚠️ 修改 logind 設定後請「重新開機」，不要執行 `systemctl restart
-  systemd-logind`**：
-  在桌面 session 進行中重啟 `systemd-logind` 會**登出所有已登入使用者**
-  （session leader 在 deserialization 時遺失，導致整個 GNOME session 崩潰、
-  使用者 manager 被強制結束，甚至看起來像系統當機）。新設定只在下次開機時生效，所以請重新開機（請先存檔）。登出桌面再登入並**不足夠**：它不會重啟系統的 `systemd-logind`。
+  > **⚠️ 修改 logind 設定後請「重新開機」，不要執行 `systemctl restart
+  > systemd-logind`**：
+  > 在桌面 session 進行中重啟 `systemd-logind` 會**登出所有已登入使用者**
+  > （session leader 在 deserialization 時遺失，導致整個 GNOME session 崩潰，
+  > 甚至看起來像系統當機）。新設定只在下次開機時生效，所以請重新開機（請先存檔）。登出桌面再登入並**不足夠**：它不會重啟系統的 `systemd-logind`。
 
   ```bash
   # 不要這樣做：
@@ -434,7 +434,7 @@ grep -H '^options' "$entry"
   2. **Skylake 的 i915 PSR resume bug**（gitlab.freedesktop.org/drm/i915），
      或 kernel 7.0 的 eDP 背光回歸（drm/i915/kernel#16791、#16825）。
      可能性較低——那些 bug 不會因按鍵而恢復。
-* **解決方法（本專案）**：`power/install-power.sh` 的 modprobe 調校
+* **本專案的緩解措施**：`power/install-power.sh` 的 modprobe 調校
     `options i915 enable_psr=0 enable_fbc=0 enable_dc=0` 是 repo 針對
     睡眠/喚醒黑屏的候選對策。2026-08-19 已安裝並重新開機，但**未解決本機的
     黑屏問題**（仍須按鍵才亮——此為已知限制，並非已驗證的行為）。

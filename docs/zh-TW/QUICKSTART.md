@@ -81,7 +81,7 @@ fi
    僅在 ectool 存在時顯示（EC 安裝程式不會提供 ectool，除非您已將 ectool 放在
    `ec/bin/ectool`）。`c640-ec-control battery-limit 85` 僅一次性評估：它檢查當下
    的 AC 狀態與電量，僅在接上 AC 且 capacity>=85% 時抑制充電（否則為
-   auto/normal，包括未接電源時）；它不會監控後續變化，且執行中守護行程會覆寫它
+   auto/normal，包括未接電源時）；它不會監控後續變化，且執行中守護程式會覆寫它
    （每30秒重新評估）。若要跨重新開機／喚醒的持久保護，請改為啟用服務：
    `./ec/install-ec.sh --enable-battery-limit 85`（不帶參數預設 90；有效範圍
    20-95）。若服務已在執行，新值必須 restart 才會生效：
