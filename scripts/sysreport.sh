@@ -57,9 +57,12 @@ ARCHIVE_PATH="$SYSREPORT_OUTPUT_DIR/$ARCHIVE_NAME"
 # numbers/UUIDs), but that is not a guarantee that no personal information
 # ships: review the bundle before sharing it. Retained ALSA node.name values
 # may still contain device identifiers beyond the masked usb- segments, and
-# wpctl sink/source descriptions are kept when they contain known-device
-# tokens (e.g. HDMI/DMIC/SSM4567), so a renamed personal device containing
-# such a token may still appear in wpctl.txt.
+# wpctl sink/source descriptions are kept only when they start with a
+# canonical phrase (Built-in Speakers/Internal Mic/Internal Digital Mic/
+# Dummy Output/auto_null/HDMI + boundary), end with a parenthesised chip
+# token ((SSM4567)/(DMIC)/(NAU8825)), or are exactly a bare chip token; a
+# renamed device beginning with such a phrase or ending with such a token
+# may still appear in wpctl.txt.
 REDACT_HOSTNAME="$(hostname 2> /dev/null || true)"
 if [ -z "$REDACT_HOSTNAME" ]; then
     REDACT_HOSTNAME="$(uname -n 2> /dev/null || true)"
@@ -194,16 +197,19 @@ cat "$SYSREPORT_MEM_SLEEP" > "$REPORT_DIR/system/mem_sleep.txt" 2> /dev/null || 
 # Minimize `wpctl status` at collection time: only Audio Sinks/Sources
 # survive, so free-text stream titles, client names, endpoint names and
 # Video device names never enter the bundle (generic redaction cannot
-# recognise them). Descriptions are kept when they contain known
-# Chell/system device tokens (matched case-insensitively as substrings,
-# harvested from
+# recognise them). Descriptions are kept only when they start with a
+# canonical Chell/system phrase (built-in speakers, internal mic,
+# internal digital mic, dummy output/auto_null, or hdmi, plus a word
+# boundary), end with a parenthesised chip token ((ssm4567), (dmic) or
+# (nau8825)), or are exactly a bare chip token (ssm4567/dmic/nau8825)
+# (matched case-insensitively; phrases harvested from
 # audio/wireplumber/50-avs-chell.conf, audio/docs/diagnostics.md,
-# audio/diagnose-audio.sh and tests/diagnose-audio-test.sh (tokens below:
-# ssm4567, built-in speakers, nau8825, dmic, internal mic, internal
-# digital mic, dummy output/auto_null, hdmi); anything else becomes
-# <DEVICE>. Bash builtins only (no awk), so this works under mawk-only
-# CI and restricted PATHs. Both plain and tree-glyph wpctl layouts are
-# handled by stripping any leading non-alphanumeric prefix; only lines
+# audio/diagnose-audio.sh and tests/diagnose-audio-test.sh); a renamed
+# device beginning with such a phrase or ending with such a token may
+# still appear. Anything else becomes <DEVICE>. Bash builtins only (no
+# awk), so this works under mawk-only CI and restricted PATHs. Both plain
+# and tree-glyph wpctl layouts are handled by stripping any leading
+# non-alphanumeric prefix; only lines
 # positively classified as Sinks/Sources headers or parsed sink/source
 # entries are emitted, everything else is dropped.
 filter_wpctl_status() {
@@ -288,14 +294,14 @@ filter_wpctl_status() {
             vol="${BASH_REMATCH[1]}"
         fi
         lower_desc="${desc,,}"
-        case "$lower_desc" in
-            *ssm4567* | *built-in\ speakers* | *nau8825* | *dmic* | *internal\ mic* | *internal\ digital\ mic* | *dummy\ output* | *auto_null* | *hdmi*)
-                safe_desc="$desc"
-                ;;
-            *)
-                safe_desc="<DEVICE>"
-                ;;
-        esac
+        if [[ $lower_desc =~ ^(built-in\ speakers|internal\ digital\ mic|internal\ mic|dummy\ output|auto_null)($|[^a-z0-9_]) ]] \
+            || [[ $lower_desc =~ ^hdmi($|[^a-z0-9_]) ]] \
+            || [[ $lower_desc =~ ^(ssm4567|dmic|nau8825)$ ]] \
+            || [[ $lower_desc =~ \((ssm4567|dmic|nau8825)\)[[:space:]]*$ ]]; then
+            safe_desc="$desc"
+        else
+            safe_desc="<DEVICE>"
+        fi
         out_line="  "
         if [ -n "$default_marker" ]; then
             out_line+="* "
@@ -600,7 +606,9 @@ done
 # numerically as 0/0 so the tarball metadata does not leak the collecting
 # username. A directory (or symlink-to-directory) destination is rejected
 # before mktemp/tar; mv -T then replaces any other non-regular
-# destination itself instead of writing through or into it.
+# destination itself instead of writing through or into it. The temp
+# archive is verified with tar -tzf before publishing, so a verification
+# failure cannot destroy a previously good destination.
 if ! mkdir -p "$SYSREPORT_OUTPUT_DIR"; then
     log_error "Failed to create the output dir; aborting without creating a diagnostic bundle."
     exit 1
@@ -623,6 +631,12 @@ if ! inode="$(stat -c '%d:%i' -- "$ARCHIVE_TMP")"; then
     log_error "Failed to publish archive; aborting without creating a diagnostic bundle."
     exit 1
 fi
+# Verify the temp archive BEFORE publishing so a verification failure
+# cannot destroy a previously good destination (trap removes the temp).
+if ! tar -tzf "$ARCHIVE_TMP" > /dev/null 2>&1; then
+    log_error "Archive verification failed before publishing; aborting without creating a diagnostic bundle."
+    exit 1
+fi
 if ! mv -fT -- "$ARCHIVE_TMP" "$ARCHIVE_PATH"; then
     log_error "Failed to publish archive; aborting without creating a diagnostic bundle."
     exit 1
@@ -641,7 +655,7 @@ rm -rf "$REPORT_DIR"
 
 log_success "Diagnostic report generated successfully: $ARCHIVE_NAME"
 if [ "${EUID:-}" = "0" ]; then
-    echo "NOTE: this bundle is root-owned (mode 0600); before attaching it from a non-root browser, run:"
+    echo "NOTE: this bundle is root-owned (mode 0600); before attaching it from a non-root browser, run from your normal (non-root) login shell:"
     # Under sudo $USER is usually "root"; prefer $SUDO_USER (cf. get_real_user
     # in lib/distro.sh), then a non-root $USER, else a placeholder.
     if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
@@ -651,7 +665,7 @@ if [ "${EUID:-}" = "0" ]; then
     else
         HINT_USER="<your-username>"
     fi
-    echo "  sudo chown \"$HINT_USER\" \"$ARCHIVE_PATH\"  # or copy with: sudo install -m 0644 \"$ARCHIVE_PATH\" ~/Downloads/"
+    echo "  sudo chown \"$HINT_USER\" \"$ARCHIVE_PATH\"  # or copy with: sudo install -o \"\$(id -un)\" -m 0600 -- \"$ARCHIVE_PATH\" \"\$HOME/Downloads/\""
 fi
 echo "You can attach this file when opening issues or seeking community assistance."
 echo "NOTE: The bundle is redacted, but double-check it before sharing."

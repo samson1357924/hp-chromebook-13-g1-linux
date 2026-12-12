@@ -148,11 +148,15 @@ reduces common identifiers but is not a guarantee of anonymity.
 Bundle contents have changed accordingly: `audio/pw-dump.txt` now holds
 line-delimited `node.name` fragments (not JSON; use a live `pw-dump` for
 device profiles/`EnumProfile`), and `audio/wpctl.txt` is minimized to
-Sinks/Sources: descriptions matching known Chell/system device tokens
-(`SSM4567`, `DMIC`, `NAU8825`, `HDMI`, `Dummy Output`, …) are kept, all
+Sinks/Sources: descriptions starting with a known canonical phrase
+(Built-in Speakers, Internal Mic, Dummy Output, HDMI, …) or ending with a
+parenthesised chip token ((SSM4567), (DMIC), (NAU8825)) are kept, all
 other device names are shown as `<DEVICE>` (a renamed personal device
-containing such a token may still appear — review before sharing). If the bundle was
-run with `sudo`, it is root-owned with mode `0600` — prefer running without
-`sudo`, or run `sudo chown "${USER:-$(id -un)}" chell-diagnostic-*.tar.gz` /
-copy it via `sudo install -m 0644 chell-diagnostic-*.tar.gz ~/Downloads/`
+beginning with such a phrase or ending with such a token may still appear
+— review before sharing). If the bundle was run with `sudo`, it is
+root-owned with mode `0600` — prefer running without `sudo`, or from your
+normal login shell run
+`sudo chown "${USER:-$(id -un)}" "<exact-bundle-path>"` (substituting the
+exact path printed by `sysreport.sh`, not a wildcard) or copy it via
+`sudo install -o "$(id -un)" -m 0600 -- "<exact-bundle-path>" "$HOME/Downloads/"`
 before attaching it from a non-root browser.

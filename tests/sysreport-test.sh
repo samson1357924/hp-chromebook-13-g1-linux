@@ -10,6 +10,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET="$REPO_ROOT/scripts/sysreport.sh"
+DIAGNOSTICS_DOC="$REPO_ROOT/audio/docs/diagnostics.md"
 
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/sysreport-test.XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
@@ -165,6 +166,8 @@ SENT_WPCTL_ENDPOINT="SENTINELENDPOINT999"
 SENT_WPCTL_VIDEO="SENTINELVIDEOCAMERA999"
 SENT_WPCTL_COLON="SENTINELCOLON999"
 SENT_WPCTL_VOL="SENTINELVOL999"
+SENT_WPCTL_RENAMED_HDMI="Alice HDMI Personal Headphones"
+SENT_WPCTL_PAREN_TAIL="Headphones (NAU8825) Alice"
 SENT_EMB_ROOT_HEAD="SENTINELEMBROOTHEAD111"
 SENT_EMB_ROOT_TAIL="SENTINELEMBROOTTAIL222"
 SENT_EMB_ROOTSQ_HEAD="SENTINELEMBROOTSQHEAD111"
@@ -228,6 +231,7 @@ mkdir -p "$SANDBOX/bin" "$SANDBOX/failbin" "$SANDBOX/failallbin" "$SANDBOX/dmi" 
     "$SANDBOX/finddotaliasbin" "$SANDBOX/findtraversalbin" \
     "$SANDBOX/mvredactfailbin" "$SANDBOX/mvpublishfailbin" \
     "$SANDBOX/tarfailbin" "$SANDBOX/tarplantbin" "$SANDBOX/tarverifyfailbin" \
+    "$SANDBOX/tarpostverifyfailbin" \
     "$SANDBOX/latesedbin" "$SANDBOX/hostishbin"
 
 # --- Fixtures ----------------------------------------------------------------
@@ -364,7 +368,7 @@ EOF
 # coverage remains via the uname/dmesg fixtures above.
 cat > "$SANDBOX/bin/wpctl" << EOF
 #!/bin/sh
-printf '%s\n' "Audio" " ├─ Sinks:" " │  *   64. Built-in Speakers (SSM4567) [vol: 0.50]" " │      71. $SENT_WPCTL_BT [vol: 0.80]" " │      68. $SENT_WPCTL_COLON:" " │      69. UnknownVolDev [vol: $SENT_WPCTL_VOL]" " │      42. Dummy Output [vol: 1.00]" " │      67. Headphones (NAU8825) [vol: 0.65]" " │      66. HDMI Audio Output [vol: 0.30]" " │      77. $SENT_WPCTL_LIVING [vol: 0.40]" " │  " " ├─ Sources:" " │  *   61. Internal Mic (DMIC) [vol: 0.55]" " ├─ Sink endpoints:" " │      65. $SENT_WPCTL_ENDPOINT" " ├─ Source endpoints:" " │      66. $SENT_WPCTL_ENDPOINT" " ├─ Streams:" " │   90. $SENT_WPCTL_STREAM — Firefox / $SENT_WPCTL_CLIENT" " └─ Clients:" " │   12. $SENT_WPCTL_CLIENT" "Video" " ├─ Sources:" " │      70. $SENT_WPCTL_VIDEO"
+printf '%s\n' "Audio" " ├─ Sinks:" " │  *   64. Built-in Speakers (SSM4567) [vol: 0.50]" " │      71. $SENT_WPCTL_BT [vol: 0.80]" " │      68. $SENT_WPCTL_COLON:" " │      69. UnknownVolDev [vol: $SENT_WPCTL_VOL]" " │      42. Dummy Output [vol: 1.00]" " │      67. Headphones (NAU8825) [vol: 0.65]" " │      66. HDMI Audio Output [vol: 0.30]" " │      77. $SENT_WPCTL_LIVING [vol: 0.40]" " │      78. $SENT_WPCTL_RENAMED_HDMI [vol: 0.45]" " │      79. $SENT_WPCTL_PAREN_TAIL [vol: 0.33]" " │  " " ├─ Sources:" " │  *   61. Internal Mic (DMIC) [vol: 0.55]" " ├─ Sink endpoints:" " │      65. $SENT_WPCTL_ENDPOINT" " ├─ Source endpoints:" " │      66. $SENT_WPCTL_ENDPOINT" " ├─ Streams:" " │   90. $SENT_WPCTL_STREAM — Firefox / $SENT_WPCTL_CLIENT" " └─ Clients:" " │   12. $SENT_WPCTL_CLIENT" "Video" " ├─ Sources:" " │      70. $SENT_WPCTL_VIDEO"
 EOF
 # Plain-format wpctl stub (no tree glyphs) in an overlay bin dir, used by
 # the section 9 mini-run so both wpctl layouts are exercised.
@@ -695,7 +699,33 @@ for arg in "$@"; do
 done
 exec "${REAL_TAR:-/usr/bin/tar}" "$@"
 EOF
-chmod +x "$SANDBOX/tarfailbin/tar" "$SANDBOX/tarplantbin/tar" "$SANDBOX/tarverifyfailbin/tar"
+# Counting tar stub for section 19c: delegates creation (-czf) and the
+# first verification listing (-tzf, the pre-publish check) to the real
+# tar, counting -tzf invocations in a counter file baked with this
+# sandbox's path, and fails the 2nd and later listings (the post-publish
+# check). The harness's own tar calls use the ambient PATH, not this stub
+# PATH, so the counter only sees sysreport's own listings.
+cat > "$SANDBOX/tarpostverifyfailbin/tar" << EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    case "\$arg" in
+        -tzf)
+            post_count=0
+            if [ -f "$SANDBOX/tarpostverify-count" ]; then
+                post_count="\$(cat "$SANDBOX/tarpostverify-count")"
+            fi
+            post_count=\$((post_count + 1))
+            printf '%s\n' "\$post_count" > "$SANDBOX/tarpostverify-count"
+            if [ "\$post_count" -gt 1 ]; then
+                echo "stub tar: forced post-publish verification listing failure" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
+exec "\${REAL_TAR:-/usr/bin/tar}" "\$@"
+EOF
+chmod +x "$SANDBOX/tarfailbin/tar" "$SANDBOX/tarplantbin/tar" "$SANDBOX/tarverifyfailbin/tar" "$SANDBOX/tarpostverifyfailbin/tar"
 
 # PATH with every real tool sysreport needs except find itself.
 for c in cat grep sed sort mktemp date tar mv rm mkdir ls dirname tail od tr; do
@@ -735,6 +765,7 @@ MV_PUBLISHFAIL_PATH="$SANDBOX/mvpublishfailbin:$SANDBOX/bin:$PATH"
 TAR_FAIL_PATH="$SANDBOX/tarfailbin:$SANDBOX/bin:$PATH"
 TAR_PLANT_PATH="$SANDBOX/tarplantbin:$SANDBOX/bin:$PATH"
 TAR_VERIFYFAIL_PATH="$SANDBOX/tarverifyfailbin:$SANDBOX/bin:$PATH"
+TAR_POSTVERIFYFAIL_PATH="$SANDBOX/tarpostverifyfailbin:$SANDBOX/bin:$PATH"
 
 run_sysreport() {
     local out_dir="$1"
@@ -840,6 +871,7 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_WPCTL_BT" "$SENT_WPCTL_LIVING" "$SENT_WPCTL_STREAM" \
         "$SENT_WPCTL_CLIENT" "$SENT_WPCTL_ENDPOINT" "$SENT_WPCTL_VIDEO" \
         "$SENT_WPCTL_COLON" "$SENT_WPCTL_VOL" \
+        "$SENT_WPCTL_RENAMED_HDMI" "$SENT_WPCTL_PAREN_TAIL" \
         "$SENT_EMB_ROOT_HEAD" "$SENT_EMB_ROOT_TAIL" \
         "$SENT_EMB_ROOTSQ_HEAD" "$SENT_EMB_ROOTSQ_TAIL" \
         "$SENT_EMB_CRYPT_HEAD" "$SENT_EMB_CRYPT_TAIL" "$SENT_EMB_CRYPT_NAME" \
@@ -964,8 +996,12 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "77. <DEVICE> [vol: 0.40]" "wpctl renamed living-room speakers should become <DEVICE>"
     assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "68. <DEVICE>" "wpctl colon-ending entry should become <DEVICE> without switching section off"
     assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "69. <DEVICE>" "wpctl non-numeric vol content should not pass through as vol"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "78. <DEVICE> [vol: 0.45]" "wpctl renamed HDMI-containing sink should become <DEVICE>"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "79. <DEVICE> [vol: 0.33]" "wpctl sink with paren chip token not at end should become <DEVICE>"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_BT" "wpctl Bluetooth name should not ship"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_LIVING" "wpctl living-room speaker name should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_RENAMED_HDMI" "wpctl renamed HDMI-containing sink name should not ship"
+    assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_PAREN_TAIL" "wpctl paren-chip-token-tail sink name should not ship"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_ENDPOINT" "wpctl endpoint name should not ship"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_STREAM" "wpctl stream title should not ship"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_CLIENT" "wpctl client name should not ship"
@@ -1552,24 +1588,72 @@ assert_file_contains "$SANDBOX/plantnlfile.log" "generated successfully" "newlin
 assert_no_staging_left "newline-basename file run should remove its staging dir"
 
 # ---------------------------------------------------------------------------
-# 19. Post-publish verification failure: the tar stub delegates creation
-#     but fails the -tzf verification listing. The just-published archive
-#     (same inode) must be removed again: rc!=0, no success claim, and no
-#     archive left at the destination in a fresh output dir.
+# 19. Pre-publish verification failure: the tar stub delegates creation
+#     but fails the -tzf verification listing. Verification runs on the
+#     temp archive before publishing, so the run fails with "Archive
+#     verification failed before publishing": rc!=0, no success claim,
+#     and no archive at the destination in a fresh output dir (the EXIT
+#     trap removes the temp).
 # ---------------------------------------------------------------------------
 mkdir -p "$SANDBOX/out-tarverifyfail"
 set +e
 run_sysreport "$SANDBOX/out-tarverifyfail" "$TAR_VERIFYFAIL_PATH" > "$SANDBOX/tarverifyfail.log" 2>&1
 rc=$?
 set -e
-check_failed_run "tar-verify-listing-failure run" "$SANDBOX/tarverifyfail.log" "$SANDBOX/out-tarverifyfail" "Published archive verification failed"
+check_failed_run "tar-verify-listing-failure run" "$SANDBOX/tarverifyfail.log" "$SANDBOX/out-tarverifyfail" "Archive verification failed before publishing"
 assert_file_not_contains "$SANDBOX/tarverifyfail.log" "generated successfully" "tar-verify-failure run must not claim success"
 if [ ! -e "$SANDBOX/out-tarverifyfail/chell-diagnostic-test.tar.gz" ] && [ ! -L "$SANDBOX/out-tarverifyfail/chell-diagnostic-test.tar.gz" ]; then
     ok
 else
-    fail "tar-verify-failure published archive should be removed from the destination"
+    fail "tar-verify-failure archive should not be created at the destination"
 fi
 if [ -z "$(find "$SANDBOX/out-tarverifyfail" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "tar-verify-failure run left archive temp files"; fi
+
+# ---------------------------------------------------------------------------
+# 19b. Pre-publish verification failure with a pre-existing destination:
+#     the tar stub, which fails every -tzf listing, fails verification
+#     of the temp archive before publishing, so the previous destination
+#     must be preserved byte-identical. (Custom asserts: check_failed_run
+#     would reject the legitimately preserved pre-existing dest file.)
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-tarverifypreserve"
+printf 'known previous archive content\n' > "$SANDBOX/out-tarverifypreserve/chell-diagnostic-test.tar.gz"
+cp "$SANDBOX/out-tarverifypreserve/chell-diagnostic-test.tar.gz" "$SANDBOX/tarverifypreserve-dest.orig"
+set +e
+run_sysreport "$SANDBOX/out-tarverifypreserve" "$TAR_VERIFYFAIL_PATH" > "$SANDBOX/tarverifypreserve.log" 2>&1
+rc=$?
+set -e
+if [ "$rc" -ne 0 ]; then ok; else fail "tar-prepublish-verify-failure run should exit nonzero"; fi
+assert_file_contains "$SANDBOX/tarverifypreserve.log" "Archive verification failed before publishing" "tar-prepublish-verify-failure run should report failure"
+assert_file_not_contains "$SANDBOX/tarverifypreserve.log" "generated successfully" "tar-prepublish-verify-failure run must not claim success"
+if cmp -s "$SANDBOX/out-tarverifypreserve/chell-diagnostic-test.tar.gz" "$SANDBOX/tarverifypreserve-dest.orig"; then ok; else fail "tar-prepublish-verify-failure pre-existing dest must be preserved byte-identical"; fi
+if [ -z "$(find "$SANDBOX/out-tarverifypreserve" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "tar-prepublish-verify-failure run left archive temp files"; fi
+assert_no_staging_left "tar-prepublish-verify-failure run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 19c. Post-publish verification failure: the counting tar stub delegates
+#     creation and the first (pre-publish) -tzf listing, then fails the
+#     2nd -tzf listing (the post-publish check). The just-published
+#     archive (same inode) must be removed again: rc!=0, "Published
+#     archive verification failed", no success claim, no archive at the
+#     destination in a fresh output dir, temps cleaned. (Harness tar
+#     calls use the ambient PATH, not this stub PATH, so its counter only
+#     sees sysreport's own listings; creation -czf delegates normally.)
+# ---------------------------------------------------------------------------
+mkdir -p "$SANDBOX/out-tarpostverifyfail"
+rm -f "$SANDBOX/tarpostverify-count"
+set +e
+run_sysreport "$SANDBOX/out-tarpostverifyfail" "$TAR_POSTVERIFYFAIL_PATH" > "$SANDBOX/tarpostverifyfail.log" 2>&1
+rc=$?
+set -e
+check_failed_run "tar-postpublish-verify-failure run" "$SANDBOX/tarpostverifyfail.log" "$SANDBOX/out-tarpostverifyfail" "Published archive verification failed"
+assert_file_not_contains "$SANDBOX/tarpostverifyfail.log" "generated successfully" "tar-postpublish-verify-failure run must not claim success"
+if [ ! -e "$SANDBOX/out-tarpostverifyfail/chell-diagnostic-test.tar.gz" ] && [ ! -L "$SANDBOX/out-tarpostverifyfail/chell-diagnostic-test.tar.gz" ]; then
+    ok
+else
+    fail "tar-postpublish-verify-failure published archive should be removed from the destination"
+fi
+if [ -z "$(find "$SANDBOX/out-tarpostverifyfail" -name '.chell-diagnostic.*' -print)" ]; then ok; else fail "tar-postpublish-verify-failure run left archive temp files"; fi
 
 # ---------------------------------------------------------------------------
 # 20. Proc-hostname fallback success: hostname + uname -n both fail (the
@@ -1662,6 +1746,19 @@ else
     fail "hostname-prefix run should create the tarball"
 fi
 assert_no_staging_left "hostname-prefix run should remove its staging dir"
+
+# ---------------------------------------------------------------------------
+# 24. Sudo guidance retains 0600 + ownership (replace world-readable
+#     install): the root hint and the diagnostics doc must recommend
+#     chown / install -o ... -m 0600 with an explicit path, never a
+#     world-readable 0644 copy or a wildcard bundle glob.
+# ---------------------------------------------------------------------------
+assert_file_contains "$TARGET" '-m 0600 --' "sysreport root hint should install with mode 0600"
+assert_file_contains "$TARGET" 'install -o' "sysreport root hint should set the copy owner explicitly"
+assert_file_not_contains "$TARGET" 'install -m 0644' "sysreport root hint must not suggest a world-readable install"
+assert_file_contains "$DIAGNOSTICS_DOC" '-o "$(id -un)" -m 0600 --' "diagnostics sudo guidance should install with mode 0600"
+assert_file_not_contains "$DIAGNOSTICS_DOC" 'install -m 0644' "diagnostics sudo guidance must not suggest a world-readable install"
+assert_file_not_contains "$DIAGNOSTICS_DOC" 'chell-diagnostic-*' "diagnostics sudo guidance must use an exact bundle path, not a wildcard"
 
 echo ""
 echo "sysreport tests: $PASS passed, $FAIL failed"
