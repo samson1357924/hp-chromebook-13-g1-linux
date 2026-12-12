@@ -15,6 +15,15 @@ source "$ROOT_DIR/lib/backup.sh"
 # shellcheck source=lib/syscheck.sh
 source "$ROOT_DIR/lib/syscheck.sh"
 
+# Install locations, overridable so hermetic tests (or a relocated package)
+# can neutralize the real system paths.
+EC_CONTROL_BIN="${CROS_EC_CONTROL_BIN:-/usr/local/bin/c640-ec-control}"
+EC_LIB_DIR="${CROS_EC_LIB_DIR:-/usr/local/lib/c640-ec}"
+EC_KBD_FOLLOW_SCRIPT="${CROS_EC_KBD_FOLLOW_SCRIPT:-/usr/local/bin/kbd-follow-idle.sh}"
+EC_ETOOL_BIN="${CROS_EC_ETOOL_BIN:-/usr/local/bin/ectool}"
+EC_UDEV_RULE="${CROS_EC_UDEV_RULE:-/etc/udev/rules.d/60-cros-ec.rules}"
+EC_UDEV_KBD_RULE="${CROS_EC_UDEV_KBD_RULE:-/etc/udev/rules.d/61-chromeos-kbd-backlight.rules}"
+
 show_help() {
     echo "Usage: $0 [OPTIONS]"
     echo ""
@@ -32,7 +41,7 @@ install_ec_tools() {
     log_section "Installing ChromeOS EC Utilities for HP Chromebook 13 G1 ($DISTRO_NAME)"
     check_dmi_board || true
 
-    local bin_dst="/usr/local/bin/c640-ec-control"
+    local bin_dst="$EC_CONTROL_BIN"
     local bin_src="$ROOT_DIR/scripts/c640-ec-control.sh"
 
     log_step 1 3 "Installing c640-ec-control to $bin_dst..."
@@ -46,7 +55,7 @@ install_ec_tools() {
 
     # Install runtime libraries required by c640-ec-control (logger + syscheck).
     # Without these the installed binary fails on every boot (missing libs).
-    local lib_dst_dir="/usr/local/lib/c640-ec"
+    local lib_dst_dir="$EC_LIB_DIR"
     log_step 2 3 "Installing runtime libraries to $lib_dst_dir..."
     local lib_files=("logger.sh" "syscheck.sh")
     for lib in "${lib_files[@]}"; do
@@ -62,7 +71,7 @@ install_ec_tools() {
 
     # Deploy bundled ectool if the user placed one in ec/bin/ (optional)
     if [ -f "$ROOT_DIR/ec/bin/ectool" ]; then
-        local ectool_dst="/usr/local/bin/ectool"
+        local ectool_dst="$EC_ETOOL_BIN"
         backup_file_manifest_aware "$ectool_dst" "ec"
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Install -D -m 0755 $ROOT_DIR/ec/bin/ectool -> $ectool_dst"
@@ -73,8 +82,8 @@ install_ec_tools() {
     fi
 
     # Install udev rules for /dev/cros_ec and keyboard backlight
-    local udev_dst="/etc/udev/rules.d/60-cros-ec.rules"
-    local udev_kbd_dst="/etc/udev/rules.d/61-chromeos-kbd-backlight.rules"
+    local udev_dst="$EC_UDEV_RULE"
+    local udev_kbd_dst="$EC_UDEV_KBD_RULE"
     local udev_kbd_src="$SCRIPT_DIR/61-chromeos-kbd-backlight.rules"
     backup_file_manifest_aware "$udev_dst" "ec"
     backup_file_manifest_aware "$udev_kbd_dst" "ec"
@@ -101,10 +110,22 @@ install_ec_tools() {
         real_user="$(get_real_user)"
         if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
             if id -u "$real_user" > /dev/null 2>&1; then
-                local was_member=0
+                local was_member=0 had_record=0
                 id -nG "$real_user" 2> /dev/null | tr ' ' '\n' | grep -qx "plugdev" && was_member=1
-                sudo usermod -aG plugdev "$real_user" || true
-                manifest_add_group "plugdev" "$real_user" "ec" "$was_member"
+                manifest_group_recorded "plugdev" "$real_user" "ec" && had_record=1
+                # Persist the pre-install state BEFORE mutating: if the record
+                # cannot be written there is nothing for uninstall to undo, so
+                # do not change the group at all.
+                if ! manifest_add_group "plugdev" "$real_user" "ec" "$was_member"; then
+                    log_error "Failed to record plugdev membership state; not adding '$real_user' to plugdev."
+                elif ! sudo usermod -aG plugdev "$real_user"; then
+                    log_error "Failed to add '$real_user' to plugdev."
+                    # Undo only a record this run created: an older record
+                    # describes a membership that may really exist.
+                    if [ "$had_record" -eq 0 ]; then
+                        manifest_remove_group_record "plugdev" "$real_user" "ec" || true
+                    fi
+                fi
             else
                 log_warn "User '$real_user' does not exist; skipping plugdev membership."
             fi
@@ -171,7 +192,7 @@ enable_battery_service() {
             sudo systemctl daemon-reload
             sudo systemctl enable --now c640-battery-limit.service
             # One-shot eval to apply immediately without waiting 30s
-            sudo /usr/local/bin/c640-ec-control battery-eval "$pct" 2> /dev/null || true
+            sudo "$EC_CONTROL_BIN" battery-eval "$pct" 2> /dev/null || true
             log_success "${pct}% Battery protection service and resume hook enabled! (BATTERY_LIMIT=$pct in $default_file)"
             log_info "Check: cat /sys/class/power_supply/BAT0/charge_behaviour (expect [inhibit-charge] when >=${pct}%)"
             log_info "If charging past ${pct}%, discharge below ${pct}% then re-plug to test inhibit."
@@ -181,10 +202,23 @@ enable_battery_service() {
 
 uninstall_ec_tools() {
     log_section "Uninstalling ChromeOS EC Utilities"
+    # Read-only preflight BEFORE any hardware/service/file side effect:
+    # rollback would refuse an untrusted manifest later anyway, so stop
+    # here instead of half-uninstalling.
+    if ! manifest_validate; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            # Same dry-run policy as backup.sh: warn and preview, never
+            # abort a preview (nothing is mutated in dry-run anyway).
+            log_warn "EC uninstall dry-run: install manifest is not trustworthy; a real run would abort. Preview only."
+        else
+            log_error "EC uninstall aborted: install manifest is not trustworthy; no changes were made."
+            return 1
+        fi
+    fi
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        if [ -x "/usr/local/bin/c640-ec-control" ]; then
-            /usr/local/bin/c640-ec-control battery-full 2> /dev/null || true
-            /usr/local/bin/c640-ec-control fan-auto 2> /dev/null || true
+        if [ -x "$EC_CONTROL_BIN" ]; then
+            "$EC_CONTROL_BIN" battery-full 2> /dev/null || true
+            "$EC_CONTROL_BIN" fan-auto 2> /dev/null || true
         fi
         sudo systemctl disable --now c640-battery-limit.service 2> /dev/null || true
         # Optional kbd follow idle cleanup (user service, not tracked in manifest)
@@ -195,17 +229,26 @@ uninstall_ec_tools() {
             local user_sd
             user_sd="$(getent passwd "$real_user" | cut -d: -f6)/.config/systemd/user/kbd-backlight-follow-idle.service"
             [ -f "$user_sd" ] && rm -f "$user_sd" 2> /dev/null || true
-            sudo rm -f /usr/local/bin/kbd-follow-idle.sh 2> /dev/null || true
+            sudo rm -f "$EC_KBD_FOLLOW_SCRIPT" 2> /dev/null || true
         fi
     fi
 
-    rollback_component "ec"
-    remove_group_membership "plugdev" "$(get_real_user)" "ec"
+    # Capture the rollback result (audio-pattern) instead of aborting
+    # under set -e: group cleanup must still be attempted (it depends on
+    # rollback having removed the udev rules), then propagate the rc.
+    local rc=0
+    rollback_component "ec" || rc=1
+    remove_group_membership "plugdev" "$(get_real_user)" "ec" || rc=1
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        sudo systemctl daemon-reload
+        # Do not abort under set -e before the rc handling below.
+        sudo systemctl daemon-reload || rc=1
         # Reload user daemon if kbd follow was enabled
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
+    fi
+    if [ "$rc" -ne 0 ]; then
+        log_error "EC rollback failed; some files may need manual restoration."
+        return "$rc"
     fi
     log_success "EC utilities removed."
 }
@@ -310,8 +353,8 @@ enable_kbd_follow_idle() {
     fi
     sudo -u "$real_user" mkdir -p "$user_systemd_dir" 2> /dev/null || mkdir -p "$user_systemd_dir" 2> /dev/null || true
     # Install script to /usr/local/bin (track backup/manifest)
-    backup_file_manifest_aware "/usr/local/bin/kbd-follow-idle.sh" "ec"
-    sudo install -D -m 0755 "$script_src" /usr/local/bin/kbd-follow-idle.sh
+    backup_file_manifest_aware "$EC_KBD_FOLLOW_SCRIPT" "ec"
+    sudo install -D -m 0755 "$script_src" "$EC_KBD_FOLLOW_SCRIPT"
     # Install user service if present
     if [ -f "$src_dir/kbd-backlight-follow-idle.service" ]; then
         sudo -u "$real_user" mkdir -p "$user_systemd_dir"
@@ -327,17 +370,20 @@ enable_kbd_follow_idle() {
     fi
 }
 
-case "$ACTION" in
-    install)
-        install_ec_tools
-        if [ "$ENABLE_BATTERY" = "1" ]; then
-            enable_battery_service "$BATTERY_PCT"
-        fi
-        if [ "$ENABLE_KBD_FOLLOW" = "1" ]; then
-            enable_kbd_follow_idle
-        fi
-        ;;
-    uninstall)
-        uninstall_ec_tools
-        ;;
-esac
+# Allow the hermetic tests to source the functions without running the CLI.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "$ACTION" in
+        install)
+            install_ec_tools
+            if [ "$ENABLE_BATTERY" = "1" ]; then
+                enable_battery_service "$BATTERY_PCT"
+            fi
+            if [ "$ENABLE_KBD_FOLLOW" = "1" ]; then
+                enable_kbd_follow_idle
+            fi
+            ;;
+        uninstall)
+            uninstall_ec_tools
+            ;;
+    esac
+fi

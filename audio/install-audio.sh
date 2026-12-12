@@ -653,6 +653,7 @@ fix_mixers() {
 
 deploy_wireplumber() {
     log_info "Deploying WirePlumber configs ..."
+    local fail=0
     for src in "$WP_SRC_AVS" "$WP_SRC_DISABLE"; do
         if [ ! -f "$src" ]; then
             log_warn "  Source missing: $src"
@@ -662,6 +663,7 @@ deploy_wireplumber() {
         dst="$WP_DST/$(basename "$src")"
         if ! backup_file_manifest_aware "$dst" "audio"; then
             log_error "  Failed to back up $dst; not deploying it"
+            fail=1
             continue
         fi
         if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -670,6 +672,7 @@ deploy_wireplumber() {
             log_success "  Installed: $dst"
         else
             log_error "  Failed to install: $dst"
+            fail=1
         fi
     done
     # Clean up legacy per-user WirePlumber override that shadows /etc (review finding)
@@ -705,6 +708,7 @@ deploy_wireplumber() {
             fi
         done
     fi
+    return "$fail"
 }
 
 install_audio() {
@@ -726,7 +730,10 @@ install_audio() {
     fi
 
     log_step 2 5 "Deploying WirePlumber configs..."
-    deploy_wireplumber
+    if ! deploy_wireplumber; then
+        log_error "WirePlumber configuration deployment failed; aborting install."
+        return 1
+    fi
 
     log_step 3 5 "Initializing ALSA controls..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
