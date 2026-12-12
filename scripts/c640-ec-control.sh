@@ -26,14 +26,26 @@ source "$LIB_DIR/logger.sh"
 # shellcheck source=lib/syscheck.sh
 source "$LIB_DIR/syscheck.sh"
 
-# Test seams (production defaults are byte-identical when unset):
-#   C640_BAT0_DIR, C640_AC_DIR, C640_KBLIGHT_DIR, C640_ECTOOL_BIN,
-#   C640_DAEMON_INTERVAL_S
-BAT0_DIR="${C640_BAT0_DIR:-/sys/class/power_supply/BAT0}"
-AC_DIR="${C640_AC_DIR:-/sys/class/power_supply}"
-KBLIGHT_DIR="${C640_KBLIGHT_DIR:-/sys/class/leds/chromeos::kbd_backlight}"
+# Test seams (honored only when C640_ALLOW_SEAMS=1; production
+# defaults are byte-identical when seams are unset or not allowed).
+# C640_ALLOW_SEAMS gates all of: C640_BAT0_DIR, C640_AC_DIR,
+# C640_KBLIGHT_DIR, C640_ECTOOL_BIN, C640_DAEMON_INTERVAL_S.
+# Production units/hook/installer never set C640_ALLOW_SEAMS.
+_C640_SEAMS_ALLOWED=0
+if [ "${C640_ALLOW_SEAMS:-}" = "1" ]; then
+    _C640_SEAMS_ALLOWED=1
+fi
+BAT0_DIR="/sys/class/power_supply/BAT0"
+AC_DIR="/sys/class/power_supply"
+KBLIGHT_DIR="/sys/class/leds/chromeos::kbd_backlight"
+if [ "$_C640_SEAMS_ALLOWED" -eq 1 ]; then
+    BAT0_DIR="${C640_BAT0_DIR:-/sys/class/power_supply/BAT0}"
+    AC_DIR="${C640_AC_DIR:-/sys/class/power_supply}"
+    KBLIGHT_DIR="${C640_KBLIGHT_DIR:-/sys/class/leds/chromeos::kbd_backlight}"
+fi
 ECTOOL_BIN=""
-_ECTOOL_PROBED=0
+_ECTOOL_STATE="unknown"
+_ECTOOL_WARNED=0
 _DAEMON_SLEEP_PID=""
 # Outcome of the most recent _apply_charge_state call (read by callers to
 # phrase success/failure messages only when a backend actually confirmed).
@@ -67,39 +79,46 @@ show_help() {
 }
 
 check_ectool() {
-    # Probe once per process and warn once: the daemon polls every interval
-    # and must not spam "ectool not found" on every iteration.
-    if [ "$_ECTOOL_PROBED" -eq 1 ]; then
-        if [ -n "$ECTOOL_BIN" ]; then
-            return 0
-        fi
-        return 1
-    fi
-    _ECTOOL_PROBED=1
-    ECTOOL_BIN=""
-    if [ -n "${C640_ECTOOL_BIN:-}" ]; then
+    # Re-probe existence on EVERY call (cheap at daemon cadence): an
+    # ectool that appears mid-run (or disappears) must be picked up
+    # without a process restart. Warn/info are emitted once per
+    # missing episode (_ECTOOL_WARNED), and the transition back to
+    # found is logged once; the absent-seam case keeps its message.
+    local found_bin=""
+    local seam_missing=0
+    if [ "$_C640_SEAMS_ALLOWED" -eq 1 ] && [ -n "${C640_ECTOOL_BIN:-}" ]; then
         if [ -x "$C640_ECTOOL_BIN" ] || command -v "$C640_ECTOOL_BIN" > /dev/null 2>&1; then
-            ECTOOL_BIN="$C640_ECTOOL_BIN"
-            return 0
+            found_bin="$C640_ECTOOL_BIN"
+        else
+            seam_missing=1
         fi
-        log_warn "ectool binary not found (C640_ECTOOL_BIN=$C640_ECTOOL_BIN)."
+    elif command -v ectool > /dev/null 2>&1; then
+        found_bin="ectool"
+    elif [ -x "/usr/local/bin/ectool" ]; then
+        found_bin="/usr/local/bin/ectool"
+    elif [ "$LIB_DIR" = "$ROOT_DIR/lib" ] && [ -x "$ROOT_DIR/ec/bin/ectool" ]; then
+        found_bin="$ROOT_DIR/ec/bin/ectool"
+    fi
+    if [ -n "$found_bin" ]; then
+        if [ "$_ECTOOL_STATE" = "missing" ] && [ "$_ECTOOL_WARNED" -eq 1 ]; then
+            log_info "ectool found; direct EC controls available."
+        fi
+        _ECTOOL_STATE="found"
+        _ECTOOL_WARNED=0
+        ECTOOL_BIN="$found_bin"
+        return 0
+    fi
+    if [ "$_ECTOOL_WARNED" -ne 1 ]; then
+        if [ "$seam_missing" -eq 1 ]; then
+            log_warn "ectool binary not found (C640_ECTOOL_BIN=$C640_ECTOOL_BIN)."
+        else
+            log_warn "ectool binary not found in PATH."
+        fi
         log_info "Basic sysfs readings will be used. To enable direct EC controls, run: ./ec/install-ec.sh"
-        return 1
+        _ECTOOL_WARNED=1
     fi
-    if command -v ectool > /dev/null 2>&1; then
-        ECTOOL_BIN="ectool"
-        return 0
-    fi
-    if [ -x "/usr/local/bin/ectool" ]; then
-        ECTOOL_BIN="/usr/local/bin/ectool"
-        return 0
-    fi
-    if [ "$LIB_DIR" = "$ROOT_DIR/lib" ] && [ -x "$ROOT_DIR/ec/bin/ectool" ]; then
-        ECTOOL_BIN="$ROOT_DIR/ec/bin/ectool"
-        return 0
-    fi
-    log_warn "ectool binary not found in PATH."
-    log_info "Basic sysfs readings will be used. To enable direct EC controls, run: ./ec/install-ec.sh"
+    _ECTOOL_STATE="missing"
+    ECTOOL_BIN=""
     return 1
 }
 
@@ -476,7 +495,10 @@ daemon_battery_limit() {
         return 1
     fi
 
-    local interval="${C640_DAEMON_INTERVAL_S:-30}"
+    local interval=30
+    if [ "$_C640_SEAMS_ALLOWED" -eq 1 ]; then
+        interval="${C640_DAEMON_INTERVAL_S:-30}"
+    fi
     # Reject empty/non-digit/over-long values by pattern BEFORE any
     # arithmetic test, so huge digit strings cannot overflow `[ -lt ]`.
     case "$interval" in
@@ -490,39 +512,51 @@ daemon_battery_limit() {
 
     _DAEMON_SLEEP_PID=""
     cleanup_daemon() {
+        trap '' SIGTERM SIGINT SIGHUP
         log_info "Stopping battery daemon; restoring normal charging..."
-        if [ -n "$_DAEMON_SLEEP_PID" ]; then
-            kill "$_DAEMON_SLEEP_PID" 2> /dev/null || true
-            _DAEMON_SLEEP_PID=""
+        local cleanup_sleep_pid="$_DAEMON_SLEEP_PID"
+        _DAEMON_SLEEP_PID=""
+        if [ -n "$cleanup_sleep_pid" ]; then
+            kill "$cleanup_sleep_pid" 2> /dev/null || true
         fi
         # Best effort: ExecStop also runs battery-full, so a failure
         # here must not fail the stop/restart.
         set_battery_full || true
         exit 0
     }
-    trap cleanup_daemon SIGTERM SIGINT
+    trap cleanup_daemon SIGTERM SIGINT SIGHUP
 
     log_info "Starting Chell battery protection daemon (Limit: $pct%, interval: ${interval}s)..."
     local failing=0
     local fail_streak=0
-    local degraded=0
+    local degraded_reason=""
+    local degraded_streak=0
+    local sleep_pid=""
     while true; do
         if eval_battery_limit "$pct" daemon; then
             if [ -n "${BATTERY_EVAL_DEGRADED_REASON:-}" ]; then
                 # Degraded success (one backend confirmed, the other
-                # did not): log once on entry into the degraded state.
-                if [ "$degraded" -eq 0 ]; then
+                # did not): log on entry, on any reason change, and
+                # at most every 10th consecutive degraded iteration.
+                # degraded_reason/streak survive failing iterations
+                # (below), so flipping degraded -> failing ->
+                # degraded with the same reason does not re-log;
+                # only a FULL success clears them. No separate
+                # "recovered" line here: the degraded line (when
+                # logged) is the signal, avoiding 3-line flip cycles.
+                degraded_streak=$((degraded_streak + 1))
+                if [ "$BATTERY_EVAL_DEGRADED_REASON" != "$degraded_reason" ] || [ $((degraded_streak % 10)) -eq 0 ]; then
                     log_warn "Battery charge control degraded: $BATTERY_EVAL_DEGRADED_REASON"
                 fi
-                degraded=1
+                degraded_reason="$BATTERY_EVAL_DEGRADED_REASON"
             else
-                if [ "$degraded" -eq 1 ]; then
+                if [ "$failing" -eq 1 ]; then
+                    log_info "Battery charge control recovered; a backend is confirming again."
+                elif [ -n "$degraded_reason" ]; then
                     log_info "Battery charge control fully confirmed again (both backends); degraded state cleared."
                 fi
-                degraded=0
-            fi
-            if [ "$failing" -eq 1 ]; then
-                log_info "Battery charge control recovered; a backend is confirming again."
+                degraded_reason=""
+                degraded_streak=0
             fi
             failing=0
             fail_streak=0
@@ -534,15 +568,19 @@ daemon_battery_limit() {
                 log_error "Battery charge control failing (failure #$fail_streak): ${BATTERY_EVAL_FAIL_REASON:-no backend confirmed}"
             fi
             failing=1
-            degraded=0
+            # degraded_reason/degraded_streak deliberately untouched:
+            # they are preserved across failing iterations.
         fi
         # Interruptible sleep: `wait` returns as soon as a trapped
-        # SIGTERM/SIGINT arrives, so stop/restart restores normal
-        # charging promptly instead of after a full interval.
+        # SIGTERM/SIGINT/SIGHUP arrives, so stop/restart restores
+        # normal charging promptly instead of after a full interval.
         sleep "$interval" &
-        _DAEMON_SLEEP_PID=$!
-        wait "$_DAEMON_SLEEP_PID" || true
-        _DAEMON_SLEEP_PID=""
+        sleep_pid=$!
+        _DAEMON_SLEEP_PID="$sleep_pid"
+        wait "$sleep_pid" || true
+        if [ "$_DAEMON_SLEEP_PID" = "$sleep_pid" ]; then
+            _DAEMON_SLEEP_PID=""
+        fi
     done
 }
 
