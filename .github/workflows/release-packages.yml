@@ -1,39 +1,60 @@
 # Source-only releases -- issue #65.
 #
-# This repository ships shell scripts, hardware configs and docs only. It
-# has no compiled code and no in-tree binary packaging metadata (no debian/
-# directory, no RPM .spec, no PKGBUILD), so it cannot honestly produce
-# .deb / .rpm / .pkg.tar.zst release assets.
+# This repository ships shell scripts, Python (github_bot), hardware configs,
+# tests and docs. It has no compiled code and no in-tree binary packaging
+# metadata (no debian/ directory, no RPM .spec, no PKGBUILD), so it cannot
+# honestly produce .deb / .rpm / .pkg.tar.zst release assets.
 #
 # The previous build-deb / build-rpm / build-arch jobs were copied from a
 # libfprint template: build-deb only wrote a placeholder README, build-rpm
 # downloaded a libfprint tarball and built nothing, and build-arch ran
-# `makepkg` in an empty directory. Because publish-release needed all
-# three, the first `v*` tag would have failed outright.
+# `makepkg` in an empty directory. Because publish-release needed all three,
+# the first `v*` tag would have failed outright.
 #
-# Releases are therefore source-only: `git archive` produces a
-# deterministic tarball of the committed tree (no .git/, site/, dist/ or
-# local secrets), and publish-release attaches that tarball plus
-# SHA256SUMS to a GitHub Release. The workflow and file names are kept
-# unchanged to avoid churn; they now describe a source release only.
+# Releases are therefore source-only: `git archive` produces a tarball of the
+# COMMITTED (tracked) tree only. Untracked/ignored files (.git/, site/, dist/,
+# a local .env, other junk) can never enter it, but tracked files ship verbatim
+# -- so secrets/generated files must never be committed. The tracked tree
+# currently has .env.example but no .env, site/ or dist/ content. Re-runs
+# are byte-identical for a given commit and version/prefix with the same
+# git/zlib tooling (tar timestamps come from the committer; the ubuntu-24.04
+# label reduces, but does not freeze, image drift). publish-release attaches
+# the tarball plus SHA256SUMS to a Release.
 #
-# On workflow_dispatch with publish=true, the publish step passes
-# target_commitish=${{ github.sha }} to softprops/action-gh-release, so
-# a newly created tag points at the dispatched commit the tarball was
-# built from -- not at default-branch HEAD. (On a tag push this is a
-# no-op: the tag already exists.) The publish job now verifies before
-# uploading that the tag resolves to the archived commit (creating it
-# no-force at github.sha only if absent), since target_commitish is
-# ignored for existing tags. Caveat: a tag/release created with
-# the default GITHUB_TOKEN does not trigger downstream workflows, so
-# dispatch-publishing an older commit creates the tag/release without
-# firing workflows that trigger on tag pushes.
+# Publish semantics: a `v*` tag push always publishes. workflow_dispatch
+# publishes only with publish=true (dispatching a tag ref with publish=false/
+# the default builds only). Effective tag: the tag ref wins; on a branch
+# dispatch the tag input is used (required when publish=true); a non-empty tag
+# input conflicting with a tag ref fails closed.
 #
-# To reintroduce binary packaging, first add real packaging metadata to
-# this repository (debian/ for .deb, a .spec file for RPM, a PKGBUILD for
-# Arch), build from the checkout / source tarball in that job, and make
-# the upload step fail when no package file matches. Do not resurrect
-# the template jobs described above.
+# Provenance: before uploading, the publish job verifies via the GitHub API
+# (peeling annotated tags) that the release tag points at the archived commit.
+# A missing tag is created no-force at the dispatched commit and re-verified;
+# an existing tag at a different commit fails -- tags are never retargeted.
+# target_commitish to softprops is now only a fallback hint (tag normally
+# pre-created/verified; the API ignores it for existing tags).
+#
+# Caveats: (i) a tag/release created with the default GITHUB_TOKEN
+# does not trigger downstream tag-push workflows. (ii) Creating a NEW
+# tag from workflow_dispatch with the default token may fail with 403
+# "Resource not accessible by integration" for some older/non-default-branch
+# commits; in this workflow Verify's POST git/refs is the first ref-creation
+# attempt, and if it fails Verify's re-read fails and it exits before
+# upload. Separately, GitHub's Create/Update Release may return 404/403
+# when the resolved target adds/modifies .github/workflows/ relative
+# to the default branch, because GITHUB_TOKEN cannot be authorized
+# for workflows permission; that is softprops' release-creation/update
+# path and may surface after Verify passes. Primary flow: push a v* tag
+# yourself (normally from default-branch HEAD); do not add a broad PAT
+# to work around this. (iii) Re-running a publish whose assets exist
+# succeeds without replacing them (overwrite_files: false skips existing
+# assets); delete the asset/release manually and re-run to re-upload.
+#
+# To reintroduce binary packaging, first add real packaging metadata to this
+# repository (debian/ for .deb, a .spec file for RPM, a PKGBUILD for Arch),
+# build from the checkout / source tarball in that job, and make the upload
+# step fail when no package file matches. Do not resurrect the template jobs
+# described above.
 
 name: Release Packaging & Artifact Distribution
 
@@ -44,12 +65,12 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish assets to GitHub Release'
+        description: 'Publish assets to a GitHub Release. On workflow_dispatch, true is required to publish; false (the default) only builds the source tarball artifact. A v* tag push always publishes.'
         required: false
         type: boolean
         default: false
       tag:
-        description: 'Release tag name (e.g. v1.94.10) - required when publish is true (a new tag is created pointing at the dispatched commit); leave empty to build an artifact only'
+        description: 'Release tag used when publishing via workflow_dispatch (e.g. v1.94.10). Required on a branch dispatch when publish=true. On a tag-ref dispatch the ref wins: leave empty or repeat it exactly -- a conflicting value fails the run. On a branch dispatch with publish=false, the tag input is ignored for artifact naming (short-SHA artifact).'
         required: false
         type: string
         default: ''
@@ -60,7 +81,7 @@ permissions:
 jobs:
   build-source:
     name: Build Source Tarball
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - name: Checkout repository
@@ -144,17 +165,18 @@ jobs:
             archive_target="${resolved_head}"
           fi
 
-          # git archive ships only the committed (tracked) tree, so .git/,
-          # site/, dist/, .env secrets and other local junk can never leak
-          # into a release tarball. Entries follow tree order and mtimes
-          # default to the commit time, which keeps the output
-          # deterministic for a given commit. There is no .gitattributes
-          # export-ignore in this repository, so all tracked files ship.
-          # Fail closed: no plain-tar fallback. A working-tree tarball
-          # could ship local junk, so git archive is the only path.
+          # git archive ships only the committed (tracked) tree: untracked/
+          # ignored junk (.git/, site/, dist/, a local .env) can never leak in,
+          # but tracked files ship verbatim, so secrets must never be committed.
+          # Entries follow tree order and mtimes default to the commit time;
+          # re-runs are byte-identical for a given commit and version/prefix
+          # with the same git/zlib tooling. There is no .gitattributes
+          # export-ignore, so all tracked files ship. Fail closed: no plain-tar
+          # fallback -- a working-tree tarball could ship local junk, so git
+          # archive is the only path.
           git archive --format=tar.gz --prefix="${prefix}/" --output="dist/${tarball}" "${archive_target}"
 
-          ls -l "dist/${tarball}"
+          sha256sum -- "dist/${tarball}"
 
       - name: Upload Source Tarball artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
