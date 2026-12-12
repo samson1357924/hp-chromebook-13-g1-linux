@@ -26,6 +26,9 @@ EC_KBD_FOLLOW_SCRIPT="${CROS_EC_KBD_FOLLOW_SCRIPT:-/usr/local/bin/kbd-follow-idl
 EC_ETOOL_BIN="${CROS_EC_ETOOL_BIN:-/usr/local/bin/ectool}"
 EC_UDEV_RULE="${CROS_EC_UDEV_RULE:-/etc/udev/rules.d/60-cros-ec.rules}"
 EC_UDEV_KBD_RULE="${CROS_EC_UDEV_KBD_RULE:-/etc/udev/rules.d/61-chromeos-kbd-backlight.rules}"
+EC_BATTERY_SERVICE="${CROS_EC_BATTERY_SERVICE:-/etc/systemd/system/c640-battery-limit.service}"
+EC_SLEEP_HOOK="${CROS_EC_SLEEP_HOOK:-/usr/lib/systemd/system-sleep/c640-ec-sleep.sh}"
+EC_BATTERY_DEFAULT="${CROS_EC_BATTERY_DEFAULT:-/etc/default/c640-battery-limit}"
 
 show_help() {
     echo "Usage: $0 [OPTIONS]"
@@ -177,11 +180,11 @@ enable_battery_service() {
         exit 1
     fi
     log_section "Enabling ${pct}% Battery Protection Service & Sleep Hook"
-    local srv_dst="/etc/systemd/system/c640-battery-limit.service"
+    local srv_dst="$EC_BATTERY_SERVICE"
     local srv_src="$SCRIPT_DIR/systemd/c640-battery-limit.service"
-    local sleep_dst="/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+    local sleep_dst="$EC_SLEEP_HOOK"
     local sleep_src="$SCRIPT_DIR/systemd/c640-ec-sleep.sh"
-    local default_file="/etc/default/c640-battery-limit"
+    local default_file="$EC_BATTERY_DEFAULT"
 
     # Deploy system-sleep hook for instant resume protection
     if [ -f "$sleep_src" ]; then
@@ -208,8 +211,12 @@ enable_battery_service() {
             else
                 echo "BATTERY_LIMIT=$pct" | sudo tee -a "$default_file" > /dev/null
             fi
-            # Ensure service reads the new limit
-            manifest_add_service "c640-battery-limit.service" "ec"
+            # Ensure service reads the new limit. Never enable without a
+            # trustworthy record of the previous state.
+            if ! manifest_add_service "c640-battery-limit.service" "ec"; then
+                log_error "Could not record the previous state of c640-battery-limit.service; it will NOT be enabled."
+                return 1
+            fi
             sudo systemctl daemon-reload
             sudo systemctl enable --now c640-battery-limit.service
             # One-shot eval to apply immediately without waiting 30s

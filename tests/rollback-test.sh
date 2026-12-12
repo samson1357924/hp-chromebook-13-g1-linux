@@ -170,7 +170,7 @@ install_ec_stubs() {
     # system; every invocation is appended to ${STUB_CALL_LOG}.
     mkdir -p "$1/stub"
     local cmd
-    for cmd in install tee udevadm usermod groupadd chmod systemctl gpasswd rm; do
+    for cmd in install tee udevadm usermod groupadd chmod gpasswd rm; do
         cat > "$1/stub/$cmd" << EOF
 #!/usr/bin/env bash
 printf '%s\n' "$cmd \$*" >> "\${STUB_CALL_LOG:-/dev/null}"
@@ -178,6 +178,16 @@ exit 0
 EOF
         chmod +x "$1/stub/$cmd"
     done
+    cat > "$1/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "systemctl $*" >> "${STUB_CALL_LOG:-/dev/null}"
+case "${1:-}" in
+    is-enabled) echo enabled ;;
+    is-active) echo active ;;
+esac
+exit 0
+EOF
+    chmod +x "$1/stub/systemctl"
     cat > "$1/stub/id" << 'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "id $*" >> "${STUB_CALL_LOG:-/dev/null}"
@@ -210,12 +220,17 @@ EOF
 }
 
 install_systemctl_stub() {
-    # $1=sandbox: succeeds for every verb and logs each invocation to
-    # ${STUB_SYSTEMCTL_LOG:-/dev/null} so tests can prove what was called.
+    # $1=sandbox: succeeds for every verb (with real state tokens) and logs
+    # each invocation to ${STUB_SYSTEMCTL_LOG:-/dev/null}.
     mkdir -p "$1/stub"
     cat > "$1/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+case "${1:-}" in
+    is-enabled) echo enabled ;;
+    is-active) echo active ;;
+    cat) echo "[Unit]" ;;
+esac
 exit 0
 EOF
     chmod +x "$1/stub/systemctl"
@@ -235,20 +250,35 @@ EOF
 
 install_systemctl_state_stub() {
     # $1=sandbox: systemctl whose per-verb result comes from STUB_<VERB>_RC
-    # (is-enabled/is-active default to 1 = not enabled/active) and which
-    # logs every invocation to STUB_SYSTEMCTL_LOG.
+    # and STUB_<VERB>_OUT (is-enabled defaults to disabled/rc1, is-active to
+    # inactive/rc3). Logs every invocation to STUB_SYSTEMCTL_LOG.
     mkdir -p "$1/stub"
     cat > "$1/stub/systemctl" << 'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+if [ "${STUB_SLEEP_VERB:-}" = "${1:-}" ]; then
+    sleep "${STUB_SLEEP_SECONDS:-2}"
+fi
 case "${1:-}" in
-    cat) exit "${STUB_CAT_RC:-0}" ;;
+    cat)
+        printf '%s\n' "${STUB_CAT_OUT-[Unit]}"
+        printf '%s' "${STUB_CAT_ERR:-}" >&2
+        exit "${STUB_CAT_RC:-0}"
+        ;;
+    is-enabled)
+        printf '%s\n' "${STUB_IS_ENABLED_OUT-disabled}"
+        printf '%s' "${STUB_IS_ENABLED_ERR:-}" >&2
+        exit "${STUB_IS_ENABLED_RC:-1}"
+        ;;
+    is-active)
+        printf '%s\n' "${STUB_IS_ACTIVE_OUT-inactive}"
+        printf '%s' "${STUB_IS_ACTIVE_ERR:-}" >&2
+        exit "${STUB_IS_ACTIVE_RC:-3}"
+        ;;
     enable) exit "${STUB_ENABLE_RC:-0}" ;;
     disable) exit "${STUB_DISABLE_RC:-0}" ;;
     start) exit "${STUB_START_RC:-0}" ;;
     stop) exit "${STUB_STOP_RC:-0}" ;;
-    is-enabled) exit "${STUB_IS_ENABLED_RC:-1}" ;;
-    is-active) exit "${STUB_IS_ACTIVE_RC:-1}" ;;
     daemon-reload) exit "${STUB_DAEMON_RELOAD_RC:-0}" ;;
     *) exit 0 ;;
 esac
@@ -734,7 +764,22 @@ test_service_reinstall_first_wins() {
     make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
 
-    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled|is-active) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    is-enabled)
+        if [ -e "${STUB_UNIT_STATE_FILE:-}" ]; then echo enabled; exit 0; fi
+        echo disabled
+        exit 1
+        ;;
+    is-active)
+        if [ -e "${STUB_UNIT_STATE_FILE:-}" ]; then echo active; exit 0; fi
+        echo inactive
+        exit 3
+        ;;
+    *) exit 0 ;;
+esac
+EOF
     chmod +x "$sandbox/stub/systemctl"
 
     run_sandboxed "$sandbox" '
@@ -956,7 +1001,7 @@ test_corrupt_manifest_writers() {
     printf '{invalid json\n' > "$sandbox/manifest/install-manifest.json"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
 
-    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled|is-active) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled) echo disabled; exit 1 ;;\n  is-active) echo inactive; exit 3 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
 
     local rc
@@ -3236,7 +3281,8 @@ json.dump({"version": "2.0", "records": [], "services": [json.loads(sys.argv[2])
 EOF
         # complete defaults so one case cannot leak into the next
         export STUB_CAT_RC=0 STUB_ENABLE_RC=0 STUB_DISABLE_RC=0 STUB_START_RC=0 \
-            STUB_STOP_RC=0 STUB_IS_ENABLED_RC=1 STUB_IS_ACTIVE_RC=1 STUB_DAEMON_RELOAD_RC=0
+            STUB_STOP_RC=0 STUB_IS_ENABLED_RC=1 STUB_IS_ACTIVE_RC=3 \
+            STUB_IS_ENABLED_OUT=disabled STUB_IS_ACTIVE_OUT=inactive STUB_DAEMON_RELOAD_RC=0
         eval "$envs"
         rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
             export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
@@ -3257,22 +3303,43 @@ EOF
         else
             ok
         fi
-        if [ "$case_name" = "teardown_already_off" ]; then
-            assert_contains "already disabled" "$(cat "$sandbox/out.txt")" "$case_name: disable warning"
-            assert_contains "already inactive" "$(cat "$sandbox/out.txt")" "$case_name: stop warning"
-        fi
+        case "$case_name" in
+            teardown_already_off)
+                assert_contains "already disabled" "$(cat "$sandbox/out.txt")" "$case_name: disable warning"
+                assert_contains "already inactive" "$(cat "$sandbox/out.txt")" "$case_name: stop warning"
+                ;;
+            teardown_bus_down)
+                if grep -q "already disabled\|already inactive" "$sandbox/out.txt"; then
+                    fail "$case_name: unknown state must not be reported as already off"
+                else
+                    ok
+                fi
+                ;;
+            reload_fails)
+                if grep -qE "^(enable|start) " "$sandbox/systemctl.log"; then
+                    fail "$case_name: no enable/start after a failed daemon-reload"
+                else
+                    ok
+                fi
+                ;;
+        esac
     done << 'CASES'
 cat1_enable_fails|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false}|STUB_CAT_RC=1 STUB_ENABLE_RC=1|1|1
 cat1_enable_ok|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false}|STUB_CAT_RC=1|0|0
 teardown_ok|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_CAT_RC=1|0|0
 teardown_already_off|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1 STUB_STOP_RC=1|0|0
-teardown_still_active|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1 STUB_IS_ENABLED_RC=0|1|1
+teardown_bus_down|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1 STUB_STOP_RC=1 STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT= STUB_IS_ACTIVE_RC=1 STUB_IS_ACTIVE_OUT=|1|1
+teardown_absent|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1 STUB_STOP_RC=1 STUB_IS_ENABLED_RC=4 STUB_IS_ENABLED_OUT=not-found STUB_IS_ACTIVE_RC=4 STUB_IS_ACTIVE_OUT=inactive|0|0
+teardown_still_active|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1 STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled|1|1
+teardown_timeout|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1; export STUB_SLEEP_VERB=is-enabled STUB_SLEEP_SECONDS=3 CROS_SYSTEMCTL_QUERY_TIMEOUT=1|1|1
 cat0_enable_fails|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false}|STUB_CAT_RC=0 STUB_ENABLE_RC=1|1|1
 active_start_fails|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":true}|STUB_START_RC=1|1|1
 reload_fails|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":true}|STUB_DAEMON_RELOAD_RC=1|1|1
 CASES
     unset STUB_CAT_RC STUB_ENABLE_RC STUB_DISABLE_RC STUB_START_RC \
-        STUB_STOP_RC STUB_IS_ENABLED_RC STUB_IS_ACTIVE_RC STUB_DAEMON_RELOAD_RC
+        STUB_STOP_RC STUB_IS_ENABLED_RC STUB_IS_ACTIVE_RC STUB_DAEMON_RELOAD_RC \
+        STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_OUT STUB_SLEEP_VERB STUB_SLEEP_SECONDS \
+        CROS_SYSTEMCTL_QUERY_TIMEOUT
 }
 
 # ---------------------------------------------------------------------------
@@ -4771,6 +4838,468 @@ test_list_bom_manifest() {
 }
 
 # ---------------------------------------------------------------------------
+# 61. manifest_add_service classifies unit state only from documented
+#     rc+stdout token pairs: bus-down/timeout/exec-missing are unknown
+#     (rc1, no record), absent and known states record exact booleans,
+#     and `cat` is never consulted
+# ---------------------------------------------------------------------------
+test_service_capture_classification() {
+    local case_name envs expected_rc expected_record sandbox rc record tool
+    while IFS='|' read -r case_name envs expected_rc expected_record; do
+        [ -n "$case_name" ] || continue
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        install_systemctl_state_stub "$sandbox"
+        export STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=disabled \
+            STUB_IS_ACTIVE_RC=3 STUB_IS_ACTIVE_OUT=inactive \
+            STUB_CAT_RC=0 STUB_IS_ENABLED_ERR="" STUB_IS_ACTIVE_ERR=""
+        eval "$envs"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_add_service "demo.service" "demo"
+        ')"
+        assert_eq "$expected_rc" "$rc" "$case_name: capture rc"
+        if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+            record="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1])).get("services", []); print("none" if not s else "%s %s" % (s[0]["was_enabled"], s[0]["was_active"]))' "$sandbox/manifest/install-manifest.json")"
+        else
+            record="none"
+        fi
+        assert_eq "$expected_record" "$record" "$case_name: recorded state"
+        if [ "$expected_record" = "none" ] && [ "$expected_rc" -ne 0 ]; then
+            assert_contains "Cannot determine" "$(cat "$sandbox/out.txt")" "$case_name: unknown state is reported"
+        fi
+    done << 'CASES'
+bus_down|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT= STUB_IS_ENABLED_ERR="無法連線到系統匯流排" STUB_IS_ACTIVE_RC=1 STUB_IS_ACTIVE_OUT=|1|none
+absent|STUB_IS_ENABLED_RC=4 STUB_IS_ENABLED_OUT=not-found STUB_IS_ACTIVE_RC=4 STUB_IS_ACTIVE_OUT=inactive|0|False False
+enabled_active|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active|0|True True
+disabled_inactive||0|False False
+masked|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=masked|0|False False
+static|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=static|0|False False
+cat_fail_known|STUB_CAT_RC=1 STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active|0|True True
+whitespace_token|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=" disabled " STUB_IS_ACTIVE_RC=3 STUB_IS_ACTIVE_OUT=" inactive "|0|False False
+CASES
+    unset STUB_IS_ENABLED_RC STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_RC STUB_IS_ACTIVE_OUT \
+        STUB_CAT_RC STUB_IS_ENABLED_ERR STUB_IS_ACTIVE_ERR
+
+    # systemctl missing entirely: unknown, rc1, nothing recorded
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/farm"
+    install_sudo_shim "$sandbox"
+    for tool in bash cat chmod cp date dirname env id ls mkdir mv python3 rm timeout; do
+        ln -s "$(command -v "$tool")" "$sandbox/farm/$tool" 2> /dev/null || true
+    done
+    cp "$sandbox/stub/sudo" "$sandbox/farm/sudo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/farm"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "missing systemctl must fail the capture (rc=$rc)"; fi
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then fail "missing systemctl must not record"; else ok; fi
+
+    # query timeout is bounded by CROS_SYSTEMCTL_QUERY_TIMEOUT
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    printf '#!/usr/bin/env bash\nsleep 5\nexit 0\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" CROS_SYSTEMCTL_QUERY_TIMEOUT=1
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "query timeout must fail the capture (rc=$rc)"; fi
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then fail "query timeout must not record"; else ok; fi
+
+    # no timeout binary: fail closed as unknown, never query unbounded
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/farm"
+    install_sudo_shim "$sandbox"
+    printf '#!/usr/bin/env bash\necho disabled\nexit 1\n' > "$sandbox/farm/systemctl"
+    chmod +x "$sandbox/farm/systemctl"
+    for tool in bash cat chmod cp date dirname env id ls mkdir mv python3 rm; do
+        ln -s "$(command -v "$tool")" "$sandbox/farm/$tool" 2> /dev/null || true
+    done
+    cp "$sandbox/stub/sudo" "$sandbox/farm/sudo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/farm"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "missing timeout must fail the capture (rc=$rc)"; fi
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then fail "missing timeout must not record"; else ok; fi
+    assert_contains "Cannot determine" "$(cat "$sandbox/out.txt")" "missing timeout is reported as unknown"
+
+    # an existing VALID record short-circuits BEFORE any live query
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT= STUB_IS_ACTIVE_RC=1 STUB_IS_ACTIVE_OUT=
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "existing valid record short-circuits (rc=0)"
+    assert_eq "False False" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$sandbox/manifest/install-manifest.json")" "existing valid record unchanged"
+    if [ -s "$sandbox/systemctl.log" ]; then fail "no live query for an existing valid record"; else ok; fi
+}
+
+# ---------------------------------------------------------------------------
+# 61b. bash query timeout is validated as a positive integer: 0/negative/
+#      fractional/garbage fall back to 10 and can never disable the limit
+# ---------------------------------------------------------------------------
+test_capture_timeout_validation() {
+    local case_name envs expected_arg sandbox
+    while IFS='|' read -r case_name envs expected_arg; do
+        [ -n "$case_name" ] || continue
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        install_systemctl_state_stub "$sandbox"
+        cat > "$sandbox/stub/timeout" << 'EOF'
+#!/usr/bin/env bash
+printf 'timeout-arg=%s\n' "$1" >> "${STUB_CALL_LOG:-/dev/null}"
+shift
+exec "$@"
+EOF
+        chmod +x "$sandbox/stub/timeout"
+        export STUB_CALL_LOG="$sandbox/calls.log" STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=disabled \
+            STUB_IS_ACTIVE_RC=3 STUB_IS_ACTIVE_OUT=inactive
+        eval "$envs"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_add_service "demo.service" "demo"
+        ' > "$sandbox/out.txt" 2>&1
+        assert_eq "timeout-arg=$expected_arg" "$(sort -u "$sandbox/calls.log")" "$case_name: timeout argument"
+        unset CROS_SYSTEMCTL_QUERY_TIMEOUT
+    done << 'CASES'
+default||10
+zero|export CROS_SYSTEMCTL_QUERY_TIMEOUT=0|10
+negative|export CROS_SYSTEMCTL_QUERY_TIMEOUT=-1|10
+fractional|export CROS_SYSTEMCTL_QUERY_TIMEOUT=1.5|10
+garbage|export CROS_SYSTEMCTL_QUERY_TIMEOUT=abc|10
+explicit|export CROS_SYSTEMCTL_QUERY_TIMEOUT=5|5
+CASES
+    unset STUB_CALL_LOG STUB_IS_ENABLED_RC STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_RC STUB_IS_ACTIVE_OUT
+}
+
+# ---------------------------------------------------------------------------
+# 62. deferred restore is gated: no enable/start after a file failure or a
+#     failed daemon-reload; records are kept and the manifest is still
+#     written. A retry after repairing the backup succeeds.
+# ---------------------------------------------------------------------------
+test_service_deferred_gating() {
+    local sandbox rc bp_demo tool
+    # 1. a file-record failure gates the deferred phase, then a retry works
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    echo "SIBLING-ORIGINAL" > "$sandbox/etc/sibling.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        backup_file_manifest_aware "$2/etc/sibling.conf" "demo"
+    '
+    bp_demo="$(python3 -c 'import json,sys
+for r in json.load(open(sys.argv[1]))["records"]:
+    if r["target"].endswith("/demo.conf"):
+        print(r["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    cp "$bp_demo" "$sandbox/demo-backup.saved"
+    as_root rm "$bp_demo"
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d.setdefault("services", []).append({"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "file failure must fail the rollback (rc=$rc)"; fi
+    if grep -qE "^(daemon-reload|enable|start) " "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "no deferred actions after a file failure"
+    else
+        ok
+    fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "service record kept when file restore failed"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "failed file record kept"
+    assert_eq "False" "$(python3 -c 'import json,sys; print(any(r.get("target", "").endswith("/sibling.conf") for r in json.load(open(sys.argv[1])).get("records", []) if isinstance(r, dict)))' "$sandbox/manifest/install-manifest.json")" "successful sibling persisted despite the gated deferred phase"
+
+    # retry after repairing the backup: deferred actions run, record dropped
+    as_root cp "$sandbox/demo-backup.saved" "$bp_demo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "retry after repairing the backup succeeds"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "service record dropped after a successful retry"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "file restored on retry"
+    assert_contains "enable demo.service" "$(cat "$sandbox/systemctl.log")" "enable runs on the successful retry"
+
+    # 2. systemctl missing during the deferred phase: no traceback, the file
+    #    success is persisted and the service record is kept
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/farm"
+    install_sudo_shim "$sandbox"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d.setdefault("services", []).append({"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    for tool in bash cat chmod cp date dirname env id ls mkdir mv python3 rm timeout; do
+        ln -s "$(command -v "$tool")" "$sandbox/farm/$tool" 2> /dev/null || true
+    done
+    cp "$sandbox/stub/sudo" "$sandbox/farm/sudo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/farm"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "missing systemctl must fail the rollback (rc=$rc)"; fi
+    if grep -q "Traceback" "$sandbox/out.txt"; then fail "missing systemctl must not raise a traceback"; else ok; fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "file success persisted despite the deferred failure"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "service record kept when systemctl is missing"
+
+    # 3. enable timeout keeps the record but start is still attempted
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+if [ "${1:-}" = "enable" ]; then
+    sleep 3
+fi
+exit 0
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True}],
+           "groups": []}, open(sys.argv[1], "w"))
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" CROS_SYSTEMCTL_ACTION_TIMEOUT=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "enable timeout must fail the rollback (rc=$rc)"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "enable timeout keeps the record"
+    assert_contains "start demo.service" "$(cat "$sandbox/systemctl.log")" "start still attempted after an enable timeout"
+
+    # 4. daemon-reload failure gates enable/start but file success persists
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d.setdefault("services", []).append({"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_DAEMON_RELOAD_RC=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "reload failure must fail the rollback (rc=$rc)"; fi
+    if grep -qE "^(enable|start) " "$sandbox/systemctl.log"; then
+        fail "no enable/start after a failed daemon-reload"
+    else
+        ok
+    fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "file success persisted despite the reload failure"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "reload failure keeps the service record"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "file record restored before the reload failure"
+
+    # 5. invalid UTF-8 from systemctl must not raise: the sentinel keeps the
+    #    record and start is still attempted
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+if [ "${1:-}" = "enable" ]; then
+    printf '\xff\xfe' >&2
+    exit 1
+fi
+exit 0
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True}],
+           "groups": []}, open(sys.argv[1], "w"))
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "invalid UTF-8 enable failure must fail the rollback (rc=$rc)"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "invalid UTF-8 keeps the record"
+    assert_contains "start demo.service" "$(cat "$sandbox/systemctl.log")" "start still attempted after a decode-hostile enable"
+    if grep -q "Traceback" "$sandbox/out.txt"; then fail "invalid UTF-8 must not raise a traceback"; else ok; fi
+}
+
+# ---------------------------------------------------------------------------
+# 63. EC enable_battery_service caller: a failed state capture aborts BEFORE
+#     daemon-reload/enable; a known state enables normally
+# ---------------------------------------------------------------------------
+test_ec_battery_capture_gates_enable() {
+    local sandbox
+
+    run_ec_battery_case() {
+        run_sandboxed_capture "$1" "$1/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_CALL_LOG="$2/calls.log" \
+                CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+                CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" CROS_EC_ETOOL_BIN="$2/ectool" \
+                CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+                CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules" \
+                CROS_EC_BATTERY_SERVICE="$2/etc/c640-battery-limit.service" \
+                CROS_EC_SLEEP_HOOK="$2/sleep/c640-ec-sleep.sh" \
+                CROS_EC_BATTERY_DEFAULT="$2/default/c640-battery-limit"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/ec/install-ec.sh"
+            rc=0
+            enable_battery_service 90 || rc=$?
+            echo "$rc" > "$sb/rc"
+        '
+    }
+
+    setup_ec_battery_sandbox() {
+        make_sandbox sandbox
+        mkdir -p "$sandbox/stub" "$sandbox/etc" "$sandbox/sleep" "$sandbox/default" "$sandbox/manifest"
+        install_sudo_shim "$sandbox"
+        install_systemctl_state_stub "$sandbox"
+        printf '#!/usr/bin/env bash\nprintf "ec-control %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\n' > "$sandbox/ec-control"
+        chmod +x "$sandbox/ec-control"
+    }
+
+    # bus-down: capture unknown -> abort before enable
+    setup_ec_battery_sandbox
+    export STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT="" STUB_IS_ACTIVE_RC=1 STUB_IS_ACTIVE_OUT=""
+    run_ec_battery_case "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "bus-down capture must abort battery enable"; fi
+    if grep -q "daemon-reload\|enable --now" "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "no daemon-reload/enable after a failed capture"
+    else
+        ok
+    fi
+    assert_contains "will NOT be enabled" "$(cat "$sandbox/out.txt")" "failed capture is reported"
+
+    # known state: capture ok -> enable runs
+    setup_ec_battery_sandbox
+    export STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active
+    run_ec_battery_case "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/rc")" "known state enables the battery service"
+    assert_contains "daemon-reload" "$(cat "$sandbox/systemctl.log")" "daemon-reload runs after a successful capture"
+    assert_contains "enable --now c640-battery-limit.service" "$(cat "$sandbox/systemctl.log")" "enable runs after a successful capture"
+    assert_contains "ec-control battery-eval 90" "$(cat "$sandbox/calls.log")" "injected EC binary is used"
+    unset STUB_IS_ENABLED_RC STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_RC STUB_IS_ACTIVE_OUT
+}
+
+# ---------------------------------------------------------------------------
+# 64. power install_power caller: both captures must succeed before either
+#     unit is enabled; a failed capture aborts with rc!=0
+# ---------------------------------------------------------------------------
+test_power_capture_gates_enable() {
+    local sandbox
+
+    run_power_case() {
+        run_sandboxed_capture "$1" "$1/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/power/install-power.sh"
+            install_packages() { return 0; }
+            check_dmi_board() { return 0; }
+            rc=0
+            install_power || rc=$?
+            echo "$rc" > "$sb/rc"
+        '
+    }
+
+    setup_power_sandbox() {
+        make_sandbox sandbox
+        mkdir -p "$sandbox/stub" "$sandbox/manifest"
+        install_systemctl_state_stub "$sandbox"
+        # sudo that never mutates real system paths but still logs them
+        cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+printf 'sudo %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+case "${1:-}" in
+    install | tee | sed | systemctl) exit 0 ;;
+    rm | mkdir)
+        case "$*" in
+            *"/etc/"*) exit 0 ;;
+        esac
+        exec "$@"
+        ;;
+    *) exec "$@" ;;
+esac
+EOF
+        chmod +x "$sandbox/stub/sudo"
+    }
+
+    # bus-down: both captures fail -> nothing enabled
+    setup_power_sandbox
+    export STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT="" STUB_IS_ACTIVE_RC=1 STUB_IS_ACTIVE_OUT=""
+    run_power_case "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "bus-down capture must abort power install"; fi
+    if grep -q "enable --now" "$sandbox/calls.log" 2> /dev/null; then fail "no systemctl enable after a failed capture"; else ok; fi
+    assert_contains "will NOT be enabled" "$(cat "$sandbox/out.txt")" "power capture failure is reported"
+
+    # known state: both captures ok -> enables
+    setup_power_sandbox
+    export STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active
+    run_power_case "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/rc")" "known state completes power install"
+    assert_contains "enable --now thermald" "$(cat "$sandbox/calls.log")" "thermald enabled after successful captures"
+    assert_contains "enable --now tlp" "$(cat "$sandbox/calls.log")" "tlp enabled after successful captures"
+    unset STUB_IS_ENABLED_RC STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_RC STUB_IS_ACTIVE_OUT
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -4834,6 +5363,11 @@ run_test test_rollback_glob_escape
 run_test test_rollback_backup_path_containment
 run_test test_group_remove_stale_record
 run_test test_manifest_matching_malformed_refused
+run_test test_service_capture_classification
+run_test test_service_deferred_gating
+run_test test_capture_timeout_validation
+run_test test_ec_battery_capture_gates_enable
+run_test test_power_capture_gates_enable
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest

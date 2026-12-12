@@ -541,6 +541,82 @@ if total and not kept:
     return "$backup_rc"
 }
 
+systemctl_query_state() {
+    # $1=is-enabled|is-active $2=unit. Prints enabled|disabled|absent|unknown
+    # (or active|inactive|absent|unknown). A known state requires BOTH the
+    # documented rc and stdout token; stderr is localized and never parsed.
+    local verb="$1" unit="$2" rc=0 out="" timeout_s
+    case "$verb" in
+        is-enabled | is-active) ;;
+        *)
+            echo unknown
+            return 0
+            ;;
+    esac
+    timeout_s="${CROS_SYSTEMCTL_QUERY_TIMEOUT:-10}"
+    # Positive integer only: 0, a fraction, a negative or garbage falls back
+    # to 10, so the env var can never disable the limit.
+    case "$timeout_s" in
+        '' | *[!0-9]*) timeout_s=10 ;;
+        *) [ "$timeout_s" -gt 0 ] 2> /dev/null || timeout_s=10 ;;
+    esac
+    if ! command -v timeout > /dev/null 2>&1; then
+        # No timeout binary: fail closed as unknown instead of calling
+        # systemctl unbounded.
+        echo unknown
+        return 0
+    fi
+    out="$(timeout "$timeout_s" systemctl "$verb" "$unit" 2> /dev/null)" || rc=$?
+    out="${out%%$'\n'*}"
+    # Match Python _token(): strip whitespace and CR from the first line.
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    if [ "$verb" = "is-enabled" ]; then
+        case "$rc:$out" in
+            0:enabled | 0:enabled-runtime | 0:alias | 0:generated | 0:transient) echo enabled ;;
+            # man systemctl: static/indirect are NOT enabled - pinned here.
+            0:static | 0:indirect) echo disabled ;;
+            1:disabled | 1:masked | 1:masked-runtime | 1:linked | 1:linked-runtime) echo disabled ;;
+            4:not-found) echo absent ;;
+            *) echo unknown ;;
+        esac
+    else
+        case "$rc:$out" in
+            0:active) echo active ;;
+            3:inactive) echo inactive ;;
+            4:inactive) echo absent ;;
+            *) echo unknown ;;
+        esac
+    fi
+}
+
+manifest_service_record_state() {
+    # $1=unit $2=component; 0 = matching VALID record, 1 = no matching record,
+    # 2 = matching malformed record (or untrusted manifest). Lets the capture
+    # skip live queries on reinstall and refuse malformed records before it
+    # touches systemd at all.
+    local rc=0
+    if ! command -v python3 > /dev/null 2>&1; then
+        return 2
+    fi
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+mp, name, comp = sys.argv[1:4]
+data, kind, detail = load_manifest(mp)
+if kind == "absent":
+    sys.exit(1)
+if kind != "ok":
+    sys.exit(2)
+state = 1
+for s in data.get("services", []):
+    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp:
+        if not valid_service(s):
+            sys.exit(2)
+        state = 0
+sys.exit(state)
+' "$MANIFEST_FILE" "$1" "$2" || rc=$?
+    return "$rc"
+}
+
 manifest_add_service() {
     # $1=unit $2=component — record the enable/active state of a systemd
     # unit at install time so rollback can restore it on uninstall.
@@ -550,10 +626,32 @@ manifest_add_service() {
         log_dryrun "Would record service state: $1"
         return 0
     }
-    systemctl cat "$1" > /dev/null 2>&1 || return 0
-    local enabled active
-    systemctl is-enabled "$1" > /dev/null 2>&1 && enabled=1 || enabled=0
-    systemctl is-active "$1" > /dev/null 2>&1 && active=1 || active=0
+    # Check the recorded state BEFORE querying the live system: a valid
+    # record means first-wins (a transient bus-down must not break a
+    # reinstall), a malformed one is refused, and only a clean slate needs
+    # the is-enabled/is-active queries below.
+    local rec_rc=0
+    manifest_service_record_state "$1" "$2" || rec_rc=$?
+    if [ "$rec_rc" -eq 0 ]; then
+        log_info "Service state already recorded for $1; keeping the first record."
+        return 0
+    fi
+    if [ "$rec_rc" -ne 1 ]; then
+        log_error "Cannot trust the recorded service state for $1; refusing to update it."
+        return 1
+    fi
+    local enabled=0 active=0 enabled_state active_state
+    enabled_state="$(systemctl_query_state is-enabled "$1")"
+    active_state="$(systemctl_query_state is-active "$1")"
+    # A bare nonzero rc is UNKNOWN (bus down, permission, timeout), never
+    # "off"; only documented rc+token pairs are trusted. Confirmed absent
+    # (absent + absent/inactive) maps to false/false via the same rule.
+    if [ "$enabled_state" = "unknown" ] || [ "$active_state" = "unknown" ]; then
+        log_error "Cannot determine enable/active state of $1; not recording it."
+        return 1
+    fi
+    [ "$enabled_state" = "enabled" ] && enabled=1
+    [ "$active_state" = "active" ] && active=1
     if ! command -v python3 > /dev/null 2>&1; then
         log_warn "python3 not found; install manifest cannot be updated. Service state for $1 will not be restored on uninstall."
         return 1
@@ -1170,10 +1268,11 @@ original_services = list(data.get("services", []))
 # enabling/starting earlier would act on the wrong unit file.
 #
 # `systemctl cat` nonzero is never treated as proof the unit is absent: it
-# can mean dbus/permission/read errors. Only the action status decides,
-# with is-enabled/is-active consulted for a failed teardown. Per-entry
-# isolation: a malformed record or a failed action keeps that service
-# record and counts a failure (overall rc=1 below).
+# can mean dbus/permission/read errors. Only documented rc+stdout token pairs
+# count as a known state; everything else (bus down, permission, timeout,
+# exec failure) is UNKNOWN and keeps the record. Per-entry isolation: a
+# malformed record or a failed action keeps that service record and counts a
+# failure (overall rc=1 below).
 services = data.get("services", [])
 remaining_services = []
 deferred_services = []
@@ -1181,15 +1280,78 @@ service_failures = 0
 matched_services = 0
 
 
+def _int_env(name, default):
+    try:
+        value = int(os.environ.get(name, default))
+    except ValueError:
+        value = int(default)
+    return value if value > 0 else int(default)
+
+
+SYSTEMCTL_QUERY_TIMEOUT = _int_env("CROS_SYSTEMCTL_QUERY_TIMEOUT", 10)
+SYSTEMCTL_ACTION_TIMEOUT = _int_env("CROS_SYSTEMCTL_ACTION_TIMEOUT", 30)
+SYSTEMCTL_STARTSTOP_TIMEOUT = _int_env("CROS_SYSTEMCTL_STARTSTOP_TIMEOUT", 120)
+
+
 def systemctl(*args):
-    return subprocess.run(["systemctl"] + list(args), stdout=subprocess.DEVNULL,
-                          stderr=subprocess.PIPE, text=True)
+    # Never raise: OSError/timeout become a returncode None sentinel so the
+    # deferred phase can always reach the manifest write.
+    verb = args[0] if args else ""
+    cmd = " ".join(args)
+    if verb in ("is-enabled", "is-active", "cat", "show", "list-unit-files"):
+        timeout = SYSTEMCTL_QUERY_TIMEOUT
+    elif verb in ("start", "stop", "restart"):
+        timeout = SYSTEMCTL_STARTSTOP_TIMEOUT
+    else:
+        timeout = SYSTEMCTL_ACTION_TIMEOUT
+    try:
+        # errors=replace: unit output with invalid UTF-8 must never raise a
+        # UnicodeDecodeError out of the wrapper.
+        return subprocess.run(["systemctl"] + list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True, errors="replace",
+                              timeout=timeout)
+    except subprocess.TimeoutExpired:
+        print(f"  [FAILED] systemctl {cmd} timed out after {timeout}s", file=sys.stderr)
+        return subprocess.CompletedProcess(["systemctl"] + list(args), None, "", "timeout")
+    except OSError as e:
+        print(f"  [FAILED] systemctl {cmd} could not run: {e}", file=sys.stderr)
+        return subprocess.CompletedProcess(["systemctl"] + list(args), None, "", str(e))
 
 
 def report_systemctl_failure(action, name, result):
     detail_msg = (result.stderr or "").strip()
     what = f"{action} {name}".strip()
     print(f"  [FAILED] systemctl {what} failed (rc={result.returncode})" + (f": {detail_msg}" if detail_msg else ""), file=sys.stderr)
+
+
+def _token(result):
+    lines = (result.stdout or "").splitlines()
+    return lines[0].strip() if lines else ""
+
+
+def classify_is_enabled(result):
+    key = (result.returncode, _token(result))
+    if key in ((0, "enabled"), (0, "enabled-runtime"), (0, "alias"), (0, "generated"), (0, "transient")):
+        return "enabled"
+    # man systemctl: static/indirect are NOT enabled - pinned here.
+    if key in ((0, "static"), (0, "indirect")):
+        return "disabled"
+    if key in ((1, "disabled"), (1, "masked"), (1, "masked-runtime"), (1, "linked"), (1, "linked-runtime")):
+        return "disabled"
+    if key == (4, "not-found"):
+        return "absent"
+    return "unknown"
+
+
+def classify_is_active(result):
+    key = (result.returncode, _token(result))
+    if key == (0, "active"):
+        return "active"
+    if key == (3, "inactive"):
+        return "inactive"
+    if key == (4, "inactive"):
+        return "absent"
+    return "unknown"
 
 
 for svc in services:
@@ -1214,19 +1376,19 @@ for svc in services:
         if not svc["was_enabled"]:
             result = systemctl("disable", name)
             if result.returncode != 0:
-                if systemctl("is-enabled", name).returncode == 0:
+                if classify_is_enabled(systemctl("is-enabled", name)) in ("disabled", "absent"):
+                    print(f"  [NOTE] {name} is already disabled; dropping teardown record.")
+                else:
                     failed = True
                     report_systemctl_failure("disable", name, result)
-                else:
-                    print(f"  [NOTE] {name} is already disabled; dropping teardown record.")
         if not svc["was_active"]:
             result = systemctl("stop", name)
             if result.returncode != 0:
-                if systemctl("is-active", name).returncode == 0:
+                if classify_is_active(systemctl("is-active", name)) in ("inactive", "absent"):
+                    print(f"  [NOTE] {name} is already inactive; dropping teardown record.")
+                else:
                     failed = True
                     report_systemctl_failure("stop", name, result)
-                else:
-                    print(f"  [NOTE] {name} is already inactive; dropping teardown record.")
         if failed:
             service_failures += 1
             remaining_services.append(svc)
@@ -1347,35 +1509,51 @@ if matched == 0 and matched_services == 0 and attributable_failures == 0 and fai
     print(f"Warning: no manifest records matched component {target_comp}; nothing to rollback.", file=sys.stderr)
 
 # Deferred service restore: the file records have been restored by now, so
-# enabling/starting acts on the restored unit files. A daemon-reload
-# failure keeps every deferred record and fails the run: the actions may
-# have run against stale unit state, so a retry must re-check them.
+# enabling/starting acts on the restored unit files. Gate positive actions on
+# the file-restore result of this run and on daemon-reload: acting on a
+# known-bad or stale unit file is worse than leaving the record for a retry.
+# Every failure path keeps the deferred records and counts them.
 if deferred_services:
-    reload_result = systemctl("daemon-reload")
-    reload_failed = reload_result.returncode != 0
-    if reload_failed:
-        report_systemctl_failure("daemon-reload", "", reload_result)
     restored_ids = set()
-    for svc in deferred_services:
-        name = svc["name"]
-        failed = False
-        if svc["was_enabled"]:
-            result = systemctl("enable", name)
-            if result.returncode != 0:
-                failed = True
-                report_systemctl_failure("enable", name, result)
-        if svc["was_active"]:
-            result = systemctl("start", name)
-            if result.returncode != 0:
-                failed = True
-                report_systemctl_failure("start", name, result)
-        if failed or reload_failed:
-            # A failed reload means enable/start may have acted on stale
-            # unit state: keep the record so a retry re-checks it, and
-            # count it so the overall rc=1 message stays truthful.
-            service_failures += 1
+    kept_deferred = []
+    try:
+        if failures > 0:
+            print("  [FAILED] file restore failed; not applying deferred service actions.", file=sys.stderr)
+            kept_deferred = list(deferred_services)
         else:
-            restored_ids.add(id(svc))
+            reload_result = systemctl("daemon-reload")
+            if reload_result.returncode != 0:
+                report_systemctl_failure("daemon-reload", "", reload_result)
+                kept_deferred = list(deferred_services)
+            else:
+                for svc in deferred_services:
+                    try:
+                        name = svc["name"]
+                        failed = False
+                        if svc["was_enabled"]:
+                            result = systemctl("enable", name)
+                            if result.returncode != 0:
+                                failed = True
+                                report_systemctl_failure("enable", name, result)
+                        if svc["was_active"]:
+                            # start, not restart: an already-active unit is a
+                            # no-op; restart semantics are #64/#70 territory.
+                            result = systemctl("start", name)
+                            if result.returncode != 0:
+                                failed = True
+                                report_systemctl_failure("start", name, result)
+                        if failed:
+                            kept_deferred.append(svc)
+                        else:
+                            restored_ids.add(id(svc))
+                    except Exception as e:
+                        print(f"  [FAILED] deferred restore of {svc!r} failed: {e}", file=sys.stderr)
+                        kept_deferred.append(svc)
+    except Exception as e:
+        # Backstop: the manifest write below must always be reached.
+        print(f"  [FAILED] deferred service restore failed: {e}", file=sys.stderr)
+        kept_deferred = [s for s in deferred_services if id(s) not in restored_ids]
+    service_failures += len(kept_deferred)
     remaining_services = [s for s in remaining_services if id(s) not in restored_ids]
 data["services"] = remaining_services
 

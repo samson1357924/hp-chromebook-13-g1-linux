@@ -188,8 +188,15 @@ install_power() {
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # Record pre-install service state so uninstall can restore it.
-        manifest_add_service "thermald" "power"
-        manifest_add_service "tlp" "power"
+        # Both captures must succeed before either unit is enabled: a
+        # failed capture would leave installer-created state untracked.
+        local svc_rc=0
+        manifest_add_service "thermald" "power" || svc_rc=1
+        manifest_add_service "tlp" "power" || svc_rc=1
+        if [ "$svc_rc" -ne 0 ]; then
+            log_error "Could not record the previous service state; thermald/tlp will NOT be enabled."
+            return 1
+        fi
         sudo systemctl enable --now thermald 2> /dev/null || true
         sudo systemctl enable --now tlp 2> /dev/null || true
     fi
@@ -234,14 +241,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-case "$ACTION" in
-    install)
-        install_power
-        ;;
-    check)
-        check_power_status
-        ;;
-    uninstall)
-        uninstall_power
-        ;;
-esac
+# Allow the hermetic tests to source the functions without running the CLI.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "$ACTION" in
+        install)
+            install_power
+            ;;
+        check)
+            check_power_status
+            ;;
+        uninstall)
+            uninstall_power
+            ;;
+    esac
+fi
