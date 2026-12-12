@@ -111,6 +111,10 @@ jobs:
             exit 1
           fi
           cmp "$dmi_chell/sentinel.expected" /usr/local/bin/c640-ec-control
+          # Sentinel has proven the simulated gate refuses without touching
+          # the target; remove it so the opt-in install does not back it up
+          # and rollback does not restore it (uninstall step asserts absence).
+          rm -f /usr/local/bin/c640-ec-control
           install_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --install --allow-unverified 2>&1)"
           printf '%s\n' "$install_out"
           if ! printf '%s' "$install_out" | grep -qF "SIMULATED"; then
