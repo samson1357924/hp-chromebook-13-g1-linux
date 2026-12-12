@@ -6,14 +6,15 @@
 #
 # Safety: installer coverage is --help, --check, --uninstall --dry-run,
 # install --dry-run (gate warns and bypasses by design), the exempt
-# graphics --cycle-dpms* --dry-run paths, and the section 6 blocked-install
-# probes. Those probes run graphics/audio/ec WITHOUT --dry-run, but only
-# with a stubbed sudo first in PATH (logs every invocation, exits 99), so
-# no real mutation can occur even if the gate regresses: blocked-install
-# probes must refuse before any privileged command runs, and the section
-# 6d post-gate probes (gate passed via ALLOW=1) must abort on the stubbed
-# sudo failure without printing the success banner. Successful real
-# installs are covered by the container steps in
+# graphics --cycle-dpms* --dry-run paths, the section 6 blocked-install
+# probes, and the section 7 real-dispatch matrix. Those probes run the
+# installers WITHOUT --dry-run, but only with a stubbed sudo first in PATH
+# (logs every invocation, exits 99), so no real mutation can occur even if
+# the gate regresses: blocked-install probes must refuse before any
+# privileged command runs, and the section 6d/7 post-gate probes (gate
+# passed via --allow-unverified or ALLOW=1) must abort on the stubbed sudo
+# failure without printing the success banner. Successful real installs
+# are covered by the container steps in
 # .github/workflows/install-smoke.yml.
 #
 #   bash tests/syscheck-gating-test.sh
@@ -218,6 +219,55 @@ assert_run_not_contains() {
         fail "$2: output unexpectedly contains '$1'"
     else
         ok
+    fi
+}
+
+assert_run_rc_nonzero() {
+    # $1=label (uses RUN_RC from the last installer run)
+    if [ "$RUN_RC" -ne 0 ]; then
+        ok
+    else
+        fail "$1: expected non-zero rc, got 0 (output: $RUN_OUT)"
+    fi
+}
+
+assert_sudo_log_empty() {
+    # $1=stub sudo log path $2=label
+    if [ ! -s "$1" ]; then
+        ok
+    else
+        fail "$2: stubbed sudo was invoked: $(cat "$1")"
+    fi
+}
+
+assert_sudo_log_nonempty() {
+    # $1=stub sudo log path $2=label
+    if [ -s "$1" ]; then
+        ok
+    else
+        fail "$2: stubbed sudo log empty/absent"
+    fi
+}
+
+assert_sudo_log_nonempty_or_output() {
+    # $1=stub sudo log path $2=fallback needle in RUN_OUT $3=label.
+    # Some post-gate paths can abort (or complete) before their first
+    # sudo call on unusual hosts (missing UCM sources, unsupported distro
+    # family, already-configured/elevated graphics state). The fallbacks
+    # are post-gate-flow markers, not proof on their own: the graphics-
+    # default completion marker ("Graphics configuration and verification
+    # completed.") can appear under DRY_RUN or if the gate were deleted,
+    # in isolation, so discrimination relies on the conjunction with the
+    # allow-message + no-dry-bypass asserts in each probe. The power
+    # "Unsupported distribution family" fallback is apparently
+    # unreachable via install_power's family case and harmless (the sudo
+    # branch fires).
+    if [ -s "$1" ]; then
+        ok
+    elif printf '%s' "$RUN_OUT" | grep -qF -- "$2"; then
+        ok
+    else
+        fail "$3: stubbed sudo log empty/absent and no post-gate fallback marker '$2' (output: $RUN_OUT)"
     fi
 }
 
@@ -837,6 +887,7 @@ cp "$REPO_ROOT/ec/install-ec.sh" "$NOSYSCHECK_COPY/ec/"
 cp "$REPO_ROOT/keyboard/install-keyboard.sh" "$NOSYSCHECK_COPY/keyboard/"
 cp "$REPO_ROOT/setup.sh" "$NOSYSCHECK_COPY/"
 cp "$REPO_ROOT/scripts/detect-hardware.sh" "$NOSYSCHECK_COPY/scripts/"
+cp "$REPO_ROOT/scripts/check-s0ix.sh" "$NOSYSCHECK_COPY/scripts/"
 if [ -e "$NOSYSCHECK_COPY/lib/syscheck.sh" ]; then
     fail "missing-syscheck probes: copy unexpectedly contains lib/syscheck.sh"
 fi
@@ -857,6 +908,26 @@ RUN_RC=$?
 assert_run_rc 0 "copy without syscheck detect-hardware.sh --help (runs diagnostics)"
 assert_run_contains "Full Diagnostic Report" "copy without syscheck detect-hardware.sh --help (runs diagnostics)"
 assert_run_not_contains "refusing to mutate" "copy without syscheck detect-hardware.sh --help (runs diagnostics)"
+
+# check-s0ix.sh is diagnostics-only (its sole syscheck call is
+# check_dmi_board || true), so the tolerant source must let it run in a
+# copy without lib/syscheck.sh. The missing helper may print
+# command-not-found noise for check_dmi_board, hence the tolerant rc:
+# reaching the final [4/4] marker proves there was no source-death.
+# Stubbed sudo keeps its debugfs mount/cat attempts hermetic.
+RUN_OUT="$(PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/s0ix-copy-sudo.log" bash "$NOSYSCHECK_COPY/scripts/check-s0ix.sh" 2>&1)"
+RUN_RC=$?
+if [ "$RUN_RC" -eq 0 ]; then
+    ok
+elif printf '%s' "$RUN_OUT" | grep -qF -- "[4/4] S0ix Live Test"; then
+    ok
+else
+    fail "copy without syscheck check-s0ix.sh diagnostics died early (rc $RUN_RC, output: $RUN_OUT)"
+fi
+assert_run_contains "S0ix (s2idle) Modern Standby Diagnostic" "copy without syscheck check-s0ix.sh diagnostics"
+assert_run_contains "[1/4] Supported ACPI Sleep Modes" "copy without syscheck check-s0ix.sh diagnostics"
+assert_run_contains "[4/4] S0ix Live Test" "copy without syscheck check-s0ix.sh diagnostics complete"
+assert_run_not_contains "refusing to mutate" "copy without syscheck check-s0ix.sh diagnostics"
 
 # EC uninstall has no gate call: it must work (dry-run) with syscheck missing.
 RUN_OUT="$(bash "$NOSYSCHECK_COPY/ec/install-ec.sh" --uninstall --dry-run 2>&1)"
@@ -903,6 +974,426 @@ if [ -e "$SANDBOX/graphics-postgate-sudo.log" ]; then
 else
     fail "graphics post-gate probe did not reach stubbed sudo (gate bypass or probe setup broken)"
 fi
+
+# ---------------------------------------------------------------------------
+# 7. Real-dispatch CLI matrix (non-dry, stubbed sudo, fresh log per case):
+#    blocked installs must refuse before any privileged command (stub sudo
+#    log stays empty/absent and the post-gate marker never appears);
+#    opted-in installs (--allow-unverified flag, or ALLOW=1) must pass the
+#    gate without DRY_RUN masking and reach a post-gate step (stub sudo
+#    logs and exits 99, so rc is unconstrained there); diagnostics and the
+#    exempt graphics runtime path must stay reachable. Every run pins
+#    DRY_RUN and CROS_ENABLEMENT_ALLOW_UNVERIFIED explicitly (hermetic),
+#    except the invalid-value probes in 7c which pin the invalid value.
+# ---------------------------------------------------------------------------
+
+# Minimal repo tree for the setup.sh probes (7c positive, 7d blocked): a
+# sandbox copy is required because a non-dry setup would otherwise
+# chmod +x the real sub-installers in the checkout. Only the files the
+# setup modes touch are copied; the copy keeps lib/syscheck.sh.
+SETUP_COPY="$SANDBOX/setup-copy"
+mkdir -p "$SETUP_COPY/lib" "$SETUP_COPY/audio/wireplumber" "$SETUP_COPY/power/wireplumber" "$SETUP_COPY/ec" "$SETUP_COPY/keyboard" "$SETUP_COPY/scripts"
+cp "$REPO_ROOT"/lib/*.sh "$SETUP_COPY/lib/"
+cp "$REPO_ROOT/setup.sh" "$SETUP_COPY/"
+cp "$REPO_ROOT/audio/install-audio.sh" "$SETUP_COPY/audio/"
+cp "$REPO_ROOT/audio/wireplumber/50-avs-chell.conf" "$SETUP_COPY/audio/wireplumber/"
+cp "$REPO_ROOT/power/install-power.sh" "$SETUP_COPY/power/"
+cp "$REPO_ROOT/power/wireplumber/50-disable-suspend.conf" "$SETUP_COPY/power/wireplumber/"
+cp "$REPO_ROOT/ec/install-ec.sh" "$SETUP_COPY/ec/"
+cp "$REPO_ROOT/keyboard/install-keyboard.sh" "$REPO_ROOT/keyboard/90-chromebook-keyboard.hwdb" "$SETUP_COPY/keyboard/"
+cp "$REPO_ROOT/scripts/fix-graphics.sh" "$REPO_ROOT/scripts/detect-hardware.sh" "$REPO_ROOT/scripts/sysreport.sh" "$SETUP_COPY/scripts/"
+if [ -f "$SETUP_COPY/lib/syscheck.sh" ]; then
+    ok
+else
+    fail "setup copy missing lib/syscheck.sh (probe setup broken)"
+fi
+for sub in keyboard/install-keyboard.sh audio/install-audio.sh power/install-power.sh ec/install-ec.sh scripts/fix-graphics.sh; do
+    chmod 0644 "$SETUP_COPY/$sub"
+done
+
+assert_setup_mode_644() {
+    # $1=path relative to SETUP_COPY $2=label
+    local mode
+    mode="$(stat -c '%a' "$SETUP_COPY/$1")"
+    if [ "$mode" = "644" ]; then
+        ok
+    else
+        fail "$2: expected mode 644 for $1 in setup copy, got $mode"
+    fi
+}
+
+# 7a. Blocked non-dry installs on the unrelated fixture (DRY_RUN=0,
+# ALLOW=0): rc != 0, refusal tier text, stub sudo untouched, and the
+# first post-gate marker of each installer absent.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-audio-blocked-sudo.log" bash "$REPO_ROOT/audio/install-audio.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli audio --install blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for audio (tier: unrelated)" "cli audio --install blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli audio --install blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-audio-blocked-sudo.log" "cli audio --install blocked on unrelated"
+assert_run_not_contains "Preflight: AVS modules" "cli audio --install blocked on unrelated post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-power-blocked-sudo.log" bash "$REPO_ROOT/power/install-power.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli power --install blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for power (tier: unrelated)" "cli power --install blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli power --install blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-power-blocked-sudo.log" "cli power --install blocked on unrelated"
+assert_run_not_contains "Checking power management packages" "cli power --install blocked on unrelated post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-keyboard-blocked-sudo.log" bash "$REPO_ROOT/keyboard/install-keyboard.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli keyboard --install blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for keyboard (tier: unrelated)" "cli keyboard --install blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli keyboard --install blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-keyboard-blocked-sudo.log" "cli keyboard --install blocked on unrelated"
+assert_run_not_contains "Installing hwdb mapping to" "cli keyboard --install blocked on unrelated post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-blocked-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli ec --install blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unrelated)" "cli ec --install blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli ec --install blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-ec-blocked-sudo.log" "cli ec --install blocked on unrelated"
+assert_run_not_contains "Installing c640-ec-control to" "cli ec --install blocked on unrelated post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-blocked-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli graphics default blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for graphics (tier: unrelated)" "cli graphics default blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli graphics default blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-graphics-blocked-sudo.log" "cli graphics default blocked on unrelated"
+assert_run_not_contains "Graphics & Display Pipeline Diagnosis" "cli graphics default blocked on unrelated post-gate marker absent"
+
+# 7b. Blocked opt-in-absent variants: graphics --install-service and the
+# EC sub-installer entry points (non-dry, no opt-in). The EC dispatch
+# runs install_ec_tools first (plain call, set -e), so a gate refusal
+# there aborts before the sub-installers are reached.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-service-blocked-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli graphics --install-service blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for graphics (tier: unrelated)" "cli graphics --install-service blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli graphics --install-service blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-graphics-service-blocked-sudo.log" "cli graphics --install-service blocked on unrelated"
+assert_run_not_contains "Installing Chell CDCLK Auto-Fix Service" "cli graphics --install-service blocked on unrelated post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-battery-blocked-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --enable-battery-limit 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli ec --enable-battery-limit blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unrelated)" "cli ec --enable-battery-limit blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli ec --enable-battery-limit blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-ec-battery-blocked-sudo.log" "cli ec --enable-battery-limit blocked on unrelated"
+assert_run_not_contains "Battery Protection Service & Sleep Hook" "cli ec --enable-battery-limit blocked on unrelated post-gate marker absent"
+assert_run_not_contains "Installing c640-ec-control to" "cli ec --enable-battery-limit blocked on unrelated install marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-battery85-blocked-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --battery-limit 85 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli ec --battery-limit 85 blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unrelated)" "cli ec --battery-limit 85 blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli ec --battery-limit 85 blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-ec-battery85-blocked-sudo.log" "cli ec --battery-limit 85 blocked on unrelated"
+assert_run_not_contains "Battery Protection Service & Sleep Hook" "cli ec --battery-limit 85 blocked on unrelated post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-kbd-blocked-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --enable-kbd-follow-idle 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli ec --enable-kbd-follow-idle blocked on unrelated"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unrelated)" "cli ec --enable-kbd-follow-idle blocked on unrelated"
+assert_run_contains "tier: unrelated" "cli ec --enable-kbd-follow-idle blocked on unrelated"
+assert_sudo_log_empty "$SANDBOX/cli-ec-kbd-blocked-sudo.log" "cli ec --enable-kbd-follow-idle blocked on unrelated"
+assert_run_not_contains "Enabling optional keyboard backlight follow-screen-dim" "cli ec --enable-kbd-follow-idle blocked on unrelated post-gate marker absent"
+assert_run_not_contains "Installing c640-ec-control to" "cli ec --enable-kbd-follow-idle blocked on unrelated install marker absent"
+
+# 7c. Opt-in positives WITHOUT --dry-run masking (DRY_RUN=0 throughout):
+# --allow-unverified flag per installer, ALLOW=1 env variants for
+# power/ec/graphics, and invalid ALLOW=true/01 values blocked for
+# power/ec/graphics. rc is unconstrained where stubbed sudo (exit 99)
+# aborts a post-gate step; the allow message must be present and the
+# dry-run bypass message absent.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-audio-allow-sudo.log" bash "$REPO_ROOT/audio/install-audio.sh" --install --allow-unverified 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; audio allowed on unverified hardware" "cli audio --install --allow-unverified gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli audio --install --allow-unverified not dry-run masked"
+assert_run_contains "Preflight: AVS modules" "cli audio --install --allow-unverified post-gate marker"
+assert_sudo_log_nonempty_or_output "$SANDBOX/cli-audio-allow-sudo.log" "UCM fallback symlinks could not be created" "cli audio --install --allow-unverified reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-power-allow-sudo.log" bash "$REPO_ROOT/power/install-power.sh" --install --allow-unverified 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; power allowed on unverified hardware" "cli power --install --allow-unverified gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli power --install --allow-unverified not dry-run masked"
+assert_run_contains "Checking power management packages" "cli power --install --allow-unverified post-gate marker"
+assert_sudo_log_nonempty_or_output "$SANDBOX/cli-power-allow-sudo.log" "Unsupported distribution family" "cli power --install --allow-unverified reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-keyboard-allow-sudo.log" bash "$REPO_ROOT/keyboard/install-keyboard.sh" --install --allow-unverified 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; keyboard allowed on unverified hardware" "cli keyboard --install --allow-unverified gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli keyboard --install --allow-unverified not dry-run masked"
+assert_run_contains "Installing hwdb mapping to" "cli keyboard --install --allow-unverified post-gate marker"
+assert_sudo_log_nonempty "$SANDBOX/cli-keyboard-allow-sudo.log" "cli keyboard --install --allow-unverified reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-allow-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --install --allow-unverified 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; ec allowed on unverified hardware" "cli ec --install --allow-unverified gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli ec --install --allow-unverified not dry-run masked"
+assert_run_contains "Installing c640-ec-control to" "cli ec --install --allow-unverified post-gate marker"
+assert_sudo_log_nonempty "$SANDBOX/cli-ec-allow-sudo.log" "cli ec --install --allow-unverified reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-allow-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --allow-unverified 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; graphics allowed on unverified hardware" "cli graphics default --allow-unverified gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli graphics default --allow-unverified not dry-run masked"
+assert_run_contains "Graphics & Display Pipeline Diagnosis" "cli graphics default --allow-unverified post-gate marker"
+assert_sudo_log_nonempty_or_output "$SANDBOX/cli-graphics-allow-sudo.log" "Graphics configuration and verification completed." "cli graphics default --allow-unverified reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-service-allow-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service --allow-unverified 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; graphics allowed on unverified hardware" "cli graphics --install-service --allow-unverified gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli graphics --install-service --allow-unverified not dry-run masked"
+assert_run_contains "Installing Chell CDCLK Auto-Fix Service" "cli graphics --install-service --allow-unverified post-gate marker"
+assert_sudo_log_nonempty "$SANDBOX/cli-graphics-service-allow-sudo.log" "cli graphics --install-service --allow-unverified reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-setup-allow-sudo.log" bash "$SETUP_COPY/setup.sh" --keyboard --allow-unverified 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; keyboard allowed on unverified hardware" "cli setup --keyboard --allow-unverified gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli setup --keyboard --allow-unverified not dry-run masked"
+assert_run_contains "Installing Chromebook Top-Row Function Keys Mapping" "cli setup --keyboard --allow-unverified post-gate marker"
+assert_sudo_log_nonempty "$SANDBOX/cli-setup-allow-sudo.log" "cli setup --keyboard --allow-unverified reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-power-envallow-sudo.log" bash "$REPO_ROOT/power/install-power.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; power allowed on unverified hardware" "cli power --install ALLOW=1 gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli power --install ALLOW=1 not dry-run masked"
+assert_run_contains "Checking power management packages" "cli power --install ALLOW=1 post-gate marker"
+assert_sudo_log_nonempty_or_output "$SANDBOX/cli-power-envallow-sudo.log" "Unsupported distribution family" "cli power --install ALLOW=1 reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-envallow-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; ec allowed on unverified hardware" "cli ec --install ALLOW=1 gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli ec --install ALLOW=1 not dry-run masked"
+assert_run_contains "Installing c640-ec-control to" "cli ec --install ALLOW=1 post-gate marker"
+assert_sudo_log_nonempty "$SANDBOX/cli-ec-envallow-sudo.log" "cli ec --install ALLOW=1 reaches stubbed sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-envallow-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; graphics allowed on unverified hardware" "cli graphics --install-service ALLOW=1 gate passes"
+assert_run_not_contains "mutation gate bypassed" "cli graphics --install-service ALLOW=1 not dry-run masked"
+assert_run_contains "Installing Chell CDCLK Auto-Fix Service" "cli graphics --install-service ALLOW=1 post-gate marker"
+assert_sudo_log_nonempty "$SANDBOX/cli-graphics-envallow-sudo.log" "cli graphics --install-service ALLOW=1 reaches stubbed sudo"
+
+# Invalid ALLOW spellings (true/01) are treated as 0: blocked with the
+# not-recognised warning, stub sudo untouched, no post-gate marker.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=true PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-power-allowtrue-sudo.log" bash "$REPO_ROOT/power/install-power.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli power --install ALLOW=true blocked"
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED='true'" "cli power --install ALLOW=true blocked"
+assert_run_contains "not recognised" "cli power --install ALLOW=true blocked"
+assert_run_contains "refusing to mutate unverified hardware for power (tier: unrelated)" "cli power --install ALLOW=true blocked"
+assert_sudo_log_empty "$SANDBOX/cli-power-allowtrue-sudo.log" "cli power --install ALLOW=true blocked"
+assert_run_not_contains "Checking power management packages" "cli power --install ALLOW=true post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=01 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-power-allow01-sudo.log" bash "$REPO_ROOT/power/install-power.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli power --install ALLOW=01 blocked"
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED='01'" "cli power --install ALLOW=01 blocked"
+assert_run_contains "not recognised" "cli power --install ALLOW=01 blocked"
+assert_run_contains "refusing to mutate unverified hardware for power (tier: unrelated)" "cli power --install ALLOW=01 blocked"
+assert_sudo_log_empty "$SANDBOX/cli-power-allow01-sudo.log" "cli power --install ALLOW=01 blocked"
+assert_run_not_contains "Checking power management packages" "cli power --install ALLOW=01 post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=true PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-allowtrue-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli ec --install ALLOW=true blocked"
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED='true'" "cli ec --install ALLOW=true blocked"
+assert_run_contains "not recognised" "cli ec --install ALLOW=true blocked"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unrelated)" "cli ec --install ALLOW=true blocked"
+assert_sudo_log_empty "$SANDBOX/cli-ec-allowtrue-sudo.log" "cli ec --install ALLOW=true blocked"
+assert_run_not_contains "Installing c640-ec-control to" "cli ec --install ALLOW=true post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=01 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-allow01-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli ec --install ALLOW=01 blocked"
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED='01'" "cli ec --install ALLOW=01 blocked"
+assert_run_contains "not recognised" "cli ec --install ALLOW=01 blocked"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unrelated)" "cli ec --install ALLOW=01 blocked"
+assert_sudo_log_empty "$SANDBOX/cli-ec-allow01-sudo.log" "cli ec --install ALLOW=01 blocked"
+assert_run_not_contains "Installing c640-ec-control to" "cli ec --install ALLOW=01 post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=true PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-allowtrue-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli graphics --install-service ALLOW=true blocked"
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED='true'" "cli graphics --install-service ALLOW=true blocked"
+assert_run_contains "not recognised" "cli graphics --install-service ALLOW=true blocked"
+assert_run_contains "refusing to mutate unverified hardware for graphics (tier: unrelated)" "cli graphics --install-service ALLOW=true blocked"
+assert_sudo_log_empty "$SANDBOX/cli-graphics-allowtrue-sudo.log" "cli graphics --install-service ALLOW=true blocked"
+assert_run_not_contains "Installing Chell CDCLK Auto-Fix Service" "cli graphics --install-service ALLOW=true post-gate marker absent"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=01 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-allow01-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc_nonzero "cli graphics --install-service ALLOW=01 blocked"
+assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED='01'" "cli graphics --install-service ALLOW=01 blocked"
+assert_run_contains "not recognised" "cli graphics --install-service ALLOW=01 blocked"
+assert_run_contains "refusing to mutate unverified hardware for graphics (tier: unrelated)" "cli graphics --install-service ALLOW=01 blocked"
+assert_sudo_log_empty "$SANDBOX/cli-graphics-allow01-sudo.log" "cli graphics --install-service ALLOW=01 blocked"
+assert_run_not_contains "Installing Chell CDCLK Auto-Fix Service" "cli graphics --install-service ALLOW=01 post-gate marker absent"
+
+# 7d. setup.sh preflight: blocked modes refuse before make_executable
+# can chmod any sub-installer in the sandbox copy. The positive
+# setup-single probe in 7c chmodded the copy's keyboard installer via
+# make_executable, so reset all sub-installer exec bits to 0644 first;
+# a blocked run must leave them at 0644.
+for sub in keyboard/install-keyboard.sh audio/install-audio.sh power/install-power.sh ec/install-ec.sh scripts/fix-graphics.sh; do
+    chmod 0644 "$SETUP_COPY/$sub"
+done
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-setup-all-sudo.log" bash "$SETUP_COPY/setup.sh" --all 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "cli setup --all blocked on unrelated at preflight"
+assert_run_contains "refusing to mutate unverified hardware for setup:all (tier: unrelated)" "cli setup --all blocked on unrelated at preflight"
+assert_run_contains "tier: unrelated" "cli setup --all blocked on unrelated at preflight"
+assert_sudo_log_empty "$SANDBOX/cli-setup-all-sudo.log" "cli setup --all blocked on unrelated at preflight"
+assert_run_not_contains "Starting Complete HP Chromebook 13 G1 Enablement" "cli setup --all blocked on unrelated post-gate marker absent"
+assert_setup_mode_644 "keyboard/install-keyboard.sh" "cli setup --all blocked leaves keyboard installer non-executable"
+assert_setup_mode_644 "audio/install-audio.sh" "cli setup --all blocked leaves audio installer non-executable"
+assert_setup_mode_644 "power/install-power.sh" "cli setup --all blocked leaves power installer non-executable"
+
+# Simulated source blocks the keyboard hwdb pair branch in setup too:
+# the Lars pair fixture is related tier, but a fixture DMI can never
+# authorise a real mutation without opt-in.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_RELATED_LARS" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-setup-kbd-lars-sudo.log" bash "$SETUP_COPY/setup.sh" --keyboard 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "cli setup --keyboard blocked on simulated Lars pair"
+assert_run_contains "SIMULATED" "cli setup --keyboard blocked on simulated Lars pair"
+assert_run_contains "refusing to mutate unverified hardware for keyboard (tier: related)" "cli setup --keyboard blocked on simulated Lars pair"
+assert_run_not_contains "allowed by component policy" "cli setup --keyboard blocked on simulated Lars pair pair branch stays blocked"
+assert_sudo_log_empty "$SANDBOX/cli-setup-kbd-lars-sudo.log" "cli setup --keyboard blocked on simulated Lars pair"
+assert_run_not_contains "Installing Chromebook Top-Row Function Keys Mapping" "cli setup --keyboard blocked on simulated Lars pair post-gate marker absent"
+assert_setup_mode_644 "keyboard/install-keyboard.sh" "cli setup --keyboard blocked leaves keyboard installer non-executable"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-setup-audio-sudo.log" bash "$SETUP_COPY/setup.sh" --audio 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "cli setup --audio blocked on unrelated at preflight"
+assert_run_contains "refusing to mutate unverified hardware for setup:audio (tier: unrelated)" "cli setup --audio blocked on unrelated at preflight"
+assert_run_contains "tier: unrelated" "cli setup --audio blocked on unrelated at preflight"
+assert_sudo_log_empty "$SANDBOX/cli-setup-audio-sudo.log" "cli setup --audio blocked on unrelated at preflight"
+assert_run_not_contains "Installing AVS Audio" "cli setup --audio blocked on unrelated post-gate marker absent"
+assert_setup_mode_644 "audio/install-audio.sh" "cli setup --audio blocked leaves audio installer non-executable"
+
+# 7e. Unknown tier (empty DMI fixture): ec --install blocked rc 1.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNKNOWN" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-ec-unknown-sudo.log" bash "$REPO_ROOT/ec/install-ec.sh" --install 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "cli ec --install blocked on unknown tier"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unknown)" "cli ec --install blocked on unknown tier"
+assert_run_contains "tier: unknown" "cli ec --install blocked on unknown tier"
+assert_sudo_log_empty "$SANDBOX/cli-ec-unknown-sudo.log" "cli ec --install blocked on unknown tier"
+assert_run_not_contains "Installing c640-ec-control to" "cli ec --install blocked on unknown tier post-gate marker absent"
+
+# 7f. Diagnostics stay reachable on unverified hardware (section 5
+# style, now with stubbed sudo): --check reaches a downstream marker
+# past check_dmi_board, prints no refusal, and never invokes sudo.
+# rc is not asserted here (audio --check may return 0 or 1 depending
+# on the host audio stack); the markers prove the path ran.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-power-check-sudo.log" bash "$REPO_ROOT/power/install-power.sh" --check 2>&1)"
+RUN_RC=$?
+assert_run_contains "tier: unrelated" "cli power --check on unrelated"
+assert_run_contains "Supported mem_sleep modes:" "cli power --check on unrelated downstream marker"
+assert_run_not_contains "refusing to mutate" "cli power --check on unrelated no refusal"
+assert_sudo_log_empty "$SANDBOX/cli-power-check-sudo.log" "cli power --check on unrelated invokes no sudo"
+
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-keyboard-check-sudo.log" bash "$REPO_ROOT/keyboard/install-keyboard.sh" --check 2>&1)"
+RUN_RC=$?
+assert_run_contains "tier: unrelated" "cli keyboard --check on unrelated"
+assert_run_contains "Keyboard hwdb mapping is" "cli keyboard --check on unrelated downstream marker"
+assert_run_not_contains "refusing to mutate" "cli keyboard --check on unrelated no refusal"
+assert_sudo_log_empty "$SANDBOX/cli-keyboard-check-sudo.log" "cli keyboard --check on unrelated invokes no sudo"
+
+# Pin USER to the current user (and clear SUDO_USER) so the audio
+# check's wpctl session probe takes its direct-user branch instead of
+# a sudo -u branch; the sudo log must stay empty either way.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-audio-check-sudo.log" SUDO_USER='' USER="$(id -un)" bash "$REPO_ROOT/audio/install-audio.sh" --check 2>&1)"
+RUN_RC=$?
+assert_run_contains "tier: unrelated" "cli audio --check on unrelated"
+assert_run_contains "AVS Kernel Modules:" "cli audio --check on unrelated downstream marker"
+assert_run_contains "UCM Fallback Symlinks" "cli audio --check on unrelated downstream marker"
+assert_run_not_contains "refusing to mutate" "cli audio --check on unrelated no refusal"
+assert_sudo_log_empty "$SANDBOX/cli-audio-check-sudo.log" "cli audio --check on unrelated invokes no sudo"
+
+# Graphics --cycle-dpms is exempt from the gate (runtime path): non-dry
+# with stubbed sudo must exit 0 with no refusal and run the DPMS cycle.
+# Host-dependent sudo attempt: with no/low CDCLK (e.g. no debugfs i915
+# counters, as on a VM) the VT fallback logs a chvt attempt (or gdbus
+# when a GDM bus exists); on a host whose CDCLK is already elevated
+# and which has no GDM bus, no sudo attempt happens at all and the
+# "CDCLK successfully raised" line is the behavioural proof instead.
+RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-graphics-cycle-sudo.log" bash "$REPO_ROOT/scripts/fix-graphics.sh" --cycle-dpms 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "cli graphics --cycle-dpms non-dry exempt on unrelated"
+assert_run_not_contains "refusing to mutate" "cli graphics --cycle-dpms non-dry exempt on unrelated"
+assert_run_contains "Attempting DPMS display cycle" "cli graphics --cycle-dpms non-dry exempt on unrelated"
+if { [ -f "$SANDBOX/cli-graphics-cycle-sudo.log" ] && grep -qE 'chvt|gdbus' "$SANDBOX/cli-graphics-cycle-sudo.log"; } \
+    || printf '%s' "$RUN_OUT" | grep -qF -- "CDCLK successfully raised"; then
+    ok
+else
+    fail "cli graphics --cycle-dpms non-dry exempt on unrelated: no sudo chvt/gdbus attempt and no raised-CDCLK marker (output: $RUN_OUT)"
+fi
+
+# 7g. EC sub-gate independence: source a copy of the EC installer with
+# only the bottom dispatch case stripped (copy only; the real file is
+# untouched), stub install_ec_tools, then call the sub-installers
+# directly. Each must gate on its own (rc 1, refusal printed, post-gate
+# section absent, stub sudo untouched) even though the top-level
+# install dispatch never ran. Sourcing needs `set --` first so the
+# installer's own argument loop sees no arguments. The payload files
+# the sub-installers check before their first sudo (ec/systemd/** for
+# battery; ec/systemd/user/ + power/systemd/user/ service and
+# power/kbd-follow-idle.sh for kbd) are copied too, so an ungated
+# sub-installer would proceed to the stubbed sudo and fail the
+# sudo-empty assert instead of returning early on a missing payload.
+EC_SOURCE_COPY="$SANDBOX/ec-source-copy"
+mkdir -p "$EC_SOURCE_COPY/ec/systemd/user" "$EC_SOURCE_COPY/lib" "$EC_SOURCE_COPY/power/systemd/user"
+cp "$REPO_ROOT"/lib/*.sh "$EC_SOURCE_COPY/lib/"
+cp "$REPO_ROOT/ec/install-ec.sh" "$EC_SOURCE_COPY/ec/install-ec.sh"
+cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c640-ec-sleep.sh" "$EC_SOURCE_COPY/ec/systemd/"
+cp "$REPO_ROOT/ec/systemd/user/kbd-backlight-follow-idle.service" "$EC_SOURCE_COPY/ec/systemd/user/"
+cp "$REPO_ROOT/power/kbd-follow-idle.sh" "$EC_SOURCE_COPY/power/"
+cp "$REPO_ROOT/power/systemd/user/kbd-backlight-follow-idle.service" "$EC_SOURCE_COPY/power/systemd/user/"
+sed -i '/^case "\$ACTION" in$/,$d' "$EC_SOURCE_COPY/ec/install-ec.sh"
+if grep -q '^enable_kbd_follow_idle()' "$EC_SOURCE_COPY/ec/install-ec.sh"; then
+    ok
+else
+    fail "ec sourced-copy probe setup: enable_kbd_follow_idle missing after strip"
+fi
+if ! grep -q '^case "$ACTION" in$' "$EC_SOURCE_COPY/ec/install-ec.sh"; then
+    ok
+else
+    fail "ec sourced-copy probe setup: bottom dispatch still present after strip"
+fi
+
+RUN_RC=0
+RUN_OUT="$(
+    (
+        export CROS_DMI_DIR="$FIX_UNRELATED_QEMU"
+        export DRY_RUN=0
+        export CROS_ENABLEMENT_ALLOW_UNVERIFIED=0
+        export PATH="$SANDBOX/bin:$PATH"
+        export SUDO_STUB_LOG="$SANDBOX/cli-ec-subgate-sudo.log"
+        set --
+        # shellcheck disable=SC1091 # sandbox copy generated just above; path is not in the checkout
+        source "$EC_SOURCE_COPY/ec/install-ec.sh"
+        set +e
+        install_ec_tools() { return 0; }
+        enable_battery_service 85
+        batt_rc=$?
+        printf 'EC_BATTERY_RC=%s\n' "$batt_rc"
+        enable_kbd_follow_idle
+        kbd_rc=$?
+        printf 'EC_KBD_RC=%s\n' "$kbd_rc"
+    ) 2>&1
+)" || RUN_RC=$?
+assert_run_contains "EC_BATTERY_RC=1" "cli ec sub-gate enable_battery_service independent gate"
+assert_run_contains "EC_KBD_RC=1" "cli ec sub-gate enable_kbd_follow_idle independent gate"
+assert_run_contains "refusing to mutate unverified hardware for ec (tier: unrelated)" "cli ec sub-gate independent gate refusal"
+assert_run_not_contains "Enabling 85% Battery Protection Service" "cli ec sub-gate enable_battery_service post-gate marker absent"
+assert_run_not_contains "Enabling optional keyboard backlight follow-screen-dim" "cli ec sub-gate enable_kbd_follow_idle post-gate marker absent"
+assert_sudo_log_empty "$SANDBOX/cli-ec-subgate-sudo.log" "cli ec sub-gate independent gate invokes no sudo"
 
 echo ""
 echo "syscheck gating tests: $PASS passed, $FAIL failed"
