@@ -22,6 +22,40 @@ export LOG_FILE="${LOG_FILE:-/tmp/rollback-test.log}"
 
 PASS=0
 FAIL=0
+SKIP=0
+
+# Sandboxes are unique per run (mktemp -d) and removed by the EXIT trap, so
+# a rerun after a sudo run never trips over root-owned leftovers and
+# concurrent runs cannot delete each other's directories.
+CLEANUP_DIRS=()
+cleanup() {
+    local dir
+    for dir in "${CLEANUP_DIRS[@]}"; do
+        [ -n "$dir" ] || continue
+        sudo rm -rf -- "$dir" 2> /dev/null || true
+    done
+}
+trap cleanup EXIT
+
+make_sandbox() {
+    # $1=variable name to receive the path. Deliberately not a command
+    # substitution: that runs in a subshell, where CLEANUP_DIRS+= would be
+    # lost and the EXIT trap would never remove the directory.
+    local dir
+    dir="$(mktemp -d "${TMPDIR:-/tmp}/rollback-test-XXXXXX")"
+    CLEANUP_DIRS+=("$dir")
+    printf -v "$1" '%s' "$dir"
+}
+
+as_root() {
+    # Sandbox files created by backup.sh under sudo are root-owned; only
+    # escalate when the suite itself is not already running as root.
+    if [ "$(id -u)" -eq 0 ]; then
+        "$@"
+    else
+        sudo "$@"
+    fi
+}
 
 fail() {
     echo "FAIL: $1"
@@ -30,6 +64,46 @@ fail() {
 
 ok() {
     PASS=$((PASS + 1))
+}
+
+skip() {
+    # $1=reason. Counted so an environment-limited check is distinguishable
+    # from a pass in the summary.
+    echo "SKIP: $1"
+    SKIP=$((SKIP + 1))
+}
+
+run_test() {
+    # $1=test function. errexit is off for the whole body so one broken test
+    # cannot abort the suite, but that alone would mask a mid-test failure
+    # followed by a successful command. With errtrace enabled the ERR trap
+    # is inherited by functions and records the first unexpected failure;
+    # expected-failure idioms (cmd || ..., if ! cmd, conditions) never
+    # trigger ERR, so there are no false positives.
+    local rc=0 err_rc=0 prev_errtrace=0 prev_err_trap
+    prev_err_trap="$(trap -p ERR)"
+    case "$-" in
+        *E*) prev_errtrace=1 ;;
+    esac
+    set -E
+    trap 'err_rc=99' ERR
+    set +e
+    "$1"
+    rc=$?
+    set -e
+    trap - ERR
+    if [ -n "$prev_err_trap" ]; then
+        eval "$prev_err_trap"
+    fi
+    if [ "$prev_errtrace" -eq 0 ]; then
+        set +E
+    fi
+    if [ "$rc" -eq 0 ] && [ "$err_rc" -ne 0 ]; then
+        rc=$err_rc
+    fi
+    if [ "$rc" -ne 0 ]; then
+        fail "$1 aborted with rc=$rc"
+    fi
 }
 
 assert_eq() {
@@ -50,15 +124,148 @@ assert_contains() {
     fi
 }
 
+assert_file_unchanged() {
+    # $1=file $2=before-copy $3=message
+    if cmp -s "$1" "$2"; then
+        ok
+    else
+        fail "$3"
+    fi
+}
+
+assert_recorded_target() {
+    # $1=manifest $2=target $3=message - exact list membership; a substring
+    # check would accept libfprint-2.so.2 as a match for libfprint-2.so.2.0.0.
+    if python3 -c '
+import json, sys
+records = json.load(open(sys.argv[1])).get("records", [])
+sys.exit(0 if any(isinstance(r, dict) and r.get("target") == sys.argv[2] for r in records) else 1)
+' "$1" "$2"; then
+        ok
+    else
+        fail "$3 (missing target: '$2')"
+    fi
+}
+
+install_sudo_shim() {
+    # $1=sandbox: a sudo that just runs the command, so PATH-pinned stubs
+    # (systemctl/gpasswd) are honored inside rollback's python subprocesses.
+    mkdir -p "$1/stub"
+    cat > "$1/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+    case "${1:-}" in
+        -n) shift ;;
+        -u) shift 2 ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+install_ec_stubs() {
+    # $1=sandbox: stubs so install/uninstall_ec_tools never touch the real
+    # system; every invocation is appended to ${STUB_CALL_LOG}.
+    mkdir -p "$1/stub"
+    local cmd
+    for cmd in install tee udevadm usermod groupadd chmod systemctl gpasswd rm; do
+        cat > "$1/stub/$cmd" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "$cmd \$*" >> "\${STUB_CALL_LOG:-/dev/null}"
+exit 0
+EOF
+        chmod +x "$1/stub/$cmd"
+    done
+    cat > "$1/stub/id" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "id $*" >> "${STUB_CALL_LOG:-/dev/null}"
+case "${1:-}" in
+    -nG) printf '%s\n' "${STUB_USER_GROUPS:-users}" ;;
+esac
+exit 0
+EOF
+    chmod +x "$1/stub/id"
+    cat > "$1/stub/getent" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "getent $*" >> "${STUB_CALL_LOG:-/dev/null}"
+case "${1:-}" in
+    group) exit 0 ;;
+    passwd) printf 'testuser:x:1000:1000::/home/testuser:/bin/bash\n' ;;
+esac
+exit 0
+EOF
+    chmod +x "$1/stub/getent"
+    # pretend no udev rule references the group (this host may have real ones)
+    cat > "$1/stub/grep" << 'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *"/etc/udev/rules.d/"*) exit 1 ;;
+esac
+exec /bin/grep "$@"
+EOF
+    chmod +x "$1/stub/grep"
+    install_sudo_shim "$1"
+}
+
+install_systemctl_stub() {
+    # $1=sandbox: succeeds for every verb and logs each invocation to
+    # ${STUB_SYSTEMCTL_LOG:-/dev/null} so tests can prove what was called.
+    mkdir -p "$1/stub"
+    cat > "$1/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+exit 0
+EOF
+    chmod +x "$1/stub/systemctl"
+}
+
+install_gpasswd_stub() {
+    # $1=sandbox [$2=exit code]: logs invocations so tests can prove the
+    # real group database was never touched.
+    mkdir -p "$1/stub"
+    cat > "$1/stub/gpasswd" << EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "\${STUB_GPASSWD_LOG:-/dev/null}"
+exit ${2:-0}
+EOF
+    chmod +x "$1/stub/gpasswd"
+}
+
+install_systemctl_state_stub() {
+    # $1=sandbox: systemctl whose per-verb result comes from STUB_<VERB>_RC
+    # (is-enabled/is-active default to 1 = not enabled/active) and which
+    # logs every invocation to STUB_SYSTEMCTL_LOG.
+    mkdir -p "$1/stub"
+    cat > "$1/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+case "${1:-}" in
+    cat) exit "${STUB_CAT_RC:-0}" ;;
+    enable) exit "${STUB_ENABLE_RC:-0}" ;;
+    disable) exit "${STUB_DISABLE_RC:-0}" ;;
+    start) exit "${STUB_START_RC:-0}" ;;
+    stop) exit "${STUB_STOP_RC:-0}" ;;
+    is-enabled) exit "${STUB_IS_ENABLED_RC:-1}" ;;
+    is-active) exit "${STUB_IS_ACTIVE_RC:-1}" ;;
+    daemon-reload) exit "${STUB_DAEMON_RELOAD_RC:-0}" ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$1/stub/systemctl"
+}
+
 # Sandbox helper: run a backup.sh snippet with sandboxed dirs and an
-# extended ALLOWED_PREFIXES so targets under the sandbox stay in scope.
+# ALLOWED_PREFIXES restricted to the sandbox (out-of-scope tests use a
+# second fake directory instead of real /etc or /usr).
 run_sandboxed() {
-    # $1=sandbox, remaining args passed to bash -c "$1" _ "$REPO_ROOT" "$sandbox" ...
+    # $1=sandbox, $2=snippet, remaining args become $3.. in the snippet
     local sandbox="$1"
     shift
     CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
         CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
-        CROS_ENABLEMENT_ALLOWED_PREFIXES="/tmp/rollback-test-* /etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/" \
+        CROS_ENABLEMENT_ALLOWED_PREFIXES="$sandbox/" \
         CROS_ENABLEMENT_INSTALLED_TESTS_PREFIXES="$sandbox/root/usr/libexec/installed-tests/ $sandbox/root/usr/share/installed-tests/" \
         LOG_FILE="$sandbox/log.txt" \
         bash -c "$1" _ "$REPO_ROOT" "$sandbox" "${@:2}"
@@ -191,12 +398,37 @@ assert_corrupt_list_result() {
     fi
 }
 
+# Run a sandboxed snippet, capturing combined output to $2 and echoing its
+# exit code. Lets failure-path tests assert rc!=0 without tripping the
+# suite's set -e.
+run_sandboxed_capture() {
+    # The OR-list is enough to survive errexit; never toggle it globally or
+    # a caller's set -e state leaks out of this helper. Extra args become
+    # $3.. in the snippet.
+    local sandbox="$1" outfile="$2" snippet="$3"
+    shift 3
+    local rc=0
+    run_sandboxed "$sandbox" "$snippet" "$@" > "$outfile" 2>&1 || rc=$?
+    echo "$rc"
+}
+
+# Bounded variant of run_sandboxed_capture: a manifest path that gets
+# opened when it must not (a FIFO would block forever) fails the suite with
+# rc=124 instead of hanging it. Delegates to run_sandboxed so the sandbox
+# environment lives in exactly one place.
+run_sandboxed_timeout() {
+    local sandbox="$1" seconds="$2" snippet="$3" wrapped rc=0
+    printf -v wrapped 'timeout %s bash -c %q _ "$1" "$2"' "$seconds" "$snippet"
+    run_sandboxed "$sandbox" "$wrapped" > "$sandbox/out.txt" 2>&1 || rc=$?
+    echo "$rc"
+}
+
 # ---------------------------------------------------------------------------
 # 1. install -> uninstall of a pre-existing file restores the original bytes
 # ---------------------------------------------------------------------------
 test_restore_existing() {
-    local sandbox="/tmp/rollback-test-restore"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
     echo "ORIGINAL" > "$sandbox/etc/demo.conf"
 
@@ -221,8 +453,8 @@ test_restore_existing() {
 # 2. newly-created file is removed on rollback
 # ---------------------------------------------------------------------------
 test_remove_new_file() {
-    local sandbox="/tmp/rollback-test-newfile"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
 
     run_sandboxed "$sandbox" '
@@ -248,11 +480,12 @@ test_remove_new_file() {
 # 3. double install keeps the FIRST backup; rollback restores the original
 # ---------------------------------------------------------------------------
 test_double_install() {
-    local sandbox="/tmp/rollback-test-double"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
     echo "ORIGINAL" > "$sandbox/etc/demo.conf"
 
+    local i
     for i in 1 2; do
         run_sandboxed "$sandbox" '
             source "$1/lib/backup.sh"
@@ -276,15 +509,19 @@ test_double_install() {
 # 4. out-of-scope / dangerous targets are skipped and stay in the manifest
 # ---------------------------------------------------------------------------
 test_scope_protection() {
-    local sandbox="/tmp/rollback-test-scope"
-    rm -rf "$sandbox"
-    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/var/log"
+    local sandbox outside
+    make_sandbox sandbox
+    make_sandbox outside
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$outside/var/log" "$outside/share"
+    echo "OUTSIDE-ORIGINAL" > "$outside/var/log/foo.log"
+    echo "OUTSIDE-DEMO" > "$outside/share/test-demo.txt"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
-        backup_file_manifest_aware "/var/log/foo.log" "demo"
-        backup_file_manifest_aware "/usr/share/test-demo.txt" "demo"
-    '
+        backup_file_manifest_aware "$2/etc/in-scope.conf" "demo"
+        backup_file_manifest_aware "$3/var/log/foo.log" "demo"
+        backup_file_manifest_aware "$3/share/test-demo.txt" "demo"
+    ' "$outside"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
@@ -293,15 +530,21 @@ test_scope_protection() {
 
     local remaining
     remaining="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$sandbox/manifest/install-manifest.json")"
-    assert_eq "1" "$remaining" "out-of-scope targets remain in the manifest"
+    assert_eq "2" "$remaining" "out-of-scope targets remain in the manifest"
+    assert_eq "OUTSIDE-ORIGINAL" "$(cat "$outside/var/log/foo.log")" "out-of-scope file left untouched"
+    if [ -e "$sandbox/etc/in-scope.conf" ]; then
+        fail "in-scope created-then-gone record should have been dropped"
+    else
+        ok
+    fi
 }
 
 # ---------------------------------------------------------------------------
 # 5. symlinks are restored as symlinks
 # ---------------------------------------------------------------------------
 test_symlink_restore() {
-    local sandbox="/tmp/rollback-test-symlink"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
     echo "TARGET-BODY" > "$sandbox/etc/real-file"
     ln -s real-file "$sandbox/etc/liblink"
@@ -330,8 +573,8 @@ test_symlink_restore() {
 # 6. meson install plan backs up every destination, installed-tests filtered
 # ---------------------------------------------------------------------------
 test_meson_plan() {
-    local sandbox="/tmp/rollback-test-plan"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
         "$sandbox/root/usr/lib" "$sandbox/root/usr/share"
     touch "$sandbox/root/usr/lib/libfprint-2.so.2.0.0" \
@@ -356,13 +599,14 @@ EOF
         backup_meson_install_plan "$2/build" "demo"
     '
 
+    local manifest="$sandbox/manifest/install-manifest.json"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/lib/libfprint-2.so.2.0.0" "plan records the .so.2.0.0"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/lib/libfprint-2.so.2" "plan records the soname symlink"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/lib/libfprint-2.so" "plan records the .so symlink"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/lib/pkgconfig/libfprint-2.pc" "plan records the .pc file"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/share/gir-1.0/FPrint-2.0.gir" "plan records the .gir file"
     local records
-    records="$(python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$sandbox/manifest/install-manifest.json")"
-    assert_contains "$sandbox/root/usr/lib/libfprint-2.so.2.0.0" "$records" "plan records the .so.2.0.0"
-    assert_contains "$sandbox/root/usr/lib/libfprint-2.so.2" "$records" "plan records the soname symlink"
-    assert_contains "$sandbox/root/usr/lib/libfprint-2.so" "$records" "plan records the .so symlink"
-    assert_contains "$sandbox/root/usr/lib/pkgconfig/libfprint-2.pc" "$records" "plan records the .pc file"
-    assert_contains "$sandbox/root/usr/share/gir-1.0/FPrint-2.0.gir" "$records" "plan records the .gir file"
+    records="$(python3 -c 'import json,sys; print(json.dumps([r["target"] for r in json.load(open(sys.argv[1]))["records"]]))' "$manifest")"
     if printf '%s' "$records" | grep -q "installed-tests"; then
         fail "installed-tests destinations must be filtered out"
     else
@@ -374,16 +618,18 @@ EOF
 # 7. service records are removed from the manifest after rollback
 # ---------------------------------------------------------------------------
 test_service_manifest() {
-    local sandbox="/tmp/rollback-test-service"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
+    install_sudo_shim "$sandbox"
+    install_systemctl_stub "$sandbox"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     '
 
-    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
 import json, sys
 mp = sys.argv[1]
 d = json.load(open(mp))
@@ -395,6 +641,7 @@ json.dump(d, open(mp, "w"), indent=2)
 EOF
 
     run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
         source "$1/lib/backup.sh"
         rollback_component "demo"
     '
@@ -403,19 +650,25 @@ EOF
     services="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
     assert_eq "0" "$services" "service record removed from manifest after rollback"
     assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "file record removed after rollback"
+    # Compare as a multiset: the exact call set matters, its order does not.
+    # No "cat": a nonzero cat is not proof of anything and is never consulted.
+    local expected
+    expected="$(printf 'disable demo.service\nstop demo.service' | sort)"
+    assert_eq "$expected" "$(sort "$sandbox/systemctl.log")" "service state restored through the stubbed systemctl"
 }
 
 # ---------------------------------------------------------------------------
 # 8. group membership: record is written with was_member and user
 # ---------------------------------------------------------------------------
 test_group_manifest() {
-    local sandbox="/tmp/rollback-test-group"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
-        manifest_add_group "plugdev" "testuser" "demo"
+        # explicit 0 keeps the test hermetic (no id -nG on the host users)
+        manifest_add_group "plugdev" "testuser" "demo" "0"
     '
 
     local groups
@@ -428,14 +681,14 @@ test_group_manifest() {
 # 9. legacy manifest (1.0) rollback does not crash
 # ---------------------------------------------------------------------------
 test_legacy_manifest() {
-    local sandbox="/tmp/rollback-test-legacy"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc"
-    echo '{"version":"1.0","records":[{"target":"/tmp/rollback-test-legacy/etc/legacy.conf","component":"demo","was_existing":true}]}' \
+    echo "{\"version\":\"1.0\",\"records\":[{\"target\":\"$sandbox/etc/legacy.conf\",\"component\":\"demo\",\"was_existing\":true}]}" \
         > "$sandbox/manifest/install-manifest.json"
     echo "LEGACY" > "$sandbox/etc/legacy.conf"
-    mkdir -p "$sandbox/backups/20260101_000000000000000/tmp/rollback-test-legacy/etc"
-    echo "ORIGINAL" > "$sandbox/backups/20260101_000000000000000/tmp/rollback-test-legacy/etc/legacy.conf"
+    mkdir -p "$sandbox/backups/20260101_000000000000000${sandbox}/etc"
+    echo "ORIGINAL" > "$sandbox/backups/20260101_000000000000000${sandbox}/etc/legacy.conf"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
@@ -450,17 +703,18 @@ test_legacy_manifest() {
 #     be removed on uninstall even after a reinstall overwrote the state)
 # ---------------------------------------------------------------------------
 test_group_reinstall_first_wins() {
-    local sandbox="/tmp/rollback-test-group-reinstall"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
 
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
-        manifest_add_group "plugdev" "testuser" "demo"
+        # explicit 0 keeps the test independent of the host user database
+        manifest_add_group "plugdev" "testuser" "demo" "0"
     '
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
-        # reinstall: user is now a member (state WE created) — must NOT
+        # reinstall: user is now a member (state WE created) - must NOT
         # overwrite the original was_member=false record
         manifest_add_group "plugdev" "testuser" "demo" "1"
     '
@@ -476,8 +730,8 @@ test_group_reinstall_first_wins() {
 #     unit that was disabled before the original install)
 # ---------------------------------------------------------------------------
 test_service_reinstall_first_wins() {
-    local sandbox="/tmp/rollback-test-svc-reinstall"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
 
     printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled|is-active) [ -e "${STUB_UNIT_STATE_FILE:-}" ] && exit 0 || exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
@@ -507,24 +761,3131 @@ test_service_reinstall_first_wins() {
 #     retry the removal)
 # ---------------------------------------------------------------------------
 test_group_remove_keeps_record_on_failure() {
-    local sandbox="/tmp/rollback-test-grp-fail"
-    rm -rf "$sandbox"
+    local sandbox
+    make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    install_sudo_shim "$sandbox"
+    install_gpasswd_stub "$sandbox" 1
+    # the user is still a member, so the failed removal must keep the record
+    printf '#!/usr/bin/env bash\ncase "$1" in -nG) printf "%%s\\n" "cros-testgrp" ;; esac\nexit 0\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
 
     run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_GPASSWD_LOG="$2/gpasswd.log"
         source "$1/lib/backup.sh"
-        manifest_add_group "cros-testgrp" "nobody" "demo"
-        # nobody is not a member of the (nonexistent) group -> gpasswd fails
+        manifest_add_group "cros-testgrp" "nobody" "demo" "0"
+        # stub gpasswd fails, like a nonexistent group on a real system
         remove_group_membership "cros-testgrp" "nobody" "demo"
     '
 
     local groups
     groups="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")"
     assert_contains '"group": "cros-testgrp"' "$groups" "group record kept when gpasswd fails"
+    assert_contains "-d nobody cros-testgrp" "$(cat "$sandbox/gpasswd.log")" "gpasswd was invoked through the stub"
 }
 
 # ---------------------------------------------------------------------------
-# 13. backup-restore.sh --list shows every record of a populated manifest
+# 13. failed cp must fail the backup (and a set -e caller) before anything
+#     is recorded, leaving the target untouched
+# ---------------------------------------------------------------------------
+test_backup_cp_failure() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "cp" ]; then
+    echo "stub sudo: simulated cp failure" >&2
+    exit 1
+fi
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        set -e
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        echo "SHOULD-NOT-REACH"
+    ')"
+    if [ "$rc" -ne 0 ]; then
+        ok
+    else
+        fail "failed cp must make the backup fail (rc=$rc)"
+    fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "target untouched after failed backup"
+    if grep -q "SHOULD-NOT-REACH" "$sandbox/out.txt"; then
+        fail "set -e caller must abort after a failed backup"
+    else
+        ok
+    fi
+    assert_contains "Failed to back up" "$(cat "$sandbox/out.txt")" "failed cp is reported loudly"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        local records
+        records="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")"
+        assert_eq "0" "$records" "failed backup must not record a manifest entry"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 14. originally-existing target deleted after install is restored from
+#     its backup on rollback (regular file, symlink, parent dir gone)
+# ---------------------------------------------------------------------------
+test_missing_original_restores() {
+    # regular file
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    rm "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "missing original file restored from backup"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "restored missing file drops its record"
+
+    # symlink (original becomes dangling once its target is removed)
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "TARGET-BODY" > "$sandbox/etc/real-file"
+    ln -s real-file "$sandbox/etc/liblink"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/liblink" "demo"
+    '
+
+    rm "$sandbox/etc/liblink" "$sandbox/etc/real-file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+
+    if [ -L "$sandbox/etc/liblink" ] && [ "$(readlink "$sandbox/etc/liblink")" = "real-file" ]; then
+        ok
+    else
+        fail "missing dangling symlink should be recreated as a symlink"
+    fi
+
+    # parent directory gone entirely
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/sub" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/sub/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/sub/demo.conf" "demo"
+    '
+
+    echo "CUSTOM" > "$sandbox/etc/sub/demo.conf"
+    rm -rf "${sandbox:?}/etc"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/sub/demo.conf")" "missing original restored with parent recreated"
+}
+
+# ---------------------------------------------------------------------------
+# 15. missing originally-existing target with no usable backup: keep the
+#     record and fail the rollback
+# ---------------------------------------------------------------------------
+test_missing_original_no_backup() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+
+    rm "$sandbox/etc/demo.conf"
+    as_root rm -rf "$sandbox/backups"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then
+        ok
+    else
+        fail "missing original without backup must fail rollback (rc=$rc)"
+    fi
+    assert_contains "no backup was found" "$(cat "$sandbox/out.txt")" "missing original without backup is reported"
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then
+        ok
+    else
+        fail "target must stay missing when there is no backup to restore"
+    fi
+    local records
+    records="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1" "$records" "unrecoverable record is kept for retry"
+}
+
+# ---------------------------------------------------------------------------
+# 16. corrupt manifest: every writer/reader aborts nonzero and preserves
+#     the file byte-for-byte; no poisoning re-backup is recorded
+# ---------------------------------------------------------------------------
+test_corrupt_manifest_writers() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "CUSTOMIZED" > "$sandbox/etc/demo.conf"
+    printf '{invalid json\n' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  is-enabled|is-active) exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest_add_entry must abort on a corrupt manifest (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest preserved byte-for-byte after manifest_add_entry"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest_add_service must abort on a corrupt manifest (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest preserved byte-for-byte after manifest_add_service"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest_add_group must abort on a corrupt manifest (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest preserved byte-for-byte after manifest_add_group"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        remove_group_membership "plugdev" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "remove_group_membership must abort on a corrupt manifest (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest preserved byte-for-byte after remove_group_membership"
+
+    # backup_file_manifest_aware must abort BEFORE backing up, so the
+    # customized file is not re-recorded as a pre-install "original".
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "backup_file_manifest_aware must abort on a corrupt manifest (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest preserved byte-for-byte after backup_file_manifest_aware"
+    local backup_count
+    backup_count="$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)"
+    assert_eq "0" "$backup_count" "no poisoning re-backup is created for a corrupt manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 17. manifest_has_target distinguishes corrupt (rc=2) from absent (rc=1)
+# ---------------------------------------------------------------------------
+test_manifest_has_target_corrupt_vs_absent() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+
+    local has_rc_file="$sandbox/has.rc"
+    run_has_target() {
+        rm -f "$has_rc_file" "$sandbox/has.err"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" || rc=$?
+            echo "$rc" > "$2/has.rc"
+        '
+    }
+
+    # no manifest file at all: absent
+    run_has_target
+    assert_eq "1" "$(cat "$has_rc_file")" "missing manifest is absent (rc=1)"
+
+    # valid manifest without the target: absent
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}' > "$sandbox/manifest/install-manifest.json"
+    run_has_target
+    assert_eq "1" "$(cat "$has_rc_file")" "untracked target is absent (rc=1)"
+
+    # valid manifest with the target: tracked
+    printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"demo","was_existing":true}]}' "$sandbox" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_has_target
+    assert_eq "0" "$(cat "$has_rc_file")" "tracked target is found (rc=0)"
+
+    # legacy manifest without services/groups lists: still tracked
+    printf '{"version":"1.0","records":[{"target":"%s/etc/demo.conf","component":"demo","was_existing":true}]}' "$sandbox" \
+        > "$sandbox/manifest/install-manifest.json"
+    run_has_target
+    assert_eq "0" "$(cat "$has_rc_file")" "legacy manifest without lists is tracked (rc=0)"
+
+    # corrupt manifest: distinct abort code, loudly reported
+    printf '{invalid json\n' > "$sandbox/manifest/install-manifest.json"
+    run_has_target
+    assert_eq "2" "$(cat "$has_rc_file")" "corrupt manifest is distinct from absent (rc=2)"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/has.err")" "corrupt manifest is reported on stderr"
+}
+
+# ---------------------------------------------------------------------------
+# 18. per-record isolation: one failing record (socket "backup") keeps its
+#     record and fails the run, but its sibling is still restored
+# ---------------------------------------------------------------------------
+test_rollback_per_record_isolation() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL-A" > "$sandbox/etc/a.conf"
+    echo "ORIGINAL-B" > "$sandbox/etc/b.conf"
+
+    # back up the bad record first so it is processed first on rollback
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/b.conf" "demo"
+        backup_file_manifest_aware "$2/etc/a.conf" "demo"
+    '
+
+    echo "CUSTOM-A" > "$sandbox/etc/a.conf"
+    echo "CUSTOM-B" > "$sandbox/etc/b.conf"
+
+    python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$sandbox/bad.sock"
+
+    as_root python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/bad.sock" << 'EOF'
+import json, sys
+mp, sock = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"].endswith("/b.conf"):
+        r["backup_path"] = sock
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "rollback with a failing record must return nonzero (rc=$rc)"; fi
+    assert_contains "Rollback failed" "$(cat "$sandbox/out.txt")" "failing record is reported loudly"
+    assert_eq "ORIGINAL-A" "$(cat "$sandbox/etc/a.conf")" "sibling record still restored despite the failure"
+    assert_eq "CUSTOM-B" "$(cat "$sandbox/etc/b.conf")" "bogus backup must not destroy the current target"
+
+    local kept_b kept_a
+    kept_b="$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and r.get("target") == sys.argv[2] for r in json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json" "$sandbox/etc/b.conf")"
+    assert_eq "True" "$kept_b" "failed record is retained in the manifest"
+    kept_a="$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and r.get("target") == sys.argv[2] for r in json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json" "$sandbox/etc/a.conf")"
+    assert_eq "False" "$kept_a" "successful sibling record must be dropped from the manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 19. rollback of a component with no matching records warns (rc=0)
+# ---------------------------------------------------------------------------
+test_rollback_zero_match_warns() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "other"
+    '
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "zero-match rollback warns but succeeds"
+    assert_contains "no manifest records matched component" "$(cat "$sandbox/out.txt")" "zero-match rollback warns on stderr"
+    assert_contains "nothing to rollback" "$(cat "$sandbox/out.txt")" "zero-match rollback says there is nothing to do"
+    local records
+    records="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1" "$records" "other-component record is kept on a zero-match rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 20. meson install plan: introspect failure / invalid JSON must return
+#     nonzero instead of silently recording nothing with rc=0
+# ---------------------------------------------------------------------------
+test_meson_plan_failure() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+
+    printf '#!/usr/bin/env bash\necho "stub meson: introspect failed" >&2\nexit 1\n' > "$sandbox/stub/meson"
+    chmod +x "$sandbox/stub/meson"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "failed meson introspect must return nonzero (rc=$rc)"; fi
+    assert_contains "meson introspect failed" "$(cat "$sandbox/out.txt")" "introspect failure is reported loudly"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        local records
+        records="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")"
+        assert_eq "0" "$records" "failed introspect records nothing"
+    else
+        ok
+    fi
+
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{bad json\n' > "$sandbox/build/meson-info/intro-installed.json"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "invalid install plan JSON must return nonzero (rc=$rc)"; fi
+    assert_contains "not valid JSON" "$(cat "$sandbox/out.txt")" "invalid install plan is reported loudly"
+
+    # zero-destination plan {} records nothing and must fail
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{}\n' > "$sandbox/build/meson-info/intro-installed.json"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "zero-destination install plan must return nonzero (rc=$rc)"; fi
+    assert_contains "no destinations" "$(cat "$sandbox/out.txt")" "zero-destination install plan is reported loudly"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        fail "zero-destination install plan must not create a manifest"
+    else
+        ok
+    fi
+
+    # meson binary missing (PATH with only the tools backup.sh needs)
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/nobin"
+    local cmd
+    for cmd in mkdir dirname python3 date; do
+        ln -s "$(command -v "$cmd")" "$sandbox/nobin/$cmd"
+    done
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/nobin"
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "missing meson binary must return nonzero (rc=$rc)"; fi
+    assert_contains "meson unavailable" "$(cat "$sandbox/out.txt")" "missing meson is reported loudly"
+}
+
+# ---------------------------------------------------------------------------
+# 21. dry-run policy: corrupt manifest warns loudly but never aborts a
+#     preview and never mutates (install aware, manifest_add_entry,
+#     rollback)
+# ---------------------------------------------------------------------------
+test_dry_run_corrupt_policy() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$sandbox/etc/demo.conf"
+    printf '{invalid json\n' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run install preview must not abort on a corrupt manifest"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "dry-run install preview warns about the corrupt manifest"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run aware leaves the corrupt manifest untouched"
+    local backup_count
+    backup_count="$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)"
+    assert_eq "0" "$backup_count" "dry-run aware creates no backup"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    assert_eq "0" "$rc" "dry-run manifest_add_entry stays a no-op success"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run manifest_add_entry leaves the manifest untouched"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run rollback must not abort on a corrupt manifest"
+    assert_contains "Dry-run rollback" "$(cat "$sandbox/out.txt")" "dry-run rollback warns about the corrupt manifest"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run rollback leaves the corrupt manifest untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 22. dry-run rollback of a missing originally-existing target: rc=0, no
+#     resurrection, no mutation
+# ---------------------------------------------------------------------------
+test_dry_run_rollback_missing_target() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+
+    rm "$sandbox/etc/demo.conf"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run rollback of a missing target succeeds as a preview"
+    if [ ! -e "$sandbox/etc/demo.conf" ]; then
+        ok
+    else
+        fail "dry-run rollback must not resurrect the missing target"
+    fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run rollback does not mutate the manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 23. recorded (refreshed) backup deleted from disk: rollback must fail
+#     and keep the record instead of globbing back to the older V1 backup
+# ---------------------------------------------------------------------------
+test_recorded_backup_deleted() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "V1" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+
+    echo "V2" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo" 1
+    '
+
+    local v2backup
+    v2backup="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    as_root rm "$v2backup"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "rollback with a deleted recorded backup must fail (rc=$rc)"; fi
+    assert_contains "no backup was found" "$(cat "$sandbox/out.txt")" "deleted recorded backup is reported, not globbed around"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "target unchanged (V1 backup must not be restored)"
+    local records
+    records="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "1" "$records" "record kept when the recorded backup is gone"
+}
+
+# ---------------------------------------------------------------------------
+# 24. directory targets restore atomically with inner symlinks preserved
+#     (broken inner links included); a copy failure leaves the current
+#     target directory intact and leaves no temp siblings behind
+# ---------------------------------------------------------------------------
+test_dir_restore_atomic() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/appdir/sub" "$sandbox/backups" "$sandbox/manifest"
+    echo "INNER-ORIG" > "$sandbox/etc/appdir/inner.txt"
+    echo "SUB-ORIG" > "$sandbox/etc/appdir/sub/deep.txt"
+    ln -s inner.txt "$sandbox/etc/appdir/inner-link"
+    ln -s missing-target "$sandbox/etc/appdir/broken-link"
+    ln -s sub "$sandbox/etc/appdir/sub-link"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/appdir" "demo"
+    '
+
+    echo "CUSTOM" > "$sandbox/etc/appdir/inner.txt"
+    echo "CHANGED" > "$sandbox/etc/appdir/sub/deep.txt"
+    rm "$sandbox/etc/appdir/inner-link" "$sandbox/etc/appdir/broken-link" "$sandbox/etc/appdir/sub-link"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+
+    assert_eq "INNER-ORIG" "$(cat "$sandbox/etc/appdir/inner.txt")" "directory restore brings back inner file"
+    assert_eq "SUB-ORIG" "$(cat "$sandbox/etc/appdir/sub/deep.txt")" "directory restore brings back nested file"
+    if [ -L "$sandbox/etc/appdir/inner-link" ] && [ "$(readlink "$sandbox/etc/appdir/inner-link")" = "inner.txt" ]; then ok; else fail "inner symlink restored as a symlink"; fi
+    if [ -L "$sandbox/etc/appdir/broken-link" ] && [ "$(readlink "$sandbox/etc/appdir/broken-link")" = "missing-target" ]; then ok; else fail "broken inner symlink restored as a symlink"; fi
+    if [ -L "$sandbox/etc/appdir/sub-link" ] && [ "$(readlink "$sandbox/etc/appdir/sub-link")" = "sub" ]; then ok; else fail "inner dir symlink restored as a symlink"; fi
+    assert_eq "0" "$(find "$sandbox/etc" -name '.rollback-*' 2> /dev/null | wc -l)" "no temp siblings left after a successful dir restore"
+
+    # copy failure: a fifo inside the backup dir must fail this record
+    # (pre-walk rejects special files) with the target left intact
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/appdir" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIG" > "$sandbox/etc/appdir/inner.txt"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/appdir" "demo"
+    '
+
+    local backupdir
+    backupdir="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$sandbox/manifest/install-manifest.json")"
+    as_root mkfifo "$backupdir/bad.fifo"
+    echo "CUSTOM" > "$sandbox/etc/appdir/inner.txt"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "restore of a dir backup with a fifo entry must fail (rc=$rc)"; fi
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/appdir/inner.txt")" "failed atomic dir restore leaves the target intact"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "failed dir restore keeps its record"
+    assert_eq "0" "$(find "$sandbox/etc" -name '.rollback-*' 2> /dev/null | wc -l)" "no temp siblings left after a failed dir restore"
+}
+
+# ---------------------------------------------------------------------------
+# 25. malformed record/service types are isolated per-record (siblings
+#     still restored, bad records kept, rc=1, no traceback abort); a
+#     structurally corrupt "groups" aborts rollback before any mutation
+# ---------------------------------------------------------------------------
+test_malformed_types_isolation() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/a.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/a.conf" "demo"
+    '
+
+    echo "CUSTOM" > "$sandbox/etc/a.conf"
+
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"].append({"target": 123, "component": "demo", "was_existing": True})
+d.setdefault("services", []).append({"name": 123, "component": "demo", "was_enabled": True, "was_active": False})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "malformed records must fail the rollback run (rc=$rc)"; fi
+    assert_contains "malformed" "$(cat "$sandbox/out.txt")" "malformed records are reported"
+    if grep -q "Traceback" "$sandbox/out.txt"; then
+        fail "malformed records must not abort the run with a traceback"
+    else
+        ok
+    fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/a.conf")" "good sibling still restored despite malformed records"
+
+    local kept_target kept_service
+    kept_target="$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and r.get("target") == 123 for r in json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "True" "$kept_target" "malformed file record is kept"
+    kept_service="$(python3 -c 'import json,sys; print(any(isinstance(s, dict) and s.get("name") == 123 for s in json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "True" "$kept_service" "malformed service record is kept"
+
+    # groups-as-dict: structurally corrupt manifest aborts before mutation
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/a.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/a.conf" "demo"
+    '
+
+    echo "CUSTOM" > "$sandbox/etc/a.conf"
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["groups"] = {"bad": 1}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "rollback must abort on a structurally corrupt groups value (rc=$rc)"; fi
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "groups-as-dict is reported as a corrupt manifest"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "groups-as-dict manifest preserved byte-for-byte"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/a.conf")" "no file mutation when the manifest is structurally corrupt"
+}
+
+# ---------------------------------------------------------------------------
+# 26. service restore failure for a unit that still exists: logged, the
+#     service record is kept, the run fails, files are still processed
+# ---------------------------------------------------------------------------
+test_service_restore_failure() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  enable) echo "stub systemctl: enable denied" >&2; exit 1 ;;\n  *) exit 0 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+    install_sudo_shim "$sandbox"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d.setdefault("services", []).append({"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": False})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "failed systemctl enable for an existing unit must fail the run (rc=$rc)"; fi
+    assert_contains "[FAILED] systemctl enable demo.service failed" "$(cat "$sandbox/out.txt")" "service failure is logged loudly"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "file records still processed after a service failure"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "failed service record is kept for retry"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "successful file record is dropped despite the service failure"
+}
+
+# ---------------------------------------------------------------------------
+# 27. present target with no backup at all: rollback fails and keeps the
+#     record (target left intact)
+# ---------------------------------------------------------------------------
+test_present_target_no_backup() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    as_root rm -rf "$sandbox/backups"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "present target without a backup must fail rollback (rc=$rc)"; fi
+    assert_contains "no backup was found" "$(cat "$sandbox/out.txt")" "present target without backup is reported"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "present target left intact when no backup exists"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record kept when no backup exists"
+}
+
+# ---------------------------------------------------------------------------
+# 28. dry-run rollback mirrors real structural manifest validation:
+#     {"records":{}} warns in dry-run (rc=0, no mutation) just as a real
+#     rollback would fail on it
+# ---------------------------------------------------------------------------
+test_dry_run_rollback_structural_corrupt() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    printf '{"records":{}}\n' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run rollback preview succeeds despite structural corruption"
+    assert_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "dry-run rollback warns on structurally corrupt records"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run rollback leaves the structurally corrupt manifest untouched"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "dry-run rollback does not touch the target"
+}
+
+# ---------------------------------------------------------------------------
+# 29. was_existing must be a REAL boolean: null/0/missing/"false"/1 never
+#     unlink, rmtree or overwrite; the record is kept, rc=1, and a valid
+#     sibling record is still restored. A directory target is included.
+# ---------------------------------------------------------------------------
+test_was_existing_variants() {
+    local variant sandbox manifest target rc kept dropped
+    for variant in null zero missing string_false one backup_path_numeric; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "ORIGINAL" > "$target"
+        echo "SIBLING-ORIGINAL" > "$sandbox/etc/sibling.conf"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+            backup_file_manifest_aware "$2/etc/sibling.conf" "demo"
+        '
+        echo "CUSTOM" > "$target"
+        echo "SIBLING-CUSTOM" > "$sandbox/etc/sibling.conf"
+
+        as_root python3 - "$manifest" "$variant" "$target" << 'EOF'
+import json, sys
+mp, variant, target = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        if variant == "missing":
+            del r["was_existing"]
+        elif variant == "string_false":
+            r["was_existing"] = "false"
+        elif variant == "null":
+            r["was_existing"] = None
+        elif variant == "zero":
+            r["was_existing"] = 0
+        elif variant == "one":
+            r["was_existing"] = 1
+        elif variant == "backup_path_numeric":
+            r["backup_path"] = 123
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "record variant $variant must fail the rollback (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$target")" "record variant $variant must not remove/overwrite the target"
+        assert_eq "SIBLING-ORIGINAL" "$(cat "$sandbox/etc/sibling.conf")" "valid sibling restored despite $variant"
+        kept="$(python3 -c 'import json,sys; print(any(r.get("target") == sys.argv[2] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest" "$target")"
+        assert_eq "True" "$kept" "record variant $variant kept"
+        dropped="$(python3 -c 'import json,sys; print(any(r.get("target") == sys.argv[2] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest" "$sandbox/etc/sibling.conf")"
+        assert_eq "False" "$dropped" "successful sibling dropped despite $variant"
+    done
+
+    # directory target with a non-boolean was_existing must never be rmtree'd
+    for variant in null zero string_false one; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/appdir"
+        mkdir -p "$target" "$sandbox/backups" "$sandbox/manifest"
+        echo "INNER-ORIGINAL" > "$target/inner.txt"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/appdir" "demo"
+        '
+        echo "INNER-CUSTOM" > "$target/inner.txt"
+
+        as_root python3 - "$manifest" "$target" "$variant" << 'EOF'
+import json, sys
+mp, target, variant = sys.argv[1:4]
+value = {"null": None, "zero": 0, "string_false": "false", "one": 1}[variant]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["was_existing"] = value
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "directory with was_existing=$variant must fail the rollback (rc=$rc)"; fi
+        assert_eq "INNER-CUSTOM" "$(cat "$target/inner.txt")" "directory target not removed for was_existing=$variant"
+        if [ -d "$target" ]; then ok; else fail "directory target must survive was_existing=$variant"; fi
+        kept="$(python3 -c 'import json,sys; print(any(r.get("target") == sys.argv[2] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest" "$target")"
+        assert_eq "True" "$kept" "directory record kept for was_existing=$variant"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 29b. record identifiers must be non-empty strings: empty/numeric/missing
+#      target or component never mutates anything, keeps the record and
+#      fails the run while a valid sibling is still restored
+# ---------------------------------------------------------------------------
+test_record_identifier_variants() {
+    local variant sandbox manifest target rc kept count
+    for variant in target_empty target_numeric component_empty component_numeric component_missing; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "ORIGINAL" > "$target"
+        echo "SIBLING-ORIGINAL" > "$sandbox/etc/sibling.conf"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+            backup_file_manifest_aware "$2/etc/sibling.conf" "demo"
+        '
+        echo "CUSTOM" > "$target"
+        echo "SIBLING-CUSTOM" > "$sandbox/etc/sibling.conf"
+
+        as_root python3 - "$manifest" "$variant" "$target" << 'EOF'
+import json, sys
+mp, variant, target = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        if variant == "target_empty":
+            r["target"] = ""
+        elif variant == "target_numeric":
+            r["target"] = 123
+        elif variant == "component_empty":
+            r["component"] = ""
+        elif variant == "component_numeric":
+            r["component"] = 123
+        elif variant == "component_missing":
+            del r["component"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "identifier variant $variant must fail the rollback (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$target")" "identifier variant $variant must not mutate the target"
+        assert_eq "SIBLING-ORIGINAL" "$(cat "$sandbox/etc/sibling.conf")" "valid sibling restored despite $variant"
+        count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")"
+        assert_eq "1" "$count" "only the malformed record remains for $variant"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 30. service flags must be REAL booleans: no systemctl invocation at all
+#     for null/0/missing/"false"/1; the record is kept and the run fails
+# ---------------------------------------------------------------------------
+test_service_flag_variants() {
+    local variant sandbox manifest rc
+    for variant in enabled_null enabled_zero enabled_missing enabled_string enabled_one \
+        active_null active_zero active_missing active_string active_one; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest"
+        install_sudo_shim "$sandbox"
+        install_systemctl_stub "$sandbox"
+
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+rec = {"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}
+if variant == "enabled_null":
+    rec["was_enabled"] = None
+elif variant == "enabled_zero":
+    rec["was_enabled"] = 0
+elif variant == "enabled_missing":
+    del rec["was_enabled"]
+elif variant == "enabled_string":
+    rec["was_enabled"] = "false"
+elif variant == "enabled_one":
+    rec["was_enabled"] = 1
+elif variant == "active_null":
+    rec["was_active"] = None
+elif variant == "active_zero":
+    rec["was_active"] = 0
+elif variant == "active_missing":
+    del rec["was_active"]
+elif variant == "active_string":
+    rec["was_active"] = "false"
+elif variant == "active_one":
+    rec["was_active"] = 1
+sibling = {"name": "demo2.service", "component": "demo", "was_enabled": False, "was_active": False}
+json.dump({"version": "2.0", "records": [], "services": [rec, sibling], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "service $variant must fail the rollback (rc=$rc)"; fi
+        if grep -q "demo.service" "$sandbox/systemctl.log"; then
+            fail "service $variant must not invoke systemctl"
+        else
+            ok
+        fi
+        assert_eq "$(printf 'disable demo2.service\nstop demo2.service' | sort)" \
+            "$(sort "$sandbox/systemctl.log")" "valid sibling service still processed despite $variant"
+        assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$manifest")" "service $variant record kept"
+        assert_eq "demo.service" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0]["name"])' "$manifest")" "service $variant is the kept record"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 31. group flags must be REAL booleans and group/user/component non-empty
+#     strings: no gpasswd at all, the record is kept and the run fails
+# ---------------------------------------------------------------------------
+test_group_flag_variants() {
+    local variant sandbox manifest rc
+    for variant in member_null member_zero member_missing member_string member_one \
+        group_numeric group_empty group_missing \
+        user_numeric user_empty user_missing \
+        component_numeric component_empty component_missing; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest"
+        install_sudo_shim "$sandbox"
+        install_gpasswd_stub "$sandbox" 0
+
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+rec = {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}
+if variant == "member_null":
+    rec["was_member"] = None
+elif variant == "member_zero":
+    rec["was_member"] = 0
+elif variant == "member_missing":
+    del rec["was_member"]
+elif variant == "member_string":
+    rec["was_member"] = "false"
+elif variant == "member_one":
+    rec["was_member"] = 1
+elif variant == "group_numeric":
+    rec["group"] = 123
+elif variant == "group_empty":
+    rec["group"] = ""
+elif variant == "group_missing":
+    del rec["group"]
+elif variant == "user_numeric":
+    rec["user"] = 123
+elif variant == "user_empty":
+    rec["user"] = ""
+elif variant == "user_missing":
+    del rec["user"]
+elif variant == "component_numeric":
+    rec["component"] = 123
+elif variant == "component_empty":
+    rec["component"] = ""
+elif variant == "component_missing":
+    del rec["component"]
+json.dump({"version": "2.0", "records": [], "services": [], "groups": [rec]}, open(mp, "w"), indent=2)
+EOF
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_GPASSWD_LOG="$2/gpasswd.log"
+            source "$1/lib/backup.sh"
+            remove_group_membership "cros-testgrp" "testuser" "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "group $variant must fail (rc=$rc)"; fi
+        assert_eq "" "$(cat "$sandbox/gpasswd.log" 2> /dev/null || true)" "group $variant must not invoke gpasswd"
+        assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "group $variant record kept"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 32. fast path only triggers on rc=0: a structurally corrupt manifest
+#     (groups/services as dict) or a matching record with was_existing:null
+#     makes manifest_has_target return 2, so the aware backup refuses
+#     before creating a backup, and target+manifest stay byte-identical
+# ---------------------------------------------------------------------------
+test_fast_path_malformed_record() {
+    local variant sandbox manifest target has_rc rc backup_count
+    for variant in groups_dict services_dict was_existing_null; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOMIZED" > "$target"
+        case "$variant" in
+            groups_dict)
+                printf '{"records":[{"target":"%s","component":"demo","was_existing":true}],"groups":{}}\n' "$target" > "$manifest"
+                ;;
+            services_dict)
+                printf '{"records":[{"target":"%s","component":"demo","was_existing":true}],"services":{}}\n' "$target" > "$manifest"
+                ;;
+            was_existing_null)
+                printf '{"records":[{"target":"%s","component":"demo","was_existing":null}]}\n' "$target" > "$manifest"
+                ;;
+        esac
+        cp "$manifest" "$sandbox/manifest.before"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_has_target "$2/etc/demo.conf" || rc=$?
+            echo "$rc" > "$2/has.rc"
+        '
+        has_rc="$(cat "$sandbox/has.rc")"
+        assert_eq "2" "$has_rc" "manifest_has_target rejects $variant (rc=2)"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "aware backup must refuse $variant (rc=$rc)"; fi
+        assert_eq "CUSTOMIZED" "$(cat "$target")" "target untouched for $variant"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "manifest untouched for $variant"
+        backup_count="$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)"
+        assert_eq "0" "$backup_count" "no backup created for $variant"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 33. remove_group_membership validates the FULL manifest (not only
+#     "groups"): corrupt records/services blocks gpasswd and the rewrite
+# ---------------------------------------------------------------------------
+test_remove_group_corrupt_manifest() {
+    local variant sandbox manifest rc
+    for variant in records_dict services_string records_malformed groups_dict group_malformed; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest"
+        install_sudo_shim "$sandbox"
+        install_gpasswd_stub "$sandbox" 0
+
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+d = {"version": "2.0", "records": [], "services": [],
+     "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}]}
+if variant == "records_dict":
+    d["records"] = {"bad": 1}
+elif variant == "services_string":
+    d["services"] = "bad"
+elif variant == "records_malformed":
+    d["records"] = [{"target": 123, "component": "demo", "was_existing": True}]
+elif variant == "groups_dict":
+    d["groups"] = {"bad": 1}
+elif variant == "group_malformed":
+    d["groups"] = [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": 0}]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_GPASSWD_LOG="$2/gpasswd.log"
+            source "$1/lib/backup.sh"
+            remove_group_membership "cros-testgrp" "testuser" "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "remove_group_membership must fail for $variant (rc=$rc)"; fi
+        assert_eq "" "$(cat "$sandbox/gpasswd.log" 2> /dev/null || true)" "no gpasswd for $variant"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "manifest preserved for $variant"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 34. non-regular manifest path (directory / FIFO): rollback fails with the
+#     path preserved, writers refuse, and a FIFO is never opened (bounded by
+#     timeout instead of hanging the suite forever)
+# ---------------------------------------------------------------------------
+test_non_regular_manifest() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "rollback must fail on a directory manifest (rc=$rc)"; fi
+    if [ -d "$manifest" ]; then ok; else fail "directory manifest must be preserved"; fi
+    assert_contains "not a regular file" "$(cat "$sandbox/out.txt")" "directory manifest is reported as corrupt"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest_add_entry must refuse a directory manifest (rc=$rc)"; fi
+    if [ -d "$manifest" ]; then ok; else fail "directory manifest must survive the writer"; fi
+    assert_contains "not a regular file" "$(cat "$sandbox/out.txt")" "directory writer refusal is reported"
+
+    # FIFO: rollback and the writer must fail fast without opening it
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    mkfifo "$manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+
+    rc="$(run_sandboxed_timeout "$sandbox" 10 '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok; else fail "rollback must fail fast on a FIFO manifest, not hang (rc=$rc)"; fi
+    if [ -p "$manifest" ]; then ok; else fail "FIFO manifest must be preserved"; fi
+    assert_contains "not a regular file" "$(cat "$sandbox/out.txt")" "FIFO rollback refusal is reported"
+
+    rc="$(run_sandboxed_timeout "$sandbox" 10 '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok; else fail "writer must fail fast on a FIFO manifest, not hang (rc=$rc)"; fi
+    if [ -p "$manifest" ]; then ok; else fail "FIFO manifest must survive the writer"; fi
+    assert_contains "not a regular file" "$(cat "$sandbox/out.txt")" "FIFO writer refusal is reported"
+}
+
+# ---------------------------------------------------------------------------
+# 35. unreadable manifest: the reader retries via sudo -n before declaring
+#     it untrusted; without sudo it reports "unreadable", not "corrupt";
+#     and a valid world-readable manifest never warns corrupt in dry-run
+#     just because sudo is unavailable
+# ---------------------------------------------------------------------------
+test_unreadable_manifest_retry() {
+    local sandbox real_python
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"demo","was_existing":true}],"services":[],"groups":[]}\n' "$sandbox" \
+        > "$sandbox/manifest/install-manifest.json"
+    real_python="$(command -v python3)"
+
+    # python3 that pretends the manifest is unreadable unless it runs "as
+    # root" (FAKE_SUDO=1 is set by the sudo stub below).
+    cat > "$sandbox/stub/python3" << EOF
+#!/usr/bin/env bash
+if [ "\${FAKE_SUDO:-0}" != "1" ]; then
+    exit 3
+fi
+exec "$real_python" "\$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ "${1:-}" = "-n" ]; do
+    shift
+done
+FAKE_SUDO=1 exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" || rc=$?
+        echo "$rc" > "$2/has.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/has.rc")" "unreadable manifest is retried via sudo -n and found tracked"
+
+    # no usable sudo: still untrusted, but reported as a permission problem
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" || rc=$?
+        echo "$rc" > "$2/has.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has.rc")" "unreadable manifest without sudo is untrusted (rc=2)"
+    assert_contains "Unreadable install manifest" "$(cat "$sandbox/has.err")" "permission problem is reported as unreadable, not corrupt"
+    if grep -q "corrupt install manifest" "$sandbox/has.err"; then
+        fail "permission problem must not be reported as corrupt"
+    else
+        ok
+    fi
+
+    # Real permission-hidden manifest paths cannot be simulated as root
+    # (root bypasses DAC), so these two cases only run unprivileged.
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "permission-hidden manifest cases (root bypasses DAC)"
+    else
+        # 0700 root-owned manifest dir + failing sudo: unknown, not absent
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+        as_root chown root:root "$sandbox/manifest"
+        as_root chmod 700 "$sandbox/manifest"
+        printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+        chmod +x "$sandbox/stub/sudo"
+        local hidden_rc
+        hidden_rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$hidden_rc" -ne 0 ]; then ok; else fail "permission-hidden manifest without sudo must fail rollback (rc=$hidden_rc)"; fi
+        if grep -q "No install manifest found" "$sandbox/out.txt"; then
+            fail "permission-hidden manifest must not be reported as absent"
+        else
+            ok
+        fi
+        assert_contains "Unreadable install manifest" "$(cat "$sandbox/out.txt")" "permission-hidden manifest is reported as unreadable"
+
+        # dry-run policy: the same unknown state only warns (rc=0)
+        hidden_rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.out" '
+            export PATH="$2/stub:$PATH" DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$hidden_rc" "dry-run with a permission-hidden manifest previews instead of aborting"
+        assert_contains "dry-run preview only" "$(cat "$sandbox/dry.out")" "dry-run warns about the unreadable manifest"
+
+        # 0111 root-owned dir: absence of a known child only needs search
+        # permission, so this is absent (rc=0), not unknown
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        as_root chown root:root "$sandbox/manifest"
+        as_root chmod 111 "$sandbox/manifest"
+        printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+        chmod +x "$sandbox/stub/sudo"
+        hidden_rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$hidden_rc" "searchable manifest dir with no manifest is absent"
+        assert_contains "No install manifest found" "$(cat "$sandbox/out.txt")" "0111 dir is not treated as unreadable"
+
+        # a real chmod 000 manifest is unreadable, not corrupt
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        printf '{}\n' > "$sandbox/manifest/install-manifest.json"
+        chmod 000 "$sandbox/manifest/install-manifest.json"
+        printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+        chmod +x "$sandbox/stub/sudo"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" || rc=$?
+            echo "$rc" > "$2/has.rc"
+        '
+        assert_eq "2" "$(cat "$sandbox/has.rc")" "chmod 000 manifest without sudo is untrusted (rc=2)"
+        assert_contains "Unreadable install manifest" "$(cat "$sandbox/has.err")" "real EACCES is reported as unreadable"
+    fi
+
+    # dry-run: valid manifest + unavailable sudo must not warn corrupt
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/sudo"
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run with unavailable sudo still succeeds"
+    if grep -q "corrupt or unreadable" "$sandbox/out.txt"; then
+        fail "valid world-readable manifest must not warn corrupt when sudo is unavailable"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 36. manifest recording failure after a successful backup removes the
+#     just-created orphan backup and propagates the failure
+# ---------------------------------------------------------------------------
+test_backup_cleanup_on_manifest_failure() {
+    local sandbox rc backups
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        # fail only the manifest write, after the backup succeeded; record
+        # what existed so the test can prove the cleanup removed something
+        # ($2 is captured here: inside the function it means "component")
+        snapshot="$2/backup-before.txt"
+        manifest_add_entry() {
+            find "$BACKUP_BASE_DIR" \( -type f -o -type l \) > "$snapshot"
+            return 1
+        }
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest write failure must propagate (rc=$rc)"; fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "target untouched after manifest failure"
+    assert_eq "1" "$(wc -l < "$sandbox/backup-before.txt")" "a backup existed before the manifest failure"
+    local leftover_backup=""
+    local recorded_backup
+    while IFS= read -r recorded_backup; do
+        [ ! -e "$recorded_backup" ] || leftover_backup="$recorded_backup"
+    done < "$sandbox/backup-before.txt"
+    assert_eq "" "$leftover_backup" "the orphan backup no longer exists"
+    backups="$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)"
+    assert_eq "0" "$backups" "orphan backup removed when manifest recording fails"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        fail "no manifest should be written when manifest_add_entry fails"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 37. manifest_add_group without the was_member override snapshots id -nG
+#     (the ${4:-0} default used to make that branch dead)
+# ---------------------------------------------------------------------------
+test_group_snapshot_without_override() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '#!/usr/bin/env bash\nprintf "plugdev extra\\n"\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    '
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$sandbox/manifest/install-manifest.json")" "omitted override snapshots id -nG membership"
+
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '#!/usr/bin/env bash\nprintf "othergroup\\n"\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    '
+    assert_eq "False" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$sandbox/manifest/install-manifest.json")" "omitted override snapshots a non-member as false"
+}
+
+# ---------------------------------------------------------------------------
+# 38. final manifest write: skipped when nothing changed (inode kept),
+#     preserves the original mode, and a write error exits 1 with a
+#     message instead of a traceback
+# ---------------------------------------------------------------------------
+test_rollback_manifest_write() {
+    local sandbox manifest inode_before inode_after rc
+
+    # 1. zero-match rollback does not rewrite the manifest at all
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "other"
+    '
+    as_root chmod 600 "$manifest"
+    inode_before="$(stat -c '%i' "$manifest")"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    inode_after="$(stat -c '%i' "$manifest")"
+    assert_eq "$inode_before" "$inode_after" "zero-match rollback does not rewrite the manifest"
+    assert_eq "600" "$(stat -c '%a' "$manifest")" "zero-match rollback preserves the manifest mode"
+
+    # 2. a real change keeps the original mode (the temp file is chmod'ed)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    as_root chmod 600 "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    assert_eq "600" "$(stat -c '%a' "$manifest")" "rollback write preserves the manifest mode"
+    # the manifest is root-owned 0600 here, so read it with the privileges
+    # that wrote it
+    assert_eq "0" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "successful rollback drops the record"
+
+    # 3. write error: a directory squatting on the .tmp path makes the
+    # write fail; rc must be 1 with a message, not an uncaught traceback
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    mkdir "$manifest.tmp"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "manifest write error must fail the rollback (rc=$rc)"; fi
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "manifest write error is reported"
+    if grep -q "Traceback" "$sandbox/out.txt"; then
+        fail "manifest write error must not produce a traceback"
+    else
+        ok
+    fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "failed write keeps the record in the manifest"
+
+    # 4. manifest writers preserve an existing manifest's mode too
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$manifest"
+    as_root chmod 600 "$manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "0" ""
+        manifest_add_group "cros-testgrp" "testuser" "demo" "0"
+    '
+    assert_eq "600" "$(stat -c '%a' "$manifest")" "manifest writers preserve the manifest mode"
+}
+
+# ---------------------------------------------------------------------------
+# 39. remove_group_membership success path: gpasswd runs once and the
+#     record is dropped when the membership was created by the installer
+# ---------------------------------------------------------------------------
+test_group_remove_success() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    install_sudo_shim "$sandbox"
+    install_gpasswd_stub "$sandbox" 0
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_GPASSWD_LOG="$2/gpasswd.log"
+        source "$1/lib/backup.sh"
+        remove_group_membership "cros-testgrp" "testuser" "demo"
+    ')"
+    assert_eq "0" "$rc" "successful membership removal returns 0"
+    assert_eq "-d testuser cros-testgrp" "$(cat "$sandbox/gpasswd.log")" "gpasswd -d invoked exactly once through the stub"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "group record dropped after successful removal"
+}
+
+# ---------------------------------------------------------------------------
+# 40. broken-symlink manifest: lexists but cannot be resolved => corrupt,
+#     never absent; the symlink is preserved and writers refuse
+# ---------------------------------------------------------------------------
+test_broken_symlink_manifest() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    ln -s "$sandbox/missing-manifest" "$manifest"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "rollback must fail on a broken-symlink manifest (rc=$rc)"; fi
+    if [ -L "$manifest" ]; then ok; else fail "broken-symlink manifest must be preserved"; fi
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "broken-symlink manifest is reported as corrupt"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "writer must refuse a broken-symlink manifest (rc=$rc)"; fi
+    if [ -L "$manifest" ]; then ok; else fail "writer must not replace a broken-symlink manifest"; fi
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "writer reports the broken-symlink manifest as corrupt"
+}
+
+# ---------------------------------------------------------------------------
+# 41. backup_file stages the copy: a failed cp never leaves a partial file at
+#     a legacy-glob-visible path, staging is cleaned and BACKUP_LAST_PATH is
+#     empty; a legacy record then fails rollback instead of restoring it
+# ---------------------------------------------------------------------------
+test_backup_staging_failure() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/cp" << 'EOF'
+#!/usr/bin/env bash
+# cp -a SRC DST: write a truncated prefix, then fail like a full disk
+src="$2"
+dst="$3"
+head -c 4 "$src" > "$dst" 2> /dev/null || true
+exit 1
+EOF
+    chmod +x "$sandbox/stub/cp"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        BACKUP_LAST_PATH="sentinel"
+        rc=0
+        backup_file "$2/etc/demo.conf" || rc=$?
+        echo "$rc" > "$2/backup.rc"
+        echo "$BACKUP_LAST_PATH" > "$2/backup.last"
+    '
+    assert_eq "1" "$(cat "$sandbox/backup.rc")" "failed cp fails backup_file"
+    assert_eq "" "$(cat "$sandbox/backup.last")" "failed cp leaves BACKUP_LAST_PATH empty"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "no partial copy at any glob-visible backup path"
+    assert_eq "0" "$(find "$sandbox/backups" -name '.staging.*' 2> /dev/null | wc -l)" "staging directory cleaned on failure"
+
+    # A legacy record (no backup_path) for the same target must not restore
+    # the partial copy: rollback fails and keeps the record.
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    printf '{"version":"1.0","records":[{"target":"%s/etc/demo.conf","component":"demo","was_existing":true}]}' "$sandbox" \
+        > "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "legacy rollback with no complete backup must fail (rc=$rc)"; fi
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "partial copy is never restored"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record kept when only a failed backup exists"
+}
+
+# ---------------------------------------------------------------------------
+# 42. two backups of the same target in the same second get distinct roots
+#     (stubbed date) so neither overwrites the other
+# ---------------------------------------------------------------------------
+test_backup_timestamp_collision() {
+    local sandbox first second
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    printf '#!/usr/bin/env bash\nprintf "20260101_000000000000000\\n"\n' > "$sandbox/stub/date"
+    chmod +x "$sandbox/stub/date"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        backup_file "$2/etc/demo.conf"
+        echo "$BACKUP_LAST_PATH" > "$2/first.path"
+        backup_file "$2/etc/demo.conf"
+        echo "$BACKUP_LAST_PATH" > "$2/second.path"
+    '
+    first="$(cat "$sandbox/first.path")"
+    second="$(cat "$sandbox/second.path")"
+    if [ -n "$first" ] && [ -n "$second" ] && [ "$first" != "$second" ]; then
+        ok
+    else
+        fail "same-second backups must get distinct paths ('$first' vs '$second')"
+    fi
+    assert_eq "ORIGINAL" "$(cat "$first")" "first same-second backup intact"
+    assert_eq "ORIGINAL" "$(cat "$second")" "second same-second backup intact"
+    assert_eq "2" "$(find "$sandbox/backups" -name demo.conf 2> /dev/null | wc -l)" "both same-second backups exist"
+}
+
+# ---------------------------------------------------------------------------
+# 43. reinstall fast path verifies the recorded backup still exists: a
+#     deleted backup is refreshed, an intact one is kept
+# ---------------------------------------------------------------------------
+test_reinstall_refreshes_missing_backup() {
+    local sandbox manifest target bp1 bp2
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    bp1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
+    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "first install creates one backup"
+
+    # backup intact: reinstall keeps it
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reinstall with an intact backup creates no new backup"
+    assert_eq "$bp1" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")" "reinstall keeps the recorded backup path"
+
+    # backup gone: reinstall creates a fresh one and refreshes the record
+    as_root rm "$bp1"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    bp2="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
+    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ -e "$bp2" ]; then
+        ok
+    else
+        fail "missing recorded backup must be refreshed ('$bp1' -> '$bp2')"
+    fi
+    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "refresh creates exactly one new backup"
+
+    # legacy record without backup_path keeps the old keep-the-backup
+    # behavior even when the glob backup is gone (manifest byte-identical)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    as_root python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+del d["records"][0]["backup_path"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    as_root rm -rf "$sandbox/backups"
+    cp "$manifest" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    '
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "legacy record reinstall leaves the manifest untouched"
+    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "legacy record reinstall creates no new backup"
+
+    # An INTACT backup hidden behind a root-owned 0700 tree must not look
+    # missing: -e as the user is false, so the sudo -n probe decides.
+    # Root sees everything, so this is only meaningful unprivileged.
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "permission-hidden recorded backup cases (root bypasses DAC)"
+    else
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "ORIGINAL" > "$target"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        '
+        as_root chown root:root "$sandbox/backups"
+        as_root chmod 700 "$sandbox/backups"
+        cp "$manifest" "$sandbox/manifest.before"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        '
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "hidden but intact recorded backup is kept"
+        assert_eq "1" "$(as_root find "$sandbox/backups" -type f | wc -l)" "hidden but intact recorded backup is not duplicated"
+
+        # Without a usable sudo probe the absence is unknown: keep, never
+        # re-baseline over a possibly intact original.
+        mkdir -p "$sandbox/stub"
+        printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+        chmod +x "$sandbox/stub/sudo"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        '
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "unprovable backup absence keeps the record"
+        assert_eq "1" "$(as_root find "$sandbox/backups" -type f | wc -l)" "unprovable backup absence creates no new backup"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 44. meson plan: a failed introspect removes the truncated plan so the next
+#     run retries successfully
+# ---------------------------------------------------------------------------
+test_meson_plan_retry() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub" "$sandbox/root/usr/lib"
+    touch "$sandbox/root/usr/lib/libdemo.so"
+    cat > "$sandbox/stub/meson" << EOF
+#!/usr/bin/env bash
+if [ ! -e "$sandbox/meson-failed-once" ]; then
+    touch "$sandbox/meson-failed-once"
+    echo '{bad'
+    exit 1
+fi
+printf '{"src": "%s"}\n' "$sandbox/root/usr/lib/libdemo.so"
+EOF
+    chmod +x "$sandbox/stub/meson"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "failed introspect must return nonzero (rc=$rc)"; fi
+    if [ -e "$sandbox/build/meson-info/intro-installed.json" ]; then
+        fail "failed introspect must remove the truncated plan"
+    else
+        ok
+    fi
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    assert_eq "0" "$rc" "second run retries and succeeds"
+    assert_recorded_target "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/libdemo.so" "retried plan records its destination"
+
+    # A present but 0-byte plan must be regenerated (a "[ ! -f ]" check
+    # would treat it as present and then fail forever on the empty file).
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub" "$sandbox/root/usr/lib"
+    touch "$sandbox/root/usr/lib/libzero.so"
+    : > "$sandbox/build/meson-info/intro-installed.json"
+    cat > "$sandbox/stub/meson" << EOF
+#!/usr/bin/env bash
+printf '{"src": "%s"}\n' "$sandbox/root/usr/lib/libzero.so"
+EOF
+    chmod +x "$sandbox/stub/meson"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    assert_eq "0" "$rc" "0-byte plan is regenerated"
+    assert_recorded_target "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/libzero.so" "regenerated plan records its destination"
+}
+
+# ---------------------------------------------------------------------------
+# 45. meson plan: list values are flattened, unexpected value types fail
+#     loudly, and an all-filtered plan warns but succeeds
+# ---------------------------------------------------------------------------
+test_meson_plan_lists_and_filter() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" \
+        "$sandbox/root/usr/lib" "$sandbox/root/usr/share"
+    touch "$sandbox/root/usr/lib/one.so" "$sandbox/root/usr/lib/two.so" "$sandbox/root/usr/share/three.gir"
+    cat > "$sandbox/build/meson-info/intro-installed.json" << EOF
+{
+  "src1": ["$sandbox/root/usr/lib/one.so", "$sandbox/root/usr/lib/two.so"],
+  "src2": "$sandbox/root/usr/share/three.gir"
+}
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    assert_eq "0" "$rc" "plan with list values succeeds"
+    local manifest="$sandbox/manifest/install-manifest.json"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/lib/one.so" "list destination one backed up"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/lib/two.so" "list destination two backed up"
+    assert_recorded_target "$manifest" "$sandbox/root/usr/share/three.gir" "string destination backed up"
+
+    # unexpected value type: fail loudly, do not silently skip
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"src": 42}\n' > "$sandbox/build/meson-info/intro-installed.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "unexpected plan value type must fail (rc=$rc)"; fi
+    assert_contains "unexpected destination value" "$(cat "$sandbox/out.txt")" "unexpected plan value type is reported"
+
+    # every destination filtered: warn and succeed, nothing recorded
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"src": "%s"}\n' "$sandbox/root/usr/libexec/installed-tests/demo.test" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    assert_eq "0" "$rc" "all-filtered plan succeeds"
+    assert_contains "nothing to back up" "$(cat "$sandbox/out.txt")" "all-filtered plan warns"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        fail "all-filtered plan must not create a manifest"
+    else
+        ok
+    fi
+
+    # a list containing a non-string is corrupt, not partially usable
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"src": ["/some/where.so", 42]}\n' > "$sandbox/build/meson-info/intro-installed.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "list with a non-string value must fail (rc=$rc)"; fi
+    assert_contains "unexpected destination value" "$(cat "$sandbox/out.txt")" "list with a non-string is reported"
+
+    # an empty list has no destination at all: still an error
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"src": []}\n' > "$sandbox/build/meson-info/intro-installed.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "empty destination list must fail (rc=$rc)"; fi
+    assert_contains "no destinations" "$(cat "$sandbox/out.txt")" "empty destination list is reported"
+
+    # mixed list: filtered entries dropped, the rest still backed up
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    touch "$sandbox/root/usr/lib/real.so"
+    printf '{"src": ["%s", "%s"]}\n' "$sandbox/root/usr/libexec/installed-tests/x.test" "$sandbox/root/usr/lib/real.so" \
+        > "$sandbox/build/meson-info/intro-installed.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    assert_eq "0" "$rc" "mixed filtered/unfiltered list succeeds"
+    assert_recorded_target "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/real.so" "unfiltered list member backed up"
+    assert_eq "False" "$(python3 -c 'import json,sys; print(any(r.get("target") == sys.argv[2] for r in json.load(open(sys.argv[1])).get("records", []) if isinstance(r, dict)))' "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/libexec/installed-tests/x.test")" "filtered list member not backed up"
+}
+
+# ---------------------------------------------------------------------------
+# 46. restore preserves ownership and mode: setuid/setgid bits survive the
+#     chown, inner directory entries get their backup owner back, and a
+#     symlink inside a directory backup is never followed
+# ---------------------------------------------------------------------------
+test_restore_preserves_metadata() {
+    # Non-root cannot chown foreign owners; the ownership/mode guarantees
+    # are root-only (best-effort otherwise, covered by the failure test).
+    if [ "$(id -u)" -ne 0 ]; then
+        skip "restore metadata preservation (root-only)"
+        return 0
+    fi
+    local sandbox target
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/outside"
+
+    # setuid + setgid file: 06755 must not degrade to 0755
+    target="$sandbox/etc/suid.conf"
+    echo "ORIGINAL" > "$target"
+    chmod 6755 "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/suid.conf" "demo"
+    '
+    echo "CUSTOM" > "$target"
+    chmod 0644 "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    assert_eq "6755" "$(stat -c '%a' "$target")" "setuid+setgid mode preserved on restore"
+    assert_eq "0:0" "$(stat -c '%u:%g' "$target")" "owner preserved on restore"
+
+    # setgid only file: 02755
+    target="$sandbox/etc/sgid.conf"
+    echo "ORIGINAL" > "$target"
+    chmod 2755 "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/sgid.conf" "demo"
+    '
+    echo "CUSTOM" > "$target"
+    chmod 0644 "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    assert_eq "2755" "$(stat -c '%a' "$target")" "setgid mode preserved on restore"
+
+    # directory backup: inner file/dir owner uid 1000 must be restored
+    local dir="$sandbox/etc/appdir"
+    mkdir -p "$dir/sub"
+    echo "INNER" > "$dir/inner.txt"
+    echo "DEEP" > "$dir/sub/deep.txt"
+    echo "OUTSIDE" > "$sandbox/outside/real.txt"
+    ln -s "$sandbox/outside/real.txt" "$dir/link"
+    chown -R 1000:1000 "$dir"
+    chown -h 1000:1000 "$dir/link"
+    # Distinct modes and mtimes per entry: a fix that chowns but never
+    # copystats inner entries must fail these assertions. The inner file
+    # keeps a setuid bit because chown clears it.
+    chmod 0600 "$dir/sub/deep.txt"
+    chmod 4640 "$dir/inner.txt"
+    chmod 0750 "$dir/sub"
+    touch -t 202003040506.07 "$dir/sub/deep.txt"
+    touch -t 202002030405.06 "$dir/inner.txt"
+    touch -t 202001020304.05 "$dir/sub"
+    local mode_sub mode_inner mode_deep mtime_sub mtime_inner mtime_deep
+    mode_sub="$(stat -c '%a' "$dir/sub")"
+    mode_inner="$(stat -c '%a' "$dir/inner.txt")"
+    mode_deep="$(stat -c '%a' "$dir/sub/deep.txt")"
+    mtime_sub="$(stat -c '%Y' "$dir/sub")"
+    mtime_inner="$(stat -c '%Y' "$dir/inner.txt")"
+    mtime_deep="$(stat -c '%Y' "$dir/sub/deep.txt")"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/appdir" "demo"
+    '
+
+    echo "CUSTOM" > "$dir/inner.txt"
+    chown -R 0:0 "$dir"
+    chmod 0700 "$dir/sub"
+    chmod 0666 "$dir/inner.txt"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    assert_eq "1000:1000" "$(stat -c '%u:%g' "$dir")" "restored directory owner"
+    assert_eq "1000:1000" "$(stat -c '%u:%g' "$dir/inner.txt")" "restored inner file owner"
+    assert_eq "1000:1000" "$(stat -c '%u:%g' "$dir/sub")" "restored inner directory owner"
+    assert_eq "1000:1000" "$(stat -c '%u:%g' "$dir/sub/deep.txt")" "restored nested file owner"
+    assert_eq "$mode_sub" "$(stat -c '%a' "$dir/sub")" "restored inner directory mode"
+    assert_eq "$mode_inner" "$(stat -c '%a' "$dir/inner.txt")" "restored inner file mode"
+    assert_eq "$mode_deep" "$(stat -c '%a' "$dir/sub/deep.txt")" "restored nested file mode"
+    assert_eq "$mtime_sub" "$(stat -c '%Y' "$dir/sub")" "restored inner directory mtime"
+    assert_eq "$mtime_inner" "$(stat -c '%Y' "$dir/inner.txt")" "restored inner file mtime"
+    assert_eq "$mtime_deep" "$(stat -c '%Y' "$dir/sub/deep.txt")" "restored nested file mtime"
+    if [ -L "$dir/link" ] && [ "$(readlink "$dir/link")" = "$sandbox/outside/real.txt" ]; then
+        ok
+    else
+        fail "inner symlink restored as a symlink to the same target"
+    fi
+    assert_eq "1000:1000" "$(stat -c '%u:%g' "$dir/link")" "restored symlink owner"
+    assert_eq "0:0" "$(stat -c '%u:%g' "$sandbox/outside/real.txt")" "symlink target inside a directory backup is not followed"
+
+    # optional: file capabilities survive when the filesystem supports them
+    if command -v setcap > /dev/null 2>&1 && command -v getcap > /dev/null 2>&1; then
+        target="$sandbox/etc/cap.conf"
+        echo "CAP" > "$target"
+        if setcap cap_net_raw+ep "$target" 2> /dev/null; then
+            run_sandboxed "$sandbox" '
+                source "$1/lib/backup.sh"
+                backup_file_manifest_aware "$2/etc/cap.conf" "demo"
+            '
+            echo "CUSTOM" > "$target"
+            chmod 0755 "$target"
+            setcap -r "$target" 2> /dev/null || true
+            run_sandboxed "$sandbox" '
+                source "$1/lib/backup.sh"
+                rollback_component "demo"
+            '
+            assert_contains "cap_net_raw" "$(getcap "$target" 2> /dev/null || true)" "file capability preserved on restore"
+        else
+            skip "file capability check (setcap not permitted here)"
+        fi
+    else
+        skip "file capability check (setcap/getcap unavailable)"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 47. root metadata failure is fatal for the record: target intact, record
+#     kept, rollback rc=1 (simulated via a sitecustomize that fails lchown)
+# ---------------------------------------------------------------------------
+test_restore_metadata_failure_keeps_record() {
+    if [ "$(id -u)" -ne 0 ]; then
+        skip "restore metadata failure handling (root-only)"
+        return 0
+    fi
+    local variant sandbox rc
+    for variant in lchown copystat; do
+        make_sandbox sandbox
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub" "$sandbox/fakepy"
+        echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+        install_sudo_shim "$sandbox"
+        if [ "$variant" = "lchown" ]; then
+            cat > "$sandbox/fakepy/sitecustomize.py" << 'EOF'
+import os
+
+
+def _fail(*args, **kwargs):
+    raise OSError(1, "simulated chown failure")
+
+
+os.lchown = _fail
+EOF
+        else
+            cat > "$sandbox/fakepy/sitecustomize.py" << 'EOF'
+import shutil
+
+
+def _fail(*args, **kwargs):
+    raise OSError(1, "simulated copystat failure")
+
+
+shutil.copystat = _fail
+EOF
+        fi
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        '
+        echo "CUSTOM" > "$sandbox/etc/demo.conf"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" PYTHONPATH="$2/fakepy"
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "$variant failure must fail the rollback (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "$variant failure leaves the target intact"
+        assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "$variant failure keeps the record"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 48. backup_file staging/publish error branches: mktemp, staging mkdir and
+#     publish mv failures all clean up, leave BACKUP_LAST_PATH empty and
+#     report the real error (the collision loop must not spin on them)
+# ---------------------------------------------------------------------------
+test_backup_staging_error_branches() {
+    local sandbox real_mkdir
+    real_mkdir="$(command -v mkdir)"
+
+    # staging mktemp failure
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    install_sudo_shim "$sandbox"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/mktemp"
+    chmod +x "$sandbox/stub/mktemp"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        BACKUP_LAST_PATH="sentinel"
+        rc=0
+        backup_file "$2/etc/demo.conf" || rc=$?
+        echo "$rc" > "$2/backup.rc"
+        echo "$BACKUP_LAST_PATH" > "$2/backup.last"
+    ' > "$sandbox/out.txt" 2>&1
+    assert_eq "1" "$(cat "$sandbox/backup.rc")" "mktemp failure fails backup_file"
+    assert_eq "" "$(cat "$sandbox/backup.last")" "mktemp failure leaves BACKUP_LAST_PATH empty"
+    assert_contains "Failed to create staging directory" "$(cat "$sandbox/out.txt")" "mktemp failure is reported"
+
+    # staging mkdir failure (the base dir mkdir still works)
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/mkdir" << EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+    case "\$arg" in
+        */.staging.*)
+            echo "stub mkdir: staging denied" >&2
+            exit 1
+            ;;
+    esac
+done
+exec $real_mkdir "\$@"
+EOF
+    chmod +x "$sandbox/stub/mkdir"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        BACKUP_LAST_PATH="sentinel"
+        rc=0
+        backup_file "$2/etc/demo.conf" || rc=$?
+        echo "$rc" > "$2/backup.rc"
+        echo "$BACKUP_LAST_PATH" > "$2/backup.last"
+    ' > "$sandbox/out.txt" 2>&1
+    assert_eq "1" "$(cat "$sandbox/backup.rc")" "staging mkdir failure fails backup_file"
+    assert_eq "" "$(cat "$sandbox/backup.last")" "staging mkdir failure leaves BACKUP_LAST_PATH empty"
+    assert_eq "0" "$(find "$sandbox/backups" -name '.staging.*' 2> /dev/null | wc -l)" "staging mkdir failure cleans staging"
+    assert_contains "Failed to create staging directory" "$(cat "$sandbox/out.txt")" "staging mkdir failure is reported"
+
+    # publish mv failure
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    install_sudo_shim "$sandbox"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/mv"
+    chmod +x "$sandbox/stub/mv"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        BACKUP_LAST_PATH="sentinel"
+        rc=0
+        backup_file "$2/etc/demo.conf" || rc=$?
+        echo "$rc" > "$2/backup.rc"
+        echo "$BACKUP_LAST_PATH" > "$2/backup.last"
+    ' > "$sandbox/out.txt" 2>&1
+    assert_eq "1" "$(cat "$sandbox/backup.rc")" "publish mv failure fails backup_file"
+    assert_eq "" "$(cat "$sandbox/backup.last")" "publish mv failure leaves BACKUP_LAST_PATH empty"
+    assert_eq "0" "$(find "$sandbox/backups" -mindepth 1 2> /dev/null | wc -l)" "publish mv failure removes staging and the claimed root"
+    assert_contains "Failed to publish backup" "$(cat "$sandbox/out.txt")" "publish mv failure is reported"
+
+    # real mkdir error: the root path is occupied by a regular file. This is
+    # not a collision, so it must abort immediately (old loop: 1000 spins)
+    # with the real error, cleaning staging.
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    printf '#!/usr/bin/env bash\nprintf "20260101_000000000000000\\n"\n' > "$sandbox/stub/date"
+    chmod +x "$sandbox/stub/date"
+    : > "$sandbox/backups/20260101_000000000000000"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        BACKUP_LAST_PATH="sentinel"
+        rc=0
+        backup_file "$2/etc/demo.conf" || rc=$?
+        echo "$rc" > "$2/backup.rc"
+        echo "$BACKUP_LAST_PATH" > "$2/backup.last"
+    ' > "$sandbox/out.txt" 2>&1
+    assert_eq "1" "$(cat "$sandbox/backup.rc")" "occupied backup root fails backup_file"
+    assert_eq "" "$(cat "$sandbox/backup.last")" "occupied backup root leaves BACKUP_LAST_PATH empty"
+    assert_eq "0" "$(find "$sandbox/backups" -name '.staging.*' 2> /dev/null | wc -l)" "occupied backup root cleans staging"
+    assert_contains "Failed to create backup directory" "$(cat "$sandbox/out.txt")" "occupied backup root reports the real mkdir error"
+    if grep -q "Failed to allocate a unique backup directory" "$sandbox/out.txt"; then
+        fail "occupied backup root must not spin through the collision loop"
+    else
+        ok
+    fi
+    if [ -f "$sandbox/backups/20260101_000000000000000" ]; then ok; else fail "occupied backup root preserved"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 49. relative paths terminate in path_absent without a sudo probe (the
+#     ancestor walk used to loop forever because dirname "." is ".")
+# ---------------------------------------------------------------------------
+test_relative_path_absent() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/stub"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/sudo"
+
+    rc="$(run_sandboxed_timeout "$sandbox" 10 '
+        export PATH="$2/stub:$PATH"
+        cd "$2" || exit 1
+        source "$1/lib/backup.sh"
+        rc=0
+        path_absent "relative/missing-path" || rc=$?
+        echo "$rc" > "$2/path.rc"
+        MANIFEST_DIR="relative-manifest"
+        MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
+        rc=0
+        manifest_path_absent || rc=$?
+        echo "$rc" > "$2/manifest.rc"
+    ')"
+    if [ "$rc" -ne 124 ]; then
+        ok
+    else
+        fail "relative path_absent must not hang"
+    fi
+    assert_eq "0" "$(cat "$sandbox/path.rc")" "relative missing path is provably absent (rc=0)"
+    assert_eq "0" "$(cat "$sandbox/manifest.rc")" "relative manifest dir without sudo is provably absent (rc=0)"
+}
+
+# ---------------------------------------------------------------------------
+# 50. service restore honesty: only real action results decide; `cat`
+#     failures never prove absence, failed teardown is re-checked, a failed
+#     restore keeps the record
+# ---------------------------------------------------------------------------
+test_service_restore_honesty() {
+    local case_name svc_json envs expected_rc expected_left sandbox rc was_active was_enabled
+    while IFS='|' read -r case_name svc_json envs expected_rc expected_left; do
+        [ -n "$case_name" ] || continue
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        install_systemctl_state_stub "$sandbox"
+        python3 - "$sandbox/manifest/install-manifest.json" "$svc_json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [json.loads(sys.argv[2])], "groups": []},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+        # complete defaults so one case cannot leak into the next
+        export STUB_CAT_RC=0 STUB_ENABLE_RC=0 STUB_DISABLE_RC=0 STUB_START_RC=0 \
+            STUB_STOP_RC=0 STUB_IS_ENABLED_RC=1 STUB_IS_ACTIVE_RC=1 STUB_DAEMON_RELOAD_RC=0
+        eval "$envs"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "$expected_rc" "$rc" "$case_name: rollback rc"
+        assert_eq "$expected_left" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "$case_name: service records left"
+        was_active="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["was_active"])' "$svc_json")"
+        if [ "$was_active" = "False" ] && grep -q "^start " "$sandbox/systemctl.log"; then
+            fail "$case_name: started a unit that was inactive"
+        else
+            ok
+        fi
+        was_enabled="$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["was_enabled"])' "$svc_json")"
+        if [ "$was_enabled" = "False" ] && grep -q "^enable " "$sandbox/systemctl.log"; then
+            fail "$case_name: enabled a unit that was disabled"
+        else
+            ok
+        fi
+        if [ "$case_name" = "teardown_already_off" ]; then
+            assert_contains "already disabled" "$(cat "$sandbox/out.txt")" "$case_name: disable warning"
+            assert_contains "already inactive" "$(cat "$sandbox/out.txt")" "$case_name: stop warning"
+        fi
+    done << 'CASES'
+cat1_enable_fails|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false}|STUB_CAT_RC=1 STUB_ENABLE_RC=1|1|1
+cat1_enable_ok|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false}|STUB_CAT_RC=1|0|0
+teardown_ok|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_CAT_RC=1|0|0
+teardown_already_off|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1 STUB_STOP_RC=1|0|0
+teardown_still_active|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}|STUB_DISABLE_RC=1 STUB_IS_ENABLED_RC=0|1|1
+cat0_enable_fails|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":false}|STUB_CAT_RC=0 STUB_ENABLE_RC=1|1|1
+active_start_fails|{"name":"demo.service","component":"demo","was_enabled":false,"was_active":true}|STUB_START_RC=1|1|1
+reload_fails|{"name":"demo.service","component":"demo","was_enabled":true,"was_active":true}|STUB_DAEMON_RELOAD_RC=1|1|1
+CASES
+    unset STUB_CAT_RC STUB_ENABLE_RC STUB_DISABLE_RC STUB_START_RC \
+        STUB_STOP_RC STUB_IS_ENABLED_RC STUB_IS_ACTIVE_RC STUB_DAEMON_RELOAD_RC
+}
+
+# ---------------------------------------------------------------------------
+# 51. service restore ordering: enable/start run after the file records were
+#     restored, with daemon-reload in between
+# ---------------------------------------------------------------------------
+test_service_restore_ordering() {
+    local sandbox unit_file expected
+    make_sandbox sandbox
+    unit_file="$sandbox/usr/lib/systemd/system/demo.service"
+    mkdir -p "$(dirname "$unit_file")" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "ORIGINAL-UNIT" > "$unit_file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/usr/lib/systemd/system/demo.service" "demo"
+    '
+    echo "CUSTOM-UNIT" > "$unit_file"
+
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$STUB_SYSTEMCTL_LOG"
+case "${1:-}" in
+    disable | stop)
+        printf 'unit-at-%s=%s\n' "$1" "$(cat "$STUB_UNIT_FILE" 2> /dev/null)" >> "$STUB_SYSTEMCTL_LOG"
+        ;;
+    enable)
+        printf 'unit-at-enable=%s\n' "$(cat "$STUB_UNIT_FILE" 2> /dev/null)" >> "$STUB_SYSTEMCTL_LOG"
+        ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d.setdefault("services", []).extend([
+    {"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True},
+    {"name": "old.service", "component": "demo", "was_enabled": False, "was_active": False},
+])
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_UNIT_FILE="$2/usr/lib/systemd/system/demo.service"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    '
+    assert_eq "ORIGINAL-UNIT" "$(cat "$unit_file")" "unit file restored by the file record"
+    expected="$(printf 'disable old.service\nunit-at-disable=CUSTOM-UNIT\nstop old.service\nunit-at-stop=CUSTOM-UNIT\ndaemon-reload\nenable demo.service\nunit-at-enable=ORIGINAL-UNIT\nstart demo.service')"
+    assert_eq "$expected" "$(cat "$sandbox/systemctl.log")" "teardown runs before the file restore and enable/start after it, with daemon-reload in between"
+}
+
+# ---------------------------------------------------------------------------
+# 52. EC uninstall preflight: an untrusted manifest aborts before any
+#     hardware/service/file side effect
+# ---------------------------------------------------------------------------
+test_ec_uninstall_preflight() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    printf '{invalid json\n' > "$sandbox/manifest/install-manifest.json"
+    install_ec_stubs "$sandbox"
+    # A stub at the injected EC control path proves the preflight stops
+    # uninstall before any hardware command (the path is otherwise real).
+    printf '#!/usr/bin/env bash\nprintf "ec-control %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\n' > "$sandbox/ec-control"
+    chmod +x "$sandbox/ec-control"
+
+    run_ec_uninstall() {
+        run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+                CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+                CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/ec/install-ec.sh"
+            rc=0
+            uninstall_ec_tools || rc=$?
+            echo "$rc" > "$sb/rc"
+        '
+    }
+
+    rc="$(run_ec_uninstall)"
+    assert_eq "1" "$(cat "$sandbox/rc")" "corrupt manifest aborts EC uninstall"
+    assert_eq "" "$(cat "$sandbox/calls.log" 2> /dev/null || true)" "no side-effect command runs before the manifest preflight"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "corrupt manifest is reported by the preflight"
+    assert_contains "not trustworthy" "$(cat "$sandbox/out.txt")" "untrusted manifest is reported"
+
+    # dry-run policy: warn and preview instead of aborting
+    rc="$(DRY_RUN=1 run_ec_uninstall)"
+    assert_eq "0" "$(cat "$sandbox/rc")" "dry-run continues on an untrusted manifest"
+    assert_contains "Preview only" "$(cat "$sandbox/out.txt")" "dry-run warns instead of aborting"
+
+    # structurally valid manifest with one malformed record: the strict
+    # preflight must still abort before any side effect
+    printf '{"version":"2.0","records":[{"target":123,"component":"demo","was_existing":true}],"services":[],"groups":[]}\n' \
+        > "$sandbox/manifest/install-manifest.json"
+    : > "$sandbox/calls.log"
+    rc="$(run_ec_uninstall)"
+    assert_eq "1" "$(cat "$sandbox/rc")" "malformed record aborts EC uninstall"
+    assert_eq "" "$(cat "$sandbox/calls.log")" "no side-effect command runs for a malformed record"
+    assert_contains "malformed record" "$(cat "$sandbox/out.txt")" "malformed record is reported by the preflight"
+    if grep -qE "battery-full|fan-auto|systemctl|kbd-backlight" "$sandbox/calls.log" 2> /dev/null; then
+        fail "no battery/fan/systemctl/user-unit action for a malformed record"
+    else
+        ok
+    fi
+
+    # unreadable (permission) manifest: simulated EACCES via a python
+    # wrapper plus a failing sudo, so it works even when the suite is root
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+    cat > "$sandbox/stub/python3" << EOF
+#!/usr/bin/env bash
+if [ "\${FAKE_SUDO:-0}" != "1" ]; then
+    exit 3
+fi
+exec "$(command -v python3)" "\$@"
+EOF
+    chmod +x "$sandbox/stub/python3"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/sudo"
+    : > "$sandbox/calls.log"
+    rc="$(run_ec_uninstall)"
+    assert_eq "1" "$(cat "$sandbox/rc")" "unreadable manifest aborts EC uninstall"
+    assert_eq "" "$(cat "$sandbox/calls.log")" "no side-effect command runs for an unreadable manifest"
+    assert_contains "Unreadable install manifest" "$(cat "$sandbox/out.txt")" "permission problem is reported distinctly"
+
+    # positive signal: a valid manifest continues (the EC stub is reached)
+    rm -f "$sandbox/stub/python3"
+    install_sudo_shim "$sandbox"
+    : > "$sandbox/calls.log"
+    rc="$(run_ec_uninstall)"
+    assert_eq "0" "$(cat "$sandbox/rc")" "valid manifest continues EC uninstall"
+    assert_contains "ec-control battery-full" "$(cat "$sandbox/calls.log")" "EC control stub is reached with a valid manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 53. EC uninstall happy path: rollback + group cleanup + daemon-reload
+# ---------------------------------------------------------------------------
+test_ec_uninstall_happy_path() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub" "$sandbox/home/.config/systemd/user"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    install_ec_stubs "$sandbox"
+    # Injected paths: the real EC binary/user-unit locations are untouched.
+    printf '#!/usr/bin/env bash\nprintf "ec-control %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\n' > "$sandbox/ec-control"
+    chmod +x "$sandbox/ec-control"
+    echo "user unit" > "$sandbox/home/.config/systemd/user/kbd-backlight-follow-idle.service"
+    echo "kbd script" > "$sandbox/kbd-follow-idle.sh"
+    # real rm for the sandboxed paths (the generic stub would hide the result)
+    rm -f "$sandbox/stub/rm"
+    cat > "$sandbox/stub/getent" << EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+    group) exit 0 ;;
+    passwd) printf 'testuser:x:1000:1000::$sandbox/home:/bin/bash\n' ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/getent"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+        repo="$1"
+        sb="$2"
+        set --
+        source "$repo/ec/install-ec.sh"
+        rc=0
+        uninstall_ec_tools || rc=$?
+        echo "$rc" > "$sb/rc"
+    ')"
+    assert_eq "0" "$(cat "$sandbox/rc")" "EC uninstall happy path succeeds"
+    assert_contains "ec-control battery-full" "$(cat "$sandbox/calls.log")" "hardware state restored through the injected binary"
+    assert_contains "ec-control fan-auto" "$(cat "$sandbox/calls.log")" "fan restored through the injected binary"
+    assert_contains "-d testuser plugdev" "$(cat "$sandbox/calls.log")" "group membership removed through the stub"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "group record dropped after cleanup"
+    assert_contains "daemon-reload" "$(cat "$sandbox/calls.log")" "daemon-reload runs after cleanup"
+    if [ -e "$sandbox/home/.config/systemd/user/kbd-backlight-follow-idle.service" ]; then
+        fail "user unit must be removed"
+    else
+        ok
+    fi
+    if [ -e "$sandbox/kbd-follow-idle.sh" ]; then
+        fail "kbd follow script must be removed"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 54. EC install group ordering: the record is persisted before usermod, and
+#     it is undone when usermod fails; a failed record write skips usermod
+# ---------------------------------------------------------------------------
+test_ec_group_ordering() {
+    local sandbox
+
+    # 1. happy path: record exists when usermod runs
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    cat > "$sandbox/stub/usermod" << 'EOF'
+#!/usr/bin/env bash
+printf 'usermod %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+if python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); sys.exit(0 if any(g.get("group") == "plugdev" for g in d.get("groups", [])) else 1)' "$STUB_MANIFEST"; then
+    printf 'record-at-usermod=yes\n' >> "${STUB_CALL_LOG}"
+else
+    printf 'record-at-usermod=no\n' >> "${STUB_CALL_LOG}"
+fi
+exit 0
+EOF
+    chmod +x "$sandbox/stub/usermod"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
+            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+        repo="$1"
+        set --
+        source "$repo/ec/install-ec.sh"
+        install_ec_tools > /dev/null 2>&1
+    '
+    assert_contains "usermod -aG plugdev testuser" "$(cat "$sandbox/calls.log")" "usermod adds the user to plugdev"
+    assert_contains "record-at-usermod=yes" "$(cat "$sandbox/calls.log")" "group record persisted before usermod"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "group record written"
+
+    # 2. usermod failure: the just-written record is removed
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    cat > "$sandbox/stub/usermod" << 'EOF'
+#!/usr/bin/env bash
+printf 'usermod %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/usermod"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
+            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+        repo="$1"
+        set --
+        source "$repo/ec/install-ec.sh"
+        install_ec_tools > /dev/null 2>&1
+    '
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "group record removed after usermod failure"
+
+    # 3. manifest write failure: usermod is never called
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
+            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+        repo="$1"
+        set --
+        source "$repo/ec/install-ec.sh"
+        manifest_add_group() { return 1; }
+        install_ec_tools > /dev/null 2>&1
+    '
+    if grep -q "^usermod" "$sandbox/calls.log" 2> /dev/null; then
+        fail "usermod must not run when the group record cannot be written"
+    else
+        ok
+    fi
+
+    # 4. pre-existing record: a usermod failure must NOT delete it
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cat > "$sandbox/stub/usermod" << 'EOF'
+#!/usr/bin/env bash
+printf 'usermod %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/usermod"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
+            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+        repo="$1"
+        set --
+        source "$repo/ec/install-ec.sh"
+        install_ec_tools > /dev/null 2>&1
+    '
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "pre-existing group record survives a usermod failure"
+}
+
+# ---------------------------------------------------------------------------
+# 55. audio WirePlumber failure aborts install_audio before mixers, service
+#     restart and the completion message
+# ---------------------------------------------------------------------------
+test_audio_wireplumber_failure() {
+    local sandbox rc
+
+    # install failure
+    make_sandbox sandbox
+    mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/stub" "$sandbox/manifest" "$sandbox/backups"
+    echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
+    echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "install" ]; then
+    exit 1
+fi
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 0
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
+        repo="$1"
+        sb="$2"
+        set --
+        source "$repo/audio/install-audio.sh"
+        # isolate install_audio from hardware probing and earlier steps
+        check_dmi_board() { return 0; }
+        check_avs_modules_local() { return 0; }
+        check_avs_firmware_local() { return 0; }
+        fix_ucm_fallbacks() { return 0; }
+        fix_ucm_pcm_index() { return 0; }
+        fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
+        get_real_user() { echo root; }
+        get_real_user_uid() { echo 0; }
+        WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
+        WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
+        WP_DST="$sb/wp-dst"
+        install_audio
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "WirePlumber install failure must fail install_audio (rc=$rc)"; fi
+    if [ -e "$sandbox/mixers.marker" ]; then fail "mixers must not be touched after a WirePlumber failure"; else ok; fi
+    if grep -q "AVS audio configuration complete" "$sandbox/out.txt"; then fail "completion message must not print after a WirePlumber failure"; else ok; fi
+    if grep -q "^systemctl" "$sandbox/calls.log" 2> /dev/null; then fail "services must not be restarted after a WirePlumber failure"; else ok; fi
+
+    # backup failure
+    make_sandbox sandbox
+    mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/stub" "$sandbox/manifest" "$sandbox/backups"
+    echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
+    echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 0
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
+        repo="$1"
+        sb="$2"
+        set --
+        source "$repo/audio/install-audio.sh"
+        check_dmi_board() { return 0; }
+        check_avs_modules_local() { return 0; }
+        check_avs_firmware_local() { return 0; }
+        fix_ucm_fallbacks() { return 0; }
+        fix_ucm_pcm_index() { return 0; }
+        fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
+        get_real_user() { echo root; }
+        get_real_user_uid() { echo 0; }
+        backup_file_manifest_aware() { return 1; }
+        WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
+        WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
+        WP_DST="$sb/wp-dst"
+        install_audio
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "WirePlumber backup failure must fail install_audio (rc=$rc)"; fi
+    if [ -e "$sandbox/mixers.marker" ]; then fail "mixers must not be touched after a WirePlumber backup failure"; else ok; fi
+    if grep -q "AVS audio configuration complete" "$sandbox/out.txt"; then fail "completion message must not print after a WirePlumber backup failure"; else ok; fi
+    if grep -q "^systemctl" "$sandbox/calls.log" 2> /dev/null; then fail "services must not be restarted after a WirePlumber backup failure"; else ok; fi
+}
+
+# ---------------------------------------------------------------------------
+# 56. "nothing to rollback" warning: out-of-scope-only components still warn,
+#     service-only components do not
+# ---------------------------------------------------------------------------
+test_rollback_match_warning() {
+    local sandbox outside rc
+    make_sandbox sandbox
+    make_sandbox outside
+    mkdir -p "$sandbox/manifest" "$outside/var/log"
+    echo "OUT" > "$outside/var/log/foo.log"
+    python3 - "$sandbox/manifest/install-manifest.json" "$outside/var/log/foo.log" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": True}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "out-of-scope-only rollback succeeds"
+    assert_contains "SKIPPED OUT-OF-SCOPE TARGET" "$(cat "$sandbox/out.txt")" "out-of-scope record is skipped"
+    assert_contains "no manifest records matched component demo" "$(cat "$sandbox/out.txt")" "out-of-scope-only component still warns"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "out-of-scope record remains in the manifest"
+
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "service-only rollback succeeds"
+    if grep -q "no manifest records matched" "$sandbox/out.txt"; then
+        fail "service-only component must not warn nothing to rollback"
+    else
+        ok
+    fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "service-only record was actually removed"
+
+    # attributable but malformed record: reported as a failure, and it is
+    # not "nothing to rollback"
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": None}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "malformed attributable record must fail the rollback (rc=$rc)"; fi
+    if grep -q "no manifest records matched" "$sandbox/out.txt"; then
+        fail "malformed attributable record must not warn nothing to rollback"
+    else
+        ok
+    fi
+
+    # non-dict record: a failure also suppresses the warning
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    printf '{"version":"2.0","records":[42],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "non-dict record must fail the rollback (rc=$rc)"; fi
+    if grep -q "no manifest records matched" "$sandbox/out.txt"; then
+        fail "failure must suppress the nothing-to-rollback warning"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 57. legacy glob fallback escapes glob metacharacters: a target named
+#     foo[1] must not restore the decoy backup of foo1
+# ---------------------------------------------------------------------------
+test_rollback_glob_escape() {
+    local variant sandbox target decoy_suffix rc
+    # parent_bracket matters most: escaping only the basename would still let
+    # the unescaped parent glob match the decoy.
+    for variant in basename_bracket parent_bracket star question; do
+        make_sandbox sandbox
+        case "$variant" in
+            basename_bracket)
+                target="$sandbox/etc/foo[1]"
+                decoy_suffix="etc/foo1"
+                ;;
+            parent_bracket)
+                target="$sandbox/etc/pa[1]ren/foo.conf"
+                decoy_suffix="etc/pa1ren/foo.conf"
+                ;;
+            star)
+                target="$sandbox/etc/star*name.conf"
+                decoy_suffix="etc/starXYZname.conf"
+                ;;
+            question)
+                target="$sandbox/etc/q?.conf"
+                decoy_suffix="etc/q1.conf"
+                ;;
+        esac
+        mkdir -p "$(dirname "$target")" "$sandbox/manifest" \
+            "$sandbox/backups/20260101000000000000000$sandbox/$(dirname "$decoy_suffix")"
+        echo "CUSTOM" > "$target"
+        echo "DECOY" > "$sandbox/backups/20260101000000000000000$sandbox/$decoy_suffix"
+        python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "1.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": True}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "$variant: glob-char target with only a decoy backup must fail (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$target")" "$variant: decoy backup must not be restored over the real target"
+        assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "$variant: record kept when no real backup exists"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 58. a recorded backup_path outside BACKUP_BASE_DIR is never trusted or
+#     restored; the record is kept and the failure reported
+# ---------------------------------------------------------------------------
+test_rollback_backup_path_containment() {
+    local sandbox rc mode_before
+    # out-of-tree absolute path: rejected, target and manifest untouched
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/outside"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    echo "EVIL" > "$sandbox/outside/evil.conf"
+    cp "$sandbox/etc/demo.conf" "$sandbox/target.before"
+    mode_before="$(stat -c '%a' "$sandbox/etc/demo.conf")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf" "$sandbox/outside/evil.conf" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": sys.argv[3]}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "out-of-tree backup_path must fail the rollback (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/etc/demo.conf" "$sandbox/target.before" "target byte-identical for an out-of-tree backup_path"
+    assert_eq "$mode_before" "$(stat -c '%a' "$sandbox/etc/demo.conf")" "target mode unchanged for an out-of-tree backup_path"
+    assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "out-of-tree backup_path is reported"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest byte-identical for an out-of-tree backup_path"
+
+    # relative-path escape out of the backup tree: still rejected
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups" "$sandbox/outside"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    echo "EVIL" > "$sandbox/outside/evil.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": "backups/../outside/evil.conf"}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        cd "$2" || exit 1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "relative escape must fail the rollback (rc=$rc)"; fi
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "target untouched for a relative escape"
+    assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "relative escape is reported"
+
+    # legitimate backup that IS an absolute symlink: must restore
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups"
+    ln -s /usr/bin/true "$sandbox/etc/abs-link"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/abs-link" "demo"
+    '
+    rm "$sandbox/etc/abs-link"
+    echo "replaced" > "$sandbox/etc/abs-link"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "absolute-symlink backup rollback succeeds"
+    if [ -L "$sandbox/etc/abs-link" ] && [ "$(readlink "$sandbox/etc/abs-link")" = "/usr/bin/true" ]; then
+        ok
+    else
+        fail "absolute symlink restored with its original target"
+    fi
+
+    # dangling absolute symlink: also legitimate and restorable
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups"
+    ln -s /nonexistent/dangling-target "$sandbox/etc/dangling-link"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/dangling-link" "demo"
+    '
+    rm "$sandbox/etc/dangling-link"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dangling absolute-symlink backup rollback succeeds"
+    if [ -L "$sandbox/etc/dangling-link" ] && [ "$(readlink "$sandbox/etc/dangling-link")" = "/nonexistent/dangling-target" ]; then
+        ok
+    else
+        fail "dangling absolute symlink restored with its original target"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 59. gpasswd failure: a stale record is dropped when the user is no longer
+#     in the group, kept (with a warning) while the membership remains
+# ---------------------------------------------------------------------------
+test_group_remove_stale_record() {
+    local sandbox rc
+    write_group_manifest() {
+        python3 - "$1" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    }
+
+    # gpasswd fails but the user is not a member: drop the stale record
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    cat > "$sandbox/stub/gpasswd" << 'EOF'
+#!/usr/bin/env bash
+printf 'gpasswd %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/gpasswd"
+    write_group_manifest "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" STUB_USER_GROUPS="users"
+        source "$1/lib/backup.sh"
+        remove_group_membership "cros-testgrp" "testuser" "demo"
+    ')"
+    assert_eq "0" "$rc" "failed gpasswd with no membership returns success"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "stale group record removed when user is not a member"
+    assert_contains "gpasswd -d testuser cros-testgrp" "$(cat "$sandbox/calls.log")" "gpasswd was attempted"
+
+    # gpasswd fails and the user is still a member: keep the record
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    cat > "$sandbox/stub/gpasswd" << 'EOF'
+#!/usr/bin/env bash
+printf 'gpasswd %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/gpasswd"
+    write_group_manifest "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" STUB_USER_GROUPS="cros-testgrp"
+        source "$1/lib/backup.sh"
+        remove_group_membership "cros-testgrp" "testuser" "demo"
+    ')"
+    assert_eq "0" "$rc" "failed gpasswd while still a member stays best-effort"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "group record kept while user is still a member"
+    assert_contains "manifest record kept" "$(cat "$sandbox/out.txt")" "still-a-member failure warns"
+
+    # no matching record: neutral message, not "was already in group"
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        remove_group_membership "cros-testgrp" "testuser" "demo"
+    ')"
+    assert_eq "0" "$rc" "no group record is a no-op success"
+    assert_contains "No group record for testuser@cros-testgrp" "$(cat "$sandbox/out.txt")" "no-record message is neutral"
+    if grep -q "already in group" "$sandbox/out.txt"; then
+        fail "no-record case must not claim the user was already a member"
+    else
+        ok
+    fi
+
+    # was_member true keeps the membership with the original message
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[{"group":"cros-testgrp","user":"testuser","component":"demo","was_member":true}]}\n' \
+        > "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        remove_group_membership "cros-testgrp" "testuser" "demo"
+    ')"
+    assert_eq "0" "$rc" "was-member case is a no-op success"
+    assert_contains "was already in group" "$(cat "$sandbox/out.txt")" "was-member message retained"
+}
+
+# ---------------------------------------------------------------------------
+# 60. invalid matching group/service records are replaced by the validated
+#     snapshot, manifest_group_recorded reports them untrusted (2), and
+#     unrelated malformed entries survive a writer untouched.
+# ---------------------------------------------------------------------------
+test_manifest_invalid_record_replacement() {
+    local sandbox manifest
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": 0}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_group_recorded "plugdev" "testuser" "ec" || rc=$?
+        echo "$rc" > "$2/group.rc"
+        manifest_add_group "plugdev" "testuser" "ec" "1"
+    '
+    assert_eq "2" "$(cat "$sandbox/group.rc")" "malformed matching group record is untrusted (rc=2)"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["groups"]))' "$manifest")" "invalid matching group record is replaced, not duplicated"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$manifest")" "replaced group record carries the validated snapshot"
+
+    # matching malformed service record is replaced with the live snapshot
+    python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["services"] = [{"name": "demo.service", "component": "demo", "was_enabled": 0, "was_active": False}]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    '
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$manifest")" "invalid matching service record is replaced"
+    assert_eq "False False" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$manifest")" "replaced service record carries real booleans"
+
+    # unrelated malformed entries are preserved by a writer
+    python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"] = [{"target": 123, "component": "other", "was_existing": True}]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/new.conf" "demo" "0" ""
+    '
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "unrelated malformed record preserved by a writer"
+    assert_eq "123" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["target"])' "$manifest")" "unrelated malformed record kept as-is"
+
+    # a valid matching record is never discarded in favor of the snapshot
+    python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["groups"] = [
+    {"group": "plugdev", "user": "testuser", "component": "ec", "was_member": True},
+    {"group": "plugdev", "user": "testuser", "component": "ec", "was_member": 0},
+]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "ec" "0"
+    '
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["groups"]))' "$manifest")" "only the invalid matching group record is dropped"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$manifest")" "first valid matching group record wins over the snapshot"
+
+    python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["services"] = [
+    {"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": False},
+    {"name": "demo.service", "component": "demo", "was_enabled": 0, "was_active": False},
+]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    '
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$manifest")" "only the invalid matching service record is dropped"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["services"][0]["was_enabled"])' "$manifest")" "first valid matching service record wins over the snapshot"
+}
+
+# ---------------------------------------------------------------------------
+# 61. backup-restore.sh --list shows every record of a populated manifest
 # ---------------------------------------------------------------------------
 test_list_populated() {
     local sandbox
@@ -578,7 +3939,7 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# 14. backup-restore.sh --list with an empty manifest reports zero entries
+# 62. backup-restore.sh --list with an empty manifest reports zero entries
 # ---------------------------------------------------------------------------
 test_list_empty() {
     local sandbox
@@ -596,7 +3957,7 @@ test_list_empty() {
 }
 
 # ---------------------------------------------------------------------------
-# 15. backup-restore.sh --list with no manifest keeps its current behavior:
+# 63. backup-restore.sh --list with no manifest keeps its current behavior:
 #     informational message, success exit, and nothing is created
 # ---------------------------------------------------------------------------
 test_list_no_manifest() {
@@ -616,7 +3977,7 @@ test_list_no_manifest() {
 }
 
 # ---------------------------------------------------------------------------
-# 16. backup-restore.sh --list with a corrupt manifest fails cleanly:
+# 64. backup-restore.sh --list with a corrupt manifest fails cleanly:
 #     nonzero exit, clear error on stderr, no traceback, manifest untouched
 # ---------------------------------------------------------------------------
 test_list_corrupt_manifest() {
@@ -632,7 +3993,7 @@ test_list_corrupt_manifest() {
 }
 
 # ---------------------------------------------------------------------------
-# 17. backup-restore.sh --list with a 0-byte manifest: invalid JSON, so it
+# 65. backup-restore.sh --list with a 0-byte manifest: invalid JSON, so it
 #     fails cleanly like any other corrupt manifest and stays untouched
 # ---------------------------------------------------------------------------
 test_list_zero_byte_manifest() {
@@ -653,7 +4014,7 @@ test_list_zero_byte_manifest() {
 }
 
 # ---------------------------------------------------------------------------
-# 18. backup-restore.sh --list with a valid-JSON but wrong-shape manifest
+# 66. backup-restore.sh --list with a valid-JSON but wrong-shape manifest
 #     (records is an object, not a list) fails cleanly as corrupt
 # ---------------------------------------------------------------------------
 test_list_records_not_list() {
@@ -676,7 +4037,7 @@ test_list_records_not_list() {
 }
 
 # ---------------------------------------------------------------------------
-# 19. backup-restore.sh --list with a top-level JSON array (not an object)
+# 67. backup-restore.sh --list with a top-level JSON array (not an object)
 #     fails cleanly as corrupt
 # ---------------------------------------------------------------------------
 test_list_top_level_array() {
@@ -699,7 +4060,7 @@ test_list_top_level_array() {
 }
 
 # ---------------------------------------------------------------------------
-# 20. backup-restore.sh --list with a manifest missing "records" fails
+# 68. backup-restore.sh --list with a manifest missing "records" fails
 #     cleanly as corrupt (contrast case 14: "records":[] succeeds)
 # ---------------------------------------------------------------------------
 test_list_missing_records() {
@@ -715,7 +4076,7 @@ test_list_missing_records() {
 }
 
 # ---------------------------------------------------------------------------
-# 21. backup-restore.sh --list with a non-object record after a valid one
+# 69. backup-restore.sh --list with a non-object record after a valid one
 #     fails cleanly as corrupt
 # ---------------------------------------------------------------------------
 test_list_mixed_valid_then_nonobject_record() {
@@ -739,7 +4100,7 @@ test_list_mixed_valid_then_nonobject_record() {
 }
 
 # ---------------------------------------------------------------------------
-# 22. backup-restore.sh --list with a record whose component/target/
+# 70. backup-restore.sh --list with a record whose component/target/
 #     installed_at fields have wrong types (or are missing) fails cleanly
 #     as corrupt
 # ---------------------------------------------------------------------------
@@ -771,7 +4132,7 @@ test_list_bad_field_types() {
 }
 
 # ---------------------------------------------------------------------------
-# 23. backup-restore.sh --list with a legacy (1.0) record lacking the
+# 71. backup-restore.sh --list with a legacy (1.0) record lacking the
 #     optional fields plus unknown extra keys still lists successfully
 # ---------------------------------------------------------------------------
 test_list_legacy_record_without_optional_fields() {
@@ -792,7 +4153,7 @@ test_list_legacy_record_without_optional_fields() {
 }
 
 # ---------------------------------------------------------------------------
-# 24. backup-restore.sh --list escapes surrogates and control characters
+# 72. backup-restore.sh --list escapes surrogates and control characters
 #     in record fields instead of emitting raw bytes that could forge
 #     extra listing rows. Sub-fixtures also cover a literal backslash
 #     versus a newline, C1/Zl/Zp/bidi and astral-tag escapes, and
@@ -909,7 +4270,7 @@ test_list_surrogate_and_controls_escaped() {
 }
 
 # ---------------------------------------------------------------------------
-# 25. backup-restore.sh --list with services/groups of the wrong type
+# 73. backup-restore.sh --list with services/groups of the wrong type
 #     fails cleanly as corrupt
 # ---------------------------------------------------------------------------
 test_list_services_groups_wrong_type() {
@@ -932,7 +4293,7 @@ test_list_services_groups_wrong_type() {
 }
 
 # ---------------------------------------------------------------------------
-# 26. backup-restore.sh --list with invalid UTF-8 bytes in the manifest
+# 74. backup-restore.sh --list with invalid UTF-8 bytes in the manifest
 #     fails cleanly as corrupt
 # ---------------------------------------------------------------------------
 test_list_invalid_utf8_manifest() {
@@ -948,7 +4309,7 @@ test_list_invalid_utf8_manifest() {
 }
 
 # ---------------------------------------------------------------------------
-# 27. backup-restore.sh --list with a non-regular manifest path (a
+# 75. backup-restore.sh --list with a non-regular manifest path (a
 #     directory, a dangling symlink, then a FIFO) fails without
 #     claiming the manifest may be corrupt
 # ---------------------------------------------------------------------------
@@ -1008,7 +4369,7 @@ test_list_nonregular_manifest() {
 }
 
 # ---------------------------------------------------------------------------
-# 28. backup-restore.sh --list without python3 fails closed
+# 76. backup-restore.sh --list without python3 fails closed
 # ---------------------------------------------------------------------------
 test_list_no_python_fallback() {
     local sandbox
@@ -1037,7 +4398,7 @@ test_list_no_python_fallback() {
 }
 
 # ---------------------------------------------------------------------------
-# 29. backup-restore.sh --list reports the manifest listing before a
+# 77. backup-restore.sh --list reports the manifest listing before a
 #     backup-directory ls failure, then fails with a clear error
 # ---------------------------------------------------------------------------
 test_list_backup_ls_failure() {
@@ -1062,7 +4423,7 @@ test_list_backup_ls_failure() {
 }
 
 # ---------------------------------------------------------------------------
-# 30. backup-restore.sh --list with raw UTF-8 bytes in a target still
+# 78. backup-restore.sh --list with raw UTF-8 bytes in a target still
 #     lists under the C locale with coercion/UTF-8 mode disabled
 # ---------------------------------------------------------------------------
 test_list_raw_utf8_ascii_locale() {
@@ -1089,7 +4450,7 @@ test_list_raw_utf8_ascii_locale() {
 }
 
 # ---------------------------------------------------------------------------
-# 31. backup-restore.sh --list write failures (/dev/full, closed stdout,
+# 79. backup-restore.sh --list write failures (/dev/full, closed stdout,
 #     broken pipe) fail cleanly without a traceback or a corrupt claim
 # ---------------------------------------------------------------------------
 test_list_write_failures() {
@@ -1131,7 +4492,7 @@ test_list_write_failures() {
 }
 
 # ---------------------------------------------------------------------------
-# 32. backup-restore.sh --list with a BOM-prefixed valid manifest
+# 80. backup-restore.sh --list with a BOM-prefixed valid manifest
 #     fails cleanly as corrupt (plain utf-8 matches lib/backup.sh readers)
 # ---------------------------------------------------------------------------
 test_list_bom_manifest() {
@@ -1149,39 +4510,88 @@ test_list_bom_manifest() {
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
-test_restore_existing
-test_remove_new_file
-test_double_install
-test_scope_protection
-test_symlink_restore
-test_meson_plan
-test_service_manifest
-test_group_manifest
-test_legacy_manifest
-test_group_reinstall_first_wins
-test_service_reinstall_first_wins
-test_group_remove_keeps_record_on_failure
-test_list_populated
-test_list_empty
-test_list_no_manifest
-test_list_corrupt_manifest
-test_list_zero_byte_manifest
-test_list_records_not_list
-test_list_top_level_array
-test_list_missing_records
-test_list_mixed_valid_then_nonobject_record
-test_list_bad_field_types
-test_list_legacy_record_without_optional_fields
-test_list_surrogate_and_controls_escaped
-test_list_services_groups_wrong_type
-test_list_invalid_utf8_manifest
-test_list_nonregular_manifest
-test_list_no_python_fallback
-test_list_backup_ls_failure
-test_list_raw_utf8_ascii_locale
-test_list_write_failures
-test_list_bom_manifest
+run_test test_restore_existing
+run_test test_remove_new_file
+run_test test_double_install
+run_test test_scope_protection
+run_test test_symlink_restore
+run_test test_meson_plan
+run_test test_service_manifest
+run_test test_group_manifest
+run_test test_legacy_manifest
+run_test test_group_reinstall_first_wins
+run_test test_service_reinstall_first_wins
+run_test test_group_remove_keeps_record_on_failure
+run_test test_backup_cp_failure
+run_test test_missing_original_restores
+run_test test_missing_original_no_backup
+run_test test_corrupt_manifest_writers
+run_test test_manifest_has_target_corrupt_vs_absent
+run_test test_rollback_per_record_isolation
+run_test test_rollback_zero_match_warns
+run_test test_meson_plan_failure
+run_test test_dry_run_corrupt_policy
+run_test test_dry_run_rollback_missing_target
+run_test test_recorded_backup_deleted
+run_test test_dir_restore_atomic
+run_test test_malformed_types_isolation
+run_test test_service_restore_failure
+run_test test_present_target_no_backup
+run_test test_dry_run_rollback_structural_corrupt
+run_test test_was_existing_variants
+run_test test_record_identifier_variants
+run_test test_service_flag_variants
+run_test test_group_flag_variants
+run_test test_fast_path_malformed_record
+run_test test_remove_group_corrupt_manifest
+run_test test_non_regular_manifest
+run_test test_broken_symlink_manifest
+run_test test_unreadable_manifest_retry
+run_test test_backup_cleanup_on_manifest_failure
+run_test test_group_snapshot_without_override
+run_test test_rollback_manifest_write
+run_test test_group_remove_success
+run_test test_backup_staging_failure
+run_test test_backup_timestamp_collision
+run_test test_reinstall_refreshes_missing_backup
+run_test test_meson_plan_retry
+run_test test_meson_plan_lists_and_filter
+run_test test_restore_preserves_metadata
+run_test test_restore_metadata_failure_keeps_record
+run_test test_backup_staging_error_branches
+run_test test_relative_path_absent
+run_test test_service_restore_honesty
+run_test test_service_restore_ordering
+run_test test_ec_uninstall_preflight
+run_test test_ec_uninstall_happy_path
+run_test test_ec_group_ordering
+run_test test_audio_wireplumber_failure
+run_test test_rollback_match_warning
+run_test test_rollback_glob_escape
+run_test test_rollback_backup_path_containment
+run_test test_group_remove_stale_record
+run_test test_manifest_invalid_record_replacement
+run_test test_list_populated
+run_test test_list_empty
+run_test test_list_no_manifest
+run_test test_list_corrupt_manifest
+run_test test_list_zero_byte_manifest
+run_test test_list_records_not_list
+run_test test_list_top_level_array
+run_test test_list_missing_records
+run_test test_list_mixed_valid_then_nonobject_record
+run_test test_list_bad_field_types
+run_test test_list_legacy_record_without_optional_fields
+run_test test_list_surrogate_and_controls_escaped
+run_test test_list_services_groups_wrong_type
+run_test test_list_invalid_utf8_manifest
+run_test test_list_nonregular_manifest
+run_test test_list_no_python_fallback
+run_test test_list_backup_ls_failure
+run_test test_list_raw_utf8_ascii_locale
+run_test test_list_write_failures
+run_test test_list_bom_manifest
 
 echo ""
-echo "rollback tests: $PASS passed, $FAIL failed"
+echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ] || exit 1
