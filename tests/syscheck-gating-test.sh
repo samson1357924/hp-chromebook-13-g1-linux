@@ -809,6 +809,125 @@ make_dmi kb-nocasematch-google-Lars "Base Board" "Lars" "Google" ""
 assert_keyboard_hwdb_nocasematch 0 "$DMI_FIXTURE" "Google+Lars pair applies under nocasematch (canonical)"
 assert_require_real_source_nocasematch 0 "$DMI_FIXTURE" keyboard allow-keyboard-hwdb "Google+Lars keyboard gate allowed on stubbed real source under nocasematch (canonical)"
 
+# ---------------------------------------------------------------------------
+# 2b. systemd-hwdb cross-check: the helper's raw-glob mirror must agree
+#     with the real shipped hwdb (keyboard/90-chromebook-keyboard.hwdb)
+#     compiled and queried with systemd-hwdb. Together the canonical
+#     non-exact (B) and exact-tier (C) cases below cover all 16 hwdb
+#     rows (L7-22), one case per row. The AND-strictness (F) cases show
+#     the hwdb substring glob alone is broader than the helper (whole-
+#     token side): hwdb returns 10 keys while the helper correctly
+#     refuses. Each case counts: helper rc (1), hwdb KEYBOARD_KEY_ line
+#     count (1), and — only when the helper actually applies on a
+#     non-exact tier — the invariant that the hwdb must return all 10
+#     keys (1; exact-tier cases are exempt because exact hardware does
+#     not rely on this helper to pass the gate).
+# ---------------------------------------------------------------------------
+
+HWDB_ROOT=""
+HWDB_XCHECK_SEQ=0
+
+assert_hwdb_crosscheck() {
+    # $1=vendor $2=product $3=expected helper rc $4=expected hwdb keys $5=label
+    local vendor="$1" product="$2" expected_helper_rc="$3" expected_keys="$4" label="$5"
+    local fixture_name fixture tier helper_rc=0 hwdb_out key_count
+    HWDB_XCHECK_SEQ=$((HWDB_XCHECK_SEQ + 1))
+    fixture_name="hwdb-xcheck-$HWDB_XCHECK_SEQ-$(printf '%s-%s' "$vendor" "$product" | tr -c 'A-Za-z0-9' '-')"
+    make_dmi "$fixture_name" "Base Board" "$product" "$vendor" ""
+    fixture="$DMI_FIXTURE"
+    assert_keyboard_hwdb "$expected_helper_rc" "$fixture" "$label (helper)"
+    # Actual helper rc (uncounted second call) gates the invariant
+    # below, so a helper that wrongly applies (rc 0) on a case whose
+    # hwdb query returns no keys is caught by the invariant as well
+    # as by the expected-rc assert above.
+    (
+        export CROS_DMI_DIR="$fixture"
+        syscheck_keyboard_hwdb_applies
+    ) > /dev/null 2>&1 || helper_rc=$?
+    # Query format mirrors the hardware-configs CI job verbatim;
+    # vendor/product form a single argument (spaces included). The
+    # query exits 0 with empty output on no match, so assert the
+    # KEYBOARD_KEY_ line count, not the rc.
+    hwdb_out="$(systemd-hwdb --root="$HWDB_ROOT" query "evdev:atkbd:dmi:bvnGoogle:bvr13579:bd01/01/2021:svn${vendor}:pn${product}:pvr1.0" 2> /dev/null)"
+    key_count="$(printf '%s\n' "$hwdb_out" | grep -c '^KEYBOARD_KEY_' || true)"
+    if [ "$key_count" -eq "$expected_keys" ]; then
+        ok
+    else
+        fail "$label: expected $expected_keys hwdb KEYBOARD_KEY_ lines, got $key_count"
+    fi
+    if [ "$helper_rc" -eq 0 ]; then
+        tier="$(CROS_DMI_DIR="$fixture" syscheck_dmi_tier)"
+        if [ "$tier" != "exact" ]; then
+            if [ "$key_count" -eq 10 ]; then
+                ok
+            else
+                fail "$label: helper applies on non-exact tier '$tier' but hwdb keys $key_count != 10 (cross-check invariant)"
+            fi
+        fi
+    fi
+}
+
+if ! command -v systemd-hwdb > /dev/null 2>&1; then
+    if [ "${CI:-}" = "true" ]; then
+        fail "systemd-hwdb required in CI but not found in PATH"
+    else
+        printf '%s\n' "SKIP: hwdb cross-check not exercised (systemd-hwdb not found; install it to enable this section)"
+    fi
+else
+    HWDB_ROOT="$SANDBOX/hwdb-root"
+    mkdir -p "$HWDB_ROOT/etc/udev/hwdb.d"
+    cp "$REPO_ROOT/keyboard/90-chromebook-keyboard.hwdb" "$HWDB_ROOT/etc/udev/hwdb.d/"
+    hwdb_update_rc=0
+    hwdb_update_out="$(systemd-hwdb --root="$HWDB_ROOT" --strict update 2>&1)" || hwdb_update_rc=$?
+    # --strict still exits 0 on malformed records, so mirror the
+    # hardware-configs CI lint: fail (once, no cascade) on rc != 0
+    # or any ignoring/invalid diagnostic.
+    if [ "$hwdb_update_rc" -ne 0 ]; then
+        fail "systemd-hwdb --strict update failed rc=$hwdb_update_rc: $hwdb_update_out"
+    elif printf '%s\n' "$hwdb_update_out" | grep -qiE 'ignoring|invalid'; then
+        fail "systemd-hwdb --strict update reported ignoring/invalid records: $hwdb_update_out"
+    else
+        # B. Canonical non-exact: helper applies (rc 0), hwdb keys 10.
+        assert_hwdb_crosscheck "Google" "Lars" 0 10 "hwdb cross-check Google/Lars canonical non-exact"
+        assert_hwdb_crosscheck "Google" "Glados" 0 10 "hwdb cross-check Google/Glados canonical non-exact"
+        assert_hwdb_crosscheck "Google" "glados" 0 10 "hwdb cross-check Google/glados canonical non-exact"
+        assert_hwdb_crosscheck "Google" "Dratini" 0 10 "hwdb cross-check Google/Dratini canonical non-exact"
+        assert_hwdb_crosscheck "Google" "dratini" 0 10 "hwdb cross-check Google/dratini canonical non-exact"
+        assert_hwdb_crosscheck "Google" "Hatch" 0 10 "hwdb cross-check Google/Hatch canonical non-exact"
+        assert_hwdb_crosscheck "HP" "c640" 0 10 "hwdb cross-check HP/c640 canonical non-exact"
+        assert_hwdb_crosscheck "HP" "HP Pro c640 Chromebook" 0 10 "hwdb cross-check HP/HP Pro c640 Chromebook canonical non-exact"
+        assert_hwdb_crosscheck "Hewlett-Packard" "c640" 0 10 "hwdb cross-check Hewlett-Packard/c640 canonical non-exact"
+        assert_hwdb_crosscheck "Hewlett-Packard" "HP Pro c640 Chromebook" 0 10 "hwdb cross-check Hewlett-Packard/HP Pro c640 Chromebook canonical non-exact"
+
+        # C. Exact tier: helper applies (rc 0), hwdb keys 10, invariant exempt.
+        assert_hwdb_crosscheck "Google" "Chell" 0 10 "hwdb cross-check Google/Chell exact-tier"
+        assert_hwdb_crosscheck "Google" "chell" 0 10 "hwdb cross-check Google/chell exact-tier"
+        assert_hwdb_crosscheck "HP" "Chell" 0 10 "hwdb cross-check HP/Chell exact-tier"
+        assert_hwdb_crosscheck "Hewlett-Packard" "Chell" 0 10 "hwdb cross-check Hewlett-Packard/Chell exact-tier"
+        assert_hwdb_crosscheck "HP" "HP Chromebook 13 G1" 0 10 "hwdb cross-check HP/HP Chromebook 13 G1 exact-tier"
+        assert_hwdb_crosscheck "Hewlett-Packard" "HP Chromebook 13 G1" 0 10 "hwdb cross-check Hewlett-Packard/HP Chromebook 13 G1 exact-tier"
+
+        # D. Suffix vendors: leading-token anchoring, helper rc 0, keys 10.
+        assert_hwdb_crosscheck "Google Inc" "Lars" 0 10 "hwdb cross-check Google Inc/Lars suffix vendor"
+        assert_hwdb_crosscheck "HP Inc" "c640" 0 10 "hwdb cross-check HP Inc/c640 suffix vendor"
+        assert_hwdb_crosscheck "Hewlett-Packard Inc" "c640" 0 10 "hwdb cross-check Hewlett-Packard Inc/c640 suffix vendor"
+
+        # A. Counterexamples: helper refuses (rc 1), hwdb keys 0.
+        assert_hwdb_crosscheck "Google" "lars" 1 0 "hwdb cross-check Google/lars counterexample"
+        assert_hwdb_crosscheck "Google" "GLADOS" 1 0 "hwdb cross-check Google/GLADOS counterexample"
+        assert_hwdb_crosscheck "Google" "hatch" 1 0 "hwdb cross-check Google/hatch counterexample"
+        assert_hwdb_crosscheck "Google" "DRATINI" 1 0 "hwdb cross-check Google/DRATINI counterexample"
+        assert_hwdb_crosscheck "HP" "C640" 1 0 "hwdb cross-check HP/C640 counterexample"
+        assert_hwdb_crosscheck "Hewlett Packard Enterprise" "c640" 1 0 "hwdb cross-check Hewlett Packard Enterprise/c640 counterexample"
+        assert_hwdb_crosscheck "Hewlett Packard Enterprise" "HP Pro c640 Chromebook" 1 0 "hwdb cross-check Hewlett Packard Enterprise/HP Pro c640 Chromebook counterexample"
+
+        # F. AND-strictness: hwdb substring glob matches (10 keys) but
+        # the whole-token side refuses (helper rc 1).
+        assert_hwdb_crosscheck "Google" "Chella" 1 10 "hwdb cross-check Google/Chella AND-strictness"
+        assert_hwdb_crosscheck "HP" "HP Chromebook 13 G10" 1 10 "hwdb cross-check HP/HP Chromebook 13 G10 AND-strictness"
+    fi
+fi
+
 # Invalid opt-in spellings are not recognised as "1" (treated as 0).
 assert_require 1 "$FIX_EXACT_CANONICAL" power "" 0 true "allow-unverified=true is not recognised"
 assert_require 1 "$FIX_EXACT_CANONICAL" power "" 0 01 "allow-unverified=01 is not recognised"

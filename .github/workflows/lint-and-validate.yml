@@ -56,7 +56,9 @@ jobs:
         run: bash tests/keyd-update-verify-test.sh
 
       - name: Run Syscheck Gating Test
-        run: env -u DRY_RUN -u CROS_ENABLEMENT_ALLOW_UNVERIFIED -u CROS_DMI_DIR bash tests/syscheck-gating-test.sh
+        run: |
+          systemd-hwdb --version
+          env -u DRY_RUN -u CROS_ENABLEMENT_ALLOW_UNVERIFIED -u CROS_DMI_DIR bash tests/syscheck-gating-test.sh
 
   python-bot-tests:
     name: GitHub AI Bot Unit Tests
