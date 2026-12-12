@@ -33,11 +33,14 @@ source "$SCRIPT_DIR_SYSCHECK/logger.sh"
 # opt-in only on the real source when vendor+product match a shipped
 # rule in keyboard/90-chromebook-keyboard.hwdb (see
 # syscheck_keyboard_hwdb_applies: normalised whole-token allowlist AND
-# raw case-sensitive hwdb glob match on the untrimmed vendor/product).
-# Exact tier short-circuits before that helper, so helper false does
-# not mean gate false on the exact tier. Only Skylake-Y Lars/Glados
-# family is related for Chell; Hatch/CometLake (dratini/jinlon) is not
-# a Chell tier match (dratini/hatch appear only in the keyboard pair).
+# raw case-sensitive hwdb glob match on the kernel modalias read from
+# the same DMI source). The raw side reads the kernel modalias from
+# ${CROS_DMI_DIR}/modalias and fails closed when it is unavailable; no
+# synthetic field assembly is performed. Exact tier short-circuits
+# before that helper, so helper false does not mean gate false on the
+# exact tier. Only Skylake-Y Lars/Glados family is related for Chell;
+# Hatch/CometLake (dratini/jinlon) is not a Chell tier match
+# (dratini/hatch appear only in the keyboard pair).
 
 _syscheck_dmi_value() {
     # $1 = DMI file name; print trimmed first-line value, or nothing.
@@ -49,13 +52,13 @@ _syscheck_dmi_value() {
     printf '%s' "$value"
 }
 
-_syscheck_keyboard_hwdb_raw_value() {
-    # $1 = DMI file name; print untrimmed first-line value, or nothing.
-    # Strip a single trailing CR only (CRLF handling): no trimming
-    # (a leading space must fail svn anchoring like the real
-    # modalias) and no interior-CR removal (an interior CR would not
-    # match the real modalias either). Contrast _syscheck_dmi_value.
-    local file="${CROS_DMI_DIR:-/sys/class/dmi/id}/$1"
+_syscheck_keyboard_hwdb_raw_modalias() {
+    # Print the kernel modalias (first line of the modalias DMI file),
+    # stripping a single trailing CR only (CRLF handling): no trimming
+    # and no interior-CR removal, like the real kernel modalias. Returns
+    # nothing (fail-closed) when the file is missing or unreadable.
+    # Contrast _syscheck_dmi_value.
+    local file="${CROS_DMI_DIR:-/sys/class/dmi/id}/modalias"
     local value=""
     if [ -f "$file" ]; then
         value="$(head -n 1 "$file" 2> /dev/null)"
@@ -208,15 +211,20 @@ _syscheck_dmi_simulated() {
 }
 
 _syscheck_keyboard_hwdb_raw_glob_matches() {
-    # $1 = raw sys_vendor (untrimmed), $2 = raw product_name (untrimmed).
-    # Build the modalias systemd-hwdb would see and case-match it
-    # against the patterns mirroring keyboard/90-chromebook-keyboard.hwdb
-    # L7-22 verbatim. Keep in sync with hwdb L7-22. The case match runs
-    # in a subshell with nocasematch forced off, so matching is always
-    # case-sensitive (like shipped hwdb matching) regardless of any
-    # caller nocasematch setting; the caller's option is untouched.
-    local vendor_raw="$1" product_raw="$2"
-    local modalias="evdev:atkbd:dmi:bvnX:bvrX:bdX:svn${vendor_raw}:pn${product_raw}:pvrX"
+    # $1 = raw modalias string (kernel modalias, first line, single
+    # trailing CR stripped). Build evdev:atkbd:${modalias} and
+    # case-match it against the patterns mirroring
+    # keyboard/90-chromebook-keyboard.hwdb L7-22 verbatim. Keep in sync
+    # with hwdb L7-22. The case match runs in a subshell with nocasematch
+    # forced off, so matching is always case-sensitive (like shipped hwdb
+    # matching) regardless of any caller nocasematch setting; the
+    # caller's option is untouched. Returns 1 (fail-closed) when the
+    # modalias is empty.
+    local raw_modalias="${1:-}"
+    if [ -z "$raw_modalias" ]; then
+        return 1
+    fi
+    local modalias="evdev:atkbd:${raw_modalias}"
     (
         shopt -u nocasematch
         case "$modalias" in
@@ -285,19 +293,20 @@ syscheck_keyboard_hwdb_applies() {
     #      token(s), mirroring the hwdb svn prefix: Google only when the
     #      first vendor token is google; HP-family only when the first
     #      token is hp or the first two tokens are hewlett packard.
-    #   2. raw case-sensitive hwdb glob match on the untrimmed
-    #      vendor/product (see _syscheck_keyboard_hwdb_raw_glob_matches),
-    #      so normalised-only variants the shipped hwdb cannot match
-    #      (e.g. Google/lars, HP/chell) do not pass here. Board and
-    #      family are not consulted. Exact tier short-circuits before
-    #      this helper in the gate, so helper false != gate false on
-    #      the exact tier.
-    local vendor_norm product_norm vendor_raw product_raw
+    #   2. raw case-sensitive hwdb glob match on the kernel modalias
+    #      read from the same DMI source (see
+    #      _syscheck_keyboard_hwdb_raw_glob_matches), so normalised-only
+    #      variants the shipped hwdb cannot match (e.g. Google/lars,
+    #      HP/chell) do not pass here. The raw side fails closed when
+    #      the modalias is unavailable; no synthetic field assembly is
+    #      performed. Board and family are not consulted. Exact tier
+    #      short-circuits before this helper in the gate, so helper
+    #      false != gate false on the exact tier.
+    local vendor_norm product_norm modalias
     local token_ok=0
     vendor_norm="$(_syscheck_dmi_normalize "$(_syscheck_dmi_value sys_vendor)")"
     product_norm="$(_syscheck_dmi_normalize "$(_syscheck_dmi_value product_name)")"
-    vendor_raw="$(_syscheck_keyboard_hwdb_raw_value sys_vendor)"
-    product_raw="$(_syscheck_keyboard_hwdb_raw_value product_name)"
+    modalias="$(_syscheck_keyboard_hwdb_raw_modalias)"
 
     if [ "$vendor_norm" = "google" ] || [ "${vendor_norm#google }" != "$vendor_norm" ]; then
         if _syscheck_dmi_has_token "$product_norm" "chell" \
@@ -316,7 +325,7 @@ syscheck_keyboard_hwdb_applies() {
         fi
     fi
 
-    if [ "$token_ok" -eq 1 ] && _syscheck_keyboard_hwdb_raw_glob_matches "$vendor_raw" "$product_raw"; then
+    if [ "$token_ok" -eq 1 ] && [ -n "$modalias" ] && _syscheck_keyboard_hwdb_raw_glob_matches "$modalias"; then
         return 0
     fi
     return 1

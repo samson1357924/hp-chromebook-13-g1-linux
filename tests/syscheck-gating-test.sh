@@ -79,6 +79,9 @@ make_dmi() {
     if [ -n "$family" ]; then
         printf '%s\n' "$family" > "$DMI_FIXTURE/product_family"
     fi
+    if [ -n "$vendor" ] && [ -n "$product" ]; then
+        printf 'dmi:bvnGoogle:bvr13579:bd01/01/2021:svn%s:pn%s:pvr1.0\n' "$vendor" "$product" > "$DMI_FIXTURE/modalias"
+    fi
 }
 
 assert_tier() {
@@ -240,7 +243,7 @@ assert_raw_glob_nocasematch() {
     local expected="$1" vendor="$2" product="$3" label="$4" rc=0
     (
         shopt -s nocasematch
-        _syscheck_keyboard_hwdb_raw_glob_matches "$vendor" "$product"
+        _syscheck_keyboard_hwdb_raw_glob_matches "dmi:bvnX:bvrX:bdX:svn${vendor}:pn${product}:pvrX"
     ) > /dev/null 2>&1 || rc=$?
     if [ "$rc" -eq "$expected" ]; then
         ok
@@ -746,6 +749,7 @@ assert_keyboard_hwdb 1 "$DMI_FIXTURE" "leading-space Google+Lars pair does not a
 make_dmi kb-google-lars-crlf "Base Board" "Lars" "Google" ""
 printf 'Google\r\n' > "$DMI_FIXTURE/sys_vendor"
 printf 'Lars\r\n' > "$DMI_FIXTURE/product_name"
+printf 'dmi:bvnGoogle:bvr13579:bd01/01/2021:svnGoogle:pnLars:pvr1.0\r\n' > "$DMI_FIXTURE/modalias"
 assert_keyboard_hwdb 0 "$DMI_FIXTURE" "CRLF Google+Lars pair applies (single trailing CR stripped)"
 
 # Interior CR is preserved in the raw value (only a trailing CR is
@@ -753,7 +757,27 @@ assert_keyboard_hwdb 0 "$DMI_FIXTURE" "CRLF Google+Lars pair applies (single tra
 # modalias would not.
 make_dmi kb-google-lars-interior-cr "Base Board" "Lars" "Google" ""
 printf 'Goo\rgle\n' > "$DMI_FIXTURE/sys_vendor"
+printf 'dmi:bvnGoogle:bvr13579:bd01/01/2021:svnGoo\rgle:pnLars:pvr1.0\n' > "$DMI_FIXTURE/modalias"
 assert_keyboard_hwdb 1 "$DMI_FIXTURE" "interior-CR Goo<CR>gle+Lars pair does not apply (interior CR preserved)"
+
+# Acceptance: modalias sourcing (PR #57 R57-04). The raw side now reads
+# the kernel modalias from the DMI source and fails closed when it is
+# missing or incomplete.
+make_dmi kb-modalias-missing "Base Board" "Lars" "Google" ""
+rm -f "$DMI_FIXTURE/modalias"
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "missing modalias file -> helper does not apply"
+
+make_dmi kb-modalias-incomplete-colon "Base Board" "Lars" "Google" ""
+printf 'dmi:svnGoogle:pnLars:\n' > "$DMI_FIXTURE/modalias"
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "incomplete modalias (no bvn/pvr) -> helper does not apply"
+
+make_dmi kb-modalias-incomplete-bare "Base Board" "Lars" "Google" ""
+printf 'dmi:svnGoogle:pnLars\n' > "$DMI_FIXTURE/modalias"
+assert_keyboard_hwdb 1 "$DMI_FIXTURE" "incomplete modalias (bare, no bvn/pvr) -> helper does not apply"
+
+make_dmi kb-modalias-full-kernel "Base Board" "Lars" "Google" ""
+printf 'dmi:bvnGoogle:bvr13579:bd01/01/2021:svnGoogle:pnLars:pvr1.0:rnLars:rvr1.0:cvnGoogle:ct9:cvr:sku:pfaGoogle_Glados:\n' > "$DMI_FIXTURE/modalias"
+assert_keyboard_hwdb 0 "$DMI_FIXTURE" "full kernel-style modalias (trailing fields) -> helper applies for Google/Lars"
 
 # Gate-level (stubbed real source, keyboard allow-keyboard-hwdb, no
 # opt-in): helper false blocks the hwdb pair exception; canonical raw
@@ -848,7 +872,9 @@ assert_hwdb_crosscheck() {
     # vendor/product form a single argument (spaces included). The
     # query exits 0 with empty output on no match, so assert the
     # KEYBOARD_KEY_ line count, not the rc.
-    hwdb_out="$(systemd-hwdb --root="$HWDB_ROOT" query "evdev:atkbd:dmi:bvnGoogle:bvr13579:bd01/01/2021:svn${vendor}:pn${product}:pvr1.0" 2> /dev/null)"
+    local modalias
+    modalias="$(cat "$fixture/modalias")"
+    hwdb_out="$(systemd-hwdb --root="$HWDB_ROOT" query "evdev:atkbd:${modalias}" 2> /dev/null)"
     key_count="$(printf '%s\n' "$hwdb_out" | grep -c '^KEYBOARD_KEY_' || true)"
     if [ "$key_count" -eq "$expected_keys" ]; then
         ok
