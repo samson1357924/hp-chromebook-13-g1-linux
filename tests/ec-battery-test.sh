@@ -107,6 +107,15 @@ assert_not_contains() {
     fi
 }
 
+assert_line_exact() {
+    # $1=exact line $2=haystack $3=label
+    if printf '%s\n' "$2" | grep -qxF -- "$1"; then
+        ok
+    else
+        fail "$3 (no exact line: '$1')"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Fakes: ectool, stateful systemctl, sudo
 # ---------------------------------------------------------------------------
@@ -586,18 +595,255 @@ run_installer_battery() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Static checks: unit ordering (#51) and sleep-hook surfacing
+# 1. Static checks: unit hardening and sleep-hook parse-don't-source
 # ---------------------------------------------------------------------------
 
 UNIT_FILE="$REPO_ROOT/ec/systemd/c640-battery-limit.service"
 UNIT_CONTENT="$(cat "$UNIT_FILE")"
-assert_not_contains "After=multi-user.target" "$UNIT_CONTENT" "unit has no reciprocal After=multi-user.target (#51)"
+# ExecStop is best-effort (`-` prefix: a battery-full failure must not
+# fail stop/restart); the quoted ExecStart expansion under /bin/bash
+# (not Type=exec) keeps a spaced BATTERY_LIMIT a single argv for the
+# daemon to reject; StartLimit bounds crash-churn from an invalid
+# hand-edited limit. Pinned directives match whole lines exactly, so
+# e.g. StartLimitBurst=55 cannot pass for StartLimitBurst=5.
+assert_contains "ExecStop=-/usr/local/bin/c640-ec-control battery-full" "$UNIT_CONTENT" "unit ExecStop is best-effort (- prefix)"
+assert_not_contains "ExecStop=/usr/local/bin/c640-ec-control battery-full" "$UNIT_CONTENT" "unit ExecStop has no bare (non-dash) form"
+assert_line_exact "Type=exec" "$UNIT_CONTENT" "unit Type=exec"
+assert_line_exact "StartLimitIntervalSec=60" "$UNIT_CONTENT" "unit StartLimitIntervalSec=60 bounds crash-churn"
+assert_line_exact "StartLimitBurst=5" "$UNIT_CONTENT" "unit StartLimitBurst=5 bounds crash-churn"
+assert_line_exact "TimeoutStopSec=30s" "$UNIT_CONTENT" "unit TimeoutStopSec=30s backstop"
+unit_section="$(sed -n '/^\[Unit\]/,/^\[Service\]/p' "$UNIT_FILE")"
+service_section="$(sed -n '/^\[Service\]/,/^\[Install\]/p' "$UNIT_FILE")"
+assert_line_exact "StartLimitIntervalSec=60" "$unit_section" "unit StartLimitIntervalSec=60 in [Unit] section"
+assert_line_exact "StartLimitBurst=5" "$unit_section" "unit StartLimitBurst=5 in [Unit] section"
+assert_line_exact "TimeoutStopSec=30s" "$service_section" "unit TimeoutStopSec=30s in [Service] section"
+assert_contains 'battery-daemon "${BATTERY_LIMIT:-90}"' "$UNIT_CONTENT" "unit ExecStart quotes the limit expansion"
+assert_contains "EnvironmentFile=-/etc/default/c640-battery-limit" "$UNIT_CONTENT" "unit keeps optional EnvironmentFile"
+assert_contains "Restart=always" "$UNIT_CONTENT" "unit keeps Restart=always"
+assert_line_exact "RestartSec=5" "$UNIT_CONTENT" "unit keeps RestartSec=5"
 assert_contains "WantedBy=multi-user.target" "$UNIT_CONTENT" "unit keeps WantedBy=multi-user.target"
+assert_not_contains "After=multi-user.target" "$UNIT_CONTENT" "unit has no reciprocal After=multi-user.target (#51)"
+assert_contains "systemctl enable --now c640-battery-limit.service" "$UNIT_CONTENT" "unit comment names the unit for enable --now (D3)"
+assert_contains "sudo systemctl restart c640-battery-limit" "$UNIT_CONTENT" "unit override comment requires restart for a running daemon (D3)"
 
 HOOK_FILE="$REPO_ROOT/ec/systemd/c640-ec-sleep.sh"
 HOOK_CONTENT="$(cat "$HOOK_FILE")"
-assert_not_contains "battery-eval" "$(printf '%s' "$HOOK_CONTENT" | grep 'battery-eval' | grep -F '> /dev/null 2>&1' || true)" "sleep hook no longer discards battery-eval output"
-assert_contains ">&2" "$HOOK_CONTENT" "sleep hook surfaces battery-eval failure to stderr"
+assert_not_contains ". /etc/default" "$HOOK_CONTENT" "sleep hook does not source the default file"
+assert_not_contains "source /etc" "$HOOK_CONTENT" "sleep hook has no source builtin for the default file"
+assert_not_contains "set -a" "$HOOK_CONTENT" "sleep hook has no export-all sourcing block"
+hook_eval_line="$(printf '%s\n' "$HOOK_CONTENT" | grep '/usr/local/bin/c640-ec-control battery-eval' || true)"
+assert_not_contains "> /dev/null" "$hook_eval_line" "sleep hook does not discard battery-eval output"
+hook_fail_line="$(printf '%s\n' "$HOOK_CONTENT" | grep 'battery-eval failed' || true)"
+assert_contains ">&2" "$hook_fail_line" "sleep hook surfaces battery-eval failure to stderr on the failure line"
+if [ "$(printf '%s\n' "$HOOK_CONTENT" | tail -n 1)" = "exit 0" ]; then
+    ok
+else
+    fail "sleep hook must end with exit 0 (always-exit-0 contract)"
+fi
+
+# ---------------------------------------------------------------------------
+# 1b. Sleep hook execution: parse-don't-source fixtures
+# ---------------------------------------------------------------------------
+#
+# A path-substituted copy of the hook runs under `sh` against a
+# fake default file and a recording fake control binary. Only the
+# two absolute paths are substituted. The file content must be
+# inert: command substitutions, syntax errors and `exit` lines in
+# it are never executed, an invalid value warns on stderr and
+# falls back to 90, and the hook always exits 0.
+
+HOOK_FIX_DIR="$SANDBOX/hook-fix"
+mkdir -p "$HOOK_FIX_DIR"
+HOOK_FAKE_DEFAULT="$HOOK_FIX_DIR/fake-default"
+HOOK_FAKE_LOG="$HOOK_FIX_DIR/fake-control.log"
+HOOK_FAKE_RC_FILE="$HOOK_FIX_DIR/fake-control-rc"
+HOOK_COPY="$HOOK_FIX_DIR/c640-ec-sleep.sh"
+HOOK_MARKER="$HOOK_FIX_DIR/marker"
+printf '0\n' > "$HOOK_FAKE_RC_FILE"
+
+cat > "$HOOK_FIX_DIR/c640-ec-control" << 'EOF'
+#!/bin/sh
+printf 'argc=%s %s\n' "$#" "$*" >> "${HOOK_FAKE_LOG:?}"
+rc=0
+if [ -r "${HOOK_FAKE_RC_FILE:?}" ]; then
+    rc=$(cat "${HOOK_FAKE_RC_FILE}")
+fi
+exit "${rc}"
+EOF
+chmod +x "$HOOK_FIX_DIR/c640-ec-control"
+
+sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" "$HOOK_FILE" > "$HOOK_COPY"
+HOOK_COPY_CONTENT="$(cat "$HOOK_COPY")"
+assert_contains "${HOOK_FAKE_DEFAULT}" "$HOOK_COPY_CONTENT" "hook copy: default-file path substituted into sandbox"
+assert_contains "${HOOK_FIX_DIR}/c640-ec-control" "$HOOK_COPY_CONTENT" "hook copy: control binary path substituted into sandbox"
+assert_not_contains "/etc/default/c640-battery-limit" "$HOOK_COPY_CONTENT" "hook copy: original default-file path absent"
+assert_not_contains "/usr/local/bin/c640-ec-control" "$HOOK_COPY_CONTENT" "hook copy: original control binary path absent"
+
+HOOK_RC=0
+HOOK_OUT=""
+HOOK_ERR=""
+
+run_hook() {
+    # $1 = hook argument (post/pre); $2 = fake control rc (default 0).
+    # Resets the fake log per case; captures stdout/stderr separately.
+    : > "$HOOK_FAKE_LOG"
+    printf '%s\n' "${2:-0}" > "$HOOK_FAKE_RC_FILE"
+    HOOK_RC=0
+    (
+        export HOOK_FAKE_LOG HOOK_FAKE_RC_FILE
+        sh "$HOOK_COPY" "$1"
+    ) > "$HOOK_FIX_DIR/hook.out" 2> "$HOOK_FIX_DIR/hook.err" || HOOK_RC=$?
+    HOOK_OUT="$(cat "$HOOK_FIX_DIR/hook.out" 2> /dev/null || true)"
+    HOOK_ERR="$(cat "$HOOK_FIX_DIR/hook.err" 2> /dev/null || true)"
+}
+
+hook_log() {
+    cat "$HOOK_FAKE_LOG" 2> /dev/null || true
+}
+
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook valid 85: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook valid 85: evaluates 85 as one argv"
+assert_rc_eq "" "$HOOK_ERR" "hook valid 85: no warning"
+assert_rc_eq "" "$HOOK_OUT" "hook valid 85: silent stdout"
+
+# systemd EnvironmentFile parity: space after `=`, indentation,
+# surrounding quotes and CRLF all parse to the same value.
+printf 'BATTERY_LIMIT= 85\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook space-after-= 85: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook space-after-= 85: evaluates 85"
+
+printf '  BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook indented 85: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook indented 85: evaluates 85"
+
+printf 'BATTERY_LIMIT="85"\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook double-quoted 85: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook double-quoted 85: evaluates 85"
+
+printf "BATTERY_LIMIT='85'\n" > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook single-quoted 85: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook single-quoted 85: evaluates 85"
+
+printf 'BATTERY_LIMIT=85\r\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook CRLF 85: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook CRLF 85: evaluates 85"
+
+printf 'BATTERY_LIMIT=abc\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook garbage abc: rc0 despite invalid value"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook garbage abc: falls back to 90"
+assert_contains "invalid BATTERY_LIMIT 'abc'" "$HOOK_ERR" "hook garbage abc: stderr warning names the value"
+
+# Unrelated shell syntax in the file is inert (the old sourcing
+# hook would have died here): a syntax-error line and an `exit`
+# line before a valid assignment change nothing.
+printf '%s\n' '!!!not shell(((' 'exit 9' 'BATTERY_LIMIT=85' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook syntax-error/exit lines: rc0 (file inert)"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook syntax-error/exit lines: valid 85 still parsed"
+
+rm -f "$HOOK_MARKER"
+printf 'BATTERY_LIMIT=$(touch %s)\n' "$HOOK_MARKER" > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook command-substitution value: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook command-substitution value: falls back to 90"
+assert_contains '$(touch' "$HOOK_ERR" "hook command-substitution value: warning names the value"
+if [ ! -e "$HOOK_MARKER" ]; then
+    ok
+else
+    fail "hook command-substitution value: marker must not be created (file never executed)"
+fi
+
+rm -f "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook missing default file: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook missing default file: defaults to 90"
+assert_not_contains "ignoring invalid" "$HOOK_ERR" "hook missing default file: no invalid-value warning"
+
+printf 'BATTERY_LIMIT=999\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook out-of-range 999: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook out-of-range 999: falls back to 90"
+assert_contains "invalid BATTERY_LIMIT '999'" "$HOOK_ERR" "hook out-of-range 999: stderr warning names the value"
+
+printf 'BATTERY_LIMIT=10\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook out-of-range 10: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook out-of-range 10: falls back to 90"
+assert_contains "invalid BATTERY_LIMIT '10'" "$HOOK_ERR" "hook out-of-range 10: stderr warning names the value"
+
+printf 'BATTERY_LIMIT=085\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook leading zeros 085: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook leading zeros 085: normalized to 85"
+assert_not_contains "battery-eval 085" "$(hook_log)" "hook leading zeros 085: not passed through verbatim"
+
+printf 'BATTERY_LIMIT=1000\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook over-long 1000: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook over-long 1000: falls back to 90"
+assert_contains "invalid BATTERY_LIMIT '1000'" "$HOOK_ERR" "hook over-long 1000: stderr warning names the value"
+
+printf 'BATTERY_LIMIT=12345678901234567890\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook huge 20-digit: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook huge 20-digit: falls back to 90"
+assert_contains "invalid BATTERY_LIMIT '12345678901234567890'" "$HOOK_ERR" "hook huge 20-digit: stderr warning names the value"
+
+printf 'BATTERY_LIMIT=\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook empty value: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook empty value: falls back to 90"
+assert_not_contains "ignoring invalid" "$HOOK_ERR" "hook empty value: no invalid-value warning"
+
+{
+    printf 'BATTERY_LIMIT=85'
+    head -c 1000 /dev/zero | tr '\0' ' '
+    head -c 1000 /dev/zero | tr '\0' '\t'
+    printf '\n'
+} > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook trailing whitespace 85: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook trailing whitespace 85: evaluates 85"
+
+printf 'BATTERY_LIMIT=000\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook all-zeros 000: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook all-zeros 000: falls back to 90"
+assert_contains "invalid BATTERY_LIMIT '000'" "$HOOK_ERR" "hook all-zeros 000: stderr warning names the value"
+
+rm -f "$HOOK_MARKER"
+printf 'BATTERY_LIMIT=`touch %s`\n' "$HOOK_MARKER" > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook backtick value: rc0"
+assert_contains "argc=2 battery-eval 90" "$(hook_log)" "hook backtick value: falls back to 90"
+if [ ! -e "$HOOK_MARKER" ]; then
+    ok
+else
+    fail "hook backtick value: marker must not be created (file never executed)"
+fi
+
+printf 'BATTERY_LIMIT=90\nBATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook duplicate last-wins: rc0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook duplicate last-wins: last assignment evaluated"
+
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+run_hook post 1
+assert_rc_eq 0 "$HOOK_RC" "hook fake-control rc1: hook still exits 0"
+assert_contains "argc=2 battery-eval 85" "$(hook_log)" "hook fake-control rc1: eval was attempted"
+assert_contains "battery-eval failed (limit 85%)" "$HOOK_ERR" "hook fake-control rc1: failure surfaced on stderr"
+
+run_hook pre
+assert_rc_eq 0 "$HOOK_RC" "hook pre argument: rc0"
+assert_rc_eq "" "$(hook_log)" "hook pre argument: control binary not called"
 
 # ---------------------------------------------------------------------------
 # 2. Battery backend-confirmation matrix (#45)
