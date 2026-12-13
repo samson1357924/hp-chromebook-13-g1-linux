@@ -509,6 +509,24 @@ for value in plan.values():
         print(f"Error: invalid meson install plan {sys.argv[1]}: unexpected destination value {value!r}", file=sys.stderr)
         sys.exit(1)
     for dest in items:
+        # Validate BEFORE skip-filtering/counting/printing: an empty,
+        # relative, or control-bearing destination must never reach the
+        # bash while-read loop, where an embedded newline would split
+        # into phantom destinations. Lone surrogates fail strict UTF-8
+        # encoding: reject them here instead of a traceback on print.
+        invalid_dest = (
+            not dest
+            or not dest.startswith("/")
+            or any(ord(c) < 32 or ord(c) == 127 for c in dest)
+        )
+        if not invalid_dest:
+            try:
+                dest.encode("utf-8")
+            except UnicodeEncodeError:
+                invalid_dest = True
+        if invalid_dest:
+            print(f"Error: invalid meson destination {dest!r} in {sys.argv[1]}", file=sys.stderr)
+            sys.exit(1)
         total += 1
         if dest.startswith(skip):
             continue
@@ -1132,26 +1150,50 @@ def find_backup(rec, target):
     # The glob fallback applies ONLY to records with no recorded path
     # (legacy manifests without the key, or "" recorded by fallback
     # writers such as fix-graphics), and picks the oldest match.
-    if "backup_path" in rec and rec.get("backup_path"):
-        recorded_backup = rec["backup_path"]
-        # Containment: a record must not point rollback at an arbitrary
+    def containment_ok(candidate):
+        # Containment: a candidate must not point rollback at an arbitrary
         # file (e.g. /etc/shadow) outside the backup tree. Resolve only the
         # PARENT: the backup itself is legitimately allowed to be a symlink
         # (an absolute link such as /etc/alternatives/x -> /usr/bin/y would
         # otherwise resolve outside and be refused, breaking uninstall of
-        # pre-existing symlinks). A relative-path escape still resolves out.
+        # pre-existing symlinks). A relative-path escape still resolves out,
+        # and so does a symlinked timestamp dir or subdirectory.
+        #
+        # The candidate must lie strictly INSIDE the tree, never be the
+        # base itself: no legitimate candidate equals backup_base (writers
+        # publish <base>/<timestamp><target> and glob matches are
+        # <base>/*/<target>), so the old candidate == base_real allowance
+        # is dropped. Basenames "", ".", ".." are rejected outright and
+        # the joined path is normalized with normpath: without that,
+        # "<base>/.." joined to its parent (the base) and
+        # "<base>/ts1/.." both passed a naive startswith check while
+        # naming the parent of the base / the base itself.
+        # A trailing slash (directory backup_path) names the same entry;
+        # strip it before the basename rules so it is not rejected as "".
+        stripped = candidate.rstrip("/") or "/"
+        base_name = os.path.basename(stripped)
+        if base_name in ("", ".", ".."):
+            return False
         base_real = os.path.realpath(backup_base)
-        parent_real = os.path.realpath(os.path.dirname(recorded_backup) or ".")
-        backup_real = os.path.join(parent_real, os.path.basename(recorded_backup))
-        if not (backup_real == base_real or backup_real.startswith(base_real + os.sep)):
+        parent_real = os.path.realpath(os.path.dirname(stripped) or ".")
+        candidate_real = os.path.normpath(os.path.join(parent_real, base_name))
+        return candidate_real.startswith(base_real + os.sep)
+
+    if "backup_path" in rec and rec.get("backup_path"):
+        recorded_backup = rec["backup_path"]
+        if not containment_ok(recorded_backup):
             print(f"  [FAILED] recorded backup {recorded_backup} is outside the backup directory {backup_base}; ignoring it and keeping record.", file=sys.stderr)
             return None
         return recorded_backup if os.path.lexists(recorded_backup) else None
     # Escape glob metacharacters: a target like /etc/foo[1] must not match
     # the backup of /etc/foo1.
     pattern = os.path.join(backup_base, "*", glob.escape(target.lstrip("/")))
-    matches = sorted(glob.glob(pattern))
-    return matches[0] if matches else None
+    for match in sorted(glob.glob(pattern)):
+        if not containment_ok(match):
+            print(f"  [FAILED] legacy backup {match} is outside the backup directory {backup_base}; skipping it.", file=sys.stderr)
+            continue
+        return match
+    return None
 
 def _chown_entry(src, dst):
     # lchown the entry itself (never follow a symlink) to the backup owner.

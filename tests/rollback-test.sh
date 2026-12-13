@@ -2974,6 +2974,97 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 45a. meson plan: empty, relative, or control-bearing destinations are
+#      rejected in the parser before any backup is recorded (even when
+#      they sit under a filtered installed-tests prefix); a valid
+#      absolute destination still records normally
+# ---------------------------------------------------------------------------
+test_meson_plan_invalid_destinations() {
+    local sandbox rc case_name valid
+    for case_name in empty_only empty_plus_valid relative_only relative_in_list embedded_newline embedded_cr valid_then_invalid filtered_invalid; do
+        make_sandbox sandbox
+        mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+        touch "$sandbox/root/usr/lib/real.so"
+        valid="$sandbox/root/usr/lib/real.so"
+        case "$case_name" in
+            empty_only)
+                printf '{"src": ""}\n' > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+            empty_plus_valid)
+                printf '{"src1": "", "src2": "%s"}\n' "$valid" > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+            relative_only)
+                printf '{"src": "relative/path.so"}\n' > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+            relative_in_list)
+                printf '{"src": ["%s", "relative/path.so"]}\n' "$valid" > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+            embedded_newline)
+                printf '{"src": "%s\\n/some/phantom.so"}\n' "$valid" > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+            embedded_cr)
+                printf '{"src": "%s\\r/some/phantom.so"}\n' "$valid" > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+            valid_then_invalid)
+                printf '{"src1": "%s", "src2": "relative/bad.so"}\n' "$valid" > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+            filtered_invalid)
+                # control char under a skip prefix: validation must run
+                # BEFORE filtering, else this is silently treated as
+                # all-filtered and succeeds with rc0
+                printf '{"src": "%s/bad\\nname"}\n' "$sandbox/root/usr/share/installed-tests" > "$sandbox/build/meson-info/intro-installed.json"
+                ;;
+        esac
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            backup_meson_install_plan "$2/build" "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "$case_name: invalid meson destination must fail (rc=$rc)"; fi
+        assert_contains "invalid meson destination" "$(cat "$sandbox/out.txt")" "$case_name: invalid meson destination is reported"
+        if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+            fail "$case_name: no manifest records must be created for an invalid destination"
+        else
+            ok
+        fi
+    done
+
+    # lone-surrogate destination: fails strict UTF-8 encoding, so the
+    # parser rejects it with "invalid meson destination" instead of a
+    # traceback when printing the destination list
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    python3 - "$sandbox/build/meson-info/intro-installed.json" "$sandbox" << 'EOF'
+import json, sys
+dest = sys.argv[2] + "/root/usr/lib/bad" + chr(0xD800) + ".so"
+json.dump({"src": dest}, open(sys.argv[1], "w"))
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "lone-surrogate meson destination must fail (rc=$rc)"; fi
+    assert_contains "invalid meson destination" "$(cat "$sandbox/out.txt")" "lone-surrogate meson destination is rejected as invalid"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        fail "no manifest records must be created for a lone-surrogate destination"
+    else
+        ok
+    fi
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "lone-surrogate meson destination must not produce a traceback" "$sandbox/out.txt"
+
+    # control: a valid absolute destination still records normally
+    make_sandbox sandbox
+    mkdir -p "$sandbox/build/meson-info" "$sandbox/backups" "$sandbox/manifest" "$sandbox/root/usr/lib"
+    touch "$sandbox/root/usr/lib/real.so"
+    printf '{"src": "%s"}\n' "$sandbox/root/usr/lib/real.so" > "$sandbox/build/meson-info/intro-installed.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_meson_install_plan "$2/build" "demo"
+    ')"
+    assert_eq "0" "$rc" "valid absolute meson destination succeeds"
+    assert_recorded_target "$sandbox/manifest/install-manifest.json" "$sandbox/root/usr/lib/real.so" "valid absolute meson destination is recorded"
+}
+
+# ---------------------------------------------------------------------------
 # 46. restore preserves ownership and mode: setuid/setgid bits survive the
 #     chown, inner directory entries get their backup owner back, and a
 #     symlink inside a directory backup is never followed
@@ -4181,7 +4272,7 @@ EOF
 #     restored; the record is kept and the failure reported
 # ---------------------------------------------------------------------------
 test_rollback_backup_path_containment() {
-    local sandbox rc mode_before
+    local sandbox rc mode_before outside
     # out-of-tree absolute path: rejected, target and manifest untouched
     make_sandbox sandbox
     mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/outside"
@@ -4228,6 +4319,78 @@ EOF
     assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "target untouched for a relative escape"
     assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "relative escape is reported"
 
+    # "<base>/.." names the base's parent: a ".." basename must be
+    # rejected outright, not joined onto the resolved base (which a
+    # naive startswith check would pass, restoring the parent tree
+    # over a directory target). The target sits OUTSIDE the sandbox
+    # (allowed via an explicit prefix override) so the parent tree
+    # being restored does not contain the restore temp destination.
+    make_sandbox sandbox
+    outside="$(dirname "$sandbox")/$(basename "$sandbox")-outside"
+    mkdir -p "$outside/appdir" "$sandbox/manifest" "$sandbox/backups"
+    echo "CUSTOM" > "$outside/appdir/inner.conf"
+    cp "$outside/appdir/inner.conf" "$sandbox/target.before"
+    python3 - "$sandbox/manifest/install-manifest.json" "$outside/appdir" "$sandbox/backups/.." << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": sys.argv[3]}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$2/ $3/"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ' "$outside")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "<base>/.. backup_path must fail the rollback (rc=$rc)"; fi
+    assert_file_unchanged "$outside/appdir/inner.conf" "$sandbox/target.before" "directory target intact for a <base>/.. backup_path"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record kept for a <base>/.. backup_path"
+    assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "<base>/.. backup_path is reported"
+    rm -rf -- "$outside"
+
+    # "<base>/ts1/.." normpaths to the base itself: the base is not a
+    # legitimate backup (a candidate must be strictly inside the tree),
+    # so the same rejection applies
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/appdir" "$sandbox/manifest" "$sandbox/backups/ts1"
+    echo "CUSTOM" > "$sandbox/etc/appdir/inner.conf"
+    cp "$sandbox/etc/appdir/inner.conf" "$sandbox/target.before"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/appdir" "$sandbox/backups/ts1/.." << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": sys.argv[3]}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "<base>/ts1/.. backup_path must fail the rollback (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/etc/appdir/inner.conf" "$sandbox/target.before" "directory target intact for a <base>/ts1/.. backup_path"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record kept for a <base>/ts1/.. backup_path"
+    assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "<base>/ts1/.. backup_path is reported"
+
+    # a directory backup_path with a trailing slash names the same entry
+    # and must still restore (round-1 behavior)
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/appdir" "$sandbox/manifest" "$sandbox/backups/ts1/etc/appdir"
+    echo "ORIGINAL" > "$sandbox/backups/ts1/etc/appdir/inner.conf"
+    echo "CUSTOM" > "$sandbox/etc/appdir/inner.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/appdir" "$sandbox/backups/ts1/etc/appdir/" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": sys.argv[3]}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "trailing-slash directory backup_path restores"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/appdir/inner.conf")" "trailing-slash backup content restored"
+
     # legitimate backup that IS an absolute symlink: must restore
     make_sandbox sandbox
     mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups"
@@ -4268,6 +4431,95 @@ EOF
     else
         fail "dangling absolute symlink restored with its original target"
     fi
+}
+
+# ---------------------------------------------------------------------------
+# 58a. legacy glob fallback containment: a symlinked timestamp dir or
+#      subdirectory escaping BACKUP_BASE_DIR is skipped (record kept, rc!=0
+#      when nothing contained remains); an escaping oldest match does not
+#      hide a newer contained match, and a final-component absolute symlink
+#      backup still restores its link text
+# ---------------------------------------------------------------------------
+test_rollback_legacy_glob_containment() {
+    local sandbox rc
+    write_legacy_manifest() {
+        python3 - "$1" "$2" << 'EOF'
+import json, sys
+json.dump({"version": "1.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": True}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    }
+
+    # symlinked timestamp directory pointing outside the backup tree
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups" "$sandbox/outside$sandbox/etc"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    cp "$sandbox/etc/demo.conf" "$sandbox/target.before"
+    echo "EVIL" > "$sandbox/outside$sandbox/etc/demo.conf"
+    ln -s "$sandbox/outside" "$sandbox/backups/202601010000000000000001"
+    write_legacy_manifest "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "symlinked timestamp dir escape via legacy glob must fail (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/etc/demo.conf" "$sandbox/target.before" "target byte-identical for a symlinked timestamp dir escape"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record kept for a symlinked timestamp dir escape"
+    assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "symlinked timestamp dir escape is reported"
+
+    # symlinked subdirectory under a real timestamp directory
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups/202601010000000000000001$sandbox" "$sandbox/outside$sandbox/etc"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    cp "$sandbox/etc/demo.conf" "$sandbox/target.before"
+    echo "EVIL" > "$sandbox/outside$sandbox/etc/demo.conf"
+    ln -s "$sandbox/outside$sandbox/etc" "$sandbox/backups/202601010000000000000001$sandbox/etc"
+    write_legacy_manifest "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "symlinked subdirectory escape via legacy glob must fail (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/etc/demo.conf" "$sandbox/target.before" "target byte-identical for a symlinked subdirectory escape"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record kept for a symlinked subdirectory escape"
+    assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "symlinked subdirectory escape is reported"
+
+    # oldest match escapes but a newer contained match exists: restore it
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups/202601020000000000000002$sandbox/etc" "$sandbox/outside$sandbox/etc"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    echo "EVIL" > "$sandbox/outside$sandbox/etc/demo.conf"
+    echo "ORIGINAL" > "$sandbox/backups/202601020000000000000002$sandbox/etc/demo.conf"
+    ln -s "$sandbox/outside" "$sandbox/backups/202601010000000000000001"
+    write_legacy_manifest "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "newer contained legacy match restores after the oldest escapes"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "contained newer legacy backup is restored, not the escaping oldest"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record dropped after contained legacy restore"
+    assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "escaping oldest legacy match is reported"
+
+    # final-component absolute symlink via the legacy glob: parent-only
+    # resolution must still restore the link text
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups/202601010000000000000001$sandbox/etc"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    ln -s /usr/bin/true "$sandbox/backups/202601010000000000000001$sandbox/etc/demo.conf"
+    write_legacy_manifest "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "final-component absolute symlink via legacy glob succeeds"
+    if [ -L "$sandbox/etc/demo.conf" ] && [ "$(readlink "$sandbox/etc/demo.conf")" = "/usr/bin/true" ]; then
+        ok
+    else
+        fail "final-component absolute symlink restored with its original target via legacy glob"
+    fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record dropped after final-component symlink legacy restore"
 }
 
 # ---------------------------------------------------------------------------
@@ -5755,6 +6007,7 @@ run_test test_backup_timestamp_collision
 run_test test_reinstall_missing_backup_fails_closed
 run_test test_meson_plan_retry
 run_test test_meson_plan_lists_and_filter
+run_test test_meson_plan_invalid_destinations
 run_test test_restore_preserves_metadata
 run_test test_restore_metadata_failure_keeps_record
 run_test test_backup_staging_error_branches
@@ -5768,6 +6021,7 @@ run_test test_audio_wireplumber_failure
 run_test test_rollback_match_warning
 run_test test_rollback_glob_escape
 run_test test_rollback_backup_path_containment
+run_test test_rollback_legacy_glob_containment
 run_test test_group_remove_stale_record
 run_test test_manifest_matching_malformed_refused
 run_test test_service_capture_classification
