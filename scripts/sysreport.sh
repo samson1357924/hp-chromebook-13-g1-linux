@@ -57,12 +57,10 @@ ARCHIVE_PATH="$SYSREPORT_OUTPUT_DIR/$ARCHIVE_NAME"
 # numbers/UUIDs), but that is not a guarantee that no personal information
 # ships: review the bundle before sharing it. Retained ALSA node.name values
 # may still contain device identifiers beyond the masked usb- segments, and
-# wpctl sink/source descriptions are kept only when they start with a
-# canonical phrase (Built-in Speakers/Internal Mic/Internal Digital Mic/
-# Dummy Output/auto_null/HDMI + boundary), end with a parenthesised chip
-# token ((SSM4567)/(DMIC)/(NAU8825)), or are exactly a bare chip token; a
-# renamed device beginning with such a phrase or ending with such a token
-# may still appear in wpctl.txt.
+# wpctl sink/source descriptions are minimized to Audio Sinks/Sources; a
+# description matching a canonical Chell/system phrase or a chip token is
+# emitted as a canonical label derived from that match, unknown device
+# names become <DEVICE>, and free-text personal descriptions do not ship.
 REDACT_HOSTNAME="$(hostname 2> /dev/null || true)"
 if [ -z "$REDACT_HOSTNAME" ]; then
     REDACT_HOSTNAME="$(uname -n 2> /dev/null || true)"
@@ -208,17 +206,17 @@ cat "$SYSREPORT_MEM_SLEEP" > "$REPORT_DIR/system/mem_sleep.txt" 2> /dev/null || 
 # Minimize `wpctl status` at collection time: only Audio Sinks/Sources
 # survive, so free-text stream titles, client names, endpoint names and
 # Video device names never enter the bundle (generic redaction cannot
-# recognise them). Descriptions are kept only when they start with a
-# canonical Chell/system phrase (built-in speakers, internal mic,
-# internal digital mic, dummy output/auto_null, or hdmi, plus a word
-# boundary), end with a parenthesised chip token ((ssm4567), (dmic) or
-# (nau8825)), or are exactly a bare chip token (ssm4567/dmic/nau8825)
-# (matched case-insensitively; phrases harvested from
+# recognise them). A description matching a canonical Chell/system phrase
+# (built-in speakers, internal mic, internal digital mic, dummy
+# output/auto_null, or hdmi, plus a word boundary), a parenthesised chip
+# token ((ssm4567), (dmic) or (nau8825)) at the end, or an exact bare chip
+# token (ssm4567/dmic/nau8825) is emitted as a canonical label derived
+# from that match (matched case-insensitively; phrases harvested from
 # audio/wireplumber/50-avs-chell.conf, audio/docs/diagnostics.md,
-# audio/diagnose-audio.sh and tests/diagnose-audio-test.sh); a renamed
-# device beginning with such a phrase or ending with such a token may
-# still appear. Anything else becomes <DEVICE>. Bash builtins only (no
-# awk), so this works under mawk-only CI and restricted PATHs. Both plain
+# audio/diagnose-audio.sh and tests/diagnose-audio-test.sh). Free-text
+# personal descriptions are never shipped; unknown device names become
+# <DEVICE>. Bash builtins only (no awk), so this works under mawk-only CI
+# and restricted PATHs. Both plain
 # and tree-glyph wpctl layouts are handled by stripping any leading
 # non-alphanumeric prefix; only lines
 # positively classified as Sinks/Sources headers or parsed sink/source
@@ -305,11 +303,43 @@ filter_wpctl_status() {
             vol="${BASH_REMATCH[1]}"
         fi
         lower_desc="${desc,,}"
-        if [[ $lower_desc =~ ^(built-in\ speakers|internal\ digital\ mic|internal\ mic|dummy\ output|auto_null)($|[^a-z0-9_]) ]] \
-            || [[ $lower_desc =~ ^hdmi($|[^a-z0-9_]) ]] \
-            || [[ $lower_desc =~ ^(ssm4567|dmic|nau8825)$ ]] \
-            || [[ $lower_desc =~ \((ssm4567|dmic|nau8825)\)[[:space:]]*$ ]]; then
-            safe_desc="$desc"
+        # Emit a canonical label derived from the matched phrase/chip token,
+        # never the free-text description (a personal suffix must not ship).
+        # Match case-insensitively against lower_desc; emit canonical casing.
+        chip=""
+        if [[ $lower_desc =~ \((ssm4567|dmic|nau8825)\)[[:space:]]*$ ]]; then
+            chip="${BASH_REMATCH[1]^^}"
+        fi
+        safe_desc=""
+        if [[ $lower_desc =~ ^(built-in\ speakers|internal\ digital\ mic|internal\ mic|dummy\ output|auto_null)($|[^a-z0-9_]) ]]; then
+            case "${BASH_REMATCH[1]}" in
+                built-in\ speakers) safe_desc="Built-in Speakers" ;;
+                internal\ digital\ mic) safe_desc="Internal Digital Mic" ;;
+                internal\ mic) safe_desc="Internal Mic" ;;
+                dummy\ output) safe_desc="Dummy Output" ;;
+                auto_null) safe_desc="auto_null" ;;
+            esac
+            if [ -n "$chip" ]; then
+                safe_desc+=" ($chip)"
+            fi
+        elif [[ $lower_desc =~ ^hdmi($|[^a-z0-9_]) ]]; then
+            safe_desc="HDMI Audio Output"
+        elif [[ $lower_desc =~ ^(ssm4567|dmic|nau8825)$ ]]; then
+            safe_desc="${BASH_REMATCH[1]^^}"
+        elif [ -n "$chip" ]; then
+            # Paren chip token with no canonical phrase: keep the device noun
+            # immediately preceding the token, then the token itself.
+            case "$lower_desc" in
+                *headphones\ \(*) safe_desc="Headphones" ;;
+                *speakers\ \(*) safe_desc="Speakers" ;;
+                *mic\ \(*) safe_desc="Mic" ;;
+                *) safe_desc="" ;;
+            esac
+            if [ -n "$safe_desc" ]; then
+                safe_desc+=" ($chip)"
+            else
+                safe_desc="($chip)"
+            fi
         else
             safe_desc="<DEVICE>"
         fi
@@ -664,7 +694,7 @@ if ! { [ -f "$ARCHIVE_PATH" ] && [ ! -L "$ARCHIVE_PATH" ] && [ -s "$ARCHIVE_PATH
 fi
 rm -rf "$REPORT_DIR"
 
-log_success "Diagnostic report generated successfully: $ARCHIVE_NAME"
+log_success "Diagnostic report generated successfully: $ARCHIVE_PATH"
 if [ "${EUID:-}" = "0" ]; then
     echo "NOTE: this bundle is root-owned (mode 0600); before attaching it from a non-root browser, run from your normal (non-root) login shell:"
     # Under sudo $USER is usually "root"; prefer $SUDO_USER (cf. get_real_user

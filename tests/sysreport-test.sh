@@ -168,6 +168,10 @@ SENT_WPCTL_COLON="SENTINELCOLON999"
 SENT_WPCTL_VOL="SENTINELVOL999"
 SENT_WPCTL_RENAMED_HDMI="Alice HDMI Personal Headphones"
 SENT_WPCTL_PAREN_TAIL="Headphones (NAU8825) Alice"
+# Personal suffixes on otherwise-matching descriptions: canonical emission
+# replaces the whole description, so these words must not ship.
+SENT_WPCTL_PERSONAL_HP="SENTINELPERSONALHEADPHONE"
+SENT_WPCTL_PERSONAL_HDMI="SENTINELPERSONALHDMI"
 SENT_EMB_ROOT_HEAD="SENTINELEMBROOTHEAD111"
 SENT_EMB_ROOT_TAIL="SENTINELEMBROOTTAIL222"
 SENT_EMB_ROOTSQ_HEAD="SENTINELEMBROOTSQHEAD111"
@@ -429,7 +433,7 @@ EOF
 # coverage remains via the uname/dmesg fixtures above.
 cat > "$SANDBOX/bin/wpctl" << EOF
 #!/bin/sh
-printf '%s\n' "Audio" " ├─ Sinks:" " │  *   64. Built-in Speakers (SSM4567) [vol: 0.50]" " │      71. $SENT_WPCTL_BT [vol: 0.80]" " │      68. $SENT_WPCTL_COLON:" " │      69. UnknownVolDev [vol: $SENT_WPCTL_VOL]" " │      42. Dummy Output [vol: 1.00]" " │      67. Headphones (NAU8825) [vol: 0.65]" " │      66. HDMI Audio Output [vol: 0.30]" " │      77. $SENT_WPCTL_LIVING [vol: 0.40]" " │      78. $SENT_WPCTL_RENAMED_HDMI [vol: 0.45]" " │      79. $SENT_WPCTL_PAREN_TAIL [vol: 0.33]" " │  " " ├─ Sources:" " │  *   61. Internal Mic (DMIC) [vol: 0.55]" " ├─ Sink endpoints:" " │      65. $SENT_WPCTL_ENDPOINT" " ├─ Source endpoints:" " │      66. $SENT_WPCTL_ENDPOINT" " ├─ Streams:" " │   90. $SENT_WPCTL_STREAM — Firefox / $SENT_WPCTL_CLIENT" " └─ Clients:" " │   12. $SENT_WPCTL_CLIENT" "Video" " ├─ Sources:" " │      70. $SENT_WPCTL_VIDEO"
+printf '%s\n' "Audio" " ├─ Sinks:" " │  *   64. Built-in Speakers (SSM4567) [vol: 0.50]" " │      71. $SENT_WPCTL_BT [vol: 0.80]" " │      68. $SENT_WPCTL_COLON:" " │      69. UnknownVolDev [vol: $SENT_WPCTL_VOL]" " │      42. Dummy Output [vol: 1.00]" " │      67. Headphones (NAU8825) [vol: 0.65]" " │      66. HDMI Audio Output [vol: 0.30]" " │      77. $SENT_WPCTL_LIVING [vol: 0.40]" " │      78. $SENT_WPCTL_RENAMED_HDMI [vol: 0.45]" " │      79. $SENT_WPCTL_PAREN_TAIL [vol: 0.33]" " │      80. $SENT_WPCTL_PERSONAL_HP Headphones (NAU8825) [vol: 0.35]" " │      81. HDMI $SENT_WPCTL_PERSONAL_HDMI [vol: 0.36]" " │  " " ├─ Sources:" " │  *   61. Internal Mic (DMIC) [vol: 0.55]" " ├─ Sink endpoints:" " │      65. $SENT_WPCTL_ENDPOINT" " ├─ Source endpoints:" " │      66. $SENT_WPCTL_ENDPOINT" " ├─ Streams:" " │   90. $SENT_WPCTL_STREAM — Firefox / $SENT_WPCTL_CLIENT" " └─ Clients:" " │   12. $SENT_WPCTL_CLIENT" "Video" " ├─ Sources:" " │      70. $SENT_WPCTL_VIDEO"
 EOF
 # Plain-format wpctl stub (no tree glyphs) in an overlay bin dir, used by
 # the section 9 mini-run so both wpctl layouts are exercised.
@@ -933,6 +937,7 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_WPCTL_CLIENT" "$SENT_WPCTL_ENDPOINT" "$SENT_WPCTL_VIDEO" \
         "$SENT_WPCTL_COLON" "$SENT_WPCTL_VOL" \
         "$SENT_WPCTL_RENAMED_HDMI" "$SENT_WPCTL_PAREN_TAIL" \
+        "$SENT_WPCTL_PERSONAL_HP" "$SENT_WPCTL_PERSONAL_HDMI" \
         "$SENT_EMB_ROOT_HEAD" "$SENT_EMB_ROOT_TAIL" \
         "$SENT_EMB_ROOTSQ_HEAD" "$SENT_EMB_ROOTSQ_TAIL" \
         "$SENT_EMB_CRYPT_HEAD" "$SENT_EMB_CRYPT_TAIL" "$SENT_EMB_CRYPT_NAME" \
@@ -1093,6 +1098,8 @@ if [ -f "$ARCHIVE" ]; then
     assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "69. <DEVICE>" "wpctl non-numeric vol content should not pass through as vol"
     assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "78. <DEVICE> [vol: 0.45]" "wpctl renamed HDMI-containing sink should become <DEVICE>"
     assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "79. <DEVICE> [vol: 0.33]" "wpctl sink with paren chip token not at end should become <DEVICE>"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "80. Headphones (NAU8825) [vol: 0.35]" "wpctl personal-suffix headphones should emit canonical label"
+    assert_file_contains "$SANDBOX/extract/audio/wpctl.txt" "81. HDMI Audio Output [vol: 0.36]" "wpctl personal-suffix HDMI sink should emit canonical label"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_BT" "wpctl Bluetooth name should not ship"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_LIVING" "wpctl living-room speaker name should not ship"
     assert_file_not_contains "$SANDBOX/extract/audio/wpctl.txt" "$SENT_WPCTL_RENAMED_HDMI" "wpctl renamed HDMI-containing sink name should not ship"
@@ -1142,6 +1149,7 @@ if [ -f "$ARCHIVE" ]; then
 fi
 assert_no_staging_left "normal run should remove its staging dir"
 assert_contains "generated successfully" "$(cat "$SANDBOX/normal.log")" "normal run should report success"
+assert_file_contains "$SANDBOX/normal.log" "$SANDBOX/out-normal/chell-diagnostic-test.tar.gz" "success line should print exact archive path"
 
 # ---------------------------------------------------------------------------
 # 2. Forced redaction failure: fail closed (nonzero, no tarball, no staging)

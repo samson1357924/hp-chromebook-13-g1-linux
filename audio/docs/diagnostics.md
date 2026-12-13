@@ -148,12 +148,10 @@ reduces common identifiers but is not a guarantee of anonymity.
 Bundle contents have changed accordingly: `audio/pw-dump.txt` now holds
 line-delimited `node.name` fragments (not JSON; use a live `pw-dump` for
 device profiles/`EnumProfile`), and `audio/wpctl.txt` is minimized to
-Sinks/Sources: descriptions starting with a known canonical phrase
-(Built-in Speakers, Internal Mic, Dummy Output, HDMI, …) or ending with a
-parenthesised chip token ((SSM4567), (DMIC), (NAU8825)) are kept, all
-other device names are shown as `<DEVICE>` (a renamed personal device
-beginning with such a phrase or ending with such a token may still appear
-— review before sharing). If the bundle was run with `sudo`, it is
+Audio Sinks/Sources: retained devices are emitted as canonical labels
+derived from matched Chell/system phrases or chip tokens; free-text
+personal descriptions are not shipped, and unknown device names are shown
+as `<DEVICE>`. If the bundle was run with `sudo`, it is
 root-owned with mode `0600` — prefer running without `sudo`, or from your
 normal login shell run
 `sudo chown "${USER:-$(id -un)}" "<exact-bundle-path>"` (substituting the
