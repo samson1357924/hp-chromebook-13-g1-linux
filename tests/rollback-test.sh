@@ -4392,6 +4392,152 @@ EOF
     assert_eq "0" "$rc" "trailing-slash directory backup_path restores"
     assert_eq "ORIGINAL" "$(cat "$sandbox/etc/appdir/inner.conf")" "trailing-slash backup content restored"
 
+    # recorded final symlink to a DIRECTORY outside the backup tree, with a
+    # trailing slash on the recorded path: containment resolves only the
+    # parent, so the link itself is legitimate, but the slash must not make
+    # restore dereference it and copy the outside tree into the target
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/appdir" "$sandbox/manifest" "$sandbox/backups/ts1/etc" "$sandbox/outside-dir"
+    echo "EVIL" > "$sandbox/outside-dir/marker.txt"
+    echo "CUSTOM" > "$sandbox/etc/appdir/inner.conf"
+    ln -s "$sandbox/outside-dir" "$sandbox/backups/ts1/etc/appdir"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/appdir" "$sandbox/backups/ts1/etc/appdir/" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": sys.argv[3]}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "trailing-slash recorded symlink-to-dir backup restores"
+    if [ -L "$sandbox/etc/appdir" ] && [ "$(readlink "$sandbox/etc/appdir")" = "$sandbox/outside-dir" ]; then
+        ok
+    else
+        fail "trailing-slash recorded symlink-to-dir restored as a link to the outside dir"
+    fi
+    if [ ! -L "$sandbox/etc/appdir" ] && [ -f "$sandbox/etc/appdir/marker.txt" ]; then
+        fail "outside marker must not be copied into the target as a real file"
+    else
+        ok
+    fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record consumed after trailing-slash symlink-to-dir restore"
+
+    # recorded DANGLING symlink with a trailing slash: the recorded-reader
+    # must hand the aware path the stripped path (a dangling link spelled
+    # with a slash reads absent), and rollback must restore the link
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups/ts1/etc"
+    echo "CUSTOM" > "$sandbox/etc/dangling-link"
+    ln -s /nonexistent/dangling-target "$sandbox/backups/ts1/etc/dangling-link"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/dangling-link" "$sandbox/backups/ts1/etc/dangling-link/" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": sys.argv[3]}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        recorded_out=""
+        rrc=0
+        recorded_out="$(manifest_recorded_backup "$2/etc/dangling-link")" || rrc=$?
+        printf "%s\n" "$recorded_out" > "$2/recorded.txt"
+        echo "$rrc" > "$2/recorded.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/recorded.rc")" "dangling trailing-slash recorded reader succeeds"
+    assert_eq "$sandbox/backups/ts1/etc/dangling-link" "$(cat "$sandbox/recorded.txt")" "recorded reader returns the slash-stripped backup path"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "trailing-slash dangling recorded backup restores"
+    if [ -L "$sandbox/etc/dangling-link" ] && [ "$(readlink "$sandbox/etc/dangling-link")" = "/nonexistent/dangling-target" ]; then
+        ok
+    else
+        fail "dangling link restored with its original target"
+    fi
+
+    # recorded final symlink to a FILE with a trailing slash: must restore
+    # the link, not fail the type validation on the slashed spelling
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups/ts1/etc"
+    echo "OUTSIDE" > "$sandbox/outside-file.conf"
+    echo "CUSTOM" > "$sandbox/etc/file-link"
+    ln -s "$sandbox/outside-file.conf" "$sandbox/backups/ts1/etc/file-link"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/file-link" "$sandbox/backups/ts1/etc/file-link/" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo",
+                        "was_existing": True, "backup_path": sys.argv[3]}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "trailing-slash recorded symlink-to-file backup restores"
+    if [ -L "$sandbox/etc/file-link" ] && [ "$(readlink "$sandbox/etc/file-link")" = "$sandbox/outside-file.conf" ]; then
+        ok
+    else
+        fail "symlink-to-file restored with its original target"
+    fi
+
+    # Legacy (no recorded path) with a trailing-slash TARGET: the glob now
+    # finds the slash-stripped backup, but swapping a restored link onto a
+    # slash-terminated target path fails (EINVAL on rename) - a pre-existing
+    # limitation that stays fail-closed: record kept, target intact, and no
+    # outside content lands. The no-slash control below restores the link.
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/appdir" "$sandbox/manifest" "$sandbox/backups/ts1$sandbox/etc" "$sandbox/outside-dir"
+    echo "EVIL" > "$sandbox/outside-dir/marker.txt"
+    echo "CUSTOM" > "$sandbox/etc/appdir/inner.conf"
+    cp "$sandbox/etc/appdir/inner.conf" "$sandbox/target.before"
+    ln -s "$sandbox/outside-dir" "$sandbox/backups/ts1$sandbox/etc/appdir"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/appdir/" << 'EOF'
+import json, sys
+json.dump({"version": "1.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": True}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "legacy trailing-slash target must fail closed (rc=$rc)"; fi
+    assert_file_unchanged "$sandbox/etc/appdir/inner.conf" "$sandbox/target.before" "target intact for a legacy trailing-slash target"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "record kept for a legacy trailing-slash target"
+    if [ -e "$sandbox/etc/appdir/marker.txt" ]; then
+        fail "no outside marker may land for a legacy trailing-slash target"
+    else
+        ok
+    fi
+
+    # no-slash legacy control: the final-component symlink restores as a link
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/appdir" "$sandbox/manifest" "$sandbox/backups/ts1$sandbox/etc" "$sandbox/outside-dir"
+    echo "EVIL" > "$sandbox/outside-dir/marker.txt"
+    echo "CUSTOM" > "$sandbox/etc/appdir/inner.conf"
+    ln -s "$sandbox/outside-dir" "$sandbox/backups/ts1$sandbox/etc/appdir"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/appdir" << 'EOF'
+import json, sys
+json.dump({"version": "1.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": True}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "no-slash legacy symlink-to-dir backup restores"
+    if [ -L "$sandbox/etc/appdir" ] && [ "$(readlink "$sandbox/etc/appdir")" = "$sandbox/outside-dir" ]; then
+        ok
+    else
+        fail "legacy symlink-to-dir restored as a link to the outside dir"
+    fi
+
     # legitimate backup that IS an absolute symlink: must restore
     make_sandbox sandbox
     mkdir -p "$sandbox/etc" "$sandbox/manifest" "$sandbox/backups"
@@ -5523,6 +5669,239 @@ EOF
     assert_eq "0" "$rc" "existing valid record short-circuits (rc=0)"
     assert_eq "False False" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$sandbox/manifest/install-manifest.json")" "existing valid record unchanged"
     if [ -s "$sandbox/systemctl.log" ]; then fail "no live query for an existing valid record"; else ok; fi
+
+    # R54-17: manifest_service_record_state must use the shared
+    # load_or_exit protocol: plain python exits 3 on an unreadable manifest,
+    # manifest_python retries via sudo -n, and the wrapper then normalizes
+    # (0/1 pass through, everything else becomes the documented 2). This
+    # shim fixture runs even as root (root bypasses DAC, so a chmod-based
+    # fixture would have to skip): the python3 stub raises PermissionError
+    # for the manifest path unless FAKE_SUDO=1, which the sudo stub sets
+    # after dropping -n (test35's shim pattern); all other paths run the
+    # real interpreter under the open guard.
+    local real_python
+    real_python="$(command -v python3)"
+    setup_service_reader_shims() {
+        install_systemctl_state_stub "$sandbox"
+        cat > "$sandbox/stub/python3" << EOF
+#!/usr/bin/env bash
+if [ "\${FAKE_SUDO:-0}" = "1" ]; then
+    exec "$real_python" "\$@"
+fi
+export FAKE_GUARD_MANIFEST="$sandbox/manifest/install-manifest.json"
+exec "$real_python" "$sandbox/stub/python-guard.py" "\$@"
+EOF
+        cat > "$sandbox/stub/python-guard.py" << 'PYEOF'
+import builtins
+import json
+import os
+import stat
+import sys
+
+manifest_path = os.environ.get("FAKE_GUARD_MANIFEST", "")
+_real_open = builtins.open
+
+
+def _guarded_open(file, *args, **kwargs):
+    if manifest_path and isinstance(file, (str, bytes, os.PathLike)):
+        try:
+            candidate = os.fsdecode(file)
+        except Exception:
+            candidate = ""
+        if candidate == manifest_path:
+            raise PermissionError(13, "Permission denied", candidate)
+    return _real_open(file, *args, **kwargs)
+
+
+builtins.open = _guarded_open
+_args = sys.argv[1:]
+if _args and _args[0] == "-c":
+    sys.argv = ["-c"] + _args[2:]
+    exec(compile(_args[1], "<reader>", "exec"), {"__name__": "__main__"})
+else:
+    import runpy
+
+    sys.argv = _args
+    runpy.run_path(_args[0], run_name="__main__")
+PYEOF
+        cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ "${1:-}" = "-n" ]; do
+    shift
+done
+FAKE_SUDO=1 exec "$@"
+EOF
+        chmod +x "$sandbox/stub/python3" "$sandbox/stub/sudo"
+    }
+
+    # matching record behind the unreadable plain read: sudo retry finds
+    # it, so the reader is 0 and capture adds nothing and queries nothing
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    setup_service_reader_shims
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rrc=0
+        manifest_service_record_state "demo.service" "demo" 2> "$2/reader.err" || rrc=$?
+        echo "$rrc" > "$2/reader.rc"
+        arc=0
+        manifest_add_service "demo.service" "demo" 2> "$2/add.err" || arc=$?
+        echo "$arc" > "$2/add.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/reader.rc")" "unreadable matching manifest: reader retries via sudo and finds the record"
+    assert_eq "0" "$(cat "$sandbox/add.rc")" "unreadable matching manifest: capture keeps the first record"
+    if [ -s "$sandbox/systemctl.log" ]; then fail "no live query for a sudo-readable existing record"; else ok; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "sudo-readable matching manifest unchanged"
+
+    # no matching record behind the unreadable plain read: reader is 1, so
+    # capture queries live state and appends exactly one record
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    setup_service_reader_shims
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rrc=0
+        manifest_service_record_state "demo.service" "demo" 2> "$2/reader.err" || rrc=$?
+        echo "$rrc" > "$2/reader.rc"
+        arc=0
+        manifest_add_service "demo.service" "demo" 2> "$2/add.err" || arc=$?
+        echo "$arc" > "$2/add.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/reader.rc")" "unreadable no-match manifest: reader retries via sudo and reports 1"
+    assert_eq "0" "$(cat "$sandbox/add.rc")" "unreadable no-match manifest: capture records live state"
+    assert_contains "is-enabled demo.service" "$(cat "$sandbox/systemctl.log")" "live is-enabled query runs for a no-match record"
+    assert_contains "is-active demo.service" "$(cat "$sandbox/systemctl.log")" "live is-active query runs for a no-match record"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "one service record appended after the sudo retry"
+    assert_eq "False False" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$sandbox/manifest/install-manifest.json")" "appended record holds the queried state"
+
+    # corrupt manifest: the sudo retry reports it corrupt (rc2), capture
+    # refuses without querying, and the file stays byte-identical
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    setup_service_reader_shims
+    printf 'not json\n' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rrc=0
+        manifest_service_record_state "demo.service" "demo" 2> "$2/reader.err" || rrc=$?
+        echo "$rrc" > "$2/reader.rc"
+        arc=0
+        manifest_add_service "demo.service" "demo" 2> "$2/add.err" || arc=$?
+        echo "$arc" > "$2/add.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/reader.rc")" "corrupt manifest: reader is 2 after the sudo retry"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/reader.err")" "corrupt manifest is reported as corrupt, not unreadable"
+    assert_eq "1" "$(cat "$sandbox/add.rc")" "corrupt manifest: capture refuses to record"
+    if [ -s "$sandbox/systemctl.log" ]; then fail "no live query for a corrupt manifest"; else ok; fi
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "corrupt manifest byte-identical after a refused capture"
+
+    # absent manifest: reader is 1 (no retry needed, nothing to read)
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    setup_service_reader_shims
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rrc=0
+        manifest_service_record_state "demo.service" "demo" 2> "$2/reader.err" || rrc=$?
+        echo "$rrc" > "$2/reader.rc"
+    '
+    assert_eq "1" "$(cat "$sandbox/reader.rc")" "absent manifest: reader is 1"
+
+    # sudo unavailable: the plain read is unreadable (rc3 inside
+    # manifest_python) and the wrapper must normalize it to the documented
+    # 2 - never leak a bare 3 to callers - and capture must refuse
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest"
+    setup_service_reader_shims
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/sudo"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rrc=0
+        manifest_service_record_state "demo.service" "demo" 2> "$2/reader.err" || rrc=$?
+        echo "$rrc" > "$2/reader.rc"
+        arc=0
+        manifest_add_service "demo.service" "demo" 2> "$2/add.err" || arc=$?
+        echo "$arc" > "$2/add.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/reader.rc")" "sudo unavailable: reader reports 2, not 3"
+    assert_eq "1" "$(cat "$sandbox/add.rc")" "sudo unavailable: capture refuses to record"
+    if [ -s "$sandbox/systemctl.log" ]; then fail "no live query when the manifest cannot be read even via sudo"; else ok; fi
+
+    # Complementary real-DAC variant (root bypasses DAC, so it only runs
+    # unprivileged): a real 0600 root-owned manifest read through the real
+    # sudo -n retry, with only systemctl stubbed.
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "real-DAC root-owned manifest service reader cases (root bypasses DAC)"
+    else
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_systemctl_state_stub "$sandbox"
+        python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+        as_root chown root:root "$sandbox/manifest/install-manifest.json"
+        as_root chmod 600 "$sandbox/manifest/install-manifest.json"
+        as_root cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rrc=0
+            manifest_service_record_state "demo.service" "demo" 2> "$2/reader.err" || rrc=$?
+            echo "$rrc" > "$2/reader.rc"
+            arc=0
+            manifest_add_service "demo.service" "demo" 2> "$2/add.err" || arc=$?
+            echo "$arc" > "$2/add.rc"
+        '
+        assert_eq "0" "$(cat "$sandbox/reader.rc")" "0600 root-owned matching manifest: reader finds the record via sudo"
+        assert_eq "0" "$(cat "$sandbox/add.rc")" "0600 root-owned matching manifest: capture keeps the first record"
+        if [ -s "$sandbox/systemctl.log" ]; then fail "no live query for a root-owned matching record"; else ok; fi
+        if as_root cmp -s "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"; then ok; else fail "root-owned 0600 matching manifest unchanged"; fi
+
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_systemctl_state_stub "$sandbox"
+        printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+        as_root chown root:root "$sandbox/manifest/install-manifest.json"
+        as_root chmod 600 "$sandbox/manifest/install-manifest.json"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rrc=0
+            manifest_service_record_state "demo.service" "demo" 2> "$2/reader.err" || rrc=$?
+            echo "$rrc" > "$2/reader.rc"
+            arc=0
+            manifest_add_service "demo.service" "demo" 2> "$2/add.err" || arc=$?
+            echo "$arc" > "$2/add.rc"
+        '
+        assert_eq "1" "$(cat "$sandbox/reader.rc")" "0600 root-owned no-match manifest: reader reports 1 via sudo"
+        assert_eq "0" "$(cat "$sandbox/add.rc")" "0600 root-owned no-match manifest: capture records live state"
+        assert_contains "is-enabled demo.service" "$(cat "$sandbox/systemctl.log")" "live query runs for a root-owned no-match record"
+        assert_eq "1" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "one service record appended to the root-owned manifest"
+    fi
 }
 
 # ---------------------------------------------------------------------------

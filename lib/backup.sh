@@ -431,7 +431,7 @@ parent_real = os.path.realpath(os.path.dirname(stripped) or ".")
 candidate_real = os.path.normpath(os.path.join(parent_real, base_name))
 if not candidate_real.startswith(base_real + os.sep):
     sys.exit(2)
-print(candidate)
+print(stripped)
 sys.exit(0)
 ' "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR")" || rc=$?
     case "$rc" in
@@ -711,11 +711,7 @@ manifest_service_record_state() {
     fi
     manifest_python "$_MANIFEST_PY_HELPERS"'
 mp, name, comp = sys.argv[1:4]
-data, kind, detail = load_manifest(mp)
-if kind == "absent":
-    sys.exit(1)
-if kind != "ok":
-    sys.exit(2)
+data = load_or_exit(mp)
 state = 1
 valid_matches = 0
 for s in data.get("services", []):
@@ -730,7 +726,13 @@ if valid_matches > 1:
     sys.exit(2)
 sys.exit(state)
 ' "$MANIFEST_FILE" "$1" "$2" || rc=$?
-    return "$rc"
+    # Normalize like manifest_group_recorded: a python rc3 here means the
+    # sudo -n retry could not read the manifest either, which callers must
+    # see as the documented untrusted 2, never as a bare 3.
+    case "$rc" in
+        0 | 1) return "$rc" ;;
+        *) return 2 ;;
+    esac
 }
 
 manifest_add_service() {
@@ -1333,15 +1335,17 @@ def find_backup(rec, target):
         return candidate_real.startswith(base_real + os.sep)
 
     if "backup_path" in rec and rec.get("backup_path"):
-        recorded_backup = rec["backup_path"]
+        recorded_backup = rec["backup_path"].rstrip("/") or "/"
         if not containment_ok(recorded_backup):
             print(f"  [FAILED] recorded backup {recorded_backup} is outside the backup directory {backup_base}; ignoring it and keeping record.", file=sys.stderr)
             return None
         return recorded_backup if os.path.lexists(recorded_backup) else None
     # Escape glob metacharacters: a target like /etc/foo[1] must not match
     # the backup of /etc/foo1.
-    pattern = os.path.join(backup_base, "*", glob.escape(target.lstrip("/")))
+    legacy_target = target.rstrip("/") or "/"
+    pattern = os.path.join(backup_base, "*", glob.escape(legacy_target.lstrip("/")))
     for match in sorted(glob.glob(pattern)):
+        match = match.rstrip("/") or "/"
         if not containment_ok(match):
             print(f"  [FAILED] legacy backup {match} is outside the backup directory {backup_base}; skipping it.", file=sys.stderr)
             continue
@@ -1405,6 +1409,7 @@ def restore_backup(original_backup, target):
     # building/swapping anything, so a bogus backup (e.g. a socket, or a
     # fifo/socket inside a directory backup that copytree would choke
     # or block on) fails this record without destroying the target.
+    original_backup = original_backup.rstrip("/") or "/"
     if not (os.path.islink(original_backup) or os.path.isdir(original_backup) or os.path.isfile(original_backup)):
         raise RuntimeError(f"backup {original_backup} is not a file, directory, or symlink")
     if os.path.isdir(original_backup) and not os.path.islink(original_backup):
