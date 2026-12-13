@@ -87,6 +87,15 @@ fi
 # word (e.g. 'Serial USB device', 'serial portable') is masked.
 # Equals-form multiword values stop at a ,/; delimiter or spill to
 # the next key=; a value containing '=' is an accepted ambiguity.
+# A literal apostrophe inside a single cmdline token (e.g. root=LABEL=O'Brien)
+# is not shell quoting; it is masked as an embedded-quote value so the rest of
+# the argument (quiet loglevel=4) survives. Genuinely unterminated single
+# quotes with internal spaces (e.g. root=LABEL='My Private quiet) are a fail-
+# closed weakening: only the leading word is masked and later words survive.
+# Colon-form bare ",TOKEN" after a serial value is treated as part of that
+# value (delimiter ambiguity); the iSerial to-EOL mask is intentional for the
+# lsusb -tv format. Literal ~connection/~console/~port in unrelated text are
+# preserved; only the marker-protected serial phrases are restored.
 REDACT_ARGS=(
     -E
     -e 's/("hostname=)((\\.|[^"\\])*)(")[^[:space:]]*/\1<HOSTNAME>\4/gI'
@@ -110,6 +119,8 @@ REDACT_ARGS=(
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=")((\\.|[^"\\])*)$/\1<DEVICE>/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)='\'')((\\.|[^'\''\\])*)$/\1<DEVICE>/gI'
     -e 's/\b(hostname=)[^[:space:]"<][^[:space:]"]*"((\\.|[^"\\])*)$/\1<HOSTNAME>/gI'
+    -e 's/\b(hostname=)([^[:space:]\"'\'']+'\''[^[:space:]\"'\'']+)/\1<HOSTNAME>/gI'
+    -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)([^[:space:]\"'\'']+'\''[^[:space:]\"'\'']+)/\1<DEVICE>/gI'
     -e 's/\b(hostname=)[^[:space:]'\''<][^[:space:]'\'']*'\''((\\.|[^'\''\\])*)$/\1<HOSTNAME>/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]"<][^[:space:]"]*"((\\.|[^"\\])*)$/\1<DEVICE>/gI'
     -e 's/\b((root|resume|cryptdevice|rd\.luks\.name|rd\.lvm\.lv|rd\.md\.uuid)=)[^[:space:]'\''<][^[:space:]'\'']*'\''((\\.|[^'\''\\])*)$/\1<DEVICE>/gI'
@@ -143,16 +154,16 @@ REDACT_ARGS=(
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*'\'')((\\.|[^'\''\\])*)('\'')/\1<SERIAL>\7/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]"'\'' ]*[:=][[:space:]]*)[^[:space:]"]+"((\\.|[^"\\])*)"[^[:space:]]*/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'' ]*[:=][[:space:]]*)[^[:space:]'\'' ]+'\''((\\.|[^'\''\\])*)'\''[^[:space:]]*/\1<SERIAL>/gI'
-    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"\'\'' ]*[:][[:space:]]*)([^[:space:],;"'\''}][^],;"'\''}]*)/\1<SERIAL>/gI'
+    -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"\'\'' ]*[:][[:space:]]*)([^[:space:],;"'\''}'\''][^],;"'\''}'\'']*)(,[^[:space:],;"'\''=][^],;"'\''=]*)*/\1<SERIAL>/I'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"\'\'' ]*=[[:space:]]*)([^[:space:],;"'\''=][^],;"'\''=]*)$/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"\'\'' ]*=[[:space:]]*)([^=]*[^=[:space:]])([[:space:]][A-Za-z0-9_.-]+=)/\1<SERIAL>\6/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)s?([[:space:]_.-]*short)?)?[[:space:]"'\'' ]*=[[:space:]]*)([^[:space:],;"'\''=<][^],;"'\''}]*)([,;]|$)/\1<SERIAL>\6/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*((number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?)?[[:space:]\"'\'']*[:=][[:space:]]*['\''"]?)([^[:space:],;\"'\'']+)/\1<SERIAL>/gI'
     -e 's/([A-Za-z0-9_]*serial[[:space:]_.-]*(number|num\.?|no\.?|id|short)([[:space:]_.-]*short)?[[:space:]]+)([A-Za-z0-9][A-Za-z0-9_-]{2,})/\1<SERIAL>/gI'
-    -e 's/(iSerial(number)?[[:space:]]+([0-9]+[[:space:]]+)?)[^[:space:]]+/\1<SERIAL>/gI'
+    -e 's/(iSerial(number)?[[:space:]]+([0-9]+[[:space:]]+)?)[^[:space:]].*$/\1<SERIAL>/I'
     -e 's/\b([A-Za-z]*serial)([[:space:]]+)(connection|console|port)([^A-Za-z0-9_-]|$)/\1\2~\3\4/gI'
     -e 's/\b([A-Za-z]*[Ss][Ee][Rr][Ii][Aa][Ll])([[:space:]]+)([A-Za-z0-9][A-Za-z0-9_-]{2,})/\1\2<SERIAL>/gI'
-    -e 's/~(connection|console|port)/\1/gI'
+    -e 's/(\b[A-Za-z]*serial[[:space:]]+)~(connection|console|port)/\1\2/gI'
     -e 's/[Ss]erial[[:space:]]+[Nn]umber[[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss][Ee][Rr][Ii][Aa][Ll][Nn][Uu][Mm][Bb][Ee][Rr][[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'
     -e 's/[Ss]erial[[:space:]]+[Nn][Oo]\.?[[:space:]]*[:=]?[[:space:]]*[A-Za-z0-9][A-Za-z0-9_-]{2,}/<SERIAL>/g'

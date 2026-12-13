@@ -240,6 +240,17 @@ SENT_SUF_DMESG_LUKS_UUID="B2C3D4E5-F6A7-4890-8BCD-EF0123456789"
 SENT_SUF_DMESG_LUKS_NAME="SENTINELSUFDMLUKSNAME996"
 SENT_SUF_DMESG_HOST="SENTINELSUFDHOSTWHOLE997"
 SENT_SUF_DMESG_HOSTSUF="SENTINELSUFDHOSTSUF998"
+# P3 fidelity sentinels: apostrophe-in-value, tilde literal, iSerial
+# whole-field, and comma-separated colon serial values.
+SENT_APOST_HEAD="SENTINELAPOSTHEAD999"
+SENT_APOST_TAIL="SENTINELAPOSTTAIL000"
+SENT_HOST_APOST_HEAD="SENTINELHOSTAPOSTHEAD111"
+SENT_HOST_APOST_TAIL="SENTINELHOSTAPOSTTAIL222"
+SENT_TILDE_LITERAL="SENTINELTILDELITERAL333"
+SENT_ISE_HEAD="SENTINELISEHEAD444"
+SENT_ISE_TAIL="SENTINELISETAIL555"
+SENT_COMMA_HEAD="SENTINELCOMMAHEAD666"
+SENT_COMMA_TAIL="SENTINELCOMMATAIL777"
 TEST_USER="$(id -un)"
 BASH_BIN="$(command -v bash)"
 
@@ -282,6 +293,12 @@ printf 'cryptdevice="UUID=%s":%s quiet\nroot="PARTLABEL=%s %s%s" quiet\n"root=LA
     "$SENT_SUF_WHOLE_HEAD" "$SENT_SUF_WHOLE_TAIL" "$SENT_SUF_WHOLE_SUF" \
     "$SENT_SUF_HOST_WHOLE" "$SENT_SUF_HOST_WHOLESUF" \
     "$SENT_SUF_HOST_HEAD" "$SENT_SUF_HOST_TAIL" "$SENT_SUF_HOST_SUF" \
+    >> "$SANDBOX/cmdline"
+# P3 apostrophe-in-value: a literal apostrophe inside one cmdline token is
+# not shell quoting; the whole value must be masked while benign args survive.
+printf 'root=LABEL=%s%s%s quiet loglevel=4\nhostname=%s%s%s quiet loglevel=4\n' \
+    "$SENT_APOST_HEAD" "'" "$SENT_APOST_TAIL" \
+    "$SENT_HOST_APOST_HEAD" "'" "$SENT_HOST_APOST_TAIL" \
     >> "$SANDBOX/cmdline"
 printf '%s\n' "$SENT_HOST" > "$SANDBOX/kernel-hostname"
 printf 'NAME="FixtureOS"\nID=fixture\n' > "$SANDBOX/os-release"
@@ -334,6 +351,8 @@ cat > "$SANDBOX/bin/lsusb" << EOF
 #!/bin/sh
 printf '%s\n' "Bus 001 Device 002: ID 8087:0024 Intel Corp."
 printf '%s\n' "    iSerial  3 $SENT_ISERIAL"
+# P3 iSerial whole-field: a multiword descriptor must be masked to EOL.
+printf '%s\n' "    iSerial  3 $SENT_ISE_HEAD $SENT_ISE_TAIL"
 EOF
 cat > "$SANDBOX/bin/dmesg" << EOF
 #!/bin/sh
@@ -397,6 +416,12 @@ printf '%s\n' "\"root=LABEL=$SENT_WHOLE_COMP_HEAD $SENT_WHOLE_COMP_TAIL\" quiet 
 printf '%s\n' "root='PARTLABEL=$SENT_SUF_DMESG_ROOT_HEAD $SENT_SUF_DMESG_ROOT_TAIL'$SENT_SUF_DMESG_ROOT_SUF quiet"
 printf '%s\n' "rd.luks.name=\"UUID=$SENT_SUF_DMESG_LUKS_UUID\":$SENT_SUF_DMESG_LUKS_NAME quiet"
 printf '%s\n' "'hostname=$SENT_SUF_DMESG_HOST$SENT_SUF_DMESG_HOSTSUF' quiet"
+# P3 tilde fidelity: literal ~port/~connection/~console in unrelated text
+# must not be altered by the serial-phrase restore rule.
+printf '%s\n' "$SENT_TILDE_LITERAL ~port ~connection ~console here"
+# P3 comma-separated colon serial values: the bare ,TOKEN is part of the
+# serial value (delimiter ambiguity), so both words must be masked.
+printf '%s\n' "serial_number: $SENT_COMMA_HEAD,$SENT_COMMA_TAIL"
 EOF
 # wpctl stub: real tree-glyph layout. SENT_MAC is deliberately no longer
 # routed through a wpctl Streams line: Streams are now dropped at
@@ -938,7 +963,11 @@ if [ -f "$ARCHIVE" ]; then
         "$SENT_SUF_DMESG_ROOT_HEAD" "$SENT_SUF_DMESG_ROOT_TAIL" \
         "$SENT_SUF_DMESG_ROOT_SUF" "$SENT_SUF_DMESG_LUKS_UUID" \
         "$SENT_SUF_DMESG_LUKS_NAME" "$SENT_SUF_DMESG_HOST" \
-        "$SENT_SUF_DMESG_HOSTSUF"; do
+        "$SENT_SUF_DMESG_HOSTSUF" \
+        "$SENT_APOST_HEAD" "$SENT_APOST_TAIL" \
+        "$SENT_HOST_APOST_HEAD" "$SENT_HOST_APOST_TAIL" \
+        "$SENT_ISE_HEAD" "$SENT_ISE_TAIL" \
+        "$SENT_COMMA_HEAD" "$SENT_COMMA_TAIL"; do
         sentinel_grc=0
         grep -R -a -qF -- "$secret" "$SANDBOX/extract" 2> /dev/null || sentinel_grc=$?
         if [ "$sentinel_grc" -eq 1 ]; then
@@ -1019,6 +1048,15 @@ if [ -f "$ARCHIVE" ]; then
     if grep -qxF -- '"root=<DEVICE>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "unterminated whole-argument double-quoted root= in dmesg should be redacted to end of line"; fi
     if grep -qxF -- "'hostname=<HOSTNAME>" "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "unterminated whole-argument single-quoted hostname= in dmesg should be redacted to end of line"; fi
     if grep -qxF -- 'serial_number=<SERIAL>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "equals serial value at end of line should be redacted to end of line"; fi
+
+    # P3 fidelity: apostrophe inside a cmdline token is not shell quoting;
+    # restore scope leaves literal ~phrases alone; iSerial masks the full
+    # descriptor; comma-separated colon serial values are masked wholesale.
+    if grep -qxF -- 'root=<DEVICE> quiet loglevel=4' "$SANDBOX/extract/system/cmdline.txt"; then ok; else fail "apostrophe-in-value root= should mask value and preserve following args"; fi
+    if grep -qxF -- 'hostname=<HOSTNAME> quiet loglevel=4' "$SANDBOX/extract/system/cmdline.txt"; then ok; else fail "apostrophe-in-value hostname= should mask value and preserve following args"; fi
+    if grep -qxF -- "$SENT_TILDE_LITERAL ~port ~connection ~console here" "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "literal ~phrases in unrelated text should be preserved"; fi
+    if grep -qxF -- "    iSerial  3 <SERIAL>" "$SANDBOX/extract/hardware/lsusb.txt"; then ok; else fail "multiword iSerial descriptor should be masked to end of line"; fi
+    if grep -qxF -- 'serial_number: <SERIAL>' "$SANDBOX/extract/system/dmesg_warnings.txt"; then ok; else fail "comma-separated colon serial value should be masked wholesale"; fi
 
     # P2 quoted-argument-suffix: the entire selected argument is masked,
     # including a contiguous suffix after the closing quote; benign
