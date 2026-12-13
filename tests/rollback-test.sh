@@ -6137,6 +6137,11 @@ EOF
         if [ "$rc" -ne 0 ]; then ok; else fail "duplicate $variant: aware must fail closed (rc=$rc)"; fi
         assert_file_unchanged "$manifest" "$sandbox/manifest.before" "duplicate $variant: aware leaves the manifest untouched"
         assert_eq "CUSTOM" "$(cat "$target")" "duplicate $variant: aware leaves the target untouched"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "duplicate $variant: manifest_validate is rc2"
     done
 
     # single valid record: readers and aware keep the original backup
@@ -6172,6 +6177,11 @@ EOF
     ')"
     assert_eq "0" "$rc" "single valid record: aware keeps the original backup"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "single valid record: aware leaves the manifest untouched"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "single valid record: manifest_validate is rc0"
 
     # recorded backup outside BACKUP_BASE_DIR (but existing): untrusted
     make_sandbox sandbox
@@ -6359,6 +6369,751 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 86. duplicate file records (individually valid, same target): rollback
+#     refuses every copy in both orders - contradictory was_existing,
+#     two different backups, identical copies - leaving the target and
+#     the manifest byte-identical while a valid sibling still rolls back;
+#     cross-component duplicates are caught whichever component rolls
+#     back first (the file key is the target alone)
+# ---------------------------------------------------------------------------
+test_duplicate_file_rollback() {
+    local sandbox manifest target variant rc first_comp second_comp counts
+
+    for variant in true_then_false false_then_true two_backups_ab two_backups_ba identical; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsB$sandbox/etc" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+        echo "ORIGINAL-B" > "$sandbox/backups/tsB$sandbox/etc/demo.conf"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+tgt = f"{sb}/etc/demo.conf"
+bp_a = f"{sb}/backups/tsA{sb}/etc/demo.conf"
+bp_b = f"{sb}/backups/tsB{sb}/etc/demo.conf"
+valid_a = {"target": tgt, "component": "demo", "was_existing": True, "backup_path": bp_a}
+valid_b = {"target": tgt, "component": "demo", "was_existing": True, "backup_path": bp_b}
+created = {"target": tgt, "component": "demo", "was_existing": False, "backup_path": ""}
+if variant == "true_then_false":
+    records = [valid_a, created]
+elif variant == "false_then_true":
+    records = [created, valid_a]
+elif variant == "two_backups_ab":
+    records = [valid_a, valid_b]
+elif variant == "two_backups_ba":
+    records = [valid_b, valid_a]
+else:
+    records = [valid_a, dict(valid_a)]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "duplicate file $variant: rollback must fail (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$target")" "duplicate file $variant: target untouched"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "duplicate file $variant: both records kept byte-identical"
+        assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "duplicate file $variant: duplicate is reported"
+    done
+
+    # sibling isolation: the duplicate target is refused, the valid
+    # sibling record still restores and is consumed
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "duplicate file sibling: rollback must fail overall (rc=$rc)"; fi
+    assert_eq "CUSTOM" "$(cat "$target")" "duplicate file sibling: duplicate target untouched"
+    assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "duplicate file sibling: valid sibling restored"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if x.get("target") == sys.argv[2]), sum(1 for x in r if x.get("target") == sys.argv[3]))' "$manifest" "$target" "$sandbox/etc/other.conf")"
+    assert_eq "2 0" "$counts" "duplicate file sibling: duplicates kept, sibling consumed"
+    assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "duplicate file sibling: duplicate is reported"
+
+    # cross-component: same target under demo and other. Whichever
+    # component rolls back first (and then the second) must refuse.
+    for variant in cross_demo_true cross_other_true; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+        case "$variant" in
+            cross_demo_true)
+                first_comp="demo"
+                second_comp="other"
+                ;;
+            *)
+                first_comp="other"
+                second_comp="demo"
+                ;;
+        esac
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+tgt = f"{sb}/etc/demo.conf"
+bp_a = f"{sb}/backups/tsA{sb}/etc/demo.conf"
+if variant == "cross_demo_true":
+    records = [
+        {"target": tgt, "component": "demo", "was_existing": True, "backup_path": bp_a},
+        {"target": tgt, "component": "other", "was_existing": False, "backup_path": ""},
+    ]
+else:
+    records = [
+        {"target": tgt, "component": "other", "was_existing": True, "backup_path": bp_a},
+        {"target": tgt, "component": "demo", "was_existing": False, "backup_path": ""},
+    ]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "$3"
+        ' "$first_comp")"
+        if [ "$rc" -ne 0 ]; then ok; else fail "cross-component $variant: first rollback ($first_comp) must fail (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$target")" "cross-component $variant: target untouched by $first_comp rollback"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "cross-component $variant: both records kept after $first_comp rollback"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "$3"
+        ' "$second_comp")"
+        if [ "$rc" -ne 0 ]; then ok; else fail "cross-component $variant: second rollback ($second_comp) must fail (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$target")" "cross-component $variant: target untouched by $second_comp rollback"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "cross-component $variant: both records kept after $second_comp rollback"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 87. duplicate service/group records: rollback calls no systemctl for
+#     the duplicated unit (in either state order) while a valid sibling
+#     service is still torn down and consumed; remove_group_membership
+#     makes no gpasswd call for duplicated group records in either
+#     order, and manifest_remove_group_record refuses to delete them
+# ---------------------------------------------------------------------------
+test_duplicate_service_group_rollback() {
+    local sandbox manifest rc variant counts
+
+    for variant in off_on on_off; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        install_systemctl_state_stub "$sandbox"
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+off = {"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False}
+on = {"name": "dup.service", "component": "demo", "was_enabled": True, "was_active": True}
+sibling = {"name": "sibling.service", "component": "demo", "was_enabled": False, "was_active": False}
+services = [off, on, sibling] if variant == "off_on" else [on, off, sibling]
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "duplicate service $variant: rollback must fail (rc=$rc)"; fi
+        assert_contains "duplicate service record" "$(cat "$sandbox/out.txt")" "duplicate service $variant: duplicate is reported"
+        if grep -q "dup.service" "$sandbox/systemctl.log"; then
+            fail "duplicate service $variant: no systemctl call for the duplicated unit"
+        else
+            ok
+        fi
+        assert_eq "$(printf 'disable sibling.service\nstop sibling.service' | sort)" \
+            "$(sort "$sandbox/systemctl.log")" "duplicate service $variant: systemctl log holds only the valid sibling teardown"
+        counts="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"]; print(sum(1 for x in s if x.get("name") == "dup.service"), sum(1 for x in s if x.get("name") == "sibling.service"))' "$manifest")"
+        assert_eq "2 0" "$counts" "duplicate service $variant: duplicates kept, sibling consumed"
+    done
+
+    for variant in member_first nonmember_first; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        install_gpasswd_stub "$sandbox" 0
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+member = {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": True}
+nonmember = {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}
+groups = [member, nonmember] if variant == "member_first" else [nonmember, member]
+json.dump({"version": "2.0", "records": [], "services": [], "groups": groups}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_GPASSWD_LOG="$2/gpasswd.log"
+            source "$1/lib/backup.sh"
+            remove_group_membership "cros-testgrp" "testuser" "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "duplicate group $variant: remove must fail (rc=$rc)"; fi
+        assert_eq "" "$(cat "$sandbox/gpasswd.log" 2> /dev/null || true)" "duplicate group $variant: gpasswd log stays empty"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "duplicate group $variant: both records kept byte-identical"
+        assert_contains "duplicate group record" "$(cat "$sandbox/out.txt")" "duplicate group $variant: duplicate is reported"
+    done
+
+    # direct manifest_remove_group_record: refuse instead of deleting all
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False},
+                      {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": True}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_remove_group_record "cros-testgrp" "testuser" "demo"
+    ')"
+    assert_eq "1" "$rc" "duplicate group record removal refuses (rc=1)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "duplicate group record removal leaves the manifest untouched"
+    assert_contains "duplicate group records" "$(cat "$sandbox/out.txt")" "duplicate group record removal reports the duplicate"
+}
+
+# ---------------------------------------------------------------------------
+# 88. duplicate writers/readers consistency: manifest_add_entry,
+#     manifest_add_service and manifest_add_group refuse duplicate valid
+#     records (rc1, manifest byte-identical, no live systemctl/id query);
+#     manifest_service_record_state and manifest_group_recorded report
+#     duplicates as rc2 while a single valid record stays rc0
+# ---------------------------------------------------------------------------
+test_duplicate_writers_and_readers() {
+    local sandbox manifest rc target
+
+    # readers: duplicates are rc2, singles are rc0 (service and group)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False},
+                        {"name": "dup.service", "component": "demo", "was_enabled": True, "was_active": True}],
+           "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False},
+                      {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": True}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_service_record_state "dup.service" "demo" || r=$?
+        echo "$r" > "$2/service.rc"
+        r=0; manifest_group_recorded "cros-testgrp" "testuser" "demo" || r=$?
+        echo "$r" > "$2/group.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/service.rc")" "duplicate valid services: manifest_service_record_state is rc2"
+    assert_eq "2" "$(cat "$sandbox/group.rc")" "duplicate valid groups: manifest_group_recorded is rc2"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False}],
+           "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_service_record_state "dup.service" "demo" || r=$?
+        echo "$r" > "$2/service.rc"
+        r=0; manifest_group_recorded "cros-testgrp" "testuser" "demo" || r=$?
+        echo "$r" > "$2/group.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/service.rc")" "single valid service: manifest_service_record_state is rc0"
+    assert_eq "0" "$(cat "$sandbox/group.rc")" "single valid group: manifest_group_recorded is rc0"
+
+    # manifest_add_entry over two valid duplicates: rc1, byte-identical
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsB$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    echo "ORIGINAL-B" > "$sandbox/backups/tsB$sandbox/etc/demo.conf"
+    install_sudo_shim "$sandbox"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsB{sb}/etc/demo.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" "$2/backups/tsA$2/etc/demo.conf"
+    ')"
+    assert_eq "1" "$rc" "add_entry over duplicate valid records refuses (rc=1)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "add_entry duplicate refusal preserves the manifest"
+    assert_contains "duplicate valid records" "$(cat "$sandbox/out.txt")" "add_entry duplicate refusal is reported"
+
+    # manifest_add_service over duplicate valid records: rc1, no live query
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [],
+           "services": [{"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False},
+                        {"name": "dup.service", "component": "demo", "was_enabled": True, "was_active": True}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        manifest_add_service "dup.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "add_service over duplicate valid records refuses (rc=1)"
+    assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || true)" "add_service duplicate refusal makes no live systemctl query"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "add_service duplicate refusal preserves the manifest"
+
+    # manifest_add_group over duplicate valid records: rc1, no live query
+    # (no was_member override, so a live id query would happen if the
+    # recorded-state probe did not refuse first)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+printf 'id %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/id"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False},
+                      {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": True}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
+        source "$1/lib/backup.sh"
+        manifest_add_group "cros-testgrp" "testuser" "demo"
+    ')"
+    assert_eq "1" "$rc" "add_group over duplicate valid records refuses (rc=1)"
+    assert_eq "" "$(cat "$sandbox/calls.log" 2> /dev/null || true)" "add_group duplicate refusal makes no live id query"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "add_group duplicate refusal preserves the manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 89. duplicate whole-manifest policy: manifest_validate rejects
+#     duplicate file/service/group keys (rc2) without over-rejecting
+#     same-name/different-component services or groups; the EC
+#     uninstall preflight aborts on a duplicate-valid manifest before
+#     any side effect (dry-run only warns); dry-run rollback warns and
+#     mutates nothing; a single record carrying extra fields (the #61
+#     owners shape) is valid and rolls back normally
+# ---------------------------------------------------------------------------
+test_duplicate_validate_preflight_and_controls() {
+    local sandbox manifest target variant needle rc
+
+    for variant in file service group; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsB$sandbox/etc" "$sandbox/manifest"
+        echo "CUSTOM" > "$sandbox/etc/demo.conf"
+        echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+        echo "ORIGINAL-B" > "$sandbox/backups/tsB$sandbox/etc/demo.conf"
+        case "$variant" in
+            file) needle="duplicate record for target" ;;
+            service) needle="duplicate service record" ;;
+            *) needle="duplicate group record" ;;
+        esac
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+tgt = f"{sb}/etc/demo.conf"
+d = {"version": "2.0", "records": [], "services": [], "groups": []}
+if variant == "file":
+    d["records"] = [
+        {"target": tgt, "component": "demo", "was_existing": True,
+         "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+        {"target": tgt, "component": "demo", "was_existing": True,
+         "backup_path": f"{sb}/backups/tsB{sb}/etc/demo.conf"},
+    ]
+elif variant == "service":
+    d["services"] = [
+        {"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False},
+        {"name": "dup.service", "component": "demo", "was_enabled": True, "was_active": True},
+    ]
+else:
+    d["groups"] = [
+        {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False},
+        {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": True},
+    ]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "manifest_validate rejects duplicate $variant records (rc=2)"
+        assert_contains "$needle" "$(cat "$sandbox/out.txt")" "manifest_validate names the duplicate $variant key"
+    done
+
+    # over-broad guard: keys are scoped as documented - the same service
+    # name under two components and the same (group, user) under two
+    # components are NOT duplicates, but the same target under two
+    # components IS (file key is the target alone)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = {"version": "2.0", "records": [],
+     "services": [{"name": "shared.service", "component": "demo", "was_enabled": False, "was_active": False},
+                  {"name": "shared.service", "component": "other", "was_enabled": True, "was_active": True}],
+     "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False},
+                {"group": "cros-testgrp", "user": "testuser", "component": "other", "was_member": True}]}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "same service/group key under two components validates (rc=0)"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+d = {"version": "2.0",
+     "records": [{"target": tgt, "component": "demo", "was_existing": True,
+                  "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+                 {"target": tgt, "component": "other", "was_existing": False, "backup_path": ""}],
+     "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "2" "$rc" "same target under two components is a duplicate (rc=2)"
+
+    # #61 control: one record with extra fields (owners list) counts
+    # once - validates rc0 and rolls back normally
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [{"target": f"{sb}/etc/demo.conf", "component": "demo", "was_existing": True,
+            "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf", "owners": ["a", "b"]}]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "single record with owners extra field validates (rc=0)"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "single record with owners extra field rolls back (rc=0)"
+    assert_eq "ORIGINAL-A" "$(cat "$target")" "owners control restores the original"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "owners control record is consumed"
+
+    # dry-run rollback on a duplicate-valid manifest: rc0, warns,
+    # mutates neither target nor manifest
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": False, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run rollback preview succeeds on a duplicate manifest (rc=0)"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "dry-run rollback warns about the duplicate"
+    assert_contains "Dry-run rollback" "$(cat "$sandbox/out.txt")" "dry-run rollback warns it is a preview of a failing real run"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "dry-run rollback leaves the duplicate manifest untouched"
+    assert_eq "CUSTOM" "$(cat "$target")" "dry-run rollback leaves the duplicate target untouched"
+
+    # EC preflight: a duplicate-valid manifest aborts before any
+    # hardware/service side effect; dry-run warns and previews
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsB$sandbox/etc" "$sandbox/manifest" "$sandbox/stub"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    echo "ORIGINAL-B" > "$sandbox/backups/tsB$sandbox/etc/demo.conf"
+    install_ec_stubs "$sandbox"
+    printf '#!/usr/bin/env bash\nprintf "ec-control %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\n' > "$sandbox/ec-control"
+    chmod +x "$sandbox/ec-control"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsB{sb}/etc/demo.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_ec_uninstall_dup() {
+        run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+                CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+                CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+                CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+                CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/ec/install-ec.sh"
+            rc=0
+            uninstall_ec_tools || rc=$?
+            echo "$rc" > "$sb/rc"
+        '
+    }
+    : > "$sandbox/calls.log"
+    run_ec_uninstall_dup > /dev/null
+    assert_eq "1" "$(cat "$sandbox/rc")" "duplicate-valid manifest aborts EC uninstall"
+    assert_eq "" "$(cat "$sandbox/calls.log")" "no side-effect command runs before the duplicate-manifest preflight"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "duplicate manifest is reported by the EC preflight"
+    assert_contains "not trustworthy" "$(cat "$sandbox/out.txt")" "duplicate manifest is reported as untrusted"
+    DRY_RUN=1 run_ec_uninstall_dup > /dev/null
+    assert_eq "0" "$(cat "$sandbox/rc")" "dry-run EC uninstall previews on a duplicate manifest (rc=0)"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "dry-run EC uninstall reports the duplicate"
+    assert_contains "Preview only" "$(cat "$sandbox/out.txt")" "dry-run EC uninstall warns instead of aborting"
+}
+
+# ---------------------------------------------------------------------------
+# 90. tolerant duplicate counting regressions: a malformed partner
+#     (non-boolean was_existing, or contradictory false+backup_path)
+#     still makes the valid copy's target a duplicate - the valid copy
+#     is refused, both are kept, and a valid sibling still rolls back;
+#     non-dict and empty-target entries fail per-entry without a
+#     traceback or a false duplicate report; a duplicate file failure
+#     gates deferred service actions; manifest_add_entry refuses a
+#     malformed+valid pair for one target
+# ---------------------------------------------------------------------------
+test_duplicate_tolerant_counting() {
+    local sandbox manifest target variant rc counts
+
+    for variant in int_first int_second contra_second; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+        echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+        echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+tgt = f"{sb}/etc/demo.conf"
+bp_a = f"{sb}/backups/tsA{sb}/etc/demo.conf"
+valid = {"target": tgt, "component": "demo", "was_existing": True, "backup_path": bp_a}
+malformed_int = {"target": tgt, "component": "demo", "was_existing": 1, "backup_path": bp_a}
+contra = {"target": tgt, "component": "demo", "was_existing": False, "backup_path": bp_a}
+sibling = {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+           "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"}
+if variant == "int_first":
+    records = [malformed_int, valid, sibling]
+elif variant == "int_second":
+    records = [valid, malformed_int, sibling]
+else:
+    records = [valid, contra, sibling]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "malformed+valid $variant: rollback must fail (rc=$rc)"; fi
+        assert_eq "CUSTOM" "$(cat "$target")" "malformed+valid $variant: target untouched"
+        assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "malformed+valid $variant: valid sibling restored"
+        counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]), sum(1 for x in r if isinstance(x, dict) and x.get("target") == sys.argv[3]))' "$manifest" "$target" "$sandbox/etc/other.conf")"
+        assert_eq "2 0" "$counts" "malformed+valid $variant: both same-target records kept, sibling consumed"
+        assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "malformed+valid $variant: valid copy is duplicate-refused"
+    done
+
+    # non-dict record entry: per-entry failure, no traceback, sibling processed
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest"
+    echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+    echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = ["junk",
+           {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+            "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"}]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "non-dict record: rollback must fail (rc=$rc)"; fi
+    assert_no_match_in_files 'Traceback|SyntaxError' "non-dict record: no traceback in rollback output" "$sandbox/out.txt"
+    assert_contains "malformed record (not an object)" "$(cat "$sandbox/out.txt")" "non-dict record: malformed entry is reported"
+    assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "non-dict record: valid sibling restored"
+    assert_eq "junk" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(r[0] if len(r) == 1 else "count=%d" % len(r))' "$manifest")" "non-dict record: junk entry kept as the only remaining record"
+
+    # two empty-string targets: malformed per-entry failures, never a
+    # false duplicate report, sibling still processed
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest"
+    echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+    echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": "", "component": "demo", "was_existing": True, "backup_path": ""},
+    {"target": "", "component": "demo", "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "empty targets: rollback must fail (rc=$rc)"; fi
+    assert_contains "target is not a non-empty string" "$(cat "$sandbox/out.txt")" "empty targets: per-entry malformed failure is reported"
+    assert_no_match_in_files 'duplicate record' "empty targets: no false duplicate report for empty targets" "$sandbox/out.txt"
+    assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "empty targets: valid sibling restored"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if isinstance(x, dict) and x.get("target") == ""), sum(1 for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]))' "$manifest" "$sandbox/etc/other.conf")"
+    assert_eq "2 0" "$counts" "empty targets: both empty-target records kept, sibling consumed"
+
+    # duplicate file failure gates a valid deferred service action in
+    # the same component: no daemon-reload/enable/start, record kept
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": False, "backup_path": ""},
+]
+services = [{"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True}]
+json.dump({"version": "2.0", "records": records, "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "duplicate file + deferred service: rollback must fail (rc=$rc)"; fi
+    assert_eq "CUSTOM" "$(cat "$target")" "duplicate file + deferred service: target untouched"
+    assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "duplicate file + deferred service: duplicate is reported"
+    assert_contains "not applying deferred service actions" "$(cat "$sandbox/out.txt")" "duplicate file + deferred service: deferred actions are gated"
+    assert_eq "" "$(cat "$sandbox/systemctl.log" 2> /dev/null || true)" "duplicate file + deferred service: no daemon-reload/enable/start (or any systemctl) call"
+    assert_eq "demo.service" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"]; print(s[0]["name"] if len(s) == 1 else "count=%d" % len(s))' "$manifest")" "duplicate file + deferred service: service record kept"
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "duplicate file + deferred service: both file records kept"
+
+    # manifest_add_entry over a malformed+valid pair for one target:
+    # refused (rc1) with the manifest byte-identical
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsB$sandbox/etc" "$sandbox/manifest"
+    install_sudo_shim "$sandbox"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    echo "ORIGINAL-B" > "$sandbox/backups/tsB$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": 1,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsB{sb}/etc/demo.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" "$2/backups/tsA$2/etc/demo.conf"
+    ')"
+    assert_eq "1" "$rc" "add_entry over a malformed+valid pair refuses (rc=1)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "add_entry malformed+valid refusal preserves the manifest byte-identical"
+    assert_contains "is malformed; refusing to overwrite" "$(cat "$sandbox/out.txt")" "add_entry malformed+valid refusal reports the malformed match"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -6434,6 +7189,11 @@ run_test test_deferred_gate_scope_skips
 run_test test_duplicate_file_records_readers
 run_test test_reader_rc_protocol_and_dryrun_entries
 run_test test_group_existing_record_skips_query
+run_test test_duplicate_file_rollback
+run_test test_duplicate_service_group_rollback
+run_test test_duplicate_writers_and_readers
+run_test test_duplicate_validate_preflight_and_controls
+run_test test_duplicate_tolerant_counting
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest

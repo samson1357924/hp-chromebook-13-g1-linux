@@ -156,9 +156,31 @@ def valid_group(grp):
             and isinstance(grp.get("component"), str) and bool(grp["component"])
             and isinstance(grp.get("was_member"), bool))
 
+def _dup_keys(entries, keyfn):
+    # Keys occurring more than once. Entries whose keyfn returns None are
+    # skipped (tolerant extraction for malformed entries, whose own
+    # per-entry validation reports them); a single record counts once no
+    # matter how many extra fields it carries.
+    seen = set()
+    dups = set()
+    for entry in entries:
+        key = keyfn(entry)
+        if key is None:
+            continue
+        if key in seen:
+            dups.add(key)
+        else:
+            seen.add(key)
+    return dups
+
 def validate_entries(data):
     # Strict entry validation shared by the whole-manifest preflight and the
     # group removal reader. Raises ValueError naming the first bad entry.
+    # Keys: a file record is keyed by target alone (writers dedup by target
+    # regardless of component), a service by (component, name), a group by
+    # (component, group, user). Two individually valid records with the
+    # same key are corrupt in combination: they may claim contradictory
+    # originals for the same target/service/group.
     for rec in data.get("records", []):
         if not valid_record(rec):
             raise ValueError(f"malformed record: {rec!r}")
@@ -168,6 +190,35 @@ def validate_entries(data):
     for grp in data.get("groups", []):
         if not valid_group(grp):
             raise ValueError(f"malformed group record: {grp!r}")
+    # The keyfns are deliberately tolerant (None for a non-dict entry or a
+    # key field that is not a non-empty string, skipped by _dup_keys),
+    # mirroring rollback's counters: the per-entry loops above raise
+    # first today, but that ordering is belt-and-braces, not load-bearing
+    # - a future reorder must not turn a malformed entry into a KeyError
+    # traceback instead of the named ValueError.
+    dup_targets = _dup_keys(
+        data.get("records", []),
+        lambda r: r["target"] if isinstance(r, dict)
+        and isinstance(r.get("target"), str) and r["target"] else None)
+    if dup_targets:
+        raise ValueError(f"duplicate record for target {sorted(dup_targets)[0]!r}")
+    dup_services = _dup_keys(
+        data.get("services", []),
+        lambda s: (s["component"], s["name"]) if isinstance(s, dict)
+        and isinstance(s.get("component"), str) and s["component"]
+        and isinstance(s.get("name"), str) and s["name"] else None)
+    if dup_services:
+        dup_comp, dup_name = sorted(dup_services)[0]
+        raise ValueError(f"duplicate service record for component {dup_comp!r} name {dup_name!r}")
+    dup_groups = _dup_keys(
+        data.get("groups", []),
+        lambda g: (g["component"], g["group"], g["user"]) if isinstance(g, dict)
+        and isinstance(g.get("component"), str) and g["component"]
+        and isinstance(g.get("group"), str) and g["group"]
+        and isinstance(g.get("user"), str) and g["user"] else None)
+    if dup_groups:
+        dup_comp, dup_group, dup_user = sorted(dup_groups)[0]
+        raise ValueError(f"duplicate group record for component {dup_comp!r} group {dup_group!r} user {dup_user!r}")
 PY
 
 manifest_python() {
@@ -649,10 +700,11 @@ systemctl_query_state() {
 }
 
 manifest_service_record_state() {
-    # $1=unit $2=component; 0 = matching VALID record, 1 = no matching record,
-    # 2 = matching malformed record (or untrusted manifest). Lets the capture
-    # skip live queries on reinstall and refuse malformed records before it
-    # touches systemd at all.
+    # $1=unit $2=component; 0 = exactly one matching VALID record, 1 = no
+    # matching record, 2 = matching malformed record, more than one valid
+    # matching record, or untrusted manifest. Lets the capture skip live
+    # queries on reinstall and refuse untrusted records before it touches
+    # systemd at all.
     local rc=0
     if ! command -v python3 > /dev/null 2>&1; then
         return 2
@@ -665,11 +717,17 @@ if kind == "absent":
 if kind != "ok":
     sys.exit(2)
 state = 1
+valid_matches = 0
 for s in data.get("services", []):
     if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp:
         if not valid_service(s):
             sys.exit(2)
+        valid_matches += 1
         state = 0
+if valid_matches > 1:
+    # Ambiguous corrupt state (mirrors manifest_has_target): never let a
+    # caller treat duplicate valid records as "the first one wins".
+    sys.exit(2)
 sys.exit(state)
 ' "$MANIFEST_FILE" "$1" "$2" || rc=$?
     return "$rc"
@@ -731,6 +789,9 @@ matching = [s for s in data["services"] if is_match(s)]
 # pre-install state, so never replace it with live installer-created state.
 if any(not valid_service(s) for s in matching):
     print(f"Error: install manifest {mp}: matching service record for {name} is malformed; refusing to overwrite it with live state.", file=sys.stderr)
+    sys.exit(1)
+if len(matching) > 1:
+    print(f"Error: install manifest {mp}: duplicate service records for {name} ({comp}); refusing to overwrite them with live state.", file=sys.stderr)
     sys.exit(1)
 if matching:
     # first record wins: the recorded pre-install state stays untouched
@@ -825,6 +886,9 @@ matching = [g for g in data["groups"] if is_match(g)]
 if any(not valid_group(g) for g in matching):
     print(f"Error: install manifest {mp}: matching group record for {user}@{group} is malformed; refusing to overwrite it with live state.", file=sys.stderr)
     sys.exit(1)
+if len(matching) > 1:
+    print(f"Error: install manifest {mp}: duplicate group records for {user}@{group} ({comp}); refusing to overwrite them with live state.", file=sys.stderr)
+    sys.exit(1)
 if matching:
     # first record wins: the recorded pre-install state stays untouched
     sys.exit(0)
@@ -837,9 +901,10 @@ save_or_exit(mp, data)
 }
 
 manifest_group_recorded() {
-    # $1=group $2=user $3=component; returns 0 when a matching VALID group
-    # record exists, 1 otherwise, 2 when a matching record is malformed (or
-    # the manifest cannot be trusted) - a caller must not read 2 as "none".
+    # $1=group $2=user $3=component; returns 0 when exactly one matching
+    # VALID group record exists, 1 otherwise, 2 when a matching record is
+    # malformed, more than one valid record matches, or the manifest
+    # cannot be trusted - a caller must not read 2 as "none".
     # Python rc3 (unreadable, even after the sudo -n retry) is mapped to
     # the documented 2 here, as in manifest_recorded_backup.
     local rc=0
@@ -849,13 +914,15 @@ manifest_group_recorded() {
     manifest_python "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp = sys.argv[1:5]
 data = load_or_exit(mp)
-found = False
+valid_matches = 0
 for g in data.get("groups", []):
     if isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp:
-        found = True
         if not valid_group(g):
             sys.exit(2)
-sys.exit(0 if found else 1)
+        valid_matches += 1
+if valid_matches > 1:
+    sys.exit(2)
+sys.exit(0 if valid_matches else 1)
 ' "$MANIFEST_FILE" "$1" "$2" "$3" || rc=$?
     case "$rc" in
         0 | 1) return "$rc" ;;
@@ -880,6 +947,12 @@ manifest_remove_group_record() {
 mp, group, user, comp = sys.argv[1:5]
 data = load_for_write_or_exit(mp)
 groups = data.get("groups", [])
+matching = [g for g in groups if isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp]
+if len(matching) > 1:
+    # Ambiguous corrupt state: deleting all matches would silently pick a
+    # winner, so keep every duplicate for manual repair.
+    print(f"Error: install manifest {mp}: duplicate group records for {user}@{group} ({comp}); refusing to remove them.", file=sys.stderr)
+    sys.exit(1)
 remaining = [g for g in groups if not (isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
 if remaining != groups:
     data["groups"] = remaining
@@ -927,9 +1000,15 @@ try:
 except ValueError as e:
     print(f"Error: corrupt install manifest {mp}: {e}", file=sys.stderr)
     sys.exit(2)
-for g in data.get("groups", []):
-    if g["group"] == group and g["user"] == user and g["component"] == comp:
-        sys.exit(0 if not g["was_member"] else 1)
+# Scan ALL matches (defense in depth if validate_entries ever stops
+# dup-checking): more than one match is ambiguous corrupt state, never
+# "the first match wins".
+matching = [g for g in data.get("groups", []) if g["group"] == group and g["user"] == user and g["component"] == comp]
+if len(matching) > 1:
+    print(f"Error: corrupt install manifest {mp}: duplicate group record for component {comp!r} group {group!r} user {user!r}", file=sys.stderr)
+    sys.exit(2)
+if matching:
+    sys.exit(0 if not matching[0]["was_member"] else 1)
 # distinct from 1 ("was already a member"): nothing recorded for this tuple
 sys.exit(4)
 ' "$MANIFEST_FILE" "$1" "$2" "$3" || ours_rc=$?
@@ -1111,6 +1190,12 @@ matching = [r for r in data["records"] if isinstance(r, dict) and r.get("target"
 # pre-install state, so never overwrite it with a new snapshot.
 if any(not valid_record(r) for r in matching):
     print(f"Error: install manifest {manifest_path}: matching record for {target} is malformed; refusing to overwrite it.", file=sys.stderr)
+    sys.exit(1)
+if len(matching) > 1:
+    # More than one valid record for one target is ambiguous corrupt state
+    # (writers dedup by target): replacing all of them would silently pick
+    # a winner, so refuse before the replace-all below.
+    print(f"Error: install manifest {manifest_path}: duplicate valid records for {target}; refusing to overwrite them.", file=sys.stderr)
     sys.exit(1)
 # Never mint the contradictory state (created file with an original backup).
 if not existing and bp:
@@ -1409,6 +1494,24 @@ if kind == "corrupt":
 original_records = list(data.get("records", []))
 original_services = list(data.get("services", []))
 
+# Duplicate keys are GLOBAL (computed over every record, not just the
+# selected component): two individually valid file records for one target
+# may claim contradictory originals, and executing them sequentially
+# would restore-then-delete (or vice versa) and report success. The
+# loops below refuse every record whose key is duplicated - keeping all
+# copies untouched - while valid siblings of other keys still roll back.
+# Extraction is tolerant (dict records with a non-empty string target,
+# resp. component+name): malformed entries keep failing per-record below,
+# and a single record with extra fields counts exactly once.
+dup_targets = _dup_keys(
+    data.get("records", []),
+    lambda r: r["target"] if isinstance(r, dict) and isinstance(r.get("target"), str) and r["target"] else None)
+dup_services = _dup_keys(
+    data.get("services", []),
+    lambda s: (s["component"], s["name"]) if isinstance(s, dict)
+    and isinstance(s.get("component"), str) and s["component"]
+    and isinstance(s.get("name"), str) and s["name"] else None)
+
 # Service state is restored in two phases around the file records: teardown
 # (disable/stop) BEFORE files are touched, restore (enable/start) AFTER them
 # plus a daemon-reload. File records may delete or recreate unit files, so
@@ -1512,6 +1615,17 @@ for svc in services:
         if target_comp != "all" and svc.get("component") != target_comp:
             remaining_services.append(svc)
             continue
+        # Duplicate (component, name): refuse BEFORE valid_service and any
+        # systemctl call - teardown of one copy plus a deferred positive
+        # action for another would be order-dependent. Keep every copy,
+        # count a failure, never defer.
+        svc_name = svc.get("name")
+        svc_comp = svc["component"]
+        if isinstance(svc_name, str) and svc_name and (svc_comp, svc_name) in dup_services:
+            print(f"  [FAILED] duplicate service record for {svc_name} (component: {svc_comp}); keeping all duplicate records and making no service changes.", file=sys.stderr)
+            service_failures += 1
+            remaining_services.append(svc)
+            continue
         matched_services += 1
         # Real booleans only: null/0/1/"false" would silently pick the
         # wrong systemctl action, so refuse before calling systemctl at all.
@@ -1604,6 +1718,17 @@ for rec in records:
         # delete the target and ignore the backup.
         if rec["was_existing"] is False and rec.get("backup_path"):
             raise ValueError(f"contradictory record (was_existing is false but backup_path is set): {rec!r}")
+        # Duplicate target (global key, any component): refuse BEFORE the
+        # scope check / any mutation. Executing both copies sequentially
+        # would restore-then-delete (or the reverse) and report success;
+        # keep every copy, count an attributable failure, and continue
+        # with valid siblings.
+        if target in dup_targets:
+            print(f"  [FAILED] duplicate record for target {target}; keeping all duplicate records and leaving the target untouched.", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+            attributable_failures += 1
+            continue
         was_existing = rec["was_existing"]
         real = os.path.realpath(target)
         if real in PROTECTED_DIRS or not in_scope(real):
