@@ -173,6 +173,20 @@ def _dup_keys(entries, keyfn):
             seen.add(key)
     return dups
 
+def _target_key(t):
+    # Canonical dup/match key for a target: resolve only the PARENT, then
+    # append the final component verbatim, so alias spellings of one file
+    # (/./, //, /../, trailing slash, symlinked parent dir) share a key
+    # while distinct final-component symlinks sharing a referent keep
+    # distinct keys (the link path itself is the key, never followed).
+    s = t.rstrip("/") or "/"
+    if s == "/":
+        return "/"
+    base = os.path.basename(s)
+    if base in (".", ".."):
+        return os.path.realpath(s)
+    return os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(s) or "."), base))
+
 def validate_entries(data):
     # Strict entry validation shared by the whole-manifest preflight and the
     # group removal reader. Raises ValueError naming the first bad entry.
@@ -198,7 +212,7 @@ def validate_entries(data):
     # traceback instead of the named ValueError.
     dup_targets = _dup_keys(
         data.get("records", []),
-        lambda r: r["target"] if isinstance(r, dict)
+        lambda r: _target_key(r["target"]) if isinstance(r, dict)
         and isinstance(r.get("target"), str) and r["target"] else None)
     if dup_targets:
         raise ValueError(f"duplicate record for target {sorted(dup_targets)[0]!r}")
@@ -346,7 +360,8 @@ data = load_or_exit(sys.argv[1])
 # stops at the first must not hide a later malformed (or duplicate valid)
 # match. More than one valid match is ambiguous corrupt state (writers
 # dedup by target), never "the first one wins".
-matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and rec.get("target") == target]
+query_key = _target_key(target)
+matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key(rec["target"]) == query_key]
 for rec in matching:
     if not valid_record(rec):
         print(f"Error: corrupt install manifest {sys.argv[1]}: malformed record for {target}: {rec!r}", file=sys.stderr)
@@ -406,7 +421,8 @@ backup_base = sys.argv[3]
 data = load_or_exit(sys.argv[1])
 # Scan ALL matching records (see manifest_has_target): any malformed match
 # or more than one valid match makes the original ambiguous/untrusted.
-matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and rec.get("target") == target]
+query_key = _target_key(target)
+matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key(rec["target"]) == query_key]
 for rec in matching:
     if not valid_record(rec):
         sys.exit(2)
@@ -950,6 +966,11 @@ mp, group, user, comp = sys.argv[1:5]
 data = load_for_write_or_exit(mp)
 groups = data.get("groups", [])
 matching = [g for g in groups if isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp]
+if any(not valid_group(g) for g in matching):
+    # Like the writers: a matching malformed record may be the only copy
+    # of the pre-install state, so never silently delete it here.
+    print(f"Error: install manifest {mp}: matching group record for {user}@{group} is malformed; refusing to remove it.", file=sys.stderr)
+    sys.exit(1)
 if len(matching) > 1:
     # Ambiguous corrupt state: deleting all matches would silently pick a
     # winner, so keep every duplicate for manual repair.
@@ -1187,7 +1208,8 @@ data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-matching = [r for r in data["records"] if isinstance(r, dict) and r.get("target") == target]
+query_key = _target_key(target)
+matching = [r for r in data["records"] if isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key(r["target"]) == query_key]
 # Fail closed on a matching malformed record: it may be the only copy of the
 # pre-install state, so never overwrite it with a new snapshot.
 if any(not valid_record(r) for r in matching):
@@ -1203,7 +1225,7 @@ if len(matching) > 1:
 if not existing and bp:
     print(f"Error: install manifest {manifest_path}: refusing to record a created file with a backup_path.", file=sys.stderr)
     sys.exit(1)
-data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and r.get("target") == target)]
+data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key(r["target"]) == query_key)]
 data["records"].append({
     "target": target,
     "component": comp,
@@ -1510,7 +1532,7 @@ original_services = list(data.get("services", []))
 # and a single record with extra fields counts exactly once.
 dup_targets = _dup_keys(
     data.get("records", []),
-    lambda r: r["target"] if isinstance(r, dict) and isinstance(r.get("target"), str) and r["target"] else None)
+    lambda r: _target_key(r["target"]) if isinstance(r, dict) and isinstance(r.get("target"), str) and r["target"] else None)
 dup_services = _dup_keys(
     data.get("services", []),
     lambda s: (s["component"], s["name"]) if isinstance(s, dict)
@@ -1728,12 +1750,24 @@ for rec in records:
         # would restore-then-delete (or the reverse) and report success;
         # keep every copy, count an attributable failure, and continue
         # with valid siblings.
-        if target in dup_targets:
+        if _target_key(target) in dup_targets:
             print(f"  [FAILED] duplicate record for target {target}; keeping all duplicate records and leaving the target untouched.", file=sys.stderr)
             remaining_records.append(rec)
             failures += 1
             attributable_failures += 1
             continue
+        # Normalize trailing slashes before every filesystem operation
+        # below: a slashed symlink-to-dir otherwise reads as a real dir
+        # (isdir true, islink false), so the delete branch would rmtree
+        # through the link into its referent, and the dirname()/rename
+        # in restore_backup would fail EINVAL on the slashed spelling.
+        target = target.rstrip("/") or "/"
+        # A target whose final component is "." or ".." denotes its parent
+        # directory, not an entry in it: operating on it would empty the
+        # referent/parent (rmtree/restore swap) while naming a child.
+        # Refuse before scope/ops; the except path keeps the record.
+        if os.path.basename(target) in (".", ".."):
+            raise ValueError(f"malformed record (target final component is {os.path.basename(target)!r}): {rec!r}")
         was_existing = rec["was_existing"]
         real = os.path.realpath(target)
         if real in PROTECTED_DIRS or not in_scope(real):
