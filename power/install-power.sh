@@ -197,8 +197,18 @@ install_power() {
             log_error "Could not record the previous service state; thermald/tlp will NOT be enabled."
             return 1
         fi
-        sudo systemctl enable --now thermald 2> /dev/null || true
-        sudo systemctl enable --now tlp 2> /dev/null || true
+        # Both enables are attempted (best-effort across the pair), but a
+        # failure must propagate: claiming success while thermald/tlp are
+        # not enabled would hide a broken install. There are no later
+        # steps after the enables except the success section, so return 1
+        # here, before it.
+        local enable_rc=0
+        sudo systemctl enable --now thermald 2> /dev/null || enable_rc=1
+        sudo systemctl enable --now tlp 2> /dev/null || enable_rc=1
+        if [ "$enable_rc" -ne 0 ]; then
+            log_error "Failed to enable thermald/tlp (systemctl enable --now); power services may not be running. Check 'systemctl status thermald tlp'."
+            return 1
+        fi
     fi
 
     log_section "Power optimizations installed successfully! ⚡"

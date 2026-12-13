@@ -137,7 +137,17 @@ install_ec_tools() {
                         group_failed=1
                         ;;
                 esac
-                if [ "$group_failed" -eq 0 ]; then
+                if [ "$group_failed" -eq 0 ] && [ "$had_record" -eq 1 ]; then
+                    # A valid record already exists: first record wins, so
+                    # manifest_add_group below short-circuits without
+                    # needing a live snapshot. Skip the id -nG query (a
+                    # transient lookup failure must not break a reinstall);
+                    # was_member is a dummy here (1 also keeps the
+                    # "added to plugdev" re-login warning below from firing
+                    # for a membership this run did not newly create).
+                    # usermod still runs below to re-assert membership.
+                    was_member=1
+                elif [ "$group_failed" -eq 0 ]; then
                     group_contains_member "plugdev" "$real_user" || qrc=$?
                     if [ "$qrc" -eq 2 ]; then
                         log_error "Cannot determine whether '$real_user' is already in plugdev; not changing membership."
@@ -181,15 +191,17 @@ install_ec_tools() {
         sudo udevadm trigger --subsystem-match=misc 2> /dev/null || true
         sudo udevadm trigger --subsystem-match=leds 2> /dev/null || true
         [ -e /dev/cros_ec ] && sudo chmod 0660 /dev/cros_ec 2> /dev/null || true
-        # 0660 via plugdev + uaccess for leds; persistent after reboot via udev,
-        # transient chmod for immediate use. Requires re-login for new group.
-        log_success "Configured udev access for /dev/cros_ec and chromeos::kbd_backlight."
-        if [ -n "${real_user:-}" ] && [ "${group_failed:-0}" -eq 0 ] && [ "${was_member:-1}" = "0" ]; then
-            log_warn "User '$real_user' added to plugdev; re-login or 'newgrp plugdev' required for kbd_backlight without sudo."
-        fi
         if [ "${group_failed:-0}" -ne 0 ]; then
             log_error "Files and udev rules were installed, but plugdev membership is incomplete; rerun after fixing the error above."
             return 1
+        fi
+        # 0660 via plugdev + uaccess for leds; persistent after reboot via udev,
+        # transient chmod for immediate use. Requires re-login for new group.
+        # Only announced on the success path: a failed group step above must
+        # not be reported as configured udev access.
+        log_success "Configured udev access for /dev/cros_ec and chromeos::kbd_backlight."
+        if [ -n "${real_user:-}" ] && [ "${group_failed:-0}" -eq 0 ] && [ "${was_member:-1}" = "0" ]; then
+            log_warn "User '$real_user' added to plugdev; re-login or 'newgrp plugdev' required for kbd_backlight without sudo."
         fi
     fi
 

@@ -3751,6 +3751,7 @@ EOF
     assert_eq "0" "$(ec_group_count "$sandbox")" "group record removed after usermod failure"
     if grep -q "installed successfully" "$sandbox/out.txt"; then fail "usermod failure must not print the success section"; else ok; fi
     if grep -q "added to plugdev" "$sandbox/out.txt"; then fail "usermod failure must not announce a membership"; else ok; fi
+    if grep -q "Configured udev access" "$sandbox/out.txt"; then fail "usermod failure must not announce configured udev access"; else ok; fi
 
     # 3. manifest write failure: usermod is never called, rc!=0
     ec_new_sandbox
@@ -5866,6 +5867,37 @@ EOF
     assert_eq "0" "$(cat "$sandbox/rc")" "known state completes power install"
     assert_contains "enable --now thermald" "$(cat "$sandbox/calls.log")" "thermald enabled after successful captures"
     assert_contains "enable --now tlp" "$(cat "$sandbox/calls.log")" "tlp enabled after successful captures"
+
+    # enable failure: both systemctl enables are attempted, but the
+    # failure propagates (rc!=0) and no success section is printed
+    setup_power_sandbox
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+printf 'sudo %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+case "${1:-}" in
+    systemctl)
+        if [ "${2:-}" = "enable" ]; then
+            exit 1
+        fi
+        exit 0
+        ;;
+    install | tee | sed) exit 0 ;;
+    rm | mkdir)
+        case "$*" in
+            *"/etc/"*) exit 0 ;;
+        esac
+        exec "$@"
+        ;;
+    *) exec "$@" ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    run_power_case "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "failed systemctl enable must make install_power return nonzero"; fi
+    if grep -q "Power optimizations installed successfully" "$sandbox/out.txt"; then fail "failed enable must not print the success section"; else ok; fi
+    assert_contains "enable --now thermald" "$(cat "$sandbox/calls.log")" "thermald enable attempted before the failure is reported"
+    assert_contains "enable --now tlp" "$(cat "$sandbox/calls.log")" "tlp enable still attempted after a thermald enable failure"
+    assert_contains "Failed to enable" "$(cat "$sandbox/out.txt")" "power enable failure is reported"
     unset STUB_IS_ENABLED_RC STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_RC STUB_IS_ACTIVE_OUT
 }
 
@@ -5959,6 +5991,374 @@ test_audio_uninstall_tristate() {
 }
 
 # ---------------------------------------------------------------------------
+# 82. deferred gate: a matching-component out-of-scope (or protected-dir)
+#     file record that was not restored gates daemon-reload/enable/start
+#     and fails the run (records kept); an out-of-scope record of ANOTHER
+#     component does not gate, and deferred actions run normally
+# ---------------------------------------------------------------------------
+test_deferred_gate_scope_skips() {
+    local sandbox outside rc
+
+    # matching-component out-of-scope unit-file record + deferred service
+    make_sandbox sandbox
+    make_sandbox outside
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub" "$outside/share"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    echo "UNIT" > "$outside/share/demo.service"
+    python3 - "$sandbox/manifest/install-manifest.json" "$outside/share/demo.service" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": True}],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "matching out-of-scope record must gate deferred actions and fail the rollback (rc=$rc)"; fi
+    if grep -qE "^(daemon-reload|enable|start) " "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "no daemon-reload/enable/start when the matching unit-file record was skipped out-of-scope"
+    else
+        ok
+    fi
+    assert_contains "skipped out-of-scope" "$(cat "$sandbox/out.txt")" "scope-skip gating of deferred actions is reported"
+    assert_contains "not applying deferred service actions" "$(cat "$sandbox/out.txt")" "deferred actions are explicitly not applied after a scope skip"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "out-of-scope file record kept when deferred actions are gated"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "service record kept when deferred actions are gated by a scope skip"
+    assert_eq "UNIT" "$(cat "$outside/share/demo.service")" "out-of-scope unit file left untouched"
+
+    # control: out-of-scope record of ANOTHER component + deferred service
+    make_sandbox sandbox
+    make_sandbox outside
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub" "$outside/share"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    echo "UNIT" > "$outside/share/demo.service"
+    python3 - "$sandbox/manifest/install-manifest.json" "$outside/share/demo.service" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "other", "was_existing": True}],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "another component's out-of-scope record does not gate deferred actions"
+    assert_contains "daemon-reload" "$(cat "$sandbox/systemctl.log")" "daemon-reload runs when only another component was skipped"
+    assert_contains "enable demo.service" "$(cat "$sandbox/systemctl.log")" "enable runs when only another component was skipped"
+    assert_contains "start demo.service" "$(cat "$sandbox/systemctl.log")" "start runs when only another component was skipped"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "service record dropped after ungated deferred actions"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "other-component out-of-scope record kept"
+
+    # protected-dir variant: matching record for a protected directory
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": "/etc", "component": "demo", "was_existing": True}],
+           "services": [{"name": "demo.service", "component": "demo", "was_enabled": True, "was_active": True}],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "protected-dir matching record must gate deferred actions and fail the rollback (rc=$rc)"; fi
+    if grep -qE "^(daemon-reload|enable|start) " "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "no daemon-reload/enable/start when the matching record is a protected directory"
+    else
+        ok
+    fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "protected-dir record kept when deferred actions are gated"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "service record kept when a protected-dir record gates deferred actions"
+}
+
+# ---------------------------------------------------------------------------
+# 83. duplicate matching file records: readers scan ALL matches - any
+#     malformed (incl. contradictory) match or more than one valid match
+#     is rc2 for both readers and the aware path fails closed (real) with
+#     manifest/target untouched; a single valid record is unchanged. A
+#     recorded backup outside BACKUP_BASE_DIR is untrusted (rc2) too:
+#     aware fails closed for real and only previews in dry-run.
+# ---------------------------------------------------------------------------
+test_duplicate_file_records_readers() {
+    local sandbox manifest target variant rc
+
+    for variant in valid_contra contra_valid valid_valid; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        mkdir -p "$sandbox/backups/ts$sandbox/etc"
+        echo "ORIGINAL" > "$sandbox/backups/ts$sandbox/etc/demo.conf"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+tgt = f"{sb}/etc/demo.conf"
+bp = f"{sb}/backups/ts{sb}/etc/demo.conf"
+valid = {"target": tgt, "component": "demo", "was_existing": True, "backup_path": bp}
+contra = {"target": tgt, "component": "demo", "was_existing": False, "backup_path": bp}
+if variant == "valid_contra":
+    records = [valid, contra]
+elif variant == "contra_valid":
+    records = [contra, valid]
+else:
+    records = [valid, dict(valid)]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            r=0; manifest_has_target "$2/etc/demo.conf" 2> /dev/null || r=$?
+            echo "$r" > "$2/has.rc"
+        ')"
+        assert_eq "2" "$(cat "$sandbox/has.rc")" "duplicate $variant: manifest_has_target is rc2"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            r=0; manifest_recorded_backup "$2/etc/demo.conf" > /dev/null 2>&1 || r=$?
+            echo "$r" > "$2/recorded.rc"
+        ')"
+        assert_eq "2" "$(cat "$sandbox/recorded.rc")" "duplicate $variant: manifest_recorded_backup is rc2"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "duplicate $variant: aware must fail closed (rc=$rc)"; fi
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "duplicate $variant: aware leaves the manifest untouched"
+        assert_eq "CUSTOM" "$(cat "$target")" "duplicate $variant: aware leaves the target untouched"
+    done
+
+    # single valid record: readers and aware keep the original backup
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    mkdir -p "$sandbox/backups/ts$sandbox/etc"
+    echo "ORIGINAL" > "$sandbox/backups/ts$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0",
+           "records": [{"target": f"{sb}/etc/demo.conf", "component": "demo", "was_existing": True,
+                        "backup_path": f"{sb}/backups/ts{sb}/etc/demo.conf"}],
+           "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/etc/demo.conf" || r=$?
+        echo "$r" > "$2/has.rc"
+        r=0; manifest_recorded_backup "$2/etc/demo.conf" > "$2/recorded.out" || r=$?
+        echo "$r" > "$2/recorded.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/has.rc")" "single valid record: manifest_has_target is rc0"
+    assert_eq "0" "$(cat "$sandbox/recorded.rc")" "single valid record inside the backup dir: manifest_recorded_backup is rc0"
+    assert_eq "$sandbox/backups/ts$sandbox/etc/demo.conf" "$(cat "$sandbox/recorded.out")" "single valid record: recorded backup path is printed"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    assert_eq "0" "$rc" "single valid record: aware keeps the original backup"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "single valid record: aware leaves the manifest untouched"
+
+    # recorded backup outside BACKUP_BASE_DIR (but existing): untrusted
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-OUTSIDE" > "$sandbox/outside-backup.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0",
+           "records": [{"target": f"{sb}/etc/demo.conf", "component": "demo", "was_existing": True,
+                        "backup_path": f"{sb}/outside-backup.conf"}],
+           "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_recorded_backup "$2/etc/demo.conf" > /dev/null 2>&1 || r=$?
+        echo "$r" > "$2/recorded.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/recorded.rc")" "recorded backup outside the backup dir is untrusted (rc2)"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "aware must fail closed for an outside recorded backup (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "outside recorded backup: aware leaves the manifest untouched"
+    assert_eq "CUSTOM" "$(cat "$target")" "outside recorded backup: aware does not overwrite the target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo"
+    ')"
+    assert_eq "0" "$rc" "outside recorded backup: dry-run aware previews (rc0)"
+    assert_contains "cannot be trusted" "$(cat "$sandbox/out.txt")" "outside recorded backup: dry-run warns it would abort"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "outside recorded backup: dry-run leaves the manifest untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 84. reader rc protocol: python rc3 (unreadable) is mapped to the
+#     documented 2 by manifest_recorded_backup/manifest_group_recorded
+#     (rc1 stays 1); dry-run rollback also validates entries, so a
+#     structurally valid manifest with a malformed record warns in the
+#     preview (rc0, no mutation)
+# ---------------------------------------------------------------------------
+test_reader_rc_protocol_and_dryrun_entries() {
+    local sandbox manifest target rc
+
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        manifest_python() { return 3; }
+        r=0; manifest_recorded_backup "$2/etc/demo.conf" || r=$?
+        echo "$r" > "$2/recorded3.rc"
+        r=0; manifest_group_recorded "plugdev" "testuser" "demo" || r=$?
+        echo "$r" > "$2/group3.rc"
+        manifest_python() { return 1; }
+        r=0; manifest_recorded_backup "$2/etc/demo.conf" || r=$?
+        echo "$r" > "$2/recorded1.rc"
+        r=0; manifest_group_recorded "plugdev" "testuser" "demo" || r=$?
+        echo "$r" > "$2/group1.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/recorded3.rc")" "manifest_recorded_backup maps python rc3 to documented 2"
+    assert_eq "2" "$(cat "$sandbox/group3.rc")" "manifest_group_recorded maps python rc3 to documented 2"
+    assert_eq "1" "$(cat "$sandbox/recorded1.rc")" "manifest_recorded_backup keeps rc1 for absent/no path"
+    assert_eq "1" "$(cat "$sandbox/group1.rc")" "manifest_group_recorded keeps rc1 for no record"
+
+    # dry-run rollback: structurally valid manifest, one malformed record
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": None}],
+           "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "dry-run rollback preview succeeds despite a malformed record"
+    assert_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "dry-run rollback warns on a malformed record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "dry-run rollback with a malformed record leaves the manifest untouched"
+    assert_eq "CUSTOM" "$(cat "$target")" "dry-run rollback with a malformed record does not touch the target"
+}
+
+# ---------------------------------------------------------------------------
+# 85. manifest_add_group probes the recorded state before any live query:
+#     with a valid existing record it returns 0 without querying (an id
+#     failure cannot break it, the record is preserved); EC reinstall
+#     with a valid record likewise skips the query, still re-asserts
+#     membership via usermod and succeeds
+# ---------------------------------------------------------------------------
+test_group_existing_record_skips_query() {
+    local sandbox manifest rc
+
+    # manifest_add_group with a valid record + failing/logging id stub
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "demo", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+printf 'id %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/id"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    ')"
+    assert_eq "0" "$rc" "add_group with a valid existing record succeeds despite an id failure"
+    if [ -s "$sandbox/calls.log" ]; then
+        fail "add_group with a valid existing record must not query live membership"
+    else
+        ok
+    fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "add_group with a valid existing record leaves the manifest untouched"
+    assert_eq "False" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$manifest")" "add_group with a valid existing record preserves was_member"
+
+    # EC reinstall with a valid record + id -nG failure
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    -u) exit 0 ;;
+    -nG)
+        printf 'id %s\n' "$*" >> "${STUB_QUERY_LOG:-/dev/null}"
+        exit 1
+        ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/id"
+    run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" STUB_QUERY_LOG="$2/query.log" SUDO_USER=testuser \
+            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
+            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+        repo="$1"
+        sb="$2"
+        set --
+        source "$repo/ec/install-ec.sh"
+        r=0
+        install_ec_tools || r=$?
+        echo "$r" > "$sb/rc"
+    ' > /dev/null 2>&1
+    assert_eq "0" "$(cat "$sandbox/rc")" "EC reinstall with a valid group record succeeds despite an id -nG failure"
+    assert_contains "usermod -aG plugdev testuser" "$(cat "$sandbox/calls.log")" "EC reinstall still runs usermod to re-assert membership"
+    if [ -s "$sandbox/query.log" ]; then
+        fail "EC reinstall with a valid group record must not query live membership"
+    else
+        ok
+    fi
+    assert_eq "1 False" "$(python3 -c 'import json,sys; g=json.load(open(sys.argv[1]))["groups"]; print(len(g), g[0].get("was_member"))' "$manifest")" "EC reinstall preserves the original group record"
+    assert_contains "installed successfully" "$(cat "$sandbox/out.txt")" "EC reinstall prints the success section"
+    assert_contains "Configured udev access" "$(cat "$sandbox/out.txt")" "EC reinstall on the success path announces configured udev access"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -6030,6 +6430,10 @@ run_test test_capture_timeout_validation
 run_test test_ec_battery_capture_gates_enable
 run_test test_power_capture_gates_enable
 run_test test_audio_uninstall_tristate
+run_test test_deferred_gate_scope_skips
+run_test test_duplicate_file_records_readers
+run_test test_reader_rc_protocol_and_dryrun_entries
+run_test test_group_existing_record_skips_query
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest

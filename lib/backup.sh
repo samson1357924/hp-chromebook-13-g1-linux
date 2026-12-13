@@ -269,12 +269,14 @@ sys.exit(0)
 }
 
 manifest_has_target() {
-    # $1=target; returns 0 if tracked with a well-formed record, 1 if the
-    # manifest or target is absent, and 2 if the manifest cannot be
-    # trusted (corrupt JSON/schema, unreadable, or a matching record with
-    # malformed types). Callers that only distinguish tracked-vs-untracked
-    # treat both 1 and 2 as "not tracked"; backup_file_manifest_aware
-    # checks for 2 explicitly and aborts before backing up or recording.
+    # $1=target; returns 0 if tracked with exactly one well-formed record,
+    # 1 if the manifest or target is absent, and 2 if the manifest cannot
+    # be trusted (corrupt JSON/schema, unreadable, a matching record with
+    # malformed types, or more than one valid matching record - writers
+    # dedup by target, so duplicates are corrupt state with an ambiguous
+    # original). Callers that only distinguish tracked-vs-untracked treat
+    # both 1 and 2 as "not tracked"; backup_file_manifest_aware checks
+    # for 2 explicitly and aborts before backing up or recording.
     local target="$1" rc=0
     if ! command -v python3 > /dev/null 2>&1; then
         # Distinct from corrupt: without python3 nothing can be validated.
@@ -288,13 +290,20 @@ manifest_has_target() {
     manifest_python "$_MANIFEST_PY_HELPERS"'
 target = sys.argv[2]
 data = load_or_exit(sys.argv[1])
-for rec in data.get("records", []):
-    if isinstance(rec, dict) and rec.get("target") == target:
-        if not valid_record(rec):
-            print(f"Error: corrupt install manifest {sys.argv[1]}: malformed record for {target}: {rec!r}", file=sys.stderr)
-            sys.exit(2)
-        sys.exit(0)
-sys.exit(1)
+# Scan ALL matching records, not just the first: writers refuse on ANY
+# malformed match and rollback processes each record, so a reader that
+# stops at the first must not hide a later malformed (or duplicate valid)
+# match. More than one valid match is ambiguous corrupt state (writers
+# dedup by target), never "the first one wins".
+matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and rec.get("target") == target]
+for rec in matching:
+    if not valid_record(rec):
+        print(f"Error: corrupt install manifest {sys.argv[1]}: malformed record for {target}: {rec!r}", file=sys.stderr)
+        sys.exit(2)
+if len(matching) > 1:
+    print(f"Error: corrupt install manifest {sys.argv[1]}: duplicate valid records for {target}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if matching else 1)
 ' "$MANIFEST_FILE" "$target" || rc=$?
     case "$rc" in
         0) return 0 ;;
@@ -326,31 +335,62 @@ sys.exit(1)
 
 manifest_recorded_backup() {
     # $1=target; prints the recorded backup_path and returns 0 when the
-    # target is tracked with a non-empty backup_path. Returns 1 when there
-    # is no record or no recorded path (legacy), 2 when the manifest cannot
-    # be trusted (same rules as manifest_has_target). A separate reader so
-    # callers do not have to overload manifest_has_target's 0/1/2 protocol.
+    # target is tracked with exactly one valid record carrying a non-empty
+    # backup_path inside BACKUP_BASE_DIR. Returns 1 when there is no record
+    # or no recorded path (legacy), 2 when the manifest cannot be trusted
+    # (same rules as manifest_has_target: any malformed or duplicate valid
+    # matching record, or a recorded backup outside BACKUP_BASE_DIR, which
+    # rollback would reject - the aware fast-path must not keep it).
+    # Python rc3 (unreadable, even after the sudo -n retry) is mapped to
+    # the documented 2 here, as in manifest_group_recorded. A separate
+    # reader so callers do not have to overload manifest_has_target's
+    # 0/1/2 protocol.
     local target="$1" rc=0 out=""
     if ! command -v python3 > /dev/null 2>&1; then
         return 2
     fi
     out="$(manifest_python "$_MANIFEST_PY_HELPERS"'
 target = sys.argv[2]
+backup_base = sys.argv[3]
 data = load_or_exit(sys.argv[1])
-for rec in data.get("records", []):
-    if isinstance(rec, dict) and rec.get("target") == target:
-        if not valid_record(rec):
-            sys.exit(2)
-        if rec.get("backup_path"):
-            print(rec["backup_path"])
-            sys.exit(0)
-        sys.exit(1)
-sys.exit(1)
-' "$MANIFEST_FILE" "$target")" || rc=$?
-    if [ "$rc" -eq 0 ]; then
-        printf '%s\n' "$out"
-    fi
-    return "$rc"
+# Scan ALL matching records (see manifest_has_target): any malformed match
+# or more than one valid match makes the original ambiguous/untrusted.
+matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and rec.get("target") == target]
+for rec in matching:
+    if not valid_record(rec):
+        sys.exit(2)
+if len(matching) > 1:
+    sys.exit(2)
+if not matching:
+    sys.exit(1)
+rec = matching[0]
+if not rec.get("backup_path"):
+    sys.exit(1)
+candidate = rec["backup_path"]
+# Same containment as rollback (parent-resolved strictly-inside, basename
+# not in {"", ".", ".."} after trailing-slash strip, normpath): a recorded
+# backup outside BACKUP_BASE_DIR is untrusted here too, so the aware
+# fast-path fails closed instead of keeping a backup rollback rejects.
+stripped = candidate.rstrip("/") or "/"
+base_name = os.path.basename(stripped)
+if base_name in ("", ".", ".."):
+    sys.exit(2)
+base_real = os.path.realpath(backup_base)
+parent_real = os.path.realpath(os.path.dirname(stripped) or ".")
+candidate_real = os.path.normpath(os.path.join(parent_real, base_name))
+if not candidate_real.startswith(base_real + os.sep):
+    sys.exit(2)
+print(candidate)
+sys.exit(0)
+' "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR")" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 backup_file_manifest_aware() {
@@ -735,6 +775,20 @@ manifest_add_group() {
     # ${4:-} (not ${4:-0}): an omitted override must still snapshot, or the
     # caller's pre-add membership check is dead.
     local was_member="${4:-}"
+    # Probe the recorded state BEFORE querying live membership (mirrors
+    # manifest_add_service): a valid matching record means first-wins, so
+    # return without an id -nG query that could fail on a reinstall; an
+    # untrusted/malformed matching record (or manifest) refuses here,
+    # exactly as the writer below refuses it, without querying or writing.
+    local rec_rc=0
+    manifest_group_recorded "$1" "$2" "$3" || rec_rc=$?
+    if [ "$rec_rc" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$rec_rc" -ne 1 ]; then
+        log_error "Cannot trust the recorded group state for $2@$1; refusing to record membership."
+        return 1
+    fi
     if [ "$was_member" != "0" ] && [ "$was_member" != "1" ]; then
         local qrc=0
         group_contains_member "$1" "$2" || qrc=$?
@@ -786,6 +840,8 @@ manifest_group_recorded() {
     # $1=group $2=user $3=component; returns 0 when a matching VALID group
     # record exists, 1 otherwise, 2 when a matching record is malformed (or
     # the manifest cannot be trusted) - a caller must not read 2 as "none".
+    # Python rc3 (unreadable, even after the sudo -n retry) is mapped to
+    # the documented 2 here, as in manifest_recorded_backup.
     local rc=0
     if ! command -v python3 > /dev/null 2>&1; then
         return 2
@@ -801,7 +857,10 @@ for g in data.get("groups", []):
             sys.exit(2)
 sys.exit(0 if found else 1)
 ' "$MANIFEST_FILE" "$1" "$2" "$3" || rc=$?
-    return "$rc"
+    case "$rc" in
+        0 | 1) return "$rc" ;;
+        *) return 2 ;;
+    esac
 }
 
 manifest_remove_group_record() {
@@ -852,11 +911,13 @@ remove_group_membership() {
     fi
     # Only remove membership if WE recorded adding it (user was not already
     # a member before our install).
-    # Reader exit codes: 0 = we added the membership, 1 = not ours/absent,
-    # 2 = corrupt manifest, 3 = unreadable (both abort loudly instead of
-    # treating the manifest as "was already a member" and silently keeping
-    # state). Every entry is validated first: a manifest that
-    # rollback_component would refuse must not drive gpasswd either.
+    # Reader exit codes: 0 = we added the membership, 1 = was already a
+    # member, 4 = no matching record (distinct from 1: nothing was ever
+    # recorded for this group/user/component tuple), 2 = corrupt manifest,
+    # 3 = unreadable (both abort loudly instead of treating the manifest
+    # as "was already a member" and silently keeping state). Every entry
+    # is validated first: a manifest that rollback_component would refuse
+    # must not drive gpasswd either.
     local ours_rc=0
     manifest_python "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp = sys.argv[1:5]
@@ -1105,14 +1166,21 @@ rollback_component() {
             local val_rc=0
             manifest_python "$_MANIFEST_PY_HELPERS"'
 data, kind, detail = load_manifest(sys.argv[1])
-if kind == "ok":
-    sys.exit(0)
 if kind == "absent":
     sys.exit(1)
 if kind == "unreadable":
     sys.exit(3)
-print(detail, file=sys.stderr)
-sys.exit(2)
+if kind == "corrupt":
+    print(detail, file=sys.stderr)
+    sys.exit(2)
+# Structurally valid is not enough: a malformed entry makes a real
+# rollback fail, so the preview must warn about it too (rc 0 either way).
+try:
+    validate_entries(data)
+except ValueError as e:
+    print(f"Error: corrupt install manifest {sys.argv[1]}: {e}", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)
 ' "$MANIFEST_FILE" || val_rc=$?
             if [ "$val_rc" -eq 2 ] || [ "$val_rc" -eq 3 ]; then
                 log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
@@ -1346,12 +1414,11 @@ original_services = list(data.get("services", []))
 # plus a daemon-reload. File records may delete or recreate unit files, so
 # enabling/starting earlier would act on the wrong unit file.
 #
-# `systemctl cat` nonzero is never treated as proof the unit is absent: it
-# can mean dbus/permission/read errors. Only documented rc+stdout token pairs
-# count as a known state; everything else (bus down, permission, timeout,
-# exec failure) is UNKNOWN and keeps the record. Per-entry isolation: a
-# malformed record or a failed action keeps that service record and counts a
-# failure (overall rc=1 below).
+# Only documented rc+stdout token pairs from the is-enabled/is-active
+# queries count as a known state; everything else (bus down, permission,
+# timeout, exec failure) is UNKNOWN and keeps the record. Per-entry
+# isolation: a malformed record or a failed action keeps that service
+# record and counts a failure (overall rc=1 below).
 services = data.get("services", [])
 remaining_services = []
 deferred_services = []
@@ -1377,7 +1444,7 @@ def systemctl(*args):
     # deferred phase can always reach the manifest write.
     verb = args[0] if args else ""
     cmd = " ".join(args)
-    if verb in ("is-enabled", "is-active", "cat", "show", "list-unit-files"):
+    if verb in ("is-enabled", "is-active"):
         timeout = SYSTEMCTL_QUERY_TIMEOUT
     elif verb in ("start", "stop", "restart"):
         timeout = SYSTEMCTL_STARTSTOP_TIMEOUT
@@ -1456,7 +1523,7 @@ for svc in services:
             result = systemctl("disable", name)
             if result.returncode != 0:
                 if classify_is_enabled(systemctl("is-enabled", name)) in ("disabled", "absent"):
-                    print(f"  [NOTE] {name} is already disabled; dropping teardown record.")
+                    print(f"  [NOTE] {name} is already disabled; no teardown needed for that dimension.")
                 else:
                     failed = True
                     report_systemctl_failure("disable", name, result)
@@ -1464,7 +1531,7 @@ for svc in services:
             result = systemctl("stop", name)
             if result.returncode != 0:
                 if classify_is_active(systemctl("is-active", name)) in ("inactive", "absent"):
-                    print(f"  [NOTE] {name} is already inactive; dropping teardown record.")
+                    print(f"  [NOTE] {name} is already inactive; no teardown needed for that dimension.")
                 else:
                     failed = True
                     report_systemctl_failure("stop", name, result)
@@ -1489,6 +1556,14 @@ matched = 0
 # was attributable and attempted, so it also suppresses "nothing to
 # rollback" (unlike an out-of-scope skip, which stays silent by design).
 attributable_failures = 0
+# Matching-component records skipped as protected/out-of-scope below.
+# Other-component records never reach that branch (continued earlier), so
+# they cannot inflate this counter. A scope skip alone is NOT a failure
+# (with no deferred services the run still succeeds, records kept, and the
+# nothing-to-rollback warning still fires), but it DOES gate deferred
+# enable/start: the matching unit-file record was not restored, so acting
+# on it would be acting on the installed file.
+scope_skips = 0
 PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
 
 for rec in records:
@@ -1533,7 +1608,11 @@ for rec in records:
         real = os.path.realpath(target)
         if real in PROTECTED_DIRS or not in_scope(real):
             # Out-of-scope records are deliberately kept but do not count as
-            # matched: a component with only such records still warns.
+            # matched: a component with only such records still warns. This
+            # record IS for the selected component (other components were
+            # continued above), so track the skip separately to gate any
+            # deferred service actions for this component.
+            scope_skips += 1
             print(f"  [SKIPPED OUT-OF-SCOPE TARGET] {target}", file=sys.stderr)
             remaining_records.append(rec)
             continue
@@ -1589,15 +1668,21 @@ if matched == 0 and matched_services == 0 and attributable_failures == 0 and fai
 
 # Deferred service restore: the file records have been restored by now, so
 # enabling/starting acts on the restored unit files. Gate positive actions on
-# the file-restore result of this run and on daemon-reload: acting on a
-# known-bad or stale unit file is worse than leaving the record for a retry.
-# Every failure path keeps the deferred records and counts them.
+# the file-restore result of this run (failures OR matching-component
+# out-of-scope skips, whose unit files were not restored) and on
+# daemon-reload: acting on a known-bad or stale unit file is worse than
+# leaving the record for a retry. Every failure path keeps the deferred
+# records and counts them (so a scope-skip gate fails the run rc=1 only
+# when deferred services exist; scope-skipped-only runs stay rc=0).
 if deferred_services:
     restored_ids = set()
     kept_deferred = []
     try:
         if failures > 0:
             print("  [FAILED] file restore failed; not applying deferred service actions.", file=sys.stderr)
+            kept_deferred = list(deferred_services)
+        elif scope_skips > 0:
+            print(f"  [FAILED] {scope_skips} matching-component record(s) skipped out-of-scope; their files were not restored, so not applying deferred service actions.", file=sys.stderr)
             kept_deferred = list(deferred_services)
         else:
             reload_result = systemctl("daemon-reload")
