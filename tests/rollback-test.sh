@@ -288,13 +288,16 @@ EOF
 
 # Sandbox helper: run a backup.sh snippet with sandboxed dirs and an
 # ALLOWED_PREFIXES restricted to the sandbox (out-of-scope tests use a
-# second fake directory instead of real /etc or /usr).
+# second fake directory instead of real /etc or /usr). The syscheck
+# mutation opt-in is set so caller-level tests (ec/power/audio install
+# paths) also run on non-Chell CI hosts instead of only on a real Chell.
 run_sandboxed() {
     # $1=sandbox, $2=snippet, remaining args become $3.. in the snippet
     local sandbox="$1"
     shift
     CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
         CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 \
         CROS_ENABLEMENT_ALLOWED_PREFIXES="$sandbox/" \
         CROS_ENABLEMENT_INSTALLED_TESTS_PREFIXES="$sandbox/root/usr/libexec/installed-tests/ $sandbox/root/usr/share/installed-tests/" \
         LOG_FILE="$sandbox/log.txt" \
@@ -819,14 +822,17 @@ test_group_remove_keeps_record_on_failure() {
         export PATH="$2/stub:$PATH" STUB_GPASSWD_LOG="$2/gpasswd.log"
         source "$1/lib/backup.sh"
         manifest_add_group "cros-testgrp" "nobody" "demo" "0"
-        # stub gpasswd fails, like a nonexistent group on a real system
-        remove_group_membership "cros-testgrp" "nobody" "demo"
+        # stub gpasswd fails while the user is still a member: keep record
+        rc=0
+        remove_group_membership "cros-testgrp" "nobody" "demo" || rc=$?
+        echo "$rc" > "$2/rc"
     '
 
     local groups
     groups="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")"
     assert_contains '"group": "cros-testgrp"' "$groups" "group record kept when gpasswd fails"
     assert_contains "-d nobody cros-testgrp" "$(cat "$sandbox/gpasswd.log")" "gpasswd was invoked through the stub"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "gpasswd failure while still a member must return nonzero"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -2326,7 +2332,7 @@ test_backup_cleanup_on_manifest_failure() {
 #     (the ${4:-0} default used to make that branch dead)
 # ---------------------------------------------------------------------------
 test_group_snapshot_without_override() {
-    local sandbox
+    local sandbox rc
     make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
     printf '#!/usr/bin/env bash\nprintf "plugdev extra\\n"\n' > "$sandbox/stub/id"
@@ -2350,6 +2356,43 @@ test_group_snapshot_without_override() {
         manifest_add_group "plugdev" "testuser" "demo"
     '
     assert_eq "False" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$sandbox/manifest/install-manifest.json")" "omitted override snapshots a non-member as false"
+
+    # id -nG failure: refuse instead of guessing "not a member"
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '#!/usr/bin/env bash\nprintf "users\\n"\nexit 1\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "id -nG failure must make manifest_add_group fail"; fi
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then fail "id -nG failure must not create a manifest"; else ok; fi
+    assert_contains "Cannot determine" "$(cat "$sandbox/out.txt")" "id -nG failure is reported"
+
+    # regex metacharacters in the group name are matched literally
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '#!/usr/bin/env bash\nprintf "plugdevx\\n"\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev." "testuser" "demo"
+    '
+    assert_eq "False" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$sandbox/manifest/install-manifest.json")" "group name with a regex metachar does not match another token"
+
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf '#!/usr/bin/env bash\nprintf "plugdev.\\n"\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev." "testuser" "demo"
+    '
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$sandbox/manifest/install-manifest.json")" "exact group token still matches"
 }
 
 # ---------------------------------------------------------------------------
@@ -3551,12 +3594,40 @@ EOF
 #     it is undone when usermod fails; a failed record write skips usermod
 # ---------------------------------------------------------------------------
 test_ec_group_ordering() {
-    local sandbox
+    local sandbox rec_rc
 
-    # 1. happy path: record exists when usermod runs
-    make_sandbox sandbox
-    mkdir -p "$sandbox/manifest" "$sandbox/stub"
-    install_ec_stubs "$sandbox"
+    ec_install_run() {
+        # $1=sandbox: install_ec_tools with the real group block, capturing
+        # both its rc and its full output.
+        run_sandboxed_capture "$1" "$1/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+                STUB_USER_GROUPS="${STUB_USER_GROUPS:-users}" STUB_MANIFEST="$2/manifest/install-manifest.json" \
+                CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+                CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+                CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+                CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/ec/install-ec.sh"
+            rc=0
+            install_ec_tools || rc=$?
+            echo "$rc" > "$sb/rc"
+        '
+    }
+
+    ec_group_count() {
+        python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$1/manifest/install-manifest.json"
+    }
+
+    ec_new_sandbox() {
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_ec_stubs "$sandbox"
+    }
+
+    # 1. happy path: record exists when usermod runs, rc0, success + warn
+    ec_new_sandbox
     cat > "$sandbox/stub/usermod" << 'EOF'
 #!/usr/bin/env bash
 printf 'usermod %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
@@ -3568,51 +3639,31 @@ fi
 exit 0
 EOF
     chmod +x "$sandbox/stub/usermod"
-    run_sandboxed "$sandbox" '
-        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
-            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
-            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
-            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
-            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
-            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
-        repo="$1"
-        set --
-        source "$repo/ec/install-ec.sh"
-        install_ec_tools > /dev/null 2>&1
-    '
+    ec_install_run "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/rc")" "happy path install rc0"
     assert_contains "usermod -aG plugdev testuser" "$(cat "$sandbox/calls.log")" "usermod adds the user to plugdev"
     assert_contains "record-at-usermod=yes" "$(cat "$sandbox/calls.log")" "group record persisted before usermod"
-    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "group record written"
+    assert_eq "1" "$(ec_group_count "$sandbox")" "group record written"
+    assert_contains "added to plugdev" "$(cat "$sandbox/out.txt")" "new membership is announced"
+    assert_contains "installed successfully" "$(cat "$sandbox/out.txt")" "happy path prints the success section"
 
-    # 2. usermod failure: the just-written record is removed
-    make_sandbox sandbox
-    mkdir -p "$sandbox/manifest" "$sandbox/stub"
-    install_ec_stubs "$sandbox"
+    # 2. usermod failure: record undone, rc!=0, no success/false announce
+    ec_new_sandbox
     cat > "$sandbox/stub/usermod" << 'EOF'
 #!/usr/bin/env bash
 printf 'usermod %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
 exit 1
 EOF
     chmod +x "$sandbox/stub/usermod"
-    run_sandboxed "$sandbox" '
-        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
-            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
-            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
-            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
-            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
-            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
-        repo="$1"
-        set --
-        source "$repo/ec/install-ec.sh"
-        install_ec_tools > /dev/null 2>&1
-    '
-    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "group record removed after usermod failure"
+    ec_install_run "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "usermod failure must make install return nonzero"; fi
+    assert_eq "0" "$(ec_group_count "$sandbox")" "group record removed after usermod failure"
+    if grep -q "installed successfully" "$sandbox/out.txt"; then fail "usermod failure must not print the success section"; else ok; fi
+    if grep -q "added to plugdev" "$sandbox/out.txt"; then fail "usermod failure must not announce a membership"; else ok; fi
 
-    # 3. manifest write failure: usermod is never called
-    make_sandbox sandbox
-    mkdir -p "$sandbox/manifest" "$sandbox/stub"
-    install_ec_stubs "$sandbox"
-    run_sandboxed "$sandbox" '
+    # 3. manifest write failure: usermod is never called, rc!=0
+    ec_new_sandbox
+    run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
             STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
             CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
@@ -3620,21 +3671,24 @@ EOF
             CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
             CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
         repo="$1"
+        sb="$2"
         set --
         source "$repo/ec/install-ec.sh"
         manifest_add_group() { return 1; }
-        install_ec_tools > /dev/null 2>&1
-    '
+        rc=0
+        install_ec_tools || rc=$?
+        echo "$rc" > "$sb/rc"
+    ' > /dev/null 2>&1
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "record write failure must make install return nonzero"; fi
     if grep -q "^usermod" "$sandbox/calls.log" 2> /dev/null; then
         fail "usermod must not run when the group record cannot be written"
     else
         ok
     fi
+    if grep -q "installed successfully" "$sandbox/out.txt"; then fail "record write failure must not print the success section"; else ok; fi
 
     # 4. pre-existing record: a usermod failure must NOT delete it
-    make_sandbox sandbox
-    mkdir -p "$sandbox/manifest" "$sandbox/stub"
-    install_ec_stubs "$sandbox"
+    ec_new_sandbox
     python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
 import json, sys
 json.dump({"version": "2.0", "records": [], "services": [],
@@ -3647,19 +3701,123 @@ printf 'usermod %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
 exit 1
 EOF
     chmod +x "$sandbox/stub/usermod"
-    run_sandboxed "$sandbox" '
-        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
-            STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
-            CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
-            CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
-            CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
-            CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
-        repo="$1"
-        set --
-        source "$repo/ec/install-ec.sh"
-        install_ec_tools > /dev/null 2>&1
-    '
-    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "pre-existing group record survives a usermod failure"
+    ec_install_run "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "usermod failure with a pre-existing record must return nonzero"; fi
+    assert_eq "1" "$(ec_group_count "$sandbox")" "pre-existing group record survives a usermod failure"
+
+    # 5. recorded state untrusted (stub rc2/rc3): refuse, no write, no
+    #    usermod, manifest byte-identical on the second run
+    for rec_rc in 2 3; do
+        ec_new_sandbox
+        ec_install_run "$sandbox"
+        as_root python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["groups"] = []
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        : > "$sandbox/calls.log"
+        run_sandboxed "$sandbox" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+                STUB_USER_GROUPS="users" STUB_MANIFEST="$2/manifest/install-manifest.json" \
+                CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+                CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+                CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+                CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/ec/install-ec.sh"
+            manifest_group_recorded() { return '"$rec_rc"'; }
+            manifest_add_group() { echo CALLED >> "$sb/group-write.log"; }
+            rc=0
+            install_ec_tools || rc=$?
+            echo "$rc" > "$sb/rc"
+        ' > "$sandbox/out.txt" 2>&1
+        if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "untrusted recorded state (rc=$rec_rc) must make install return nonzero"; fi
+        if [ -e "$sandbox/group-write.log" ]; then fail "manifest_add_group must not run for untrusted state (rc=$rec_rc)"; else ok; fi
+        if grep -q "^usermod" "$sandbox/calls.log" 2> /dev/null; then fail "usermod must not run for untrusted state (rc=$rec_rc)"; else ok; fi
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest byte-identical for untrusted state (rc=$rec_rc)"
+    done
+
+    # 6. real malformed matching record: refused end-to-end, rc1
+    ec_new_sandbox
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [], "services": [],
+           "groups": [{"group": "plugdev", "user": "testuser", "component": "ec", "was_member": 0}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    ec_install_run "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "malformed matching record must make install return nonzero"; fi
+    if grep -q "^usermod" "$sandbox/calls.log" 2> /dev/null; then fail "usermod must not run for a malformed matching record"; else ok; fi
+    assert_eq "1 0" "$(python3 -c 'import json,sys; g=json.load(open(sys.argv[1]))["groups"]; print(len(g), g[0].get("was_member"))' "$sandbox/manifest/install-manifest.json")" "malformed matching record is preserved"
+
+    # 7. id -nG failure: cannot determine membership -> rc!=0, no record, no usermod
+    ec_new_sandbox
+    printf '#!/usr/bin/env bash\ncase "$1" in -nG) printf "users\\n"; exit 1 ;; esac\nexit 0\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
+    ec_install_run "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "membership lookup failure must make install return nonzero"; fi
+    if grep -q "^usermod" "$sandbox/calls.log" 2> /dev/null; then fail "usermod must not run when membership is unknown"; else ok; fi
+    assert_eq "0" "$(ec_group_count "$sandbox")" "no record written when membership is unknown"
+    if grep -q "added to plugdev" "$sandbox/out.txt"; then fail "membership lookup failure must not announce a membership"; else ok; fi
+
+    # 8. member/non-member controls record the right was_member
+    ec_new_sandbox
+    STUB_USER_GROUPS="plugdev" ec_install_run "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/rc")" "member control rc0"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$sandbox/manifest/install-manifest.json")" "already-member recorded as true"
+    if grep -q "added to plugdev" "$sandbox/out.txt"; then fail "already-member must not announce an add"; else ok; fi
+
+    ec_new_sandbox
+    STUB_USER_GROUPS="users" ec_install_run "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/rc")" "non-member control rc0"
+    assert_eq "False" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["groups"][0]["was_member"])' "$sandbox/manifest/install-manifest.json")" "non-member recorded as false"
+
+    # 9. id -u failure while a passwd entry exists is an unknown lookup, not
+    #    a missing user: fail closed, no usermod, no record, no success
+    ec_new_sandbox
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "id $*" >> "${STUB_CALL_LOG:-/dev/null}"
+case "${1:-}" in
+    -u) exit 1 ;;
+    -nG) printf '%s\n' "users" ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/id"
+    ec_install_run "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "id -u lookup failure must make install return nonzero"; fi
+    if grep -q "^usermod" "$sandbox/calls.log" 2> /dev/null; then fail "usermod must not run when the UID lookup failed"; else ok; fi
+    assert_eq "0" "$(ec_group_count "$sandbox")" "no record written when UID lookup failed"
+    if grep -q "installed successfully" "$sandbox/out.txt"; then fail "UID lookup failure must not print the success section"; else ok; fi
+
+    # 9b. truly nonexistent user (id fails, no passwd entry): warn-skip rc0
+    ec_new_sandbox
+    cat > "$sandbox/stub/id" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "id $*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/id"
+    cat > "$sandbox/stub/getent" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "getent $*" >> "${STUB_CALL_LOG:-/dev/null}"
+case "${1:-}" in
+    group) exit 0 ;;
+    passwd) exit 1 ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/getent"
+    ec_install_run "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/rc")" "nonexistent user control rc0"
+    assert_contains "does not exist" "$(cat "$sandbox/out.txt")" "nonexistent user is warned and skipped"
 }
 
 # ---------------------------------------------------------------------------
@@ -3750,6 +3908,138 @@ EOF
     if [ -e "$sandbox/mixers.marker" ]; then fail "mixers must not be touched after a WirePlumber backup failure"; else ok; fi
     if grep -q "AVS audio configuration complete" "$sandbox/out.txt"; then fail "completion message must not print after a WirePlumber backup failure"; else ok; fi
     if grep -q "^systemctl" "$sandbox/calls.log" 2> /dev/null; then fail "services must not be restarted after a WirePlumber backup failure"; else ok; fi
+
+    # non-root with legacy per-user configs: a failed deploy must leave them
+    # untouched (no backup, no removal); a successful deploy removes them
+    local mode
+    for mode in install-fail backup-fail; do
+        make_sandbox sandbox
+        mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/stub" "$sandbox/manifest" "$sandbox/backups" \
+            "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+        echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
+        echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
+        echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+        echo "legacy chell" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf"
+        cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "install" ] && [ "${STUB_FAIL_INSTALL:-0}" = "1" ]; then
+    exit 1
+fi
+exec "$@"
+EOF
+        chmod +x "$sandbox/stub/sudo"
+        printf '#!/usr/bin/env bash\nprintf "systemctl %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\nexit 0\n' > "$sandbox/stub/systemctl"
+        chmod +x "$sandbox/stub/systemctl"
+        if [ "$mode" = "install-fail" ]; then
+            export STUB_FAIL_INSTALL=1
+        else
+            unset STUB_FAIL_INSTALL
+        fi
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/audio/install-audio.sh"
+            check_dmi_board() { return 0; }
+            check_avs_modules_local() { return 0; }
+            check_avs_firmware_local() { return 0; }
+            fix_ucm_fallbacks() { return 0; }
+            fix_ucm_pcm_index() { return 0; }
+            fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
+            get_real_user() { echo testuser; }
+            get_real_user_uid() { echo 1000; }
+            getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+            backup_file_manifest_aware() { return 1; }
+            WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
+            WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
+            WP_DST="$sb/wp-dst"
+            install_audio
+        ')"
+        if [ "$rc" -ne 0 ]; then ok; else fail "$mode: install_audio must fail (rc=$rc)"; fi
+        if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ] \
+            && [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then
+            ok
+        else
+            fail "$mode: legacy user configs must be left in place"
+        fi
+        assert_eq "0" "$(find "$sandbox/backups" -name '50-avs-*' 2> /dev/null | wc -l)" "$mode: legacy configs must not be backed up"
+        if grep -q "Removed legacy" "$sandbox/out.txt"; then fail "$mode: legacy configs must not be reported removed"; else ok; fi
+        if [ -e "$sandbox/mixers.marker" ]; then fail "$mode: mixers must not run"; else ok; fi
+        if grep -q "^systemctl" "$sandbox/calls.log" 2> /dev/null; then fail "$mode: services must not restart"; else ok; fi
+        if grep -q "AVS audio configuration complete" "$sandbox/out.txt"; then fail "$mode: no completion message"; else ok; fi
+    done
+
+    # success control (non-root): legacy configs are backed up and removed
+    make_sandbox sandbox
+    mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/manifest" "$sandbox/backups" "$sandbox/stub" \
+        "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+    install_sudo_shim "$sandbox"
+    printf '#!/usr/bin/env bash\nprintf "systemctl %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\nexit 0\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+    echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
+    echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
+    echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        repo="$1"
+        sb="$2"
+        set --
+        source "$repo/audio/install-audio.sh"
+        check_dmi_board() { return 0; }
+        check_avs_modules_local() { return 0; }
+        check_avs_firmware_local() { return 0; }
+        fix_ucm_fallbacks() { return 0; }
+        fix_ucm_pcm_index() { return 0; }
+        fix_mixers() { return 0; }
+        get_real_user() { echo testuser; }
+        get_real_user_uid() { echo 1000; }
+        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+        WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
+        WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
+        WP_DST="$sb/wp-dst"
+        install_audio
+    ')"
+    assert_eq "0" "$rc" "non-root success control rc0"
+    if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then
+        fail "legacy user config removed on success"
+    else
+        ok
+    fi
+    assert_contains "Removed legacy" "$(cat "$sandbox/out.txt")" "legacy removal is reported on success"
+
+    # one missing WP source is an incomplete deployment: fail and leave the
+    # legacy user configs untouched
+    make_sandbox sandbox
+    mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/manifest" "$sandbox/backups" "$sandbox/stub" \
+        "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+    install_sudo_shim "$sandbox"
+    echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
+    echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        repo="$1"
+        sb="$2"
+        set --
+        source "$repo/audio/install-audio.sh"
+        check_dmi_board() { return 0; }
+        check_avs_modules_local() { return 0; }
+        check_avs_firmware_local() { return 0; }
+        fix_ucm_fallbacks() { return 0; }
+        fix_ucm_pcm_index() { return 0; }
+        fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
+        get_real_user() { echo testuser; }
+        get_real_user_uid() { echo 1000; }
+        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+        WP_SRC_AVS="$sb/wp-src/does-not-exist.conf"
+        WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
+        WP_DST="$sb/wp-dst"
+        install_audio
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "missing WP source must fail install_audio (rc=$rc)"; fi
+    if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then ok; else fail "legacy configs must be left in place when a source is missing"; fi
+    assert_eq "0" "$(find "$sandbox/backups" -name '50-avs-*' 2> /dev/null | wc -l)" "legacy configs must not be backed up when a source is missing"
+    if grep -q "Removed legacy" "$sandbox/out.txt"; then fail "missing source must not report legacy removal"; else ok; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -4031,9 +4321,37 @@ EOF
         source "$1/lib/backup.sh"
         remove_group_membership "cros-testgrp" "testuser" "demo"
     ')"
-    assert_eq "0" "$rc" "failed gpasswd while still a member stays best-effort"
+    if [ "$rc" -ne 0 ]; then ok; else fail "failed gpasswd while still a member must return nonzero"; fi
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "group record kept while user is still a member"
-    assert_contains "manifest record kept" "$(cat "$sandbox/out.txt")" "still-a-member failure warns"
+    assert_contains "still a member" "$(cat "$sandbox/out.txt")" "still-a-member failure is reported"
+
+    # gpasswd fails and the membership lookup itself fails: keep, say so,
+    # and never claim the user is gone
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_ec_stubs "$sandbox"
+    cat > "$sandbox/stub/gpasswd" << 'EOF'
+#!/usr/bin/env bash
+printf 'gpasswd %s\n' "$*" >> "${STUB_CALL_LOG:-/dev/null}"
+exit 1
+EOF
+    chmod +x "$sandbox/stub/gpasswd"
+    printf '#!/usr/bin/env bash\nprintf "users\\n"\nexit 1\n' > "$sandbox/stub/id"
+    chmod +x "$sandbox/stub/id"
+    write_group_manifest "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
+        source "$1/lib/backup.sh"
+        remove_group_membership "cros-testgrp" "testuser" "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "membership lookup failure must return nonzero"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$sandbox/manifest/install-manifest.json")" "group record kept on lookup failure"
+    if grep -q "no longer in group" "$sandbox/out.txt"; then
+        fail "lookup failure must not claim the user is no longer in the group"
+    else
+        ok
+    fi
+    assert_contains "Could not determine membership" "$(cat "$sandbox/out.txt")" "lookup failure is reported"
 
     # no matching record: neutral message, not "was already in group"
     make_sandbox sandbox
@@ -5300,6 +5618,95 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 81. uninstall_audio tri-state manifest handling: a directory/FIFO manifest
+#     is not "absent" (rollback fails, no prune/restart success), a truly
+#     absent one is an idempotent no-op, and a permission-hidden one fails
+#     for real but only previews in dry-run.
+# ---------------------------------------------------------------------------
+test_audio_uninstall_tristate() {
+    local sandbox rc
+
+    run_audio_uninstall() {
+        run_sandboxed_capture "$1" "$1/out.txt" '
+            export PATH="$2/stub:$PATH"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/audio/install-audio.sh"
+            mkdir -p "$sb/ucm/conf.d/avs_ssm4567"
+            UCM_DST="$sb/ucm"
+            get_real_user() { echo root; }
+            get_real_user_uid() { echo 0; }
+            rc=0
+            uninstall_audio || rc=$?
+            echo "$rc" > "$sb/rc"
+        '
+    }
+
+    # absent manifest: warn, rc0, no rollback/prune/restart
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    run_audio_uninstall "$sandbox"
+    assert_eq "0" "$(cat "$sandbox/rc")" "absent manifest is a no-op"
+    assert_contains "No install manifest found" "$(cat "$sandbox/out.txt")" "absent manifest warns"
+    if grep -q "Rollback complete\|Restarting" "$sandbox/out.txt"; then fail "absent manifest must not roll back or restart"; else ok; fi
+
+    # directory manifest: rollback classifies it, rc!=0, no success
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest/install-manifest.json" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    run_audio_uninstall "$sandbox"
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "directory manifest must fail uninstall_audio"; fi
+    if grep -q "Rollback complete" "$sandbox/out.txt"; then fail "directory manifest must not report rollback complete"; else ok; fi
+    if [ -d "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "directory manifest preserved"; fi
+
+    # FIFO manifest: bounded failure (never opened)
+    make_sandbox sandbox
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    mkfifo "$sandbox/manifest/install-manifest.json"
+    rc="$(run_sandboxed_timeout "$sandbox" 10 '
+        export PATH="$2/stub:$PATH"
+        repo="$1"
+        sb="$2"
+        set --
+        source "$repo/audio/install-audio.sh"
+        UCM_DST="$sb/ucm"
+        rc=0
+        uninstall_audio || rc=$?
+        echo "$rc" > "$sb/rc"
+    ')"
+    if [ "$rc" -ne 124 ]; then ok; else fail "FIFO manifest must not hang uninstall_audio"; fi
+    if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "FIFO manifest must fail uninstall_audio"; fi
+    if grep -q "Rollback complete" "$sandbox/out.txt"; then fail "FIFO manifest must not report rollback complete"; else ok; fi
+
+    # permission-hidden manifest: real run aborts, dry-run previews only.
+    # Root bypasses DAC, so this is only meaningful unprivileged.
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "permission-hidden manifest uninstall cases (root bypasses DAC)"
+    else
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
+        as_root chown root:root "$sandbox/manifest"
+        as_root chmod 700 "$sandbox/manifest"
+        as_root cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        install_sudo_shim "$sandbox"
+        printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+        chmod +x "$sandbox/stub/sudo"
+        run_audio_uninstall "$sandbox"
+        if [ "$(cat "$sandbox/rc")" -ne 0 ]; then ok; else fail "hidden manifest must fail uninstall_audio"; fi
+        if grep -q "Rollback complete" "$sandbox/out.txt"; then fail "hidden manifest must not report rollback complete"; else ok; fi
+        as_root cmp -s "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" && ok || fail "hidden manifest preserved"
+
+        rc="$(DRY_RUN=1 run_audio_uninstall "$sandbox")"
+        assert_eq "0" "$(cat "$sandbox/rc")" "dry-run previews a hidden manifest (rc0)"
+        as_root cmp -s "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" && ok || fail "dry-run leaves the hidden manifest untouched"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -5368,6 +5775,7 @@ run_test test_service_deferred_gating
 run_test test_capture_timeout_validation
 run_test test_ec_battery_capture_gates_enable
 run_test test_power_capture_gates_enable
+run_test test_audio_uninstall_tristate
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest

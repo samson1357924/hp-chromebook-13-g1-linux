@@ -542,6 +542,26 @@ else
 fi
 assert_eq "0" "$(wc -l < "$SANDBOX/systemctl.log")" "non-dry-run uninstall must not restart services without a manifest"
 
+# A non-regular manifest is NOT absent: uninstall must fail loudly instead
+# of claiming there was nothing to do (and must not restart services).
+mkdir -p "$SANDBOX/manifest/install-manifest.json"
+DRY_RUN=0
+set +e
+uninstall_audio > "$SANDBOX/uninstall-dir.out" 2>&1
+uninstall_dir_rc=$?
+set -e
+if [ "$uninstall_dir_rc" -ne 0 ]; then
+    ok
+else
+    fail "uninstall with a directory manifest should fail"
+fi
+if grep -q "Rollback complete" "$SANDBOX/uninstall-dir.out"; then
+    fail "uninstall with a directory manifest must not claim success"
+else
+    ok
+fi
+rm -rf "$SANDBOX/manifest/install-manifest.json"
+
 # A corrupt manifest must make rollback fail loudly, not print success.
 printf '{invalid json\n' > "$SANDBOX/manifest/install-manifest.json"
 set +e

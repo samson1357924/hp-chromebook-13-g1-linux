@@ -347,11 +347,23 @@ check_audio_status() {
 
 uninstall_audio() {
     log_section "Uninstalling Chell AVS Audio Configs"
-    if [ ! -f "$MANIFEST_FILE" ]; then
-        # Idempotent no-op, matching the other components: a clean system has
-        # nothing to roll back and `setup.sh --uninstall --dry-run` must pass.
+    # Tri-state, not [ ! -f ]: a directory/FIFO/dangling symlink/permission-
+    # hidden manifest is NOT absent and must go through rollback (which
+    # classifies it), while a truly absent manifest stays an idempotent
+    # no-op so `setup.sh --uninstall --dry-run` passes on a clean system.
+    local absent_rc=0
+    manifest_path_absent || absent_rc=$?
+    if [ "$absent_rc" -eq 0 ]; then
         log_warn "No install manifest found at $MANIFEST_FILE; nothing to roll back."
         return 0
+    fi
+    if [ "$absent_rc" -eq 2 ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "Unreadable install manifest at $MANIFEST_FILE; dry-run preview only, a real uninstall would abort."
+        else
+            log_error "Unreadable install manifest at $MANIFEST_FILE (permission denied); refusing to uninstall."
+            return 1
+        fi
     fi
     local rc=0
     rollback_component "audio" || rc=1
@@ -660,7 +672,10 @@ deploy_wireplumber() {
     local fail=0
     for src in "$WP_SRC_AVS" "$WP_SRC_DISABLE"; do
         if [ ! -f "$src" ]; then
-            log_warn "  Source missing: $src"
+            # Deployment is incomplete: fail so the legacy per-user cleanup
+            # (which would otherwise run) is skipped and the caller aborts.
+            log_error "  Source missing: $src; deployment incomplete"
+            fail=1
             continue
         fi
         local dst
@@ -679,6 +694,12 @@ deploy_wireplumber() {
             fail=1
         fi
     done
+    if [ "$fail" -ne 0 ]; then
+        # Do not touch the user's legacy overrides when the system-wide
+        # configs were not deployed correctly.
+        log_error "  WirePlumber deployment failed; leaving legacy per-user configs in place."
+        return "$fail"
+    fi
     # Clean up legacy per-user WirePlumber override that shadows /etc (review finding)
     local real_user real_uid
     real_user="$(get_real_user)"

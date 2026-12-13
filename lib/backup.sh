@@ -685,6 +685,24 @@ save_or_exit(mp, data)
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
 }
 
+group_contains_member() {
+    # $1=group $2=user; 0 = member, 1 = not a member, 2 = lookup failed.
+    # Capture id -nG first: a pipeline would lose id's status, and a failed
+    # lookup must never be read as "not a member".
+    local out="" rc=0 grc=0
+    out="$(id -nG "$2" 2> /dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return 2
+    fi
+    # -F: group names are literal; a regex metachar must not false-match.
+    printf '%s\n' "$out" | tr ' ' '\n' | grep -Fqx -- "$1" || grc=$?
+    case "$grc" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
 manifest_add_group() {
     # $1=group $2=user $3=component [$4=was_member override: 0/1] — record
     # whether the user was already a member of the group BEFORE we added
@@ -696,11 +714,22 @@ manifest_add_group() {
         log_dryrun "Would record group: $2@$1"
         return 0
     }
-    # ${4:-} (not ${4:-0}): an omitted override must still snapshot via
-    # id -nG, otherwise the caller's pre-add membership check is dead.
+    # ${4:-} (not ${4:-0}): an omitted override must still snapshot, or the
+    # caller's pre-add membership check is dead.
     local was_member="${4:-}"
     if [ "$was_member" != "0" ] && [ "$was_member" != "1" ]; then
-        id -nG "$2" 2> /dev/null | tr ' ' '\n' | grep -qx "$1" && was_member=1 || was_member=0
+        local qrc=0
+        group_contains_member "$1" "$2" || qrc=$?
+        if [ "$qrc" -eq 2 ]; then
+            log_error "Cannot determine whether '$2' is already in group '$1'; refusing to record membership."
+            return 1
+        fi
+        # qrc 0 = member; the recorded flag is 1 for a member.
+        if [ "$qrc" -eq 0 ]; then
+            was_member=1
+        else
+            was_member=0
+        fi
     fi
     if ! command -v python3 > /dev/null 2>&1; then
         log_warn "python3 not found; install manifest cannot be updated. Group membership for $2@$1 will not be restored on uninstall."
@@ -849,16 +878,24 @@ sys.exit(4)
     fi
     if sudo gpasswd -d "$2" "$1" 2> /dev/null; then
         log_info "Removed '$2' from group '$1'."
-    elif ! id -nG "$2" 2> /dev/null | tr ' ' '\n' | grep -qx "$1"; then
-        # gpasswd failed but the membership is already gone (e.g. it was
-        # removed manually): drop the stale record instead of keeping it
-        # forever.
-        log_info "'$2' is no longer in group '$1'; removing the stale manifest record."
     else
-        # Return 0 deliberately (best-effort cleanup): the manifest record
-        # is left untouched, so rerunning uninstall can retry the removal.
-        log_warn "Could not remove '$2' from group '$1'; manifest record kept so a later uninstall rerun can retry."
-        return 0
+        local qrc=0
+        group_contains_member "$1" "$2" || qrc=$?
+        case "$qrc" in
+            1)
+                # Proven gone (e.g. removed manually): drop the stale
+                # record instead of keeping it forever.
+                log_info "'$2' is no longer in group '$1'; removing the stale manifest record."
+                ;;
+            0)
+                log_error "Could not remove '$2' from group '$1' (still a member); manifest record kept so a later uninstall rerun can retry."
+                return 1
+                ;;
+            *)
+                log_error "Could not determine membership of '$2' in group '$1'; manifest record kept."
+                return 1
+                ;;
+        esac
     fi
     manifest_remove_group_record "$1" "$2" "$3"
 }

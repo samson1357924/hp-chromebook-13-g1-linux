@@ -124,24 +124,54 @@ install_ec_tools() {
         fi
         local real_user
         real_user="$(get_real_user)"
+        local group_failed=0
         if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
             if id -u "$real_user" > /dev/null 2>&1; then
-                local was_member=0 had_record=0
-                id -nG "$real_user" 2> /dev/null | tr ' ' '\n' | grep -qx "plugdev" && was_member=1
-                manifest_group_recorded "plugdev" "$real_user" "ec" && had_record=1
-                # Persist the pre-install state BEFORE mutating: if the record
-                # cannot be written there is nothing for uninstall to undo, so
-                # do not change the group at all.
-                if ! manifest_add_group "plugdev" "$real_user" "ec" "$was_member"; then
-                    log_error "Failed to record plugdev membership state; not adding '$real_user' to plugdev."
-                elif ! sudo usermod -aG plugdev "$real_user"; then
-                    log_error "Failed to add '$real_user' to plugdev."
-                    # Undo only a record this run created: an older record
-                    # describes a membership that may really exist.
-                    if [ "$had_record" -eq 0 ]; then
-                        manifest_remove_group_record "plugdev" "$real_user" "ec" || true
+                local was_member=0 had_record=0 rec_rc=0 qrc=0
+                manifest_group_recorded "plugdev" "$real_user" "ec" || rec_rc=$?
+                case "$rec_rc" in
+                    0) had_record=1 ;;
+                    1) had_record=0 ;;
+                    *)
+                        log_error "Cannot trust the recorded plugdev state; not changing '$real_user' membership."
+                        group_failed=1
+                        ;;
+                esac
+                if [ "$group_failed" -eq 0 ]; then
+                    group_contains_member "plugdev" "$real_user" || qrc=$?
+                    if [ "$qrc" -eq 2 ]; then
+                        log_error "Cannot determine whether '$real_user' is already in plugdev; not changing membership."
+                        group_failed=1
+                    elif [ "$qrc" -eq 0 ]; then
+                        was_member=1
+                    else
+                        was_member=0
                     fi
                 fi
+                if [ "$group_failed" -eq 0 ]; then
+                    # Persist the pre-install state BEFORE mutating: if the
+                    # record cannot be written there is nothing for uninstall
+                    # to undo, so do not change the group at all.
+                    if ! manifest_add_group "plugdev" "$real_user" "ec" "$was_member"; then
+                        log_error "Failed to record plugdev membership state; not adding '$real_user' to plugdev."
+                        group_failed=1
+                    elif ! sudo usermod -aG plugdev "$real_user"; then
+                        log_error "Failed to add '$real_user' to plugdev."
+                        group_failed=1
+                        # Undo only a record this run created: an older
+                        # record describes a membership that may exist.
+                        if [ "$had_record" -eq 0 ]; then
+                            if ! manifest_remove_group_record "plugdev" "$real_user" "ec"; then
+                                log_warn "Could not remove the just-written group record; uninstall may retry the removal."
+                            fi
+                        fi
+                    fi
+                fi
+            elif getent passwd "$real_user" > /dev/null 2>&1; then
+                # id failed but the user EXISTS: an NSS/lookup failure, not
+                # a missing user. Treat as unknown so install fails closed.
+                log_error "Cannot determine the UID of '$real_user' although a passwd entry exists; not changing plugdev membership."
+                group_failed=1
             else
                 log_warn "User '$real_user' does not exist; skipping plugdev membership."
             fi
@@ -154,8 +184,12 @@ install_ec_tools() {
         # 0660 via plugdev + uaccess for leds; persistent after reboot via udev,
         # transient chmod for immediate use. Requires re-login for new group.
         log_success "Configured udev access for /dev/cros_ec and chromeos::kbd_backlight."
-        if [ -n "${real_user:-}" ] && [ "${was_member:-1}" = "0" ] 2> /dev/null; then
+        if [ -n "${real_user:-}" ] && [ "${group_failed:-0}" -eq 0 ] && [ "${was_member:-1}" = "0" ]; then
             log_warn "User '$real_user' added to plugdev; re-login or 'newgrp plugdev' required for kbd_backlight without sudo."
+        fi
+        if [ "${group_failed:-0}" -ne 0 ]; then
+            log_error "Files and udev rules were installed, but plugdev membership is incomplete; rerun after fixing the error above."
+            return 1
         fi
     fi
 
