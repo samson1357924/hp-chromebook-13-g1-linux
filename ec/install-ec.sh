@@ -13,7 +13,10 @@ source "$ROOT_DIR/lib/distro.sh"
 # shellcheck source=lib/backup.sh
 source "$ROOT_DIR/lib/backup.sh"
 # shellcheck source=lib/syscheck.sh
-source "$ROOT_DIR/lib/syscheck.sh"
+# Tolerant source: --help must keep working in incomplete checkouts
+# missing lib/syscheck.sh. Install paths still fail closed via the
+# type -t guards in install_ec_tools and the EC sub-installers (#42).
+source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 show_help() {
     echo "Usage: $0 [OPTIONS]"
@@ -25,12 +28,22 @@ show_help() {
     echo "  --enable-kbd-follow-idle     Enable optional keyboard backlight follow-screen-dim (user service, opt-in)"
     echo "  --uninstall, -u              Uninstall EC tools and services"
     echo "  --dry-run, -n                Preview steps without execution"
+    echo "  --allow-unverified           Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
     echo "  --help, -h                   Show this help message"
 }
 
 install_ec_tools() {
     log_section "Installing ChromeOS EC Utilities for HP Chromebook 13 G1 ($DISTRO_NAME)"
-    check_dmi_board || true
+    # Mutation gate (#42): exact Chell only, unless --allow-unverified or
+    # DRY_RUN. A missing syscheck helper fails closed. The battery-limit
+    # and kbd-follow sub-installers repeat this gate as defense in depth
+    # (a second call on already-gated hardware passes/warns again; the
+    # dispatch below also exits before them if this call fails).
+    if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+        log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+        return 1
+    fi
+    syscheck_require_mutation_allowed ec || return 1
 
     local bin_dst="/usr/local/bin/c640-ec-control"
     local bin_src="$ROOT_DIR/scripts/c640-ec-control.sh"
@@ -130,6 +143,14 @@ install_ec_tools() {
 
 enable_battery_service() {
     local pct="${1:-90}"
+    # Mutation gate (#42, defense in depth; see install_ec_tools): exact
+    # Chell only, unless --allow-unverified or DRY_RUN. Missing helper
+    # fails closed.
+    if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+        log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+        return 1
+    fi
+    syscheck_require_mutation_allowed ec || return 1
     if ! [[ "$pct" =~ ^[0-9]+$ ]] || [ "$pct" -lt 20 ] || [ "$pct" -gt 95 ]; then
         log_error "Battery limit must be 20-95 (got: $pct)."
         exit 1
@@ -259,6 +280,10 @@ while [ $# -gt 0 ]; do
             export DRY_RUN=1
             shift
             ;;
+        --allow-unverified)
+            export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+            shift
+            ;;
         --help | -h)
             show_help
             exit 0
@@ -272,6 +297,14 @@ while [ $# -gt 0 ]; do
 done
 
 enable_kbd_follow_idle() {
+    # Mutation gate (#42, defense in depth; see install_ec_tools): exact
+    # Chell only, unless --allow-unverified or DRY_RUN. Missing helper
+    # fails closed.
+    if [ "$(type -t syscheck_require_mutation_allowed 2> /dev/null)" != "function" ]; then
+        log_error "syscheck_require_mutation_allowed helper missing (lib/syscheck.sh); refusing to mutate unverified system."
+        return 1
+    fi
+    syscheck_require_mutation_allowed ec || return 1
     local src_dir="$SCRIPT_DIR/systemd/user"
     # Fallback to power/systemd/user if ec copy missing (canonical is power/)
     if [ ! -f "$src_dir/kbd-backlight-follow-idle.service" ] && [ -f "$ROOT_DIR/power/systemd/user/kbd-backlight-follow-idle.service" ]; then
@@ -329,6 +362,11 @@ enable_kbd_follow_idle() {
 
 case "$ACTION" in
     install)
+        # Plain call on purpose: set -e stays active inside
+        # install_ec_tools. Wrapping it in || exit, if, or a pipeline
+        # would put it in a tested context and swallow interior
+        # failures. set -e at top level already aborts when the
+        # mutation gate inside returns 1.
         install_ec_tools
         if [ "$ENABLE_BATTERY" = "1" ]; then
             enable_battery_service "$BATTERY_PCT"

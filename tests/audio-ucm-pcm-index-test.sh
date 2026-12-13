@@ -580,6 +580,7 @@ fi
 rm -f "$SANDBOX/install-fix-called"
 (
     check_dmi_board() { :; }
+    syscheck_require_mutation_allowed() { :; }
     check_avs_modules_local() { :; }
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { :; }
@@ -599,6 +600,7 @@ fi
 rm -f "$SANDBOX/deploy-after-pcm-fail"
 if (
     check_dmi_board() { :; }
+    syscheck_require_mutation_allowed() { :; }
     check_avs_modules_local() { :; }
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { :; }
@@ -622,6 +624,7 @@ fi
 rm -f "$SANDBOX/pcm-after-fallback-fail"
 if (
     check_dmi_board() { :; }
+    syscheck_require_mutation_allowed() { :; }
     check_avs_modules_local() { :; }
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { return 1; }

@@ -9,7 +9,12 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=lib/logger.sh
 source "$ROOT_DIR/lib/logger.sh"
 # shellcheck source=lib/syscheck.sh
-source "$ROOT_DIR/lib/syscheck.sh"
+# Tolerant source: diagnostics must keep working in incomplete checkouts
+# missing lib/syscheck.sh. The only syscheck call below (check_dmi_board)
+# is diagnostic-only and guarded with || true, so diagnostics continue
+# rather than abort (may print command-not-found noise in incomplete
+# checkouts).
+source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 log_section "HP Chromebook 13 G1 S0ix (s2idle) Modern Standby Diagnostic"
 check_dmi_board || true
