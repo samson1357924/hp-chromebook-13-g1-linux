@@ -697,26 +697,6 @@ uninstall_ec_tools() {
     local daemon_reload_failed=0
     local restore_failed=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        # This is the fixed path used by install_ec_tools. Do not use PATH:
-        # uninstall must restore the utility actually installed here.
-        local ec_control="/usr/local/bin/c640-ec-control"
-        if [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
-            if [ ! -x "$ec_control" ]; then
-                restore_failed=1
-                log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
-            else
-                if ! "$ec_control" battery-full 2> /dev/null; then
-                    restore_failed=1
-                    log_error "Failed to restore automatic battery charging with $ec_control battery-full."
-                fi
-                if ! "$ec_control" fan-auto 2> /dev/null; then
-                    restore_failed=1
-                    log_error "Failed to restore automatic fan control with $ec_control fan-auto."
-                fi
-            fi
-        else
-            log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
-        fi
         # A successful, complete systemd report is the only evidence that
         # allows skipping disable: the unit is absent and neither active nor
         # enabled. Probe errors/unknown states are treated conservatively.
@@ -737,6 +717,33 @@ uninstall_ec_tools() {
             log_info "Battery protection unit is absent and inactive; skipping disable."
         elif ! sudo systemctl disable --now c640-battery-limit.service; then
             disable_failed=1
+        fi
+        # Attempt both independent mode restorations before rollback, while
+        # the installed utility and runtime dependencies remain available.
+        # Do not retry after rollback, which may restore a prior policy.
+        # Successful commands are not a durable-state claim.
+        if [ "$disable_failed" = "1" ]; then
+            log_warn "Battery service disable failed; a running service may override battery-full; stop it before retrying battery-full."
+        fi
+        # This is the fixed path used by install_ec_tools. Do not use PATH:
+        # uninstall must restore the utility actually installed here.
+        local ec_control="/usr/local/bin/c640-ec-control"
+        if [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
+            if [ ! -x "$ec_control" ]; then
+                restore_failed=1
+                log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
+            else
+                if ! "$ec_control" battery-full 2> /dev/null; then
+                    restore_failed=1
+                    log_error "Failed to restore automatic battery charging with $ec_control battery-full."
+                fi
+                if ! "$ec_control" fan-auto 2> /dev/null; then
+                    restore_failed=1
+                    log_error "Failed to restore automatic fan control with $ec_control fan-auto."
+                fi
+            fi
+        else
+            log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
         fi
         # Optional kbd follow idle cleanup (user service, not tracked in manifest)
         local real_user

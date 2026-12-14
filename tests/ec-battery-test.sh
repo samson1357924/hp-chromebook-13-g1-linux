@@ -355,6 +355,11 @@ case "$cmd" in
     start)
         if [ ! -e "$state/active" ]; then
             bump_gen
+            if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ]; then
+                printf 'inhibit-charge\n' > "$C640_BAT0_DIR/charge_behaviour.truth"
+                printf '[inhibit-charge] auto force-discharge\n' > "$C640_BAT0_DIR/charge_behaviour"
+                printf 'policy-start\n' >> "${UNINSTALL_TIMELINE:?}"
+            fi
         fi
         exit 0
         ;;
@@ -369,6 +374,14 @@ case "$cmd" in
         # only stops (clears active) with --now.
         rm -f "$state/enabled"
         if [ "$now" -eq 1 ]; then
+            if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ] && [ -e "$state/active" ]; then
+                # Model the final policy evaluation racing with the uninstall's
+                # first one-shot restoration, followed by failed best-effort
+                # ExecStop and TERM-trap restoration attempts.
+                printf 'inhibit-charge\n' > "$C640_BAT0_DIR/charge_behaviour.truth"
+                printf '[inhibit-charge] auto force-discharge\n' > "$C640_BAT0_DIR/charge_behaviour"
+                printf 'systemctl-disable-now\npolicy-reassert\nstop-battery-attempt\nstop-battery-attempt\n' >> "${UNINSTALL_TIMELINE:?}"
+            fi
             rm -f "$state/active"
         fi
         exit 0
@@ -3591,6 +3604,20 @@ fi
 cat > "$UNINSTALL_TARGET" << 'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$UNINSTALL_CONTROL_LOG"
+if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ]; then
+    printf 'utility-%s\n' "$1" >> "$UNINSTALL_TIMELINE"
+    if [ "$1" = "battery-full" ]; then
+        if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ] \
+            && [ "${UNINSTALL_POSTSTOP_BATTERY_FAIL:-0}" = "1" ]; then
+            exit 1
+        fi
+        # A pre-stop success is intentionally undone by the policy
+        # writer at disable --now; a post-stop success is the final restore.
+        printf 'auto\n' > "$C640_BAT0_DIR/charge_behaviour.truth"
+        printf '[auto] inhibit-charge force-discharge\n' > "$C640_BAT0_DIR/charge_behaviour"
+    fi
+    exit 0
+fi
 case "${UNINSTALL_CONTROL_FAIL:-}" in
     "$1" | all) exit 1 ;;
 esac
@@ -3614,12 +3641,14 @@ run_uninstaller() {
 reset_installer_bat_ok
 reset_systemctl 1
 FAKE_SYSTEMCTL_FAIL=disable
+: > "$UNINSTALL_CONTROL_LOG"
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall disable-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail: honest partial-removal error"
 assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail: manual disable command named"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail: no clean removed claim"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-fail: fan restoration still attempted"
 
 # daemon-reload failure on uninstall is captured too (not a bare
 # set -e exit): the honest partial-removal guidance still prints.
@@ -3773,6 +3802,62 @@ for failed_mode in battery-full fan-auto all; do
     assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall restore $failed_mode failure: fan attempted"
 done
 unset UNINSTALL_CONTROL_FAIL
+
+# A live policy writer can undo a successful pre-stop restoration. The fake
+# daemon reasserts inhibit-charge during synchronous disable --now, and its
+# best-effort stop-time battery restores fail. Only the installed
+# utility's checked post-stop battery-full can leave charging in auto.
+UNINSTALL_TIMELINE="$SANDBOX/uninstall-live-policy.timeline"
+UNINSTALL_EXPECTED_TIMELINE="systemctl-disable-now
+policy-reassert
+stop-battery-attempt
+stop-battery-attempt
+utility-battery-full
+utility-fan-auto"
+export UNINSTALL_TIMELINE
+reset_installer_bat_ok
+reset_systemctl 1
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_TIMELINE"
+FAKE_UNINSTALL_LIVE_POLICY=1 UNINSTALL_POSTSTOP_BATTERY_FAIL=0 run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall live policy: post-stop restoration succeeds"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall live policy: clean status after checked post-stop restore"
+assert_contains "auto" "$(cat "$BAT_DIR/charge_behaviour.truth")" "uninstall live policy: final charge state is automatic"
+assert_rc_eq "$UNINSTALL_EXPECTED_TIMELINE" "$(cat "$UNINSTALL_TIMELINE")" "uninstall live policy: ordered stop-time and post-stop restoration events"
+
+# A specifically failing post-stop battery-full must make uninstall partial,
+# even though the daemon stopped cleanly and both battery-only stop attempts were
+# ignored by systemd.
+reset_installer_bat_ok
+reset_systemctl 1
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_TIMELINE"
+FAKE_UNINSTALL_LIVE_POLICY=1 UNINSTALL_POSTSTOP_BATTERY_FAIL=1 run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall live policy post-stop failure: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall live policy post-stop failure: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall live policy post-stop failure: no clean status"
+assert_contains "inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour.truth")" "uninstall live policy post-stop failure: inhibited state remains"
+assert_contains "Failed to restore automatic battery charging" "$RUN_OUT" "uninstall live policy post-stop failure: battery failure reported"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall live policy post-stop failure: fan restoration still attempted"
+
+# If rollback restores a service that was active before installation, its
+# restarted policy is authoritative: the checked post-stop battery-full must
+# precede rollback start, with no later battery-full override.
+reset_installer_bat_ok
+reset_systemctl 1
+mkdir -p "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
+touch "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+cat > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'EOF'
+{"version":"2.0","records":[],"services":[{"name":"c640-battery-limit.service","component":"ec","was_enabled":true,"was_active":true}],"groups":[]}
+EOF
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_TIMELINE"
+FAKE_UNINSTALL_LIVE_POLICY=1 UNINSTALL_POSTSTOP_BATTERY_FAIL=0 run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall live policy rollback: rc"
+assert_contains "inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour.truth")" "uninstall live policy rollback: restored policy state is retained"
+assert_rc_eq "$UNINSTALL_EXPECTED_TIMELINE
+policy-start" "$(cat "$UNINSTALL_TIMELINE")" "uninstall live policy rollback: post-stop restore precedes restarted policy"
+unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMELINE
 
 # An existing non-executable fixed target is a partial failure, while a
 # genuinely absent target is allowed after the utility has been removed and
