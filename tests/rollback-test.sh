@@ -286,6 +286,84 @@ EOF
     chmod +x "$1/stub/systemctl"
 }
 
+install_manifest_replace_guard() {
+    # $1=sandbox: python3 stub running the real interpreter under an
+    # os.replace guard. Manifest replaces (the "-c" argv[1] path, matched
+    # exactly plus the install-manifest.json suffix fallback) are counted
+    # per process and logged to FAIL_GUARD_LOG with an "engaged" marker
+    # for the rollback "-c" invocation; the Nth raises OSError(EIO) when
+    # FAIL_MANIFEST_REPLACE_N is set (0/absent = never). Restore replaces
+    # pass through untouched. The sudo shim keeps the stub on PATH.
+    local real_python
+    real_python="$(command -v python3)"
+    mkdir -p "$1/stub"
+    install_sudo_shim "$1"
+    cat > "$1/stub/python3" << EOF
+#!/usr/bin/env bash
+export FAIL_GUARD_MANIFEST="$1/manifest/install-manifest.json"
+exec "$real_python" "$1/stub/python-replace-guard.py" "\$@"
+EOF
+    cat > "$1/stub/python-replace-guard.py" << 'PYEOF'
+import errno
+import os
+import sys
+
+_manifest = os.environ.get("FAIL_GUARD_MANIFEST", "")
+_args = sys.argv[1:]
+_is_c = bool(_args) and _args[0] == "-c" and len(_args) > 2
+if _is_c and _args[2].endswith("install-manifest.json"):
+    _manifest = _args[2]
+_log = os.environ.get("FAIL_GUARD_LOG", "")
+try:
+    _fail_n = int(os.environ.get("FAIL_MANIFEST_REPLACE_N", "0") or "0")
+except ValueError:
+    _fail_n = 0
+_count = 0
+_real_replace = os.replace
+
+
+def _log_line(line):
+    if not _log:
+        return
+    try:
+        with open(_log, "a") as fh:
+            fh.write(line + "\n")
+    except OSError:
+        pass
+
+
+def _guarded_replace(src, dst, *args, **kwargs):
+    global _count
+    try:
+        dst_s = os.fsdecode(dst)
+    except Exception:
+        dst_s = ""
+    is_manifest = bool(dst_s) and ((_manifest and dst_s == _manifest)
+                                   or (dst_s.endswith("install-manifest.json")
+                                       and not dst_s.endswith(".tmp")))
+    if not is_manifest:
+        return _real_replace(src, dst, *args, **kwargs)
+    _count += 1
+    inject = _fail_n > 0 and _count == _fail_n
+    _log_line("attempt %d dst=%s result=%s" % (_count, dst_s,
+              "injected-failure" if inject else "pass-through"))
+    if inject:
+        raise OSError(errno.EIO, "injected manifest replace failure", dst_s)
+    return _real_replace(src, dst, *args, **kwargs)
+
+
+os.replace = _guarded_replace
+if _is_c and _args[2].endswith("install-manifest.json"):
+    _log_line("engaged manifest=%s" % _args[2])
+if _args and _args[0] == "-c" and len(_args) > 1:
+    sys.argv = ["-c"] + _args[2:]
+    exec(compile(_args[1], "<string>", "exec"), {"__name__": "__main__"})
+else:
+    os.execv(sys.executable, [sys.executable] + _args)
+PYEOF
+    chmod +x "$1/stub/python3"
+}
+
 # Sandbox helper: run a backup.sh snippet with sandboxed dirs and an
 # ALLOWED_PREFIXES restricted to the sandbox (out-of-scope tests use a
 # second fake directory instead of real /etc or /usr). The syscheck
@@ -2468,6 +2546,7 @@ test_rollback_manifest_write() {
         ok
     fi
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "failed write keeps the record in the manifest"
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "manifest write error leaves the target untouched (protective abort)"
 
     # 4. manifest writers preserve an existing manifest's mode too
     make_sandbox sandbox
@@ -8750,8 +8829,10 @@ EOF
 #     against the pre-flip referent instead of re-snapshotting the
 #     flipped one: (a) sequential parent->child components, (b) an
 #     initially-duplicate alias pair spanning components, (c) the
-#     same-referent control that must still execute, and (d) a
-#     scope-skipped sibling that is baselined but never marked.
+#     same-referent control that must still execute, (d) a
+#     scope-skipped sibling that is baselined but never marked, and
+#     (e) a NUL-basename record whose unusable initial key gets no
+#     baseline while a valid sibling is baselined normally.
 # ---------------------------------------------------------------------------
 test_rollback_baseline_cross_component() {
     local sandbox outside manifest rc remaining counts quarantined baseline_check
@@ -8972,6 +9053,181 @@ EOF
     assert_eq "CUSTOM-OUT" "$(cat "$outside/var/log/foo.log")" "baseline (d) scope-skip: out-of-scope target untouched"
     baseline_check="$(python3 -c 'import json,os,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r)==1 else {}; exp=os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(sys.argv[2])), os.path.basename(sys.argv[2]))); print(len(r), rec.get("target")==sys.argv[2], rec.get("_canonical_key")==exp, "_rollback_quarantine" in rec)' "$manifest" "$outside/var/log/foo.log")"
     assert_eq "1 True True False" "$baseline_check" "baseline (d) scope-skip: scope record kept with baseline filled and no quarantine marker"
+
+    # (e) Unusable initial key: a NUL-basename record is selected by the
+    # demo run (the valid sibling belongs to another component), but its
+    # initial key contains the NUL, so the protective fill must skip it
+    # exactly like the effective-key fallback excludes unusable
+    # baselines. The sibling is still baselined by the same write.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest"
+    echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+    echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/bad" + chr(0) + ".conf", "component": "demo",
+     "was_existing": True, "backup_path": ""},
+    {"target": f"{sb}/etc/other.conf", "component": "other",
+     "was_existing": True, "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "baseline (e) unusable key: rollback fails on the invalid NUL record (rc=1)"
+    assert_no_match_in_files 'Traceback' "baseline (e) unusable key: no traceback" "$sandbox/out.txt"
+    assert_eq "OTHER-CUSTOM" "$(cat "$sandbox/etc/other.conf")" "baseline (e) unusable key: sibling target untouched"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; bad=[x for x in r if isinstance(x, dict) and isinstance(x.get("target"), str) and chr(0) in x["target"]]; sib=[x for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]]; print(len(r), len(bad), ("_canonical_key" in bad[0]) if len(bad) == 1 else "badcount", sib[0].get("_canonical_key") if len(sib) == 1 else "sibcount")' "$manifest" "$sandbox/etc/other.conf")"
+    assert_eq "2 1 False $sandbox/etc/other.conf" "$counts" "baseline (e) unusable key: NUL record has no baseline, sibling baselined normally"
+}
+
+# ---------------------------------------------------------------------------
+# 98. manifest write failure durability (R54-21B): deterministic
+#     os.replace fault injection on the rollback python3. B1 fails the
+#     protective write: nothing mutates and the manifest is byte-identical.
+#     B2 fails only the final write: the durably baselined manifest keeps
+#     every record with no quarantine yet, and the retry then
+#     drift-quarantines alias/f instead of deleting the flipped referent.
+# ---------------------------------------------------------------------------
+test_rollback_manifest_replace_failure() {
+    local sandbox manifest rc attempts disk quarantined
+
+    setup_replace_guard_fixture() {
+        mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/etc" \
+            "$sandbox/backups/tsAlias$sandbox" "$sandbox/backups/tsO$sandbox/etc" \
+            "$sandbox/manifest"
+        echo "CUSTOM-A" > "$sandbox/A/f"
+        echo "SENTINEL-B" > "$sandbox/B/f"
+        echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+        echo "ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+        ln -s "$sandbox/B" "$sandbox/backups/tsAlias$sandbox/alias"
+        ln -s "$sandbox/A" "$sandbox/alias"
+        install_systemctl_state_stub "$sandbox"
+        install_manifest_replace_guard "$sandbox"
+        : > "$sandbox/systemctl.log"
+        : > "$sandbox/replace-guard.log"
+        python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsAlias{sb}/alias"},
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": False,
+     "backup_path": ""},
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"},
+]
+services = [{"name": "sibling.service", "component": "demo",
+             "was_enabled": False, "was_active": False}]
+json.dump({"version": "2.0", "records": records, "services": services,
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    }
+
+    # B1: the protective (first) manifest replace fails.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    setup_replace_guard_fixture
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "replace-failure B1 protective: rollback fails (rc=1)"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "replace-failure B1 protective: write failure is reported"
+    assert_contains "engaged manifest=$manifest" "$(cat "$sandbox/replace-guard.log")" "replace-failure B1 protective: replace guard engaged in the rollback python"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "replace-failure B1 protective: guard injected the failure"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "1" "$attempts" "replace-failure B1 protective: exactly one manifest replace attempted"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/A" ]; then
+        ok
+    else
+        fail "replace-failure B1 protective: alias still points to A"
+    fi
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "replace-failure B1 protective: A/f untouched"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "replace-failure B1 protective: B/f untouched"
+    assert_eq "CUSTOM-OTHER" "$(cat "$sandbox/etc/other.conf")" "replace-failure B1 protective: sibling target untouched"
+    assert_eq "" "$(cat "$sandbox/systemctl.log")" "replace-failure B1 protective: no systemctl call (service loop never reached)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "replace-failure B1 protective: manifest byte-identical to initial"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "replace-failure B1 protective: no manifest .tmp leftover"
+    fi
+    assert_no_match_in_files 'Traceback' "replace-failure B1 protective: no traceback" "$sandbox/out.txt"
+
+    # B2 run 1: the protective replace passes, the final one fails.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    setup_replace_guard_fixture
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=2
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "replace-failure B2 run1 final: rollback fails (rc=1)"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "replace-failure B2 run1 final: write failure is reported"
+    assert_contains "$sandbox/alias/f changed during rollback" "$(cat "$sandbox/out.txt")" "replace-failure B2 run1 final: drift reported for alias/f"
+    assert_contains "engaged manifest=$manifest" "$(cat "$sandbox/replace-guard.log")" "replace-failure B2 run1 final: replace guard engaged in the rollback python"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "replace-failure B2 run1 final: guard injected the failure"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "2" "$attempts" "replace-failure B2 run1 final: two manifest replaces attempted"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "replace-failure B2 run1 final: alias restored to B"
+    fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "replace-failure B2 run1 final: sibling restored to ORIGINAL"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "replace-failure B2 run1 final: B/f sentinel intact"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "replace-failure B2 run1 final: A/f intact"
+    disk="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["records"]; by={x["target"]: x for x in r if isinstance(x, dict)}; rec=by.get(sys.argv[2], {}); print(len(r), len(d.get("services", [])), sum(1 for x in r if isinstance(x, dict) and "_canonical_key" in x), rec.get("_canonical_key"), "_rollback_quarantine" in rec, sys.argv[3] in by)' "$manifest" "$sandbox/alias/f" "$sandbox/alias")"
+    assert_eq "3 1 3 $sandbox/A/f False True" "$disk" "replace-failure B2 run1 final: disk manifest keeps all records baselined, alias/f unquarantined"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "replace-failure B2 run1 final: no manifest .tmp leftover"
+    fi
+    assert_no_match_in_files 'Traceback' "replace-failure B2 run1 final: no traceback" "$sandbox/out.txt"
+
+    # B2 run 2: no injection. Baselines are already durable, so the retry
+    # drift-refuses alias/f against A/f and persists only that quarantine.
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=0
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "replace-failure B2 run2 retry: rollback fails (rc=1)"
+    assert_contains "$sandbox/alias/f changed during rollback" "$(cat "$sandbox/out.txt")" "replace-failure B2 run2 retry: drift reported for alias/f"
+    assert_contains "engaged manifest=$manifest" "$(cat "$sandbox/replace-guard.log")" "replace-failure B2 run2 retry: replace guard engaged in the rollback python"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "1" "$attempts" "replace-failure B2 run2 retry: only the final manifest replace attempted"
+    assert_contains "result=pass-through" "$(cat "$sandbox/replace-guard.log")" "replace-failure B2 run2 retry: no failure injected"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "replace-failure B2 run2 retry: alias still restored to B"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "replace-failure B2 run2 retry: B/f sentinel still intact"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "replace-failure B2 run2 retry: A/f still intact"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "replace-failure B2 run2 retry: sibling still ORIGINAL"
+    quarantined="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), rec.get("target") == sys.argv[2], q.get("reason"), q.get("key"), rec.get("_canonical_key"), len(d.get("services", [])))' "$manifest" "$sandbox/alias/f")"
+    assert_eq "1 True drift $sandbox/A/f $sandbox/A/f 0" "$quarantined" "replace-failure B2 run2 retry: exactly alias/f remains, drift-quarantined against its baseline"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "replace-failure B2 run2 retry: no manifest .tmp leftover"
+    fi
+    assert_no_match_in_files 'Traceback' "replace-failure B2 run2 retry: no traceback" "$sandbox/out.txt"
 }
 
 # ---------------------------------------------------------------------------
@@ -9062,6 +9318,7 @@ run_test test_rollback_parent_symlink_drift
 run_test test_nul_and_unencodable_path_records
 run_test test_unusable_service_group_names
 run_test test_rollback_baseline_cross_component
+run_test test_rollback_manifest_replace_failure
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest

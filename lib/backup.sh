@@ -1633,9 +1633,10 @@ original_services = list(data.get("services", []))
 # selected ancestor record may flip their referent, and the baseline
 # is what lets their own later run drift-refuse instead of acting on
 # the new referent. Malformed/NUL records get no marker; a record
-# whose target cannot canonicalize (initial key None) gets no baseline
-# either, and its own per-entry validation refuses it every run
-# regardless. Extraction is tolerant via _target_key_safe (None for a
+# whose target cannot canonicalize (initial key None) or whose initial
+# key is unusable (e.g. NUL in the basename) gets no baseline either,
+# and its own per-entry validation refuses it every run regardless.
+# Extraction is tolerant via _target_key_safe (None for a
 # non-dict/non-string/empty target or one that cannot be
 # canonicalized): malformed entries are reported by their own
 # per-entry validation below, never by a global traceback here.
@@ -1654,6 +1655,7 @@ filled_baseline = False
 if has_selected_record:
     for i, rec in enumerate(baseline_records):
         if isinstance(rec, dict) and initial_target_keys[i] is not None \
+                and not _path_unusable(initial_target_keys[i]) \
                 and "_canonical_key" not in rec:
             rec["_canonical_key"] = initial_target_keys[i]
             filled_baseline = True
@@ -2111,7 +2113,7 @@ if changed:
 
 total_failures = failures + service_failures
 if total_failures:
-    print(f"Error: rollback failed for {total_failures} record(s) ({failures} file, {service_failures} service); their manifest records were kept for retry.", file=sys.stderr)
+    print(f"Error: rollback failed for {total_failures} record(s) ({failures} file, {service_failures} service); their manifest records were kept in the manifest.", file=sys.stderr)
     sys.exit(1)
 ' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" || py_rc=$?
         if [ "$py_rc" -ne 0 ]; then
