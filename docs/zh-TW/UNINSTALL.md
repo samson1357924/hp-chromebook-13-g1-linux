@@ -143,11 +143,25 @@ esac
 
 > [!NOTE]
 > **解除安裝後之狀態還原**：即使是僅安裝工具的情況，也會包含 EC 控制工具；它與選用的電池保護服務彼此獨立。
-> 移除控制工具前，解除安裝程式會先呼叫已安裝的
-> `/usr/local/bin/c640-ec-control`，將充電模式設為固定目標 `battery-full`，並將風扇控制設為
-> `fan-auto`。若工具不存在（例如重複解除安裝），則略過此還原步驟。若任一還原指令失敗，
-> 清理仍會繼續，但解除安裝結果會是部分完成。移除後，請在專案目錄重新執行兩項還原指令：
-> `sudo ./scripts/c640-ec-control.sh battery-full` 與 `sudo ./scripts/c640-ec-control.sh fan-auto`。
+> 解除安裝會先嘗試停止並停用電池保護服務，再使用已安裝的
+> `/usr/local/bin/c640-ec-control` 檢查充電還原與自動風扇控制，固定目標分別為
+> `battery-full` 與 `fan-auto`；之後才回復已安裝檔案及先前的服務狀態。停止服務或還原指令成功，
+> 不代表硬體最後狀態必然維持不變：停止時的還原屬盡力而為。回復流程會先還原備份檔案，再重新載入並恢復電池服務先前的啟用／運作狀態；
+> 若服務恢復運作，可能套用自己的政策。若停用服務、任一硬體還原或服務狀態恢復失敗，清理仍會繼續，但解除安裝會回報部分完成；
+> 若服務狀態恢復失敗，會保留 manifest 中的服務記錄以供重試。
+> 新記錄的 EC 電池服務狀態會區分僅執行中與持久啟用；舊式僅含布林值的記錄無法區分，因此會將「已啟用」視為持久啟用。
+> 若工具不存在（例如重複解除安裝），則略過還原。
+>
+> 移除後，只重試回報失敗的模式：在專案目錄執行
+> `sudo ./scripts/c640-ec-control.sh battery-full` 和／或
+> `sudo ./scripts/c640-ec-control.sh fan-auto`。若停用服務失敗，且回復流程未刻意恢復先前的服務狀態，
+> 請執行 `sudo systemctl disable --now c640-battery-limit.service`，即使服務看似已停止也要執行，
+> 因為它仍可能設為開機啟用。依序以 `sudo systemctl is-active c640-battery-limit.service` 和
+> `sudo systemctl is-enabled c640-battery-limit.service` 確認服務已停止且未啟用，再依賴或重試 `battery-full`。
+> 不要覆蓋刻意恢復的先前服務狀態；若服務恢復為先前的運作中狀態，請勿重試 `battery-full`；
+> 該服務可能套用自己的政策。`ectool` 是 sysfs-only 安裝的選用依賴，但 `fan-auto` 需要它；
+> 即使從未手動調整風扇，也可能因此失敗。重試 `fan-auto` 前，請確認
+> `ectool` 已安裝，且可在 `sudo` 環境下使用。
 > `plugdev` 群組本身不會被移除（其他元件或系統套件可能仍依賴它），只會移除安裝器
 > 新增的成員資格。`/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重開機。
 

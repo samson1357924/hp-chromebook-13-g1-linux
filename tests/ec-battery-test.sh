@@ -180,9 +180,11 @@ cmd=""
 unit=""
 now=0
 quiet=0
+runtime=0
 for a in "$@"; do
     case "$a" in
         --now) now=1 ;;
+        --runtime) runtime=1 ;;
         --quiet) quiet=1 ;;
         -*) ;;
         *)
@@ -303,6 +305,12 @@ case "$cmd" in
         exit 0
         ;;
     show)
+        unit_file_state=""
+        if [ -e "$state/runtime-enabled" ]; then
+            unit_file_state=enabled-runtime
+        elif [ -e "$state/enabled" ]; then
+            unit_file_state=enabled
+        fi
         if [ "${3:-}" = "-p" ] && [ "${4:-}" = "InvocationID" ]; then
             count=$(cat "$state/invocation-show-count" 2> /dev/null || echo 0)
             count=$((count + 1))
@@ -331,18 +339,23 @@ case "$cmd" in
         fi
         if [ ! -e "$state/present" ]; then
             printf 'UnitFileState=%s\nActiveState=%s\nLoadState=not-found\n' \
-                "$([ -e "$state/enabled" ] && printf enabled)" \
+                "$unit_file_state" \
                 "$([ -e "$state/active" ] && printf active || printf inactive)"
         else
+            unit_file_state="${unit_file_state:-disabled}"
             printf 'UnitFileState=%s\nActiveState=%s\nLoadState=loaded\n' \
-                "$([ -e "$state/enabled" ] && printf enabled || printf disabled)" \
+                "$unit_file_state" \
                 "$([ -e "$state/active" ] && printf active || printf inactive)"
         fi
         exit 0
         ;;
     enable)
         touch "$state/present"
-        touch "$state/enabled"
+        if [ "$runtime" -eq 1 ]; then
+            touch "$state/runtime-enabled"
+        else
+            touch "$state/enabled"
+        fi
         if [ "$now" -eq 1 ] && [ ! -e "$state/active" ]; then
             bump_gen
         fi
@@ -372,7 +385,7 @@ case "$cmd" in
         [ -e "$state/present" ] || exit 5
         # Faithful systemd: disable always clears enabled, but
         # only stops (clears active) with --now.
-        rm -f "$state/enabled"
+        rm -f "$state/enabled" "$state/runtime-enabled"
         if [ "$now" -eq 1 ]; then
             if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ] && [ -e "$state/active" ]; then
                 # Model the final policy evaluation racing with the uninstall's
@@ -399,6 +412,12 @@ case "$cmd" in
         exit 3
         ;;
     is-enabled)
+        if [ -e "$state/runtime-enabled" ]; then
+            if [ "$quiet" -eq 0 ]; then
+                echo enabled-runtime
+            fi
+            exit 0
+        fi
         if [ -e "$state/enabled" ]; then
             if [ "$quiet" -eq 0 ]; then
                 echo enabled
@@ -2212,6 +2231,7 @@ reset_bat
 C640_ECTOOL_BIN="$SANDBOX/nope/ectool"
 run_control fan-auto
 assert_rc_nonzero "$RUN_RC" "fan-auto missing ectool: rc"
+assert_contains "Automatic fan control not restored: ectool not found." "$RUN_OUT" "fan-auto missing ectool: exact diagnostic"
 assert_not_contains "Automatic EC fan control restored" "$RUN_OUT" "fan-auto missing ectool: no success claim"
 
 reset_bat
@@ -2853,7 +2873,7 @@ FAKE_SYSTEMCTL_FAIL=restart
 run_installer_battery 85
 assert_rc_nonzero "$RUN_RC" "installer restart-fail injection: rc"
 assert_contains "daemon not restarted with the new limit" "$RUN_OUT" "installer restart-fail injection: honest error"
-assert_contains "restart manually: systemctl restart c640-battery-limit" "$RUN_OUT" "installer restart-fail injection: manual restart hint"
+assert_contains "restart manually: sudo systemctl restart c640-battery-limit" "$RUN_OUT" "installer restart-fail injection: manual restart hint"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer restart-fail injection: no success claim"
 assert_rc_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer restart-fail injection: generation unchanged"
 FAKE_SYSTEMCTL_FAIL=""
@@ -3570,6 +3590,8 @@ UNINSTALL_TARGET="$SANDBOX/installed/c640-ec-control"
 UNINSTALL_PATH="$UNINSTALL_REPO/ec/install-ec.sh"
 UNINSTALL_BIN="$SANDBOX/uninstall-bin"
 UNINSTALL_SHADOW="$SANDBOX/hostile-shadow"
+export UNINSTALL_REAL_CONTROL_CLI="$REPO_ROOT/scripts/c640-ec-control.sh"
+export UNINSTALL_MISSING_ECTOOL_BIN="$SANDBOX/nope/ectool"
 mkdir -p "$UNINSTALL_REPO/ec" "$(dirname "$UNINSTALL_TARGET")" "$UNINSTALL_BIN" "$UNINSTALL_SHADOW"
 for required_fake in sudo systemctl getent; do
     if [ ! -x "$STUB_BIN/$required_fake" ]; then
@@ -3604,6 +3626,10 @@ fi
 cat > "$UNINSTALL_TARGET" << 'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$UNINSTALL_CONTROL_LOG"
+if [ "${UNINSTALL_REAL_FAN_AUTO:-0}" = "1" ] && [ "$1" = "fan-auto" ]; then
+    exec env C640_ECTOOL_BIN="${UNINSTALL_MISSING_ECTOOL_BIN:?}" \
+        bash "${UNINSTALL_REAL_CONTROL_CLI:?}" "$@"
+fi
 if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ]; then
     printf 'utility-%s\n' "$1" >> "$UNINSTALL_TIMELINE"
     if [ "$1" = "battery-full" ]; then
@@ -3636,6 +3662,44 @@ run_uninstaller() {
     RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl" PATH="$UNINSTALL_BIN:$UNINSTALL_SHADOW:/usr/bin:/bin" USER="${USER:-$(id -un)}" SUDO_USER=c640-sandbox-user bash "$UNINSTALL_PATH" --uninstall 2>&1)" || RUN_RC=$?
 }
 
+# Capture systemd's non-quiet `is-enabled` output through the real
+# manifest_add_service, then simulate the installer's later persistent enable.
+reset_installer_bat_ok
+reset_systemctl 0 1
+touch "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled"
+touch "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+(
+    export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
+    export CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups"
+    export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/default/"
+    export PATH="$STUB_BIN:$PATH"
+    source "$REPO_ROOT/lib/backup.sh"
+    manifest_add_service c640-battery-limit.service ec
+)
+assert_rc_eq 0 "$?" "installer enabled-runtime service: manifest_add_service rc"
+runtime_manifest_state="$(
+    python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    services = json.load(stream).get("services", [])
+print(next((s.get("unit_file_state", s.get("was_enabled")) for s in services
+            if s.get("name") == "c640-battery-limit.service"), "missing"))
+PY
+)"
+assert_rc_eq "enabled-runtime" "$runtime_manifest_state" "installer enabled-runtime service: manifest records exact state"
+PATH="$STUB_BIN:$PATH" systemctl enable c640-battery-limit.service
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall enabled-runtime service rollback: rc"
+runtime_rollback_log="$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)"
+assert_contains "systemctl enable --runtime c640-battery-limit.service" "$runtime_rollback_log" "uninstall enabled-runtime rollback: runtime enable used"
+assert_not_contains "systemctl enable c640-battery-limit.service" "$runtime_rollback_log" "uninstall enabled-runtime rollback: persistent enable not used"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ]; then
+    ok
+else
+    fail "uninstall enabled-runtime rollback: runtime-only enablement restored"
+fi
+
 # A present service that fails disable still rolls back files and attempts
 # daemon-reload; both failures are reported honestly.
 reset_installer_bat_ok
@@ -3646,7 +3710,7 @@ run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall disable-fail: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail: honest partial-removal error"
-assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail: manual disable command named"
+assert_contains "unless rollback intentionally restored the prior service state, disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail: manual disable command named"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail: no clean removed claim"
 assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-fail: fan restoration still attempted"
 
@@ -3787,7 +3851,7 @@ else
 fi
 
 # Each restoration failure is partial, both commands are still attempted,
-# and guidance names the repository script usable after utility removal.
+# and guidance names only failed restorations.
 for failed_mode in battery-full fan-auto all; do
     reset_installer_bat_ok
     reset_systemctl 0 0 0
@@ -3795,13 +3859,36 @@ for failed_mode in battery-full fan-auto all; do
     UNINSTALL_CONTROL_FAIL="$failed_mode" run_uninstaller
     assert_rc_nonzero "$RUN_RC" "uninstall restore $failed_mode failure: rc"
     assert_contains "partially removed" "$RUN_OUT" "uninstall restore $failed_mode failure: partial status"
-    assert_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall restore $failed_mode failure: actionable battery guidance"
-    assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall restore $failed_mode failure: actionable fan guidance"
+    if [ "$failed_mode" = "battery-full" ] || [ "$failed_mode" = "all" ]; then
+        assert_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall restore $failed_mode failure: actionable battery guidance"
+        assert_contains "if rollback restored an intentional battery policy, do not retry battery-full; otherwise stop c640-battery-limit.service before retrying" "$RUN_OUT" "uninstall restore $failed_mode failure: policy-aware battery retry guidance"
+    else
+        assert_not_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall restore $failed_mode failure: no unrelated battery retry"
+    fi
+    if [ "$failed_mode" = "fan-auto" ] || [ "$failed_mode" = "all" ]; then
+        assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall restore $failed_mode failure: actionable fan guidance"
+        assert_contains "ectool available to sudo" "$RUN_OUT" "uninstall restore $failed_mode failure: optional fan dependency"
+    else
+        assert_not_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall restore $failed_mode failure: no unrelated fan retry"
+    fi
     assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall restore $failed_mode failure: no clean status"
     assert_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall restore $failed_mode failure: battery attempted"
     assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall restore $failed_mode failure: fan attempted"
 done
 unset UNINSTALL_CONTROL_FAIL
+
+# Integration: the fixed-path sandbox utility delegates fan-auto to the real
+# CLI with an explicit missing ectool seam and fixture-only sysfs paths.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+: > "$UNINSTALL_CONTROL_LOG"
+UNINSTALL_REAL_FAN_AUTO=1 run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall real fan-auto missing ectool: partial rc"
+assert_contains "Automatic fan control not restored: ectool not found." "$RUN_OUT" "uninstall real fan-auto missing ectool: CLI diagnostic"
+assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall real fan-auto missing ectool: fan-only retry guidance"
+assert_contains "ectool available to sudo" "$RUN_OUT" "uninstall real fan-auto missing ectool: optional dependency guidance"
+assert_not_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall real fan-auto missing ectool: no battery retry"
+assert_contains "partially removed" "$RUN_OUT" "uninstall real fan-auto missing ectool: honest partial status"
 
 # A live policy writer can undo a successful pre-stop restoration. The fake
 # daemon reasserts inhibit-charge during synchronous disable --now, and its
@@ -3840,16 +3927,28 @@ assert_contains "inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour.truth")" "uni
 assert_contains "Failed to restore automatic battery charging" "$RUN_OUT" "uninstall live policy post-stop failure: battery failure reported"
 assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall live policy post-stop failure: fan restoration still attempted"
 
-# If rollback restores a service that was active before installation, its
-# restarted policy is authoritative: the checked post-stop battery-full must
-# precede rollback start, with no later battery-full override.
-reset_installer_bat_ok
-reset_systemctl 1
-mkdir -p "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
-touch "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
-cat > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'EOF'
-{"version":"2.0","records":[],"services":[{"name":"c640-battery-limit.service","component":"ec","was_enabled":true,"was_active":true}],"groups":[]}
+prepare_live_policy_rollback() {
+    reset_installer_bat_ok
+    reset_systemctl 1
+    mkdir -p "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
+    touch "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+    local config="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+    local backup_dir="$CROS_ENABLEMENT_BACKUP_DIR/live-policy"
+    mkdir -p "$backup_dir"
+    printf 'BATTERY_LIMIT=73\n' > "$backup_dir/original"
+    printf 'BATTERY_LIMIT=85\n' > "$config"
+    cat > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << EOF
+{"version":"2.0","records":[{"target":"$config","component":"ec","was_existing":true,"backup_path":"$backup_dir/original"}],"services":[{"name":"c640-battery-limit.service","component":"ec","was_enabled":true,"was_active":true}],"groups":[]}
 EOF
+    # Restrict rollback to the sandbox fixture; no host path is in scope.
+    export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/default/"
+}
+
+# If rollback restores a service that was active before installation, restore
+# its backed-up EnvFile first, then reload systemd, enable, and start. The
+# restarted policy snapshots the prior 73% limit and remains authoritative:
+# there must be no battery-full override after policy-start.
+prepare_live_policy_rollback
 : > "$UNINSTALL_CONTROL_LOG"
 : > "$UNINSTALL_TIMELINE"
 FAKE_UNINSTALL_LIVE_POLICY=1 UNINSTALL_POSTSTOP_BATTERY_FAIL=0 run_uninstaller
@@ -3857,6 +3956,59 @@ assert_rc_eq 0 "$RUN_RC" "uninstall live policy rollback: rc"
 assert_contains "inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour.truth")" "uninstall live policy rollback: restored policy state is retained"
 assert_rc_eq "$UNINSTALL_EXPECTED_TIMELINE
 policy-start" "$(cat "$UNINSTALL_TIMELINE")" "uninstall live policy rollback: post-stop restore precedes restarted policy"
+assert_rc_eq 73 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "uninstall live policy rollback: fake start snapshots restored prior limit"
+rollback_systemctl_log="$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)"
+reload_line="$(printf '%s\n' "$rollback_systemctl_log" | grep -n '^systemctl daemon-reload$' | head -n 1 | cut -d: -f1)"
+start_line="$(printf '%s\n' "$rollback_systemctl_log" | grep -n '^systemctl start c640-battery-limit.service$' | head -n 1 | cut -d: -f1)"
+if [ -n "$reload_line" ] && [ -n "$start_line" ] && [ "$reload_line" -lt "$start_line" ]; then
+    ok
+else
+    fail "uninstall live policy rollback: daemon-reload precedes start"
+fi
+assert_contains "systemctl enable c640-battery-limit.service" "$rollback_systemctl_log" "uninstall live policy rollback: previously enabled service re-enabled"
+
+assert_service_manifest_state() {
+    # $1=present|absent $2=label
+    local expected="$1" label="$2" rc=0
+    python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$expected" << 'PY' || rc=$?
+import json, os, sys
+path, expected = sys.argv[1:]
+services = []
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as stream:
+        services = json.load(stream).get("services", [])
+present = any(s.get("name") == "c640-battery-limit.service" for s in services)
+sys.exit(0 if present == (expected == "present") else 1)
+PY
+    assert_rc_eq 0 "$rc" "$label"
+}
+
+# Failed reload, enable, or start restoration is partial and retains a valid
+# service manifest record. A subsequent uninstall retries successfully and
+# consumes that record.
+for failed_service_op in daemon-reload enable start; do
+    prepare_live_policy_rollback
+    FAKE_SYSTEMCTL_FAIL="$failed_service_op"
+    : > "$UNINSTALL_CONTROL_LOG"
+    : > "$UNINSTALL_TIMELINE"
+    FAKE_UNINSTALL_LIVE_POLICY=1 UNINSTALL_POSTSTOP_BATTERY_FAIL=0 run_uninstaller
+    FAKE_SYSTEMCTL_FAIL=""
+    assert_rc_nonzero "$RUN_RC" "uninstall live policy rollback $failed_service_op failure: rc"
+    assert_contains "partially removed" "$RUN_OUT" "uninstall live policy rollback $failed_service_op failure: partial status"
+    assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall live policy rollback $failed_service_op failure: no clean status"
+    assert_service_manifest_state present "uninstall live policy rollback $failed_service_op failure: valid service record retained"
+    if [ "$failed_service_op" = "daemon-reload" ]; then
+        assert_not_contains "systemctl start c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall live policy rollback daemon-reload failure: start not attempted"
+    fi
+    : > "$FAKE_SYSTEMCTL_LOG"
+    : > "$UNINSTALL_CONTROL_LOG"
+    : > "$UNINSTALL_TIMELINE"
+    run_uninstaller
+    assert_rc_eq 0 "$RUN_RC" "uninstall live policy rollback $failed_service_op retry: rc"
+    assert_service_manifest_state absent "uninstall live policy rollback $failed_service_op retry: service record consumed"
+    assert_contains "systemctl start c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall live policy rollback $failed_service_op retry: service started"
+done
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMELINE
 
 # An existing non-executable fixed target is a partial failure, while a

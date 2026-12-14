@@ -98,13 +98,17 @@ manifest_add_service() {
         return 0
     }
     systemctl cat "$1" > /dev/null 2>&1 || return 0
-    local enabled active
-    systemctl is-enabled "$1" > /dev/null 2>&1 && enabled=1 || enabled=0
+    local enabled active unit_file_state=""
+    if unit_file_state="$(systemctl is-enabled "$1" 2> /dev/null)"; then
+        enabled=1
+    else
+        enabled=0
+    fi
     systemctl is-active "$1" > /dev/null 2>&1 && active=1 || active=0
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c '
 import json, sys, os
-mp, name, comp, enabled, active = sys.argv[1:6]
+mp, name, comp, enabled, active, unit_file_state = sys.argv[1:7]
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(mp):
     try:
@@ -117,15 +121,18 @@ data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
 if not any(s.get("name") == name and s.get("component") == comp for s in data["services"]):
-    data["services"].append({
+    service = {
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
-    })
+    }
+    if comp == "ec" and name == "c640-battery-limit.service":
+        service["unit_file_state"] = unit_file_state
+    data["services"].append(service)
 tmp = mp + ".tmp"
 with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, mp)
-' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active"
+' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" "$unit_file_state"
 }
 
 manifest_add_group() {
@@ -312,6 +319,8 @@ os.replace(tmp_manifest, manifest_path)
 
 rollback_component() {
     local target_comp="${1:-all}"
+    # The deferred-unit caller has already requested disable --now before rollback.
+    local deferred_unit="${2:-}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 
     if [ ! -f "$MANIFEST_FILE" ]; then
@@ -335,6 +344,7 @@ manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
 backup_base = sys.argv[3]
 allowed_prefixes = tuple(sys.argv[4].split())
+deferred_unit = sys.argv[5]
 
 def in_scope(path):
     # Literal prefix (system defaults like /etc/) or glob pattern (tests)
@@ -360,6 +370,8 @@ for svc in services:
         continue
     name = svc.get("name")
     if not name:
+        continue
+    if deferred_unit and name == deferred_unit and svc.get("component") == target_comp:
         continue
     print(f"Restoring service state: {name}")
     import subprocess
@@ -394,7 +406,7 @@ for rec in records:
         continue
 
     print(f"Processing rollback for: {target} (component: {comp})")
-    if os.path.lexists(target):
+    if os.path.lexists(target) or (deferred_unit and was_existing):
         if not was_existing:
             if os.path.isdir(target) and not os.path.islink(target):
                 shutil.rmtree(target, ignore_errors=True)
@@ -438,10 +450,58 @@ for rec in records:
 
 tmp_manifest = manifest_path + ".tmp"
 data["records"] = remaining_records
+if deferred_unit:
+    unresolved_component_records = any(r.get("component") == target_comp for r in remaining_records)
+    rollback_partial = False
+    kept_services = []
+    for svc in data["services"]:
+        if svc.get("name") != deferred_unit or svc.get("component") != target_comp:
+            kept_services.append(svc)
+            continue
+        was_enabled = bool(svc.get("was_enabled"))
+        was_active = bool(svc.get("was_active"))
+        if not was_enabled and not was_active:
+            # EC uninstall already disabled/stopped it; it may no longer exist.
+            continue
+        if unresolved_component_records:
+            kept_services.append(svc)
+            print(f"Service state for {deferred_unit} not restored: unresolved {target_comp} file records remain; resolve those file records, then retry uninstall.", file=sys.stderr)
+            rollback_partial = True
+            continue
+        import subprocess
+        try:
+            subprocess.run(["systemctl", "daemon-reload"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            unit_file_state = svc.get("unit_file_state")
+            if unit_file_state is None:
+                unit_file_state = "enabled" if was_enabled else "disabled"
+            if unit_file_state == "enabled-runtime":
+                subprocess.run(["systemctl", "enable", "--runtime", deferred_unit], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            elif unit_file_state == "enabled":
+                subprocess.run(["systemctl", "enable", deferred_unit], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            if was_active:
+                subprocess.run(["systemctl", "start", deferred_unit], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            result = subprocess.run(
+                ["systemctl", "show", "--all", deferred_unit, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState"],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+            )
+            state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            if not all(key in state for key in ("LoadState", "ActiveState", "UnitFileState")):
+                raise ValueError("incomplete systemctl show report")
+            if state["LoadState"] != "loaded" \
+                    or state["UnitFileState"] != unit_file_state \
+                    or state["ActiveState"] != ("active" if was_active else "inactive"):
+                raise ValueError("systemd state does not match the recorded state")
+        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            kept_services.append(svc)
+            print(f"Could not restore {deferred_unit}: {error}. Record retained; run sudo systemctl daemon-reload and restore the recorded service state, then retry uninstall.", file=sys.stderr)
+            rollback_partial = True
+    data["services"] = kept_services
 with open(tmp_manifest, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp_manifest, manifest_path)
-' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" || py_rc=$?
+if deferred_unit and rollback_partial:
+    sys.exit(1)
+' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" "$deferred_unit" || py_rc=$?
         if [ "$py_rc" -ne 0 ]; then
             log_error "Rollback failed for component [$target_comp] (rc=$py_rc)."
             return "$py_rc"

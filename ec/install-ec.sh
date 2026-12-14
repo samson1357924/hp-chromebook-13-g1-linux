@@ -633,11 +633,11 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
                 previous_invocation_known=1
             fi
             if ! sudo systemctl restart c640-battery-limit.service; then
-                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; restart manually: systemctl restart c640-battery-limit"
+                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; restart manually: sudo systemctl restart c640-battery-limit"
                 return 1
             fi
         elif ! sudo systemctl enable --now c640-battery-limit.service; then
-            log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; start manually: systemctl enable --now c640-battery-limit"
+            log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; start manually: sudo systemctl enable --now c640-battery-limit"
             return 1
         fi
         # Settle, then verify BOTH running and enabled. The invocation
@@ -695,7 +695,8 @@ uninstall_ec_tools() {
     local disable_failed=0
     local rollback_failed=0
     local daemon_reload_failed=0
-    local restore_failed=0
+    local battery_restore_failed=0
+    local fan_restore_failed=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # A successful, complete systemd report is the only evidence that
         # allows skipping disable: the unit is absent and neither active nor
@@ -723,22 +724,23 @@ uninstall_ec_tools() {
         # Do not retry after rollback, which may restore a prior policy.
         # Successful commands are not a durable-state claim.
         if [ "$disable_failed" = "1" ]; then
-            log_warn "Battery service disable failed; a running service may override battery-full; stop it before retrying battery-full."
+            log_warn "Battery service disable failed; a running service may override battery-full. Before retrying battery-full, stop the service unless you intentionally restored its prior policy."
         fi
         # This is the fixed path used by install_ec_tools. Do not use PATH:
         # uninstall must restore the utility actually installed here.
         local ec_control="/usr/local/bin/c640-ec-control"
         if [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
             if [ ! -x "$ec_control" ]; then
-                restore_failed=1
+                battery_restore_failed=1
+                fan_restore_failed=1
                 log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
             else
-                if ! "$ec_control" battery-full 2> /dev/null; then
-                    restore_failed=1
+                if ! "$ec_control" battery-full; then
+                    battery_restore_failed=1
                     log_error "Failed to restore automatic battery charging with $ec_control battery-full."
                 fi
-                if ! "$ec_control" fan-auto 2> /dev/null; then
-                    restore_failed=1
+                if ! "$ec_control" fan-auto; then
+                    fan_restore_failed=1
                     log_error "Failed to restore automatic fan control with $ec_control fan-auto."
                 fi
             fi
@@ -761,7 +763,7 @@ uninstall_ec_tools() {
     # would exit before the partial-removal guidance below. The ||
     # context also suppresses set -e inside rollback_component, so its
     # cleanup steps still run after an internal failure.
-    rollback_component "ec" || rollback_failed=1
+    rollback_component "ec" "c640-battery-limit.service" || rollback_failed=1
     remove_group_membership "plugdev" "$(get_real_user)" "ec"
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
@@ -769,13 +771,16 @@ uninstall_ec_tools() {
         # Reload user daemon if kbd follow was enabled
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
     fi
-    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$restore_failed" = "1" ]; then
+    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$battery_restore_failed" = "1" ] || [ "$fan_restore_failed" = "1" ]; then
         local remediation=""
-        if [ "$restore_failed" = "1" ]; then
-            remediation=" restore battery and fan modes manually with the repository script after removal: sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto;"
+        if [ "$battery_restore_failed" = "1" ]; then
+            remediation="${remediation} if rollback restored an intentional battery policy, do not retry battery-full; otherwise stop c640-battery-limit.service before retrying battery restoration: sudo ./scripts/c640-ec-control.sh battery-full;"
+        fi
+        if [ "$fan_restore_failed" = "1" ]; then
+            remediation="${remediation} retry fan restoration with ectool available to sudo: sudo ./scripts/c640-ec-control.sh fan-auto (ectool is optional; sysfs-only installations can report partial removal even without fan overrides);"
         fi
         if [ "$disable_failed" = "1" ]; then
-            remediation="${remediation} disable manually: sudo systemctl disable --now c640-battery-limit.service;"
+            remediation="${remediation} unless rollback intentionally restored the prior service state, disable manually: sudo systemctl disable --now c640-battery-limit.service;"
         fi
         if [ "$daemon_reload_failed" = "1" ]; then
             remediation="${remediation} sudo systemctl daemon-reload;"
