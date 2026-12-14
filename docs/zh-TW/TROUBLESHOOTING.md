@@ -38,7 +38,7 @@ backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
   sudo update-initramfs -u
 ```
 
-**Fedora BLS 範例**：請先儲存變更前的參數（正典基線路徑永不覆寫；見第 9 節）；若基線無法儲存，則跳過修復。此修復僅改變一個明確的條目（目前的預設 kernel），所以 kernel 更新後請重新套用。
+**Fedora BLS 範例**：請先儲存變更前的參數（基線與各 kernel 記錄永不覆寫；見第 9 節）；若無法儲存任何已驗證的變更前記錄，則跳過修復。此修復僅改變一個明確的條目（目前的預設 kernel），所以 kernel 更新後請重新套用。
 
 ```bash
 if sudo install -d -m 700 /var/backups/chell &&
@@ -46,18 +46,46 @@ if sudo install -d -m 700 /var/backups/chell &&
      { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
        [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
        mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
-  kernel="$(sudo grubby --default-kernel)" &&
+  kernel="$(sudo grubby --default-kernel)"
+  info="$(sudo grubby --info="$kernel" 2>/dev/null)"
+  cur_args="$(printf '%s\n' "$info" | sed -n 's/^args=//p')"
+  record="/var/backups/chell/grubby-before.d/$(basename "$kernel").txt"
+  in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
+  ' /var/backups/chell/grubby-before.txt)"
+  if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
+    echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
+    false
+  elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
+    echo "nomodeset is not set on $kernel - nothing to do."
+  elif [ -n "$in_baseline" ] ||
+    { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
+      { sudo test -e "$record" ||
+        { printf '%s\n' "$info" | sudo tee "$record.tmp" >/dev/null &&
+          sudo test -s "$record.tmp" &&
+          sudo mv -n "$record.tmp" "$record"; }; } &&
+      sudo test -s "$record" &&
+      sudo grep -qxF "kernel=\"$kernel\"" "$record" &&
+      [ "$(sudo sed -n 's/^args=//p' "$record")" = "$cur_args" ]; }; then
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
-    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
-    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
-    sudo dracut --regenerate-all --force
+      info="$(sudo grubby --info="$kernel")" &&
+      printf '%s\n' "$info" | grep -E '^kernel=' &&
+      args_line="$(printf '%s\n' "$info" | grep -E '^args=')" &&
+      printf '%s\n' "$args_line" &&
+      ! printf '%s\n' "$args_line" | grep -qw nomodeset &&
+      sudo dracut --regenerate-all --force
+  else
+    echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
+    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    false
+  fi
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
   false
 fi
 ```
 
-此腳本僅在 `nomodeset` 分支中，於寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生與 Debian initramfs 更新，兩者皆容忍失敗（`|| true`）——因此執行腳本或手動編輯後，請先安裝／還原所有檔案，再執行**一次**最終的成功重新產生與 initramfs 重建、驗證實際啟動條目，僅在兩者都成功時才重新開機（openSUSE、Arch、NixOS 與 systemd-boot 的完整指令見下方第 9 節正典說明）。重新開機後，請驗證 `cat /proc/cmdline` 中已無 `nomodeset`，且 `lsmod | grep i915` 顯示 `i915`。
+此腳本僅在 `nomodeset` 分支中，於寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生與 Debian initramfs 更新，兩者皆容忍失敗（`|| true`）——因此執行腳本或手動編輯後，請先安裝／還原所有檔案，再執行**一次**最終的成功重新產生與 initramfs 重建、驗證實際啟動條目，僅在兩者都成功時才重新開機（openSUSE、Arch、NixOS 與 systemd-boot 的完整指令見下方第 9 節正典說明）。重新開機後，請驗證 `cat /proc/cmdline` 中已無 `nomodeset`，且 `lsmod | grep i915` 顯示 `i915`。若 Fedora 區塊輸出 `STOP`，表示它無法證明變更前狀態——請勿編輯 kernel 參數；請檢查記錄與基線並手動核對。
 
 ### 3. `xrandr` 只顯示 `None-1`／`simpledrm`／無背光
 * **先檢查**：確認主要驅動確為 `i915` 且背光裝置存在：`lsmod | grep i915`、`readlink /sys/class/drm/card*/device/driver`、`ls /sys/class/backlight/`。
@@ -290,9 +318,9 @@ backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
 
 **Fedora（傳統 BLS）：核心參數為每個 BLS 條目經 `grubby` 設定**
 
-單獨使用 `grub2-mkconfig` 在此**不可靠**：若未通過支援的 `--update-bls-cmdline` 處理，它可能不改變 BLS 條目，而依 `GRUB_CMDLINE_LINUX` 重寫也可能捨棄僅經 grubby 加入的參數——因此請最後執行 `grubby` 並驗證。請先儲存目前參數（BLS／`grubby` 編輯包含手動編輯，皆**不在**安裝清單中）。此基線只寫入一次、永不覆寫；請以 `sudo less /var/backups/chell/grubby-before.txt` 讀取。任何之後／目前的快照請寫入不同檔案，例如 `/var/backups/chell/grubby-current.txt`。
+單獨使用 `grub2-mkconfig` 在此**不可靠**：若未通過支援的 `--update-bls-cmdline` 處理，它可能不改變 BLS 條目，而依 `GRUB_CMDLINE_LINUX` 重寫也可能捨棄僅經 grubby 加入的參數——因此請最後執行 `grubby` 並驗證。請先儲存目前參數（BLS／`grubby` 編輯包含手動編輯，皆**不在**安裝清單中）。此基線只寫入一次、永不覆寫；請以 `sudo less /var/backups/chell/grubby-before.txt` 讀取。供後續 kernel 使用的各 kernel 變更前記錄位於 `/var/backups/chell/grubby-before.d/`（同樣只寫入一次）。任何之後／目前的快照請寫入不同檔案，例如 `/var/backups/chell/grubby-current.txt`。
 
-**（a）一般顯示修復**（移除 `nomodeset`、驗證、重建；若基線無法儲存則跳過修復）：
+**（a）一般顯示修復**（移除 `nomodeset`、驗證、重建；若基線或已驗證的各 kernel 記錄無法儲存則跳過修復）：
 
 ```bash
 if sudo install -d -m 700 /var/backups/chell &&
@@ -300,18 +328,46 @@ if sudo install -d -m 700 /var/backups/chell &&
      { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
        [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
        mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
-  kernel="$(sudo grubby --default-kernel)" &&
+  kernel="$(sudo grubby --default-kernel)"
+  info="$(sudo grubby --info="$kernel" 2>/dev/null)"
+  cur_args="$(printf '%s\n' "$info" | sed -n 's/^args=//p')"
+  record="/var/backups/chell/grubby-before.d/$(basename "$kernel").txt"
+  in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
+  ' /var/backups/chell/grubby-before.txt)"
+  if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
+    echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
+    false
+  elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
+    echo "nomodeset is not set on $kernel - nothing to do."
+  elif [ -n "$in_baseline" ] ||
+    { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
+      { sudo test -e "$record" ||
+        { printf '%s\n' "$info" | sudo tee "$record.tmp" >/dev/null &&
+          sudo test -s "$record.tmp" &&
+          sudo mv -n "$record.tmp" "$record"; }; } &&
+      sudo test -s "$record" &&
+      sudo grep -qxF "kernel=\"$kernel\"" "$record" &&
+      [ "$(sudo sed -n 's/^args=//p' "$record")" = "$cur_args" ]; }; then
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
-    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
-    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
-    sudo dracut --regenerate-all --force
+      info="$(sudo grubby --info="$kernel")" &&
+      printf '%s\n' "$info" | grep -E '^kernel=' &&
+      args_line="$(printf '%s\n' "$info" | grep -E '^args=')" &&
+      printf '%s\n' "$args_line" &&
+      ! printf '%s\n' "$args_line" | grep -qw nomodeset &&
+      sudo dracut --regenerate-all --force
+  else
+    echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
+    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    false
+  fi
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
   false
 fi
 ```
 
-`--update-kernel="$kernel"` 僅改變一個明確的 BLS 條目：它不會改寫共用的預設值（`/etc/kernel/cmdline`、`GRUB_CMDLINE_LINUX`），且當 kernel 更新建立新條目時該變更即遺失——請在 kernel 更新後重新套用。除非你自己有那些共用預設值的變更前記錄，否則此處絕不使用 `ALL`。請依已儲存檔案、逐參數僅還原**你自己的**變更：僅在已儲存檔案中原有 `nomodeset` 且你已移除它時，才經由該確切 kernel 路徑重新加入：
+`--update-kernel="$kernel"` 僅改變一個明確的 BLS 條目：它不會改寫共用的預設值（`/etc/kernel/cmdline`、`GRUB_CMDLINE_LINUX`），且當 kernel 更新建立新條目時該變更即遺失——請在 kernel 更新後重新套用。除非你自己有那些共用預設值的變更前記錄，否則此處絕不使用 `ALL`。請依已儲存基線或各 kernel 記錄、逐參數僅還原**你自己的**變更：僅在已儲存記錄中原有 `nomodeset` 且你已移除它時，才經由該確切 kernel 路徑重新加入：
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt   # 與目前條目比對
@@ -322,10 +378,15 @@ baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
   { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print; exit } }
 ' /var/backups/chell/grubby-before.txt)"
 if [ -z "$baseline" ]; then
-  echo "STOP: $kernel is not in the saved baseline - not re-adding nomodeset." >&2
+  baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print; exit } }
+  ' "/var/backups/chell/grubby-before.d/$(basename "$kernel").txt" 2>/dev/null)"
+fi
+if [ -z "$baseline" ]; then
+  echo "STOP: $kernel is not in the saved baseline or a per-kernel record - not re-adding nomodeset." >&2
   false
 elif ! printf '%s\n' "$baseline" | grep -E '^args=' | grep -qw nomodeset; then
-  echo "STOP: nomodeset was not in the baseline for $kernel - not re-adding it." >&2
+  echo "STOP: nomodeset was not in the saved record for $kernel - not re-adding it." >&2
   false
 else
   sudo grubby --update-kernel="$kernel" --args="nomodeset" &&

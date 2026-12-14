@@ -52,7 +52,7 @@ Removes: (list order is not execution order)
    final successful regeneration and initramfs rebuild per the canonical
    §9 note in the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md)
    (Debian/Ubuntu: `sudo update-grub` + `sudo update-initramfs -u -k all`;
-   Fedora: read the baseline with `sudo less /var/backups/chell/grubby-before.txt` (never re-save over it), restore only the exact entries/tokens that differ per entry (see the restore details after this list), then `sudo dracut --regenerate-all --force`;
+   Fedora: read the baseline with `sudo less /var/backups/chell/grubby-before.txt` and the per-kernel records under `/var/backups/chell/grubby-before.d/` (never re-save over either), restore only the exact entries/tokens that differ per entry (see the restore details after this list), then `sudo dracut --regenerate-all --force`;
    openSUSE: `sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`;
    Arch: `sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`;
    NixOS: restore `boot.kernelParams` / `boot.extraModprobeConfig` in `configuration.nix` + `sudo nixos-rebuild switch`;
@@ -92,7 +92,8 @@ Removes: (list order is not execution order)
    `/etc/udev/rules.d/` still references `GROUP="plugdev"`.
 
 Fedora BLS/`grubby` restore (only entries/tokens that differ from the
-baseline saved once by QUICKSTART/§9; the baseline is never overwritten):
+baseline saved once by QUICKSTART/§9, or from a per-kernel record for a
+kernel installed later; no record is ever overwritten):
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt
@@ -103,6 +104,8 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
   [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
   mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
   sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
+  # kernels installed after the baseline: their pre-change records
+  sudo grep -H -E '^(kernel|args)=' /var/backups/chell/grubby-before.d/*.txt 2>/dev/null
   # per entry, restore only the exact tokens that differ (never use
   # --update-kernel=ALL to restore: it rewrites every entry):
   sudo grubby --info=ALL | grep -E '^(kernel|args)='
@@ -123,10 +126,13 @@ fi
 
 The block stops if the baseline is missing or empty, or if
 `/var/backups/chell/grubby-current.txt` is missing or empty.
-Entries that are not in the baseline (e.g. a kernel installed later) have
-no recorded pre-change state - do not guess; compare with the distro
-defaults or your own record and edit only what you can justify. If
-`/var/backups/chell/grubby-before.txt` itself is missing, nothing was
+Entries that are not in the baseline (e.g. a kernel installed later):
+check `/var/backups/chell/grubby-before.d/vmlinuz-<version>.txt` first -
+the repair saves a verified pre-edit record there before first editing
+such a kernel and never overwrites it. If a record exists, restore from it
+per entry with the exact kernel path; if not, do not guess - compare with
+the distro defaults or your own record and edit only what you can justify.
+If `/var/backups/chell/grubby-before.txt` itself is missing, nothing was
 recorded: do not guess the old arguments; reconstruct them from your own
 record or the distro defaults, regenerate, and verify with
 `cat /proc/cmdline`.

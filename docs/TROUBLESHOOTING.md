@@ -38,10 +38,10 @@ backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
 ```
 
 **Fedora BLS example**: save the pre-change arguments first (the
-canonical baseline path is never overwritten; see §9); the repair is
-skipped if the baseline cannot be saved. It changes only one explicit
-entry (the current default kernel), so re-apply it after kernel
-updates.
+baseline and the per-kernel records are never overwritten; see §9);
+the repair is skipped if no verified pre-edit record can be saved. It
+changes only one explicit entry (the current default kernel), so
+re-apply it after kernel updates.
 
 ```bash
 if sudo install -d -m 700 /var/backups/chell &&
@@ -49,11 +49,39 @@ if sudo install -d -m 700 /var/backups/chell &&
      { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
        [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
        mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
-  kernel="$(sudo grubby --default-kernel)" &&
+  kernel="$(sudo grubby --default-kernel)"
+  info="$(sudo grubby --info="$kernel" 2>/dev/null)"
+  cur_args="$(printf '%s\n' "$info" | sed -n 's/^args=//p')"
+  record="/var/backups/chell/grubby-before.d/$(basename "$kernel").txt"
+  in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
+  ' /var/backups/chell/grubby-before.txt)"
+  if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
+    echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
+    false
+  elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
+    echo "nomodeset is not set on $kernel - nothing to do."
+  elif [ -n "$in_baseline" ] ||
+    { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
+      { sudo test -e "$record" ||
+        { printf '%s\n' "$info" | sudo tee "$record.tmp" >/dev/null &&
+          sudo test -s "$record.tmp" &&
+          sudo mv -n "$record.tmp" "$record"; }; } &&
+      sudo test -s "$record" &&
+      sudo grep -qxF "kernel=\"$kernel\"" "$record" &&
+      [ "$(sudo sed -n 's/^args=//p' "$record")" = "$cur_args" ]; }; then
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
-    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
-    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
-    sudo dracut --regenerate-all --force
+      info="$(sudo grubby --info="$kernel")" &&
+      printf '%s\n' "$info" | grep -E '^kernel=' &&
+      args_line="$(printf '%s\n' "$info" | grep -E '^args=')" &&
+      printf '%s\n' "$args_line" &&
+      ! printf '%s\n' "$args_line" | grep -qw nomodeset &&
+      sudo dracut --regenerate-all --force
+  else
+    echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
+    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    false
+  fi
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
   false
@@ -69,7 +97,9 @@ rebuild, verify the active boot entry, and reboot only if both
 succeeded (complete literals for openSUSE, Arch, NixOS and systemd-boot
 are in the canonical §9 note below). After reboot, verify
 `cat /proc/cmdline` shows no `nomodeset` and `lsmod | grep i915` shows
-`i915`.
+`i915`. If the Fedora block prints `STOP`, it could not prove the
+pre-edit state - do not edit kernel arguments; inspect the record and
+the baseline and reconcile by hand.
 
 ### 3. `xrandr` shows only `None-1` / `simpledrm` / no backlight
 
@@ -506,12 +536,15 @@ grubby-only arguments — so run `grubby` **last** and verify. Save the
 current arguments first (BLS/`grubby` edits, including manual ones, are
 **not** in the install manifest). This baseline is written once and
 never overwritten; read it with
-`sudo less /var/backups/chell/grubby-before.txt`. Any later/current
-snapshot goes to a different file, e.g.
+`sudo less /var/backups/chell/grubby-before.txt`. Per-kernel pre-edit
+records for later kernels live in
+`/var/backups/chell/grubby-before.d/` (also write-once). Any
+later/current snapshot goes to a different file, e.g.
 `/var/backups/chell/grubby-current.txt`.
 
 **(a) Normal graphics repair** (remove `nomodeset`, verify, rebuild;
-the repair is skipped if the baseline cannot be saved):
+the repair is skipped if the baseline or a verified per-kernel record
+cannot be saved):
 
 ```bash
 if sudo install -d -m 700 /var/backups/chell &&
@@ -519,11 +552,39 @@ if sudo install -d -m 700 /var/backups/chell &&
      { grubby --info=ALL > /var/backups/chell/grubby-before.txt.tmp &&
        [ -s /var/backups/chell/grubby-before.txt.tmp ] &&
        mv /var/backups/chell/grubby-before.txt.tmp /var/backups/chell/grubby-before.txt; }'; then
-  kernel="$(sudo grubby --default-kernel)" &&
+  kernel="$(sudo grubby --default-kernel)"
+  info="$(sudo grubby --info="$kernel" 2>/dev/null)"
+  cur_args="$(printf '%s\n' "$info" | sed -n 's/^args=//p')"
+  record="/var/backups/chell/grubby-before.d/$(basename "$kernel").txt"
+  in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
+  ' /var/backups/chell/grubby-before.txt)"
+  if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
+    echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
+    false
+  elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
+    echo "nomodeset is not set on $kernel - nothing to do."
+  elif [ -n "$in_baseline" ] ||
+    { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
+      { sudo test -e "$record" ||
+        { printf '%s\n' "$info" | sudo tee "$record.tmp" >/dev/null &&
+          sudo test -s "$record.tmp" &&
+          sudo mv -n "$record.tmp" "$record"; }; } &&
+      sudo test -s "$record" &&
+      sudo grep -qxF "kernel=\"$kernel\"" "$record" &&
+      [ "$(sudo sed -n 's/^args=//p' "$record")" = "$cur_args" ]; }; then
     sudo grubby --update-kernel="$kernel" --remove-args="nomodeset" &&
-    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
-    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw nomodeset &&
-    sudo dracut --regenerate-all --force
+      info="$(sudo grubby --info="$kernel")" &&
+      printf '%s\n' "$info" | grep -E '^kernel=' &&
+      args_line="$(printf '%s\n' "$info" | grep -E '^args=')" &&
+      printf '%s\n' "$args_line" &&
+      ! printf '%s\n' "$args_line" | grep -qw nomodeset &&
+      sudo dracut --regenerate-all --force
+  else
+    echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
+    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    false
+  fi
 else
   echo "Baseline was not saved - aborting without changing kernel arguments." >&2
   false
@@ -535,9 +596,9 @@ does not rewrite the shared defaults (`/etc/kernel/cmdline`,
 `GRUB_CMDLINE_LINUX`), and the change is lost when a kernel update
 creates a new entry - re-apply it after kernel updates. Never use
 `ALL` here unless you have your own pre-change record of those shared
-defaults. Restore **only your own** changes per the saved file, per
-token: re-add `nomodeset` only if the saved file had it and you removed
-it, via that exact kernel path:
+defaults. Restore **only your own** changes per the saved baseline or
+per-kernel record, per token: re-add `nomodeset` only if the saved
+record had it and you removed it, via that exact kernel path:
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt   # compare with the current entries
@@ -548,10 +609,15 @@ baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
   { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print; exit } }
 ' /var/backups/chell/grubby-before.txt)"
 if [ -z "$baseline" ]; then
-  echo "STOP: $kernel is not in the saved baseline - not re-adding nomodeset." >&2
+  baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print; exit } }
+  ' "/var/backups/chell/grubby-before.d/$(basename "$kernel").txt" 2>/dev/null)"
+fi
+if [ -z "$baseline" ]; then
+  echo "STOP: $kernel is not in the saved baseline or a per-kernel record - not re-adding nomodeset." >&2
   false
 elif ! printf '%s\n' "$baseline" | grep -E '^args=' | grep -qw nomodeset; then
-  echo "STOP: nomodeset was not in the baseline for $kernel - not re-adding it." >&2
+  echo "STOP: nomodeset was not in the saved record for $kernel - not re-adding it." >&2
   false
 else
   sudo grubby --update-kernel="$kernel" --args="nomodeset" &&

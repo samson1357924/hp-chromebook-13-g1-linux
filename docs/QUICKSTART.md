@@ -53,6 +53,11 @@ else
 fi
 ```
 
+Kernels installed later are not in this baseline: the §9(a) repair block in
+the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md) saves a per-kernel
+record under `/var/backups/chell/grubby-before.d/` before it first edits such
+a kernel, and never overwrites it.
+
 1. **Graphics**: If you installed via safe graphics, run `bash ./scripts/fix-graphics.sh`
    first to enable `i915` acceleration. Script scope: in its `nomodeset`
    branch it attempts Debian/Arch GRUB regeneration and a Debian
@@ -60,7 +65,7 @@ fi
    the modprobe conf, and `power/install-power.sh` writes the same
    modprobe conf with no rebuild
    — so finish manually on every distro, with all files in place first:
-   Fedora — save the pre-change baseline once with the block above (it is never overwritten), then remove `nomodeset` with `kernel="$(sudo grubby --default-kernel)" && sudo grubby --update-kernel="$kernel" --remove-args="nomodeset"` (one explicit entry only: re-apply after kernel updates; use `--update-kernel=ALL` only if you have your own record of `/etc/kernel/cmdline` and `GRUB_CMDLINE_LINUX`);
+   Fedora — save the pre-change baseline once with the block above (it is never overwritten), then run the guarded Fedora block in §9(a) of the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md) to remove `nomodeset`: it saves and verifies the per-kernel record first, changes one explicit entry only, verifies the entry and rebuilds initramfs (one explicit entry only: re-apply after kernel updates; use `--update-kernel=ALL` only if you have your own record of `/etc/kernel/cmdline` and `GRUB_CMDLINE_LINUX`);
    Debian/Ubuntu, Arch and openSUSE — back up first, then chain the edit
    with regeneration, e.g. Debian/Ubuntu:
    `backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)"; [ ! -e "$backup" ] && sudo cp -a /etc/default/grub "$backup" && sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo update-initramfs -u`

@@ -44,7 +44,7 @@ bash setup.sh --uninstall
 4. 移除 EC 工具、電池保護服務（已設定的上限，預設 90%，有效 20-95）與
    `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
-   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線（絕不重新覆寫），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
+   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線，並讀取 `/var/backups/chell/grubby-before.d/` 下的各 kernel 記錄（絕不重新覆寫兩者），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
    之後的後備清理還會無條件移除 `/usr/local/bin/chell-cdclk-fix.sh` 與
    `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
    剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
@@ -66,7 +66,7 @@ bash setup.sh --uninstall
    保留；若 `/etc/udev/rules.d/` 仍有其他規則引用 `GROUP="plugdev"`，也會保留。
 
 Fedora BLS/`grubby` 還原（僅還原與 QUICKSTART／第 9 節儲存一次的基線不同的
-條目／參數；基線絕不覆寫）：
+條目／參數，或與後來安裝 kernel 的個別記錄不同者；任何記錄絕不覆寫）：
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt
@@ -77,6 +77,8 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
   [ -s /var/backups/chell/grubby-current.txt.tmp ] &&
   mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
   sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
+  # 基線之後安裝的 kernel：其變更前記錄
+  sudo grep -H -E '^(kernel|args)=' /var/backups/chell/grubby-before.d/*.txt 2>/dev/null
   # 逐條目，僅還原實際不同的參數（絕不使用
   # --update-kernel=ALL 還原：它會重寫所有條目）：
   sudo grubby --info=ALL | grep -E '^(kernel|args)='
@@ -96,9 +98,11 @@ fi
 ```
 
 若基線缺失或為空，或 `/var/backups/chell/grubby-current.txt` 缺失或為空，
-區塊會停止。不在基線中的
-條目（例如後來安裝的 kernel）沒有已記錄的變更前狀態——不要猜測；請與發行版
-預設值或自己的記錄比對，只編輯您能證明的內容。若基線檔案
+區塊會停止。不在基線中的條目（例如後來安裝的 kernel）：請先檢查
+`/var/backups/chell/grubby-before.d/vmlinuz-<version>.txt`——修復流程會在首次
+編輯該 kernel 前，於該處儲存經驗證的變更前記錄，且絕不覆寫。若記錄存在，
+請依該記錄逐條目還原，並使用確切的 kernel 路徑；若不存在，不要猜測——請與
+發行版預設值或自己的記錄比對，只編輯您能證明的內容。若基線檔案
 `/var/backups/chell/grubby-before.txt` 本身不存在，代表沒有任何已記錄的
 內容可還原：不要猜測舊參數；請依自己的記錄或發行版預設值重建、重新產生，
 並以 `cat /proc/cmdline` 驗證。
