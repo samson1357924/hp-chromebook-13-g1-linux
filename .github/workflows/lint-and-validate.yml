@@ -4,8 +4,7 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
-    # feat/syscheck-tier-gating-42 drops when #57/#64 retarget to main.
-    branches: [ main, master, feat/syscheck-tier-gating-42 ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 concurrency:

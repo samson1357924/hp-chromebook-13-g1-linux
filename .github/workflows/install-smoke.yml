@@ -13,8 +13,7 @@ on:
       - 'tests/**'
       - '.github/workflows/install-smoke.yml'
   pull_request:
-    # feat/syscheck-tier-gating-42 drops when #57/#64 retarget to main.
-    branches: [ main, master, feat/syscheck-tier-gating-42 ]
+    branches: [ main, master ]
     paths:
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
