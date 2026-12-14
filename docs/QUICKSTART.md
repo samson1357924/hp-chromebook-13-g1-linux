@@ -31,6 +31,7 @@ bash setup.sh --all
 | **Hardware diagnostics** | `bash setup.sh --check` or `bash ./scripts/detect-hardware.sh` |
 | **Diagnostic bundle** | `bash setup.sh --sysreport` |
 | **Dry-run preview** | `bash setup.sh --all --dry-run` |
+| **Unverified hardware (gate #42)** | Mutating installs require exact-tier Chell DMI (`product_name` Chell (any vendor); or HP-family vendor + `chromebook 13 g1` product sequence (incl. full `HP Chromebook 13 G1`; HP-family incl. prefix variants like HP Inc); or board Chell when product is empty/generic) and refuse otherwise; `--check`/`--uninstall` stay available. Override deliberately with `bash setup.sh --all --allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`. Keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google Chell/Glados/Lars/Dratini/Hatch; HP/Hewlett-Packard Chell, `HP Chromebook 13 G1`, c640) — board/family-only Lars/Glados does not qualify; raw vendor/product case and hyphenation must also match the shipped hwdb rules (e.g. `Lars` not `lars`, `Hewlett-Packard` with hyphen), other spellings need `--allow-unverified`. A `CROS_DMI_DIR` fixture counts as simulated and also needs opt-in for a real install; `--dry-run` preview is OK without it. |
 | **Uninstall & rollback** | `bash setup.sh --uninstall` |
 
 ## 📝 After Install

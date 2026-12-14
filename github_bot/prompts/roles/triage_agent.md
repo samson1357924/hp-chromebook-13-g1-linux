@@ -31,6 +31,7 @@ If a claim cannot be grounded, write `NOT_ENOUGH_INFO`.
   - Check 6: Headphone plugged vs unplugged auto-switch behavior (NAU8825 vs SSM4567) — not fully verified.
   - Check 7: `dmesg | grep -i avs` showing firmware load error or `snd_soc_avs` probe failure? (DMIC NHLT warnings `Endpoint format configuration not found` are harmless.)
   - Note: `alsa-ucm-conf` package updates overwrite the patched UCM HiFi files and reintroduce the failure — re-run `sudo ./audio/install-audio.sh --install`.
+  - Note: the sysreport bundle no longer carries `pw-dump` profile evidence (`audio/pw-dump.txt` is `node.name` fragments only — collect a live `pw-dump`/`EnumProfile` if needed) and `audio/wpctl.txt` is minimized to Sinks/Sources (`<DEVICE>` for unknown devices).
 
 ### 2. 🖐️ Fingerprint Subsystem — NONE (Chell has no sensor; check /dev/cros_ec only)
 - **Symptom: Fingerprint sensor not detected (expected — Chell has no fingerprint hardware)**:
@@ -91,7 +92,7 @@ REPORTER_NEXT_STEPS
   - `./scripts/detect-hardware.sh`
   - `./audio/diagnose-audio.sh`
   - `./scripts/check-s0ix.sh`
-  - `./scripts/sysreport.sh` (generates full `chell-diagnostic-*.tar.gz` bundle)
+  - `./scripts/sysreport.sh` (generates full `chell-diagnostic-*.tar.gz` bundle; review it for personal data before sharing; bundle `pw-dump.txt`/`wpctl.txt` are minimized — collect live `pw-dump` profile evidence if needed)
 
 MAINTAINER_NEXT_STEPS
 - Short actionable checklist for maintainers. No auto-close without verification.

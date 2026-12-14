@@ -205,7 +205,7 @@ are in the canonical §9 note below). After reboot, verify
   `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` scancode mapping. The default
   `systemd-hwdb` mapping provides ChromeOS/media actions (Back, Forward,
   Refresh, Fullscreen/F11, Overview/Scale, Brightness, Mute, Volume) — it
-  does **not** emit F1-F10 by itself.
+  does **not** emit F1-F10 by itself. (#42 gate: see 'Install refused' below)
 * **Solution**:
 
   ```bash
@@ -1061,6 +1061,7 @@ your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 
 ## 📌 Other
 
+* **Install refused: "refusing to mutate unverified hardware"**: the #42 DMI gate blocks system mutations unless exact-tier Chell DMI is detected (`product_name` `Chell` (any vendor), or `HP Chromebook 13 G1` with an HP-family anchored vendor including `HP`/`Hewlett-Packard` prefix variants; board is decisive only if product is empty/generic); related Lars/Glados hardware is blocked except keyboard (see below); diagnostics (`--check`) and uninstall/rollback remain available. If you intentionally want device-specific settings on another machine, re-run with `--allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1` (e.g. `bash setup.sh --all --allow-unverified`). Keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google `Chell`/`Glados`/`Lars`/`Dratini`/`Hatch`; HP/Hewlett-Packard `Chell`, `HP Chromebook 13 G1`, `c640`) — board/family-only Lars/Glados does not qualify; raw vendor/product case and hyphenation must also match the shipped hwdb rules (e.g. `Lars` not `lars`, `Hewlett-Packard` with hyphen), other spellings need `--allow-unverified`. A `CROS_DMI_DIR` fixture counts as simulated (not a real DMI source) and also needs `--allow-unverified` for a real install (dry-run preview is OK without it). Put the flag after `sudo` (`sudo bash setup.sh --all --allow-unverified`); `VAR=1 sudo ...` is stripped by default sudoers `env_reset` (use the flag or `sudo env VAR=1 ...`, e.g. `sudo env CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`).
 * **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind;
   after disconnecting, reload with
   `sudo modprobe -r iwlmvm iwlwifi && sudo modprobe iwlmvm`, or reboot.

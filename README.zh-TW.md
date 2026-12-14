@@ -73,6 +73,7 @@ chmod +x setup.sh
 | 顯示修復（移除 nomodeset） | `./setup.sh --graphics` 或 `./scripts/fix-graphics.sh` |
 | 硬體檢測 | `./setup.sh --check` |
 | 預覽模式 | `./setup.sh --all --dry-run` |
+| 未驗證硬體 | `./setup.sh --all --allow-unverified`（閘門 #42；見[快速上手](docs/zh-TW/QUICKSTART.md)） |
 | 解除安裝與還原 | `./setup.sh --uninstall` |
 
 安裝後：`aplay -l` → `AVS I2S SSM4567` / `AVS I2S NAU8825` / `AVS HDMI`（PCM device `0`）；`arecord -l` → `AVS DMIC`（PCM device `0`）；`wpctl status` → `* Built-in Speakers (SSM4567)` + `Internal Digital Mic (DMIC)`，`lsmod | grep i915` → 已載入，`cat /sys/kernel/debug/dri/1/i915_display_info | grep CDCLK` → `450000`。

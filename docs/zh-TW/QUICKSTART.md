@@ -35,6 +35,7 @@ bash setup.sh --all
 | **系統硬體綜合診斷** | `bash setup.sh --check` 或 `bash ./scripts/detect-hardware.sh` |
 | **診斷封包** | `bash setup.sh --sysreport` |
 | **預覽所有變更 (Dry-Run)** | `bash setup.sh --all --dry-run` |
+| **未驗證硬體（閘門 #42）** | 具系統變更的安裝僅接受精確層級的 Chell DMI（`product_name` 為 Chell（任何廠商）；或 HP 家族廠商＋`chromebook 13 g1` product 序列（包含完整字串 `HP Chromebook 13 G1`；HP 家族包含 HP Inc 等前綴變體）；或 product 為空／泛用值時以 board Chell 判斷），否則拒絕；`--check`／`--uninstall` 仍可使用。如需刻意覆寫，請使用 `bash setup.sh --all --allow-unverified` 或 `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`。只安裝鍵盤時，僅當 `sys_vendor`＋`product_name` 符合已出貨 hwdb 規則（Google 的 Chell／Glados／Lars／Dratini／Hatch；HP／Hewlett-Packard 的 Chell、`HP Chromebook 13 G1`、c640）才不需 opt-in——僅憑 board／family 判斷為 Lars／Glados 並不符合資格；原始 `sys_vendor`／`product_name` 的大小寫與連字號也必須符合已出貨 hwdb 規則（例如 `Lars` 而非 `lars`、`Hewlett-Packard` 須含連字號），其他拼法需 `--allow-unverified`。`CROS_DMI_DIR` 測試替身視為模擬來源，同樣需要 opt-in 才能執行真實安裝；dry-run 預覽則可免。 |
 | **一鍵解除安裝與還原** | `bash setup.sh --uninstall` |
 
 ## 📝 安裝後事項

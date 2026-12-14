@@ -142,3 +142,19 @@ Note: `speaker-test -D hw:SSM4567,0` needs `-c2`; mono WAV via `hw` fails, use `
 cat /tmp/audio-report.txt   # attach to issue
 ./scripts/sysreport.sh      # full bundle
 ```
+
+Review any report or bundle for personal data before sharing it: redaction
+reduces common identifiers but is not a guarantee of anonymity.
+Bundle contents have changed accordingly: `audio/pw-dump.txt` now holds
+line-delimited `node.name` fragments (not JSON; use a live `pw-dump` for
+device profiles/`EnumProfile`), and `audio/wpctl.txt` is minimized to
+Audio Sinks/Sources: retained devices are emitted as canonical labels
+derived from matched Chell/system phrases or chip tokens; free-text
+personal descriptions are not shipped, and unknown device names are shown
+as `<DEVICE>`. If the bundle was run with `sudo`, it is
+root-owned with mode `0600` — prefer running without `sudo`, or from your
+normal login shell run
+`sudo chown "${USER:-$(id -un)}" "<exact-bundle-path>"` (substituting the
+exact path printed by `sysreport.sh`, not a wildcard) or copy it via
+`sudo install -o "$(id -un)" -m 0600 -- "<exact-bundle-path>" "$HOME/Downloads/"`
+before attaching it from a non-root browser.
