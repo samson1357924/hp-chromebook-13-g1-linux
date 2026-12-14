@@ -31,13 +31,13 @@ bash setup.sh --all
 | **Hardware diagnostics** | `bash setup.sh --check` or `bash ./scripts/detect-hardware.sh` |
 | **Diagnostic bundle** | `bash setup.sh --sysreport` |
 | **Dry-run preview** | `bash setup.sh --all --dry-run` |
-| **Unverified hardware (gate #42)** | Mutating installs require exact-tier Chell DMI (`product_name` Chell (any vendor); or HP-family vendor + `chromebook 13 g1` product sequence (incl. full `HP Chromebook 13 G1`; HP-family incl. prefix variants like HP Inc); or board Chell when product is empty/generic) and refuse otherwise; `--check`/`--uninstall` stay available. Override deliberately with `bash setup.sh --all --allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`. Keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google Chell/Glados/Lars/Dratini/Hatch; HP/Hewlett-Packard Chell, `HP Chromebook 13 G1`, c640) — board/family-only Lars/Glados does not qualify; raw vendor/product case and hyphenation must also match the shipped hwdb rules (e.g. `Lars` not `lars`, `Hewlett-Packard` with hyphen), other spellings need `--allow-unverified`. A `CROS_DMI_DIR` fixture counts as simulated and also needs opt-in for a real install; `--dry-run` preview is OK without it. |
+| **Unverified hardware (gate #42)** | Mutating installs require exact-tier Chell DMI (`product_name` Chell (any vendor); or HP-family vendor + `chromebook 13 g1` product sequence (incl. full `HP Chromebook 13 G1`; HP-family incl. prefix variants like HP Inc); or board Chell when product is empty/generic) and refuse otherwise; `--check`/`--uninstall` stay available. Override deliberately with `bash setup.sh --all --allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`. Beyond the exact tier, keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google Chell/Glados/Lars/Dratini/Hatch; HP/Hewlett-Packard Chell, `HP Chromebook 13 G1`, c640) — board/family-only Lars/Glados does not qualify; raw vendor/product case and hyphenation must also match the shipped hwdb rules (e.g. `Lars` not `lars`, `Hewlett-Packard` with hyphen), other spellings need `--allow-unverified`. A `CROS_DMI_DIR` fixture counts as simulated and also needs opt-in for a real install; `--dry-run` preview is OK without it. |
 | **Uninstall & rollback** | `bash setup.sh --uninstall` |
 
 ## 📝 After Install
 
 Fedora only: save the pre-change baseline once before any manual `grubby`
-change (the guarded write never overwrites it; if the block reports that
+change (the guarded write never overwrites a non-empty baseline; if the block reports that
 the baseline was not saved, stop and do not change kernel arguments):
 
 ```bash
@@ -65,7 +65,7 @@ a kernel, and never overwrites it.
    the modprobe conf, and `power/install-power.sh` writes the same
    modprobe conf with no rebuild
    — so finish manually on every distro, with all files in place first:
-   Fedora — save the pre-change baseline once with the block above (it is never overwritten), then run the guarded Fedora block in §9(a) of the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md) to remove `nomodeset`: it saves and verifies the per-kernel record first, changes one explicit entry only, verifies the entry and rebuilds initramfs (one explicit entry only: re-apply after kernel updates; use `--update-kernel=ALL` only if you have your own record of `/etc/kernel/cmdline` and `GRUB_CMDLINE_LINUX`);
+   Fedora — save the pre-change baseline once with the block above (a non-empty baseline is never overwritten), then run the guarded Fedora block in §9(a) of the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md) to remove `nomodeset`: it saves and verifies the per-kernel record first, changes one explicit entry only, verifies the entry and rebuilds initramfs (one explicit entry only: re-apply after kernel updates; use `--update-kernel=ALL` only if you have your own record of `/etc/kernel/cmdline` and `GRUB_CMDLINE_LINUX`);
    Debian/Ubuntu, Arch and openSUSE — back up first, then chain the edit
    with regeneration, e.g. Debian/Ubuntu:
    `backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)"; [ ! -e "$backup" ] && sudo cp -a /etc/default/grub "$backup" && sudo sed -i 's/ *nomodeset//g' /etc/default/grub && sudo update-grub && sudo update-initramfs -u`

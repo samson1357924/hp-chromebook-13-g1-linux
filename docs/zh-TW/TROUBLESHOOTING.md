@@ -1,4 +1,4 @@
-<!-- markdownlint-disable MD013 MD022 MD031 MD032 MD037 -->
+<!-- markdownlint-disable MD013 MD022 MD031 MD032 MD037 MD029 -->
 
 [English](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/README.md) | [繁體中文](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/README.zh-TW.md)
 
@@ -38,7 +38,7 @@ backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
   sudo update-initramfs -u
 ```
 
-**Fedora BLS 範例**：請先儲存變更前的參數（基線與各 kernel 記錄永不覆寫；見第 9 節）；若無法儲存任何已驗證的變更前記錄，則跳過修復。此修復僅改變一個明確的條目（目前的預設 kernel），所以 kernel 更新後請重新套用。
+**Fedora BLS 範例**：請先儲存變更前的參數（非空基線與各 kernel 記錄永不覆寫；見第 9 節）；若無法儲存任何已驗證的變更前記錄，則跳過修復。此修復僅改變一個明確的條目（目前的預設 kernel），所以 kernel 更新後請重新套用。
 
 ```bash
 if sudo install -d -m 700 /var/backups/chell &&
@@ -53,11 +53,25 @@ if sudo install -d -m 700 /var/backups/chell &&
   in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
     { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
   ' /var/backups/chell/grubby-before.txt)"
+  baseline_args="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { for (j = 1; j <= n; j++) if (lines[j] ~ /^args=/) { print substr(lines[j], 6); exit } } }
+  ' /var/backups/chell/grubby-before.txt)"
   if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
     echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
     false
+  elif ! printf '%s\n' "$info" | grep -qE '^args='; then
+    echo "STOP: cannot read the args line for $kernel - nothing changed." >&2
+    false
   elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
-    echo "nomodeset is not set on $kernel - nothing to do."
+    if sudo test -e "$record"; then
+      echo "nomodeset is already removed from $kernel - the initramfs rebuild may still be pending; rerunning it."
+      sudo dracut --regenerate-all --force
+    else
+      echo "nomodeset is not set on $kernel - nothing to do."
+    fi
+  elif [ -n "$in_baseline" ] && [ "$baseline_args" != "$cur_args" ]; then
+    echo "STOP: saved baseline args for $kernel differ from the current entry - reconcile by hand before retrying." >&2
+    false
   elif [ -n "$in_baseline" ] ||
     { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
       { sudo test -e "$record" ||
@@ -76,7 +90,7 @@ if sudo install -d -m 700 /var/backups/chell &&
       sudo dracut --regenerate-all --force
   else
     echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
-    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    echo "If $record exists, inspect it and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
     false
   fi
 else
@@ -85,7 +99,7 @@ else
 fi
 ```
 
-此腳本僅在 `nomodeset` 分支中，於寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生與 Debian initramfs 更新，兩者皆容忍失敗（`|| true`）——因此執行腳本或手動編輯後，請先安裝／還原所有檔案，再執行**一次**最終的成功重新產生與 initramfs 重建、驗證實際啟動條目，僅在兩者都成功時才重新開機（openSUSE、Arch、NixOS 與 systemd-boot 的完整指令見下方第 9 節正典說明）。重新開機後，請驗證 `cat /proc/cmdline` 中已無 `nomodeset`，且 `lsmod | grep i915` 顯示 `i915`。若 Fedora 區塊輸出 `STOP`，表示它無法證明變更前狀態——請勿編輯 kernel 參數；請檢查記錄與基線並手動核對。
+此腳本僅在 `nomodeset` 分支中，於寫入 modprobe conf 之前嘗試 Debian/Arch GRUB 重新產生與 Debian initramfs 更新，兩者皆容忍失敗（`|| true`）——因此執行腳本或手動編輯後，請先安裝／還原所有檔案，再執行**一次**最終的成功重新產生與 initramfs 重建、驗證實際啟動條目，僅在兩者都成功時才重新開機（openSUSE、Arch、NixOS 與 systemd-boot 的完整指令見下方第 9 節標準程序）。重新開機後，請驗證 `cat /proc/cmdline` 中已無 `nomodeset`，且 `lsmod | grep i915` 顯示 `i915`。若 Fedora 區塊輸出 `STOP`，表示它無法證明變更前狀態——請勿編輯 kernel 參數；請檢查記錄與基線並手動核對。
 
 ### 3. `xrandr` 只顯示 `None-1`／`simpledrm`／無背光
 * **先檢查**：確認主要驅動確為 `i915` 且背光裝置存在：`lsmod | grep i915`、`readlink /sys/class/drm/card*/device/driver`、`ls /sys/class/backlight/`。
@@ -93,7 +107,7 @@ fi
 * **注意事項**：`xrandr` 只反映 X11／XWayland 輸出——在 Wayland session 下它只顯示 XWayland，因此該處只見 `None-1` 只是 X11 範圍的症狀，不能證明 Wayland 合成器沒有顯示；請以上方驅動／背光檢查為準。
 
 ### 3.1 開機時 i915 驅動已載入，但面板全黑畫面（CDCLK 337.5MHz FIFO Underrun 陷阱）
-* **症狀**：螢幕背光已亮，`lsmod | grep i915` 正常，SSH、GDM3 登入器與 GNOME Wayland 背景皆正常，但實體面板（3200x1800@60Hz）全黑無畫面。核心日誌出現 `[drm] *ERROR* CPU pipe A FIFO underrun`。
+* **症狀**：螢幕背光已亮，`lsmod | grep i915` 正常，SSH、GDM3 登入器與 GNOME Wayland 背景皆正常，但實體面板（3200x1800@60Hz）全黑無畫面。`dmesg` 顯示 `[drm] *ERROR* CPU pipe A FIFO underrun`。
 * **根本原因**：MrChromebox UEFI GOP 韌體開機時將 CDCLK 設定於 337.5 MHz。Linux `i915` 驅動開機時採用 fastboot 無縫接管，未在初始階段觸發完整 Modeset 重算時鐘。由於 3200x1800@60Hz 螢幕像素時鐘需 361.31 MHz（> 337.5 MHz），導致開機瞬間顯示管線 FIFO 欠載（underrun）而無法輸出畫面。
 * **解決方法**：
   ```bash
@@ -199,9 +213,9 @@ fi
 
 ### 6.1 想要 F1-F10、用 Search+Backspace 產生 Delete，或將 Search 鍵設定為「短按 CapsLock、長按 Super/Meta」
 
-* **解決方法**：先安裝並套用 hwdb 頂排映射（`bash ./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：`keyboard/README.zh-TW.md`）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只編輯 `[ids]` 中 Chell 的擁有權（單一符合的 id 行，或以有序排除保留更廣泛的 id），其他 id 與綁定皆保持不變。
+* **解決方法**：先安裝並套用 hwdb 頂排映射（第 6 項；`bash ./setup.sh --keyboard`），因為 keyd 設定綁定 hwdb 鍵名。再依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 的正式流程操作（中文版：[keyboard/README.zh-TW.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.zh-TW.md)）：唯讀檢查、決策關卡（全新安裝時，`chell.conf` 已存在表示停止——不要覆寫它；既有的唯一擁有者設定只能經由「更新既有安裝」小節更新；只有萬用字元的 `default.conf` 不衝突）、唯一快照、啟用前驗證、現行 invocation 驗證與完整還原。流程會將選用設定安裝為 `/etc/keyd/chell.conf`，不會取代 `/etc/keyd/default.conf`；遷移時會先備份該檔案，只編輯 `[ids]` 中 Chell 的擁有權（單一符合的 id 行，或以有序排除保留更廣泛的 id），其他 id 與綁定皆保持不變。
 * **行為**：按住 Search 時會立即作為 Meta/Super（`overload(meta, capslock)` + `[global] overload_tap_timeout=200`：輕觸 → CapsLock、按住 → Meta 層）；短於 200 ms 且按住 Search 期間未按其他鍵的輕觸才送出 CapsLock（≥200 ms 或期間按過其他鍵則不會）。Search+頂排無論放開順序都會產生 F1-F10；單按頂排鍵則保留其多媒體/動作鍵。在同一 `[meta:M]` 層中，按住 Search/Meta + Backspace → `Delete`（此綁定在 `cros.conf` 中預設啟用）；單按 Backspace 仍為 Backspace。
-* **選用的左側 Alt+Backspace → `Delete`（預設未啟用）**：絕不直接編輯 `/etc/keyd/` 下的生效中檔案，也絕不將 repo 的 `cros.conf` 複製覆寫至既有或已客製化的設定。請只依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md)（中文版：`keyboard/README.zh-TW.md`）的自包含「更新既有安裝」小節操作：它只暫存並驗證單一擁有者設定，只啟用該檔案；配對存在時取消兩行註解，配對缺失時依小節所述新增或合併 `[alt:A]` 區塊（本機 `backspace` 綁定衝突時停止）；它保留已記錄的服務狀態（已停止或 disabled 的服務不會僅因更新而被 enable 或啟動，即時驗證延至下次啟動時依當時的服務狀態判斷：active 則驗證、仍 inactive 則延後、`failed`／未知或原 active 現已停止則失敗並還原）、驗證新的現行 invocation 仍匹配同一擁有者，並在出錯時只還原該擁有者。不要以安裝或遷移的啟用／還原步驟替代它；還原經由同一小節進行。它可與 Search 綁定共存，右側 Alt／AltGr（`rightalt`／`altgr`）維持不變。取捨：左側 Alt+Backspace 在終端機中通常是刪除前一個字，因此啟用後會在內建鍵盤上全系統取代該行為。
+* **選用的左側 Alt+Backspace → `Delete`（預設未啟用）**：絕不直接編輯 `/etc/keyd/` 下的生效中檔案，也絕不將 repo 的 `cros.conf` 複製覆寫至既有或已客製化的設定。請只依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md)（中文版：[keyboard/README.zh-TW.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.zh-TW.md)）的自包含「更新既有安裝」小節操作：它只暫存並驗證單一擁有者設定，只啟用該檔案；配對存在時取消兩行註解，配對缺失時依小節所述新增或合併 `[alt:A]` 區塊（本機 `backspace` 綁定衝突時停止）；它保留已記錄的服務狀態（已停止或 disabled 的服務不會僅因更新而被 enable 或啟動，即時驗證延至下次啟動時依當時的服務狀態判斷：active 則驗證、仍 inactive 則延後、`failed`／未知或原 active 現已停止則失敗並還原）、驗證新的現行 invocation 仍匹配同一擁有者，並在出錯時只還原該擁有者。不要以安裝或遷移的啟用／還原步驟替代它；還原經由同一小節進行。它可與 Search 綁定共存，右側 Alt／AltGr（`rightalt`／`altgr`）維持不變。取捨：左側 Alt+Backspace 在終端機中通常是刪除前一個字，因此啟用後會在內建鍵盤上全系統取代該行為。
 * `k:0001:0001` 將 keyd 限定在 AT 鍵盤的 vendor/product 對（Chell 的內建鍵盤），不是 Chell 的 DMI 身分。USB/藍牙外接鍵盤有不同 id，會保有自己的設定；任何宣稱 `0001:0001` 的其他 AT 鍵盤（例如 PS/2、uinput）也會符合。
 * **裝置探索／日誌證據**：若不清楚內建鍵盤的 device id，先停止 `keyd`（`sudo systemctl stop keyd`），執行 `sudo keyd.rvaiya monitor`（Debian/Ubuntu 套件）或 `sudo keyd monitor`（原始碼編譯），按下 Search 與任一頂排鍵，記下**完整**的 device id，再執行 `sudo systemctl start keyd`。若要查看目前服務 invocation 的日誌，請使用 `journalctl -b _SYSTEMD_INVOCATION_ID="$(systemctl show -p InvocationID --value keyd)"`。
 * `keyd check` 需 keyd >= 2.6。`keyd.rvaiya` 是 Debian/Ubuntu 的**套件**執行檔（服務仍名為 `keyd`）；原始碼編譯會安裝 `keyd` 於 `/usr/local/bin/keyd`，因此該處適用 `keyd check ...`。Ubuntu 26.04 內建 2.5.0，指令會印出用法並以 0 結束，但**不會驗證任何內容** — 正式流程的備援步驟已涵蓋此情況。
@@ -220,7 +234,7 @@ fi
 ### 8. 電池充過所選上限（預設 90%），或出現 `ERROR: Old EC doesn't support sustainer`
 
 * **症狀**：下達 `ectool chargecontrol normal 80 90` 出現 `ERROR: Old EC doesn't support sustainer`，
-  或是系統在重新開機、睡眠喚醒後充超過你所選的上限（預設 90%；想要 85% 請傳入 `85`）。
+  或是系統在重新開機、睡眠喚醒後充超過您所選的上限（預設 90%；想要 85% 請傳入 `85`）。
 * **根本原因**：
   1. HP Chromebook 13 G1 (Chell) 搭載 ChromeOS EC v1 韌體 (`chell_v1.9.425`)。EC v1 僅支援硬體狀態切換
      (`normal`, `idle`, `discharge`)，韌體內部不支援自動維持百分比區間的 Sustainer 演算法。
@@ -228,18 +242,18 @@ fi
 * **解決方案**（有效範圍 20–95，預設 90）：
   1. 使用專案強化後的 `c640-battery-limit.service` 與 `c640-ec-sleep.sh`：
 
-     ```bash
-     ./ec/install-ec.sh --enable-battery-limit   # 預設 90%；想要 85% 請改為 --enable-battery-limit 85
-     ```
+  ```bash
+  ./ec/install-ec.sh --enable-battery-limit   # 預設 90%；想要 85% 請改為 --enable-battery-limit 85
+  ```
 
   2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`c640-ec-control battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作。`c640-ec-sleep.sh` 經由 system-sleep post 鉤子在喚醒時重新評估一次，並即時讀取 `/etc/default/c640-battery-limit` 的最新百分比；這能結束喚醒後的超充，但無法復原睡眠期間已跨過上限的充電。它會嘗試在不依賴 EC Sustainer 的情況下下達 AC 旁路 (`idle` / `inhibit-charge`)（盡力而為，見下方驗證說明）。
   3. **之後更改門檻**：若服務已在執行，重跑 `--enable-battery-limit <pct>` 只會更新 `/etc/default/c640-battery-limit` 並執行一次 one-shot `battery-eval`，`enable --now` **不會**重啟執行中的守護程式。守護程式會繼續使用啟動時讀到的舊百分比（迴圈為 30 秒），可能在 30 秒內重新啟用充電，而喚醒鉤子讀的是新檔案——兩者因此不一致。更改門檻後**必須**重啟：
 
-     ```bash
-     sudo systemctl restart c640-battery-limit.service
-     journalctl -u c640-battery-limit   # 驗證啟動時的上限
-     cat /sys/class/power_supply/BAT0/charge_behaviour
-     ```
+  ```bash
+  sudo systemctl restart c640-battery-limit.service
+  journalctl -u c640-battery-limit   # 驗證啟動時的上限
+  cat /sys/class/power_supply/BAT0/charge_behaviour
+  ```
 
      `c640-ec-control status` 不會印出充電電流，不要在那裡找。接上 AC 且電量達上限時，`charge_behaviour` 應顯示 `[inhibit-charge]`（使用電池時它會重置為 `auto`／`normal`）。執行為盡力而為，且兩個通道各自獨立、失敗時靜默略過：`charge_behaviour` 檔案不存在、sysfs 寫入失敗，或 `ectool` 缺失／失敗時都會被靜默略過——一個通道不可用時，另一通道可能仍有效。若檔案不存在，或在 AC 且達上限時未顯示 `[inhibit-charge]`，請勿假定上限已執行。另注意 `battery-limit`／`battery-eval` 只是一次性評估目前的 AC／電量狀態，不會持續監控，且執行中的守護程式會在下一輪覆寫其結果。
 
@@ -258,7 +272,7 @@ fi
      iw phy phy0 wowlan show
      ```
 
-     `iw` 可能需要先由你的發行版套件安裝。注意隨附的 TLP 設定已設 `PCIE_ASPM_ON_BAT=powersupersave`（`power/tlp/99-hp-chell.conf`），所以電池模式下 ASPM 通常已在最積極的設定。
+     `iw` 可能需要先由您的發行版套件安裝。注意隨附的 TLP 設定已設 `PCIE_ASPM_ON_BAT=powersupersave`（`power/tlp/99-hp-chell.conf`），所以電池模式下 ASPM 通常已在最積極的設定。
 
   2. **停用 Wi-Fi 睡眠喚醒**（Intel 7265 WoWLAN）：
 
@@ -270,11 +284,11 @@ fi
 
   3. **確認省電守護程式已啟用**：`bash ./setup.sh --power` 在 Debian/Fedora/Arch/openSUSE 家族會嘗試安裝 `thermald`＋`tlp` 並以 `--now` 啟用（啟用失敗會被忽略）；在 NixOS／不支援的發行版上不會安裝套件（請以宣告式或手動方式安裝），但設定檔仍會部署。請以 `systemctl is-active thermald tlp` 驗證——`bash ./power/install-power.sh --check` 只會警告 `thermald` 未啟動，不會回報 `tlp` 或 `power-profiles-daemon` 未啟動。請使用 `power-profiles-daemon` **或** TLP，不要同時使用兩者。
 
-  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才依下方正典說明持久寫入（Fedora：請使用（b）ASPM 實驗區塊，它會固定並記錄確切 kernel 路徑供正典還原使用；絕不使用 `DEFAULT` 或 `ALL`；Debian/Ubuntu/openSUSE/Arch：將它加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再依說明重新產生並重建；NixOS：加入 `boot.kernelParams`；systemd-boot：請使用 systemd-boot 章節中的 ASPM 實驗區塊，它會儲存 `aspm-` 備份），並驗證實際啟動條目，僅在設定產生與 initramfs 重建都成功時才重新開機，並重新量測。移除：以相同方式只撤銷該參數（Fedora：以同一個已記錄的 kernel 路徑搭配 `--remove-args="pcie_aspm=force"`；絕不使用 `DEFAULT`），重新產生並重建，僅在兩者都成功時才重新開機，並重新量測。每種情況都請量測變更前後差異。
+  4. **僅最後手段實驗——`pcie_aspm=force`**：強制啟用 ASPM 可能造成系統鎖死（kernel 文件），所以不要無條件持久寫入，也不要假設它一定能修復耗電或進入 C10。僅進行暫時性的一次開機編輯（GRUB 系統上使用 GRUB `e` 選單，在本次開機的 `linux` 行尾端加上 `pcie_aspm=force`）；若鎖死，在同處移除並正常開機。只有在一次開機／一個睡眠週期的測試確實有幫助時，才依下方標準程序持久寫入（Fedora：請使用（b）ASPM 實驗區塊，它會固定並記錄確切 kernel 路徑供標準程序還原使用；絕不使用 `DEFAULT` 或 `ALL`；Debian/Ubuntu/openSUSE/Arch：將它加入 `/etc/default/grub` 的 `GRUB_CMDLINE_LINUX_DEFAULT`，再依說明重新產生並重建；NixOS：加入 `boot.kernelParams`；systemd-boot：請使用 systemd-boot 章節中的 ASPM 實驗區塊，它會儲存 `aspm-` 備份），並驗證實際啟動條目，僅在設定產生與 initramfs 重建都成功時才重新開機，並重新量測。移除：以相同方式只撤銷該參數（Fedora：以同一個已記錄的 kernel 路徑搭配 `--remove-args="pcie_aspm=force"`；絕不使用 `DEFAULT`），重新產生並重建，僅在兩者都成功時才重新開機，並重新量測。每種情況都請量測變更前後差異。
 
-**發行版開機設定說明（正典）：本第 9 節說明為正典程序；快速上手指南第 1 步、上方第 2 節與下方第 11 節的簡短形式，以及 [UNINSTALL.md](UNINSTALL.md)，皆連結至此處。**
+**發行版開機設定說明（標準）：本第 9 節說明為標準程序；快速上手指南第 1 步、上方第 2 節與下方第 11 節的簡短形式，以及 [UNINSTALL.md](UNINSTALL.md)，皆連結至此處。**
 
-* **順序規則——先寫入所有檔案，再做一次最終重建：** 先安裝或還原**所有**檔案（modprobe conf **與**核心參數），再執行**一次**最終成功的 bootloader 重新產生**與** initramfs 重建、驗證實際啟動條目，並**僅在兩者都成功時**才重新開機（腳本的 `|| true` 嘗試不算成功）。重新開機後請驗證：`cat /proc/cmdline`（無 `nomodeset`；僅在你已持久寫入該第 9 節實驗時才會有 `pcie_aspm=force`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
+* **順序規則——先寫入所有檔案，再做一次最終重建：** 先安裝或還原**所有**檔案（modprobe conf **與**核心參數），再執行**一次**最終成功的 bootloader 重新產生**與** initramfs 重建、驗證實際啟動條目，並**僅在兩者都成功時**才重新開機（腳本的 `|| true` 嘗試不算成功）。重新開機後請驗證：`cat /proc/cmdline`（無 `nomodeset`；僅在您已持久寫入該第 9 節實驗時才會有 `pcie_aspm=force`）、`lsmod | grep i915`，以及 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`（隨附 modprobe conf 生效時，預期為 `0 0 0`）。
 * **腳本範圍：** `fix-graphics.sh` 在 `nomodeset` 分支中嘗試 Debian/Arch GRUB 重新產生與 Debian initramfs 更新（兩者皆以 `|| true` 容忍失敗），且它在該嘗試**之後**才寫入 modprobe conf；`power/install-power.sh` 寫入相同 modprobe conf，但完全不做重建——因此即使腳本執行「成功」，在所有檔案就位後仍須手動執行最終重建（見下方）。
 
 **Debian/Ubuntu：**
@@ -314,11 +328,11 @@ backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
   sudo mkinitcpio -P
 ```
 
-若你在 Arch 上使用 dracut 而非 mkinitcpio，請以 `sudo dracut --regenerate-all --force` 取代上方的 `mkinitcpio` 行。`pcie_aspm=force` 的加入／移除經由 `GRUB_CMDLINE_LINUX_DEFAULT`（同樣備份後）。
+若您在 Arch 上使用 dracut 而非 mkinitcpio，請以 `sudo dracut --regenerate-all --force` 取代上方的 `mkinitcpio` 行。`pcie_aspm=force` 的加入／移除經由 `GRUB_CMDLINE_LINUX_DEFAULT`（同樣備份後）。
 
 **Fedora（傳統 BLS）：核心參數為每個 BLS 條目經 `grubby` 設定**
 
-單獨使用 `grub2-mkconfig` 在此**不可靠**：若未通過支援的 `--update-bls-cmdline` 處理，它可能不改變 BLS 條目，而依 `GRUB_CMDLINE_LINUX` 重寫也可能捨棄僅經 grubby 加入的參數——因此請最後執行 `grubby` 並驗證。請先儲存目前參數（BLS／`grubby` 編輯包含手動編輯，皆**不在**安裝清單中）。此基線只寫入一次、永不覆寫；請以 `sudo less /var/backups/chell/grubby-before.txt` 讀取。供後續 kernel 使用的各 kernel 變更前記錄位於 `/var/backups/chell/grubby-before.d/`（同樣只寫入一次）。任何之後／目前的快照請寫入不同檔案，例如 `/var/backups/chell/grubby-current.txt`。
+單獨使用 `grub2-mkconfig` 在此**不可靠**：若未通過支援的 `--update-bls-cmdline` 處理，它可能不改變 BLS 條目，而依 `GRUB_CMDLINE_LINUX` 重寫也可能捨棄僅經 grubby 加入的參數——因此請最後執行 `grubby` 並驗證。請先儲存目前參數（BLS／`grubby` 編輯包含手動編輯，皆**不在**安裝清單中）。此基線非空時永不覆寫；請以 `sudo less /var/backups/chell/grubby-before.txt` 讀取。供後續 kernel 使用的各 kernel 變更前記錄位於 `/var/backups/chell/grubby-before.d/`（同樣只寫入一次）。任何之後／目前的快照請寫入不同檔案，例如 `/var/backups/chell/grubby-current.txt`。
 
 **（a）一般顯示修復**（移除 `nomodeset`、驗證、重建；若基線或已驗證的各 kernel 記錄無法儲存則跳過修復）：
 
@@ -335,11 +349,25 @@ if sudo install -d -m 700 /var/backups/chell &&
   in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
     { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
   ' /var/backups/chell/grubby-before.txt)"
+  baseline_args="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { for (j = 1; j <= n; j++) if (lines[j] ~ /^args=/) { print substr(lines[j], 6); exit } } }
+  ' /var/backups/chell/grubby-before.txt)"
   if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
     echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
     false
+  elif ! printf '%s\n' "$info" | grep -qE '^args='; then
+    echo "STOP: cannot read the args line for $kernel - nothing changed." >&2
+    false
   elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
-    echo "nomodeset is not set on $kernel - nothing to do."
+    if sudo test -e "$record"; then
+      echo "nomodeset is already removed from $kernel - the initramfs rebuild may still be pending; rerunning it."
+      sudo dracut --regenerate-all --force
+    else
+      echo "nomodeset is not set on $kernel - nothing to do."
+    fi
+  elif [ -n "$in_baseline" ] && [ "$baseline_args" != "$cur_args" ]; then
+    echo "STOP: saved baseline args for $kernel differ from the current entry - reconcile by hand before retrying." >&2
+    false
   elif [ -n "$in_baseline" ] ||
     { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
       { sudo test -e "$record" ||
@@ -358,7 +386,7 @@ if sudo install -d -m 700 /var/backups/chell &&
       sudo dracut --regenerate-all --force
   else
     echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
-    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    echo "If $record exists, inspect it and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
     false
   fi
 else
@@ -367,7 +395,7 @@ else
 fi
 ```
 
-`--update-kernel="$kernel"` 僅改變一個明確的 BLS 條目：它不會改寫共用的預設值（`/etc/kernel/cmdline`、`GRUB_CMDLINE_LINUX`），且當 kernel 更新建立新條目時該變更即遺失——請在 kernel 更新後重新套用。除非你自己有那些共用預設值的變更前記錄，否則此處絕不使用 `ALL`。請依已儲存基線或各 kernel 記錄、逐參數僅還原**你自己的**變更：僅在已儲存記錄中原有 `nomodeset` 且你已移除它時，才經由該確切 kernel 路徑重新加入：
+`--update-kernel="$kernel"` 僅改變一個明確的 BLS 條目：它不會改寫共用的預設值（`/etc/kernel/cmdline`、`GRUB_CMDLINE_LINUX`），且當 kernel 更新建立新條目時該變更即遺失——請在 kernel 更新後重新套用。除非您自己有那些共用預設值的變更前記錄，否則此處絕不使用 `ALL`。請依已儲存基線或各 kernel 記錄、逐參數僅還原**您自己的**變更：僅在已儲存記錄中原有 `nomodeset` 且您已移除它時，才經由該確切 kernel 路徑重新加入：
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt   # 與目前條目比對
@@ -399,12 +427,12 @@ fi
 
 **（b）選用的 ASPM 實驗**——僅在成功完成一次開機測試後，並通過此決策關卡：
 
-僅在上述第 4 項的一次開機測試**確實有幫助**、且你接受強制 ASPM 可能導致系統鎖死時才進行；否則請在此停止。請保留至少一個未動過的已知良好條目作為後備，只鎖定你測試過的條目，且此實驗絕不使用 `DEFAULT` 或 `ALL`。下方區塊會固定一次確切 kernel 路徑（取自執行中的 kernel；若不同請改貼你測試的路徑）、將其記錄於 `/var/backups/chell/aspm-kernel.txt`，並在變更前後驗證該條目：
+僅在上述第 4 項的一次開機測試**確實有幫助**、且您接受強制 ASPM 可能導致系統鎖死時才進行；否則請在此停止。請保留至少一個未動過的已知良好條目作為後備，只鎖定您測試過的條目，且此實驗絕不使用 `DEFAULT` 或 `ALL`。下方區塊會固定一次確切 kernel 路徑（取自執行中的 kernel；若不同請改貼您測試的路徑）、將其記錄於 `/var/backups/chell/aspm-kernel.txt`，並在變更前後驗證該條目：
 
 ```bash
 record=/var/backups/chell/aspm-kernel.txt
 sudo install -d -m 700 /var/backups/chell
-kernel="/boot/vmlinuz-$(uname -r)"   # 或改貼你測試過的確切 kernel 路徑
+kernel="/boot/vmlinuz-$(uname -r)"   # 或改貼您測試過的確切 kernel 路徑
 info="$(sudo grubby --info="$kernel" 2>/dev/null)"
 if ! sudo test -e "$kernel" || [ -z "$info" ]; then
   echo "STOP: cannot resolve the exact kernel entry." >&2
@@ -449,7 +477,7 @@ else
 fi
 ```
 
-若已記錄的 kernel 已不存在，請停止並手動協調；絕不重新解析 `DEFAULT`。在 Silverblue/CoreOS 上請使用 `sudo rpm-ostree kargs --delete=pcie_aspm=force`。僅在還原與重建都成功時才重新開機，並重新量測。
+若已記錄的 kernel 已不存在，請停止，手動核對並修正；絕不重新解析 `DEFAULT`。在 Silverblue/CoreOS 上請使用 `sudo rpm-ostree kargs --delete=pcie_aspm=force`。僅在還原與重建都成功時才重新開機，並重新量測。
 
 **NixOS：**
 
@@ -457,7 +485,7 @@ fi
 
 **systemd-boot：**
 
-`sudo bootctl list` 會顯示條目路徑與類型。Type #1 條目是 `$entries/*.conf` 下可編輯的文字檔（其 `options` 行可直接編輯）；Type #2 條目是 UKI／產生的 `.efi` 映像，命令列已內建於映像中——絕不要編輯它們，請改動 `/etc/kernel/cmdline`（或你的 ukify／kernel-install 設定），並以 `kernel-install`／發行版工具重新產生、以 `bootctl` 驗證。
+`sudo bootctl list` 會顯示條目路徑與類型。Type #1 條目是 `$entries/*.conf` 下可編輯的文字檔（其 `options` 行可直接編輯）；Type #2 條目是 UKI／產生的 `.efi` 映像，命令列已內建於映像中——絕不要編輯它們，請改動 `/etc/kernel/cmdline`（或您的 ukify／kernel-install 設定），並以 `kernel-install`／發行版工具重新產生、以 `bootctl` 驗證。
 
 請先備份所選條目，僅在複製成功時才編輯。`entries` 依下列順序解析開機分割區：開機路徑（`bootctl --print-boot-path`；存在 XBOOTLDR 時為其路徑，否則為 ESP）、再來是 ESP（`bootctl --print-esp-path`）、最後才是 `/boot` 後備值。請將 `ENTRY_ID` 換成 `bootctl list` 顯示的完整條目檔名（例如 `arch.conf`），包含副檔名：
 
@@ -467,6 +495,7 @@ sudo bootctl list
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # 僅限 Type #1 條目
 sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
+  sudo cmp -s "$entry" "/var/backups/chell/systemd-boot/$(basename "$entry")" &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entry" &&
   sudo grep -H '^options' "$entry"
 ```
@@ -475,14 +504,27 @@ sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
-sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
-  sudo sed -i '/^options /s/ *nomodeset//g' "$entries"/*.conf &&
-  sudo grep -H '^options' "$entries"/*.conf
+if sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/; then
+  stale=
+  for f in "$entries"/*.conf; do
+    sudo cmp -s "$f" "/var/backups/chell/systemd-boot/$(basename "$f")" || stale="$stale $f"
+  done
+  if [ -n "$stale" ]; then
+    echo "STOP: stale backup - restore/archive it first:$stale" >&2
+    false
+  else
+    sudo sed -i '/^options /s/ *nomodeset//g' "$entries"/*.conf &&
+      sudo grep -H '^options' "$entries"/*.conf
+  fi
+else
+  echo "STOP: backup failed - entries left unchanged." >&2
+  false
+fi
 ```
 
 若編輯失敗（例如條目不可變更），請先停止，並僅還原已改動條目的 `options` 行（作法同下方還原區塊：先 diff），再繼續。
 
-備份只寫入一次，因此絕不要整個條目複製回去：kernel 更新後備份可能已過期，會連 `kernel=`／`initrd=` 一起還原，而不只是 `options`。若在新的 shell 中請重新定義 `entries` 與 `entry`，並將唯讀備份與目前條目 diff：下方區塊僅撤銷此程序所變更的參數，若 options 還有其他差異則會停止並要求手動協調（較晚加入的 `resume=` 等參數會被保留）。然後驗證：
+備份只寫入一次，因此絕不要整個條目複製回去：kernel 更新後備份可能已過期，會連 `kernel=`／`initrd=` 一起還原，而不只是 `options`。若在新的 shell 中請重新定義 `entries` 與 `entry`，並將唯讀備份與目前條目 diff：下方區塊僅撤銷此程序所變更的參數，若 options 還有其他差異則會停止，要求手動核對並修正（較晚加入的 `resume=` 等參數會被保留）。然後驗證：
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
@@ -529,6 +571,10 @@ else
       if [ "$op" = add ] && sudo grep -E '^options ' "$entry" | grep -qw "$token"; then
         echo "STOP: $token is still in $entry but matches the backup - stale aspm- backup? reconcile by hand." >&2
         false
+      elif [ "$op" = add ]; then
+        echo "Nothing to undo for $token - archiving the blocking backup $backup."
+        sudo mv "$backup" "$backup.done.$(date +%Y%m%d%H%M%S)" &&
+          sudo grep -H '^options' "$entry"
       else
         echo "Nothing to undo for $token."
         sudo grep -H '^options' "$entry"
@@ -547,13 +593,13 @@ fi
 
 若 diff 顯示 `options` 行以外的差異，請停止並手動修正該條目：此備份對它已過期。
 
-此逐條目還原並不涵蓋共用的預設命令列：若你自己執行過 `--update-kernel=ALL`，它可能也已改動 `/etc/kernel/cmdline`（Fedora/BLS）或 `/etc/default/grub` 中的 `GRUB_CMDLINE_LINUX`（Debian/GRUB）。請以你自己的變更前記錄比對，若已變更則還原（修復程序會留下只寫入一次的 `/etc/default/grub.bak.*` 備份），之後重新產生開機載入程式與 initramfs。
+此逐條目還原並不涵蓋共用的預設命令列：若您自己執行過 `--update-kernel=ALL`，它可能也已改動 `/etc/kernel/cmdline`（Fedora/BLS）或 `/etc/default/grub` 中的 `GRUB_CMDLINE_LINUX`（Debian/GRUB）。請以您自己的變更前記錄比對，若已變更則還原（修復程序會留下只寫入一次的 `/etc/default/grub.bak.*` 備份），之後重新產生開機載入程式與 initramfs。
 
 僅第 9 節實驗（在一次開機測試有幫助後）可進行：請先儲存一份獨立的實驗前副本，再以上方的 `aspm-` 值重複使用該還原區塊（`backup_name="aspm-$(basename "$entry")"`、`token="pcie_aspm=force"`、`op=add`）；絕不重複使用 `nomodeset` 的備份：
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
-entry="$entries/ENTRY_ID"   # 你測試過的 Type #1 條目
+entry="$entries/ENTRY_ID"   # 您測試過的 Type #1 條目
 backup="/var/backups/chell/systemd-boot/aspm-$(basename "$entry")"
 opts="$(sudo grep -c '^options ' "$entry" 2>/dev/null || true)"
 if sudo test -e "$backup" || sudo test -L "$backup"; then
@@ -578,7 +624,7 @@ else
 fi
 ```
 
-若 `bootctl` 無法回報開機路徑且 ESP 位於 `/efi` 或 `/boot/efi`，請改用該前綴取代 `/boot` 後備值。再執行你的發行版 initramfs 產生器（例如 `sudo update-initramfs -u`、`sudo dracut --regenerate-all --force` 或 `sudo mkinitcpio -P`）。
+若 `bootctl` 無法回報開機路徑且 ESP 位於 `/efi` 或 `/boot/efi`，請改用該前綴取代 `/boot` 後備值。再執行您的發行版 initramfs 產生器（例如 `sudo update-initramfs -u`、`sudo dracut --regenerate-all --force` 或 `sudo mkinitcpio -P`）。
 
 ### 10. 闔上上蓋時筆電不會進入睡眠
 
@@ -593,7 +639,7 @@ fi
   LidSwitchIgnoreInhibited=yes
   ```
 
-  隨附的 drop-in 也另外設定了 `HandleLidSwitchDocked=ignore` 與 `LidSwitchIgnoreInhibited=yes`（即上方最後兩行）。在 NixOS 上，請在 `configuration.nix` 設定 `services.logind` 的 `lidSwitch` 並 rebuild／重新開機，不要編輯產生的 `/etc` 檔案。
+  隨附的 drop-in 也另外設定了 `HandleLidSwitchDocked=ignore` 與 `LidSwitchIgnoreInhibited=yes`（即上方最後兩行）。在 NixOS 上，請在 `configuration.nix` 設定 `services.logind` 的 `lidSwitch` 並僅在重建成功後手動重新開機，不要編輯產生的 `/etc` 檔案。
 
   > **修改 logind 設定後請「重新開機」，不要執行 `systemctl restart systemd-logind`**：
   > 在桌面 session 進行中重啟 `systemd-logind` 會**登出所有已登入使用者**
@@ -638,7 +684,7 @@ fi
     sudo cat /sys/module/i915/parameters/enable_psr
     ```
 
-    記錄上方 sysfs 讀值得到的 `enable_psr` 基線：若它已經是 `0`，此試驗不會新增任何效果。在 NixOS 上，請改用 `configuration.nix` 中的 `boot.extraModprobeConfig`，不要使用 `/etc/modprobe.d`（見第 9 節正典說明）。
+    記錄上方 sysfs 讀值得到的 `enable_psr` 基線：若它已經是 `0`，此試驗不會新增任何效果。在 NixOS 上，請改用 `configuration.nix` 中的 `boot.extraModprobeConfig`，不要使用 `/etc/modprobe.d`（見第 9 節標準程序）。
 
     僅在試驗檔案尚不存在且 PSR 尚未關閉時建立試驗檔案。此防護絕不覆寫既有檔案或懸空符號連結：
 
@@ -667,7 +713,7 @@ fi
     fi
     ```
 
-    然後在放入檔案**之後**，以你的發行版產生器執行**一次**最終成功的 initramfs 重建（第 9 節正典說明；下方為 Debian/Ubuntu 範例）。僅在該重建成功時才手動重新開機，然後繼續下方的重新開機後檢查：
+    然後在放入檔案**之後**，以您的發行版產生器執行**一次**最終成功的 initramfs 重建（第 9 節標準程序；下方為 Debian/Ubuntu 範例）。僅在該重建成功時才手動重新開機，然後繼續下方的重新開機後檢查：
 
     ```bash
     sudo update-initramfs -u   # Debian/Ubuntu 範例——見第 9 節發行版說明
@@ -694,7 +740,7 @@ fi
     fi
     ```
 
-    然後**再次**重建 initramfs（依第 9 節使用你的發行版產生器）。若重建失敗，此區塊可單獨重跑；僅在重建成功後才手動重新開機：
+    然後**再次**重建 initramfs（依第 9 節使用您的發行版產生器）。若重建失敗，此區塊可單獨重跑；僅在重建成功後才手動重新開機：
 
     ```bash
     if [ ! -e /etc/modprobe.d/99-hp-chell-psr-trial.conf ] && [ ! -L /etc/modprobe.d/99-hp-chell-psr-trial.conf ]; then
@@ -789,7 +835,7 @@ fi
 
 ## 📌 其他
 
-* **安裝被拒絕：「refusing to mutate unverified hardware」**：#42 DMI 閘門會阻擋系統變更，除非偵測到精確層級的 Chell DMI（`product_name` 為 Chell（任何廠商），或 `HP Chromebook 13 G1` 且廠商為 HP 家族錨定變體（包含 `HP`／`Hewlett-Packard` 前綴變體）；僅當 product 為空或泛用值時才以 board 判斷）；相關的 Lars／Glados 硬體（鍵盤除外）會被阻擋（見下）；診斷（`--check`）與解除安裝／還原仍可使用。若刻意要在其他機器上使用裝置專屬設定，請改用 `--allow-unverified` 或 `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`（例如 `bash setup.sh --all --allow-unverified`）。只安裝鍵盤時，僅當 `sys_vendor`＋`product_name` 符合已出貨 hwdb 規則（Google 的 Chell／Glados／Lars／Dratini／Hatch；HP／Hewlett-Packard 的 Chell、`HP Chromebook 13 G1`、c640）才不需 opt-in——僅憑 board／family 判斷為 Lars／Glados 並不符合資格；原始 `sys_vendor`／`product_name` 的大小寫與連字號也必須符合已出貨 hwdb 規則（例如 `Lars` 而非 `lars`、`Hewlett-Packard` 須含連字號），其他拼法需 `--allow-unverified`。`CROS_DMI_DIR` 測試替身視為模擬來源（非真實 DMI 來源），執行真實安裝同樣需要 `--allow-unverified`（dry-run 預覽則可免）。請將旗標放在 `sudo` 之後（`sudo bash setup.sh --all --allow-unverified`）；`VAR=1 sudo ...` 會被預設 sudoers 的 `env_reset` 剝除（請使用旗標，或 `sudo env VAR=1 ...`，例如 `sudo env CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`）。
+* **安裝被拒絕：「refusing to mutate unverified hardware」**：#42 DMI 閘門會阻擋系統變更，除非偵測到精確層級的 Chell DMI（`product_name` 為 Chell（任何廠商），或 `HP Chromebook 13 G1` 且廠商為 HP 家族錨定變體（包含 `HP`／`Hewlett-Packard` 前綴變體）；僅當 product 為空或泛用值時才以 board 判斷）；相關的 Lars／Glados 硬體（鍵盤除外）會被阻擋（見下）；診斷（`--check`）與解除安裝／還原仍可使用。若刻意要在其他機器上使用裝置專屬設定，請改用 `--allow-unverified` 或 `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`（例如 `bash setup.sh --all --allow-unverified`）。在精確層級之外，只安裝鍵盤時，僅當 `sys_vendor`＋`product_name` 符合已出貨 hwdb 規則（Google 的 Chell／Glados／Lars／Dratini／Hatch；HP／Hewlett-Packard 的 Chell、`HP Chromebook 13 G1`、c640）才不需 opt-in——僅憑 board／family 判斷為 Lars／Glados 並不符合資格；原始 `sys_vendor`／`product_name` 的大小寫與連字號也必須符合已出貨 hwdb 規則（例如 `Lars` 而非 `lars`、`Hewlett-Packard` 須含連字號），其他拼法需 `--allow-unverified`。`CROS_DMI_DIR` 測試替身視為模擬來源（非真實 DMI 來源），執行真實安裝同樣需要 `--allow-unverified`（dry-run 預覽則可免）。請將旗標放在 `sudo` 之後（`sudo bash setup.sh --all --allow-unverified`）；`VAR=1 sudo ...` 會被預設 sudoers 的 `env_reset` 剝除（請使用旗標，或 `sudo env VAR=1 ...`，例如 `sudo env CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`）。
 * **找不到 Wi-Fi 7265**：`lspci -k | grep 7265` → 應綁定 `iwlwifi`；斷線後以 `sudo modprobe -r iwlmvm iwlwifi && sudo modprobe iwlmvm` 重載，或直接重新開機。
 * **指紋辨識**：HP Chromebook 13 G1 無指紋感測器（見
   [COMPATIBILITY.md](COMPATIBILITY.md)）；本 repo 未提供指紋安裝器，c640 專屬的

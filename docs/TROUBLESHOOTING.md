@@ -38,10 +38,10 @@ backup="/etc/default/grub.bak.$(date +%Y%m%d%H%M%S)" &&
 ```
 
 **Fedora BLS example**: save the pre-change arguments first (the
-baseline and the per-kernel records are never overwritten; see §9);
-the repair is skipped if no verified pre-edit record can be saved. It
-changes only one explicit entry (the current default kernel), so
-re-apply it after kernel updates.
+baseline is never overwritten once non-empty and the per-kernel records
+are never overwritten; see §9); the repair is skipped if no verified
+pre-edit record can be saved. It changes only one explicit entry (the
+current default kernel), so re-apply it after kernel updates.
 
 ```bash
 if sudo install -d -m 700 /var/backups/chell &&
@@ -56,11 +56,25 @@ if sudo install -d -m 700 /var/backups/chell &&
   in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
     { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
   ' /var/backups/chell/grubby-before.txt)"
+  baseline_args="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { for (j = 1; j <= n; j++) if (lines[j] ~ /^args=/) { print substr(lines[j], 6); exit } } }
+  ' /var/backups/chell/grubby-before.txt)"
   if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
     echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
     false
+  elif ! printf '%s\n' "$info" | grep -qE '^args='; then
+    echo "STOP: cannot read the args line for $kernel - nothing changed." >&2
+    false
   elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
-    echo "nomodeset is not set on $kernel - nothing to do."
+    if sudo test -e "$record"; then
+      echo "nomodeset is already removed from $kernel - the initramfs rebuild may still be pending; rerunning it."
+      sudo dracut --regenerate-all --force
+    else
+      echo "nomodeset is not set on $kernel - nothing to do."
+    fi
+  elif [ -n "$in_baseline" ] && [ "$baseline_args" != "$cur_args" ]; then
+    echo "STOP: saved baseline args for $kernel differ from the current entry - reconcile by hand before retrying." >&2
+    false
   elif [ -n "$in_baseline" ] ||
     { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
       { sudo test -e "$record" ||
@@ -79,7 +93,7 @@ if sudo install -d -m 700 /var/backups/chell &&
       sudo dracut --regenerate-all --force
   else
     echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
-    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    echo "If $record exists, inspect it and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
     false
   fi
 else
@@ -534,8 +548,8 @@ BLS entries unchanged unless `--update-bls-cmdline` is supported and
 passed through, and a rewrite from `GRUB_CMDLINE_LINUX` can drop
 grubby-only arguments — so run `grubby` **last** and verify. Save the
 current arguments first (BLS/`grubby` edits, including manual ones, are
-**not** in the install manifest). This baseline is written once and
-never overwritten; read it with
+**not** in the install manifest). This baseline is never overwritten
+once non-empty; read it with
 `sudo less /var/backups/chell/grubby-before.txt`. Per-kernel pre-edit
 records for later kernels live in
 `/var/backups/chell/grubby-before.d/` (also write-once). Any
@@ -559,11 +573,25 @@ if sudo install -d -m 700 /var/backups/chell &&
   in_baseline="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
     { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { print "yes"; exit } }
   ' /var/backups/chell/grubby-before.txt)"
+  baseline_args="$(sudo awk -v RS='index=' -v want="kernel=\"$kernel\"" '
+    { n = split($0, lines, "\n"); for (i = 1; i <= n; i++) if (lines[i] == want) { for (j = 1; j <= n; j++) if (lines[j] ~ /^args=/) { print substr(lines[j], 6); exit } } }
+  ' /var/backups/chell/grubby-before.txt)"
   if [ -z "$kernel" ] || ! sudo test -e "$kernel" || [ -z "$info" ]; then
     echo "STOP: cannot resolve the default kernel entry - nothing changed." >&2
     false
+  elif ! printf '%s\n' "$info" | grep -qE '^args='; then
+    echo "STOP: cannot read the args line for $kernel - nothing changed." >&2
+    false
   elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
-    echo "nomodeset is not set on $kernel - nothing to do."
+    if sudo test -e "$record"; then
+      echo "nomodeset is already removed from $kernel - the initramfs rebuild may still be pending; rerunning it."
+      sudo dracut --regenerate-all --force
+    else
+      echo "nomodeset is not set on $kernel - nothing to do."
+    fi
+  elif [ -n "$in_baseline" ] && [ "$baseline_args" != "$cur_args" ]; then
+    echo "STOP: saved baseline args for $kernel differ from the current entry - reconcile by hand before retrying." >&2
+    false
   elif [ -n "$in_baseline" ] ||
     { sudo install -d -m 700 /var/backups/chell/grubby-before.d &&
       { sudo test -e "$record" ||
@@ -582,7 +610,7 @@ if sudo install -d -m 700 /var/backups/chell &&
       sudo dracut --regenerate-all --force
   else
     echo "STOP: no verified pre-edit record for $kernel - kernel arguments unchanged." >&2
-    echo "Inspect $record and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
+    echo "If $record exists, inspect it and /var/backups/chell/grubby-before.txt; reconcile by hand before retrying." >&2
     false
   fi
 else
@@ -737,6 +765,7 @@ sudo bootctl list
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
 entry="$entries/ENTRY_ID"   # Type #1 entry only
 sudo cp -a -n "$entry" /var/backups/chell/systemd-boot/ &&
+  sudo cmp -s "$entry" "/var/backups/chell/systemd-boot/$(basename "$entry")" &&
   sudo sed -i '/^options /s/ *nomodeset//g' "$entry" &&
   sudo grep -H '^options' "$entry"
 ```
@@ -747,9 +776,22 @@ a failed backup aborts before any edit:
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
-sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/ &&
-  sudo sed -i '/^options /s/ *nomodeset//g' "$entries"/*.conf &&
-  sudo grep -H '^options' "$entries"/*.conf
+if sudo cp -a -n "$entries"/*.conf /var/backups/chell/systemd-boot/; then
+  stale=
+  for f in "$entries"/*.conf; do
+    sudo cmp -s "$f" "/var/backups/chell/systemd-boot/$(basename "$f")" || stale="$stale $f"
+  done
+  if [ -n "$stale" ]; then
+    echo "STOP: stale backup - restore/archive it first:$stale" >&2
+    false
+  else
+    sudo sed -i '/^options /s/ *nomodeset//g' "$entries"/*.conf &&
+      sudo grep -H '^options' "$entries"/*.conf
+  fi
+else
+  echo "STOP: backup failed - entries left unchanged." >&2
+  false
+fi
 ```
 
 If an edit fails (for example an immutable entry), stop and restore
@@ -809,6 +851,10 @@ else
       if [ "$op" = add ] && sudo grep -E '^options ' "$entry" | grep -qw "$token"; then
         echo "STOP: $token is still in $entry but matches the backup - stale aspm- backup? reconcile by hand." >&2
         false
+      elif [ "$op" = add ]; then
+        echo "Nothing to undo for $token - archiving the blocking backup $backup."
+        sudo mv "$backup" "$backup.done.$(date +%Y%m%d%H%M%S)" &&
+          sudo grep -H '^options' "$entry"
       else
         echo "Nothing to undo for $token."
         sudo grep -H '^options' "$entry"
@@ -890,7 +936,8 @@ your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
   The shipped drop-in also sets `HandleLidSwitchDocked=ignore` and
   `LidSwitchIgnoreInhibited=yes` (the last two lines above). On NixOS,
   set `services.logind` `lidSwitch` in `configuration.nix` and
-  rebuild/reboot instead of editing the generated `/etc` files.
+  rebuild, and reboot only if the rebuild succeeded, instead of
+  editing the generated `/etc` files.
 
   > **After changing logind settings, reboot — do not run
   > `systemctl restart systemd-logind`**: restarting `systemd-logind` during
@@ -1142,7 +1189,7 @@ your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 
 ## 📌 Other
 
-* **Install refused: "refusing to mutate unverified hardware"**: the #42 DMI gate blocks system mutations unless exact-tier Chell DMI is detected (`product_name` `Chell` (any vendor), or `HP Chromebook 13 G1` with an HP-family anchored vendor including `HP`/`Hewlett-Packard` prefix variants; board is decisive only if product is empty/generic); related Lars/Glados hardware is blocked except keyboard (see below); diagnostics (`--check`) and uninstall/rollback remain available. If you intentionally want device-specific settings on another machine, re-run with `--allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1` (e.g. `bash setup.sh --all --allow-unverified`). Keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google `Chell`/`Glados`/`Lars`/`Dratini`/`Hatch`; HP/Hewlett-Packard `Chell`, `HP Chromebook 13 G1`, `c640`) — board/family-only Lars/Glados does not qualify; raw vendor/product case and hyphenation must also match the shipped hwdb rules (e.g. `Lars` not `lars`, `Hewlett-Packard` with hyphen), other spellings need `--allow-unverified`. A `CROS_DMI_DIR` fixture counts as simulated (not a real DMI source) and also needs `--allow-unverified` for a real install (dry-run preview is OK without it). Put the flag after `sudo` (`sudo bash setup.sh --all --allow-unverified`); `VAR=1 sudo ...` is stripped by default sudoers `env_reset` (use the flag or `sudo env VAR=1 ...`, e.g. `sudo env CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`).
+* **Install refused: "refusing to mutate unverified hardware"**: the #42 DMI gate blocks system mutations unless exact-tier Chell DMI is detected (`product_name` `Chell` (any vendor), or `HP Chromebook 13 G1` with an HP-family anchored vendor including `HP`/`Hewlett-Packard` prefix variants; board is decisive only if product is empty/generic); related Lars/Glados hardware is blocked except keyboard (see below); diagnostics (`--check`) and uninstall/rollback remain available. If you intentionally want device-specific settings on another machine, re-run with `--allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1` (e.g. `bash setup.sh --all --allow-unverified`). Beyond the exact tier, keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google `Chell`/`Glados`/`Lars`/`Dratini`/`Hatch`; HP/Hewlett-Packard `Chell`, `HP Chromebook 13 G1`, `c640`) — board/family-only Lars/Glados does not qualify; raw vendor/product case and hyphenation must also match the shipped hwdb rules (e.g. `Lars` not `lars`, `Hewlett-Packard` with hyphen), other spellings need `--allow-unverified`. A `CROS_DMI_DIR` fixture counts as simulated (not a real DMI source) and also needs `--allow-unverified` for a real install (dry-run preview is OK without it). Put the flag after `sudo` (`sudo bash setup.sh --all --allow-unverified`); `VAR=1 sudo ...` is stripped by default sudoers `env_reset` (use the flag or `sudo env VAR=1 ...`, e.g. `sudo env CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`).
 * **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind;
   after disconnecting, reload with
   `sudo modprobe -r iwlmvm iwlwifi && sudo modprobe iwlmvm`, or reboot.

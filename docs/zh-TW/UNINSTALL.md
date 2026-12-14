@@ -44,7 +44,7 @@ bash setup.sh --uninstall
 4. 移除 EC 工具、電池保護服務（已設定的上限，預設 90%，有效 20-95）與
    `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
 5. 移除圖形修正（nomodeset 移除）。
-   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線，並讀取 `/var/backups/chell/grubby-before.d/` 下的各 kernel 記錄（絕不重新覆寫兩者），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
+   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節標準程序執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線，並讀取 `/var/backups/chell/grubby-before.d/` 下的各 kernel 記錄（絕不重新覆寫兩者），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
    之後的後備清理還會無條件移除 `/usr/local/bin/chell-cdclk-fix.sh` 與
    `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
    剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
@@ -66,7 +66,7 @@ bash setup.sh --uninstall
    保留；若 `/etc/udev/rules.d/` 仍有其他規則引用 `GROUP="plugdev"`，也會保留。
 
 Fedora BLS/`grubby` 還原（僅還原與 QUICKSTART／第 9 節儲存一次的基線不同的
-條目／參數，或與後來安裝 kernel 的個別記錄不同者；任何記錄絕不覆寫）：
+條目／參數，或與後來安裝 kernel 的個別記錄不同者；基線非空時絕不覆寫）：
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt
@@ -84,12 +84,18 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
   sudo grubby --info=ALL | grep -E '^(kernel|args)='
   kernel="/boot/vmlinuz-<version>"   # 該條目的確切 kernel= 路徑
   token="<token>"                   # 要還原或移除的確切參數
+  # 佔位符未取代前一律停止（請先取代兩者）：
+  case "$kernel" in *'<version>'*) echo "STOP: replace <version> first." >&2; false;; esac &&
+  { [ "$token" != '<token>' ] || { echo "STOP: replace <token> first." >&2; false; }; } &&
   # 還原參數（兩個指令擇一，另一個保持註解）：
   sudo grubby --update-kernel="$kernel" --args="$token" &&
-    sudo grubby --info=ALL | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw -- "$token" &&
     sudo dracut --regenerate-all --force
   # 若要改為移除參數：
   # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
+  #   sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+  #   ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw -- "$token" &&
   #   sudo dracut --regenerate-all --force
 else
   echo "STOP: baseline missing/empty or snapshot failed - no boot-config changes." >&2
@@ -118,7 +124,7 @@ systemd-boot
 
 ```bash
 entries="$(bootctl --print-boot-path 2>/dev/null || bootctl --print-esp-path 2>/dev/null || echo /boot)/loader/entries"
-entry="$entries/ENTRY_ID"   # 你曾變更的同一個條目
+entry="$entries/ENTRY_ID"   # 您曾變更的同一個條目
 backup="/var/backups/chell/systemd-boot/$(basename "$entry")"   # 唯讀：絕不編輯
 token="nomodeset"   # 此還原唯一處理的參數
 op=remove           # 此還原僅撤銷修復，不會新增
@@ -179,10 +185,10 @@ fi
 
 指令優先採用 `bootctl --print-boot-path`（可辨識 XBOOTLDR），其次回退至
 `bootctl --print-esp-path`，最後才使用 `/boot`；若 `bootctl` 兩者都無法
-回報，且你的 ESP 掛載於 `/efi` 或 `/boot/efi`，請改用該路徑。
+回報，且您的 ESP 掛載於 `/efi` 或 `/boot/efi`，請改用該路徑。
 
 UKI（Type #2 條目）的命令列內建於 `.efi` 映像：不要手動編輯條目或 UKI，
-請變更 `/etc/kernel/cmdline`（或你的 ukify／`kernel-install` 設定）並以
+請變更 `/etc/kernel/cmdline`（或您的 ukify／`kernel-install` 設定）並以
 `kernel-install`／發行版工具重新產生，再以 `bootctl` 驗證。若
 `/var/backups/chell/systemd-boot/` 沒有該條目的備份，不得憑空還原：請依
 自己的記錄或發行版預設值重建參數、重新產生，並以 `sudo bootctl list` 與
@@ -223,7 +229,7 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
   bash ./power/install-power.sh --uninstall
   ```
 
-  rollback 後請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節正典說明
+  rollback 後請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節標準程序
   執行一次最終的成功 bootloader 重新產生與 initramfs 重建（例如
   Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；
   Fedora：`sudo dracut --regenerate-all --force`；Arch：
@@ -238,7 +244,7 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
   ./ec/install-ec.sh --uninstall
   ```
 
-* **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；rollback 後請依疑難排解第 9 節執行一次最終的成功 bootloader 重新產生與 initramfs 重建，僅在兩者都成功時才重新開機；共用 modprobe conf 若記錄於 power 之下，可能保留，若 power 之後移除／還原它，請在該之後再次執行重新產生與重建，僅在兩者都成功時才重新開機；Fedora BLS/`grubby` 編輯不在清單中——請依第 9 節僅還原你自己已儲存的變更）：
+* **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；rollback 後請依疑難排解第 9 節執行一次最終的成功 bootloader 重新產生與 initramfs 重建，僅在兩者都成功時才重新開機；共用 modprobe conf 若記錄於 power 之下，可能保留，若 power 之後移除／還原它，請在該之後再次執行重新產生與重建，僅在兩者都成功時才重新開機；Fedora BLS/`grubby` 編輯不在清單中——請依第 9 節僅還原您自己已儲存的變更）：
 
   ```bash
   bash ./scripts/fix-graphics.sh --uninstall
@@ -248,7 +254,7 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
 
 ## keyd 還原（選用的 F1-F10 層）
 
-鍵盤安裝器與 `bash setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作（中文版：`keyboard/README.zh-TW.md`），請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態。請在子 shell 或專用的 root shell 中執行下列區塊：`exit 1` 會關閉執行它的 shell。
+鍵盤安裝器與 `bash setup.sh --uninstall` 只處理 `hwdb` 檔案；選用的 `keyd` 設定需另行管理。若依 [keyboard/README.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.md) 操作（中文版：[keyboard/README.zh-TW.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/keyboard/README.zh-TW.md)），請使用它印出的快照路徑（`/etc/keyd.bak.XXXXXXXX`）與安裝前記錄的服務狀態。請在子 shell 或專用的 root shell 中執行下列區塊：`exit 1` 會關閉執行它的 shell。
 
 ```bash
 snap=/etc/keyd.bak.XXXXXXXX   # 安裝時印出的快照
@@ -294,7 +300,7 @@ esac
 
 不要刪除較舊的快照。`sudo rsync -a --delete --exclude='/.complete' --exclude='/changed.list' "${snap:?set snapshot path}/" /etc/keyd/` 僅限最後手段：它會刪除快照後新增的檔案，請先確認（並非必要步驟）。
 
-沒有可用的快照時，還原流程無法還原任何東西：**不要**以還原為名刪除生效中的檔案。只有在你曾建立 `/etc/keyd/chell.conf` 時，手動移除它才算還原保證之外的手動清理；否則請從自己的備份還原，並手動重建編輯過的 `[ids]` 行。`/etc/keyd` 以外的檔案永遠不在快照中（`SKIP` 分支）：請從自己的備份還原。
+沒有可用的快照時，還原流程無法還原任何東西：**不要**以還原為名刪除生效中的檔案。只有在您曾建立 `/etc/keyd/chell.conf` 時，手動移除它才算還原保證之外的手動清理；否則請從自己的備份還原，並手動重建編輯過的 `[ids]` 行。`/etc/keyd` 以外的檔案永遠不在快照中（`SKIP` 分支）：請從自己的備份還原。
 
 若設定錯誤導致無法打字，keyd 的緊急序列（同時按住 `Backspace` + `Escape` + `Enter`）**只是緊急停止**：不會還原檔案，且服務仍啟用時，下次啟動／開機仍會載入壞設定。請先保留 root shell 或第二個 TTY。X11 使用者在重啟 keyd 後可能需重新套用 `setxkbmap`。
 

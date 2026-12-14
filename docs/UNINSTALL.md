@@ -93,7 +93,7 @@ Removes: (list order is not execution order)
 
 Fedora BLS/`grubby` restore (only entries/tokens that differ from the
 baseline saved once by QUICKSTART/§9, or from a per-kernel record for a
-kernel installed later; no record is ever overwritten):
+kernel installed later; the baseline is never overwritten once non-empty):
 
 ```bash
 sudo less /var/backups/chell/grubby-before.txt
@@ -111,12 +111,18 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
   sudo grubby --info=ALL | grep -E '^(kernel|args)='
   kernel="/boot/vmlinuz-<version>"   # exact kernel= path of that entry
   token="<token>"                   # exact argument to restore or remove
+  # Fail closed while a placeholder remains (replace both first):
+  case "$kernel" in *'<version>'*) echo "STOP: replace <version> first." >&2; false;; esac &&
+  { [ "$token" != '<token>' ] || { echo "STOP: replace <token> first." >&2; false; }; } &&
   # Restore a token (choose ONE of the two commands, comment out the other):
   sudo grubby --update-kernel="$kernel" --args="$token" &&
-    sudo grubby --info=ALL | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+    sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw -- "$token" &&
     sudo dracut --regenerate-all --force
   # To remove a token instead:
   # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
+  #   sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
+  #   ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw -- "$token" &&
   #   sudo dracut --regenerate-all --force
 else
   echo "STOP: baseline missing/empty or snapshot failed - no boot-config changes." >&2
