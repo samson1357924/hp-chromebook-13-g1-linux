@@ -132,6 +132,12 @@ def valid_record(rec):
             # it, and a present-but-null path must not silently mean "none".
             and ("backup_path" not in rec or isinstance(rec["backup_path"], str))):
         return False
+    # Paths that cannot be used as filesystem paths at all (embedded NUL
+    # or characters os.fsencode cannot encode) are malformed, not merely
+    # uncanonicalizable: other control characters and surrogateescape
+    # bytes (\udc80-\udcff) remain usable and are accepted.
+    if _path_unusable(rec["target"]) or (isinstance(rec.get("backup_path"), str) and _path_unusable(rec["backup_path"])):
+        return False
     # A created file has no original to restore: was_existing false with a
     # non-empty backup_path is contradictory (rollback would delete the
     # target and ignore the real backup). false+"" and false+missing are
@@ -187,6 +193,28 @@ def _target_key(t):
         return os.path.realpath(s)
     return os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(s) or "."), base))
 
+def _path_unusable(p):
+    # A path is unusable when it contains an embedded NUL or cannot be
+    # encoded by the filesystem encoding. Other C0/DEL controls and
+    # surrogateescape bytes (\udc80-\udcff) encode fine and stay usable.
+    if "\x00" in p:
+        return True
+    try:
+        os.fsencode(p)
+    except (UnicodeEncodeError, ValueError):
+        return True
+    return False
+
+def _target_key_safe(t):
+    # Tolerant _target_key: a single uncanonicalizable target must never
+    # abort a whole-manifest scan/reader/writer as a traceback; callers
+    # skip None keys or refuse an explicit None query key, and per-entry
+    # validation reports the bad record itself.
+    try:
+        return _target_key(t)
+    except Exception:
+        return None
+
 def validate_entries(data):
     # Strict entry validation shared by the whole-manifest preflight and the
     # group removal reader. Raises ValueError naming the first bad entry.
@@ -212,7 +240,7 @@ def validate_entries(data):
     # traceback instead of the named ValueError.
     dup_targets = _dup_keys(
         data.get("records", []),
-        lambda r: _target_key(r["target"]) if isinstance(r, dict)
+        lambda r: _target_key_safe(r["target"]) if isinstance(r, dict)
         and isinstance(r.get("target"), str) and r["target"] else None)
     if dup_targets:
         raise ValueError(f"duplicate record for target {sorted(dup_targets)[0]!r}")
@@ -360,8 +388,11 @@ data = load_or_exit(sys.argv[1])
 # stops at the first must not hide a later malformed (or duplicate valid)
 # match. More than one valid match is ambiguous corrupt state (writers
 # dedup by target), never "the first one wins".
-query_key = _target_key(target)
-matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key(rec["target"]) == query_key]
+query_key = _target_key_safe(target)
+if query_key is None:
+    print(f"Error: corrupt install manifest {sys.argv[1]}: target path cannot be canonicalized: {target!r}", file=sys.stderr)
+    sys.exit(2)
+matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key_safe(rec["target"]) == query_key]
 for rec in matching:
     if not valid_record(rec):
         print(f"Error: corrupt install manifest {sys.argv[1]}: malformed record for {target}: {rec!r}", file=sys.stderr)
@@ -421,8 +452,10 @@ backup_base = sys.argv[3]
 data = load_or_exit(sys.argv[1])
 # Scan ALL matching records (see manifest_has_target): any malformed match
 # or more than one valid match makes the original ambiguous/untrusted.
-query_key = _target_key(target)
-matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key(rec["target"]) == query_key]
+query_key = _target_key_safe(target)
+if query_key is None:
+    sys.exit(2)
+matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key_safe(rec["target"]) == query_key]
 for rec in matching:
     if not valid_record(rec):
         sys.exit(2)
@@ -1208,8 +1241,11 @@ data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-query_key = _target_key(target)
-matching = [r for r in data["records"] if isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key(r["target"]) == query_key]
+query_key = _target_key_safe(target)
+if query_key is None:
+    print(f"Error: install manifest {manifest_path}: target path cannot be canonicalized: {target!r}; refusing to record it.", file=sys.stderr)
+    sys.exit(1)
+matching = [r for r in data["records"] if isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key_safe(r["target"]) == query_key]
 # Fail closed on a matching malformed record: it may be the only copy of the
 # pre-install state, so never overwrite it with a new snapshot.
 if any(not valid_record(r) for r in matching):
@@ -1225,7 +1261,7 @@ if len(matching) > 1:
 if not existing and bp:
     print(f"Error: install manifest {manifest_path}: refusing to record a created file with a backup_path.", file=sys.stderr)
     sys.exit(1)
-data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key(r["target"]) == query_key)]
+data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key_safe(r["target"]) == query_key)]
 data["records"].append({
     "target": target,
     "component": comp,
@@ -1530,9 +1566,24 @@ original_services = list(data.get("services", []))
 # Extraction is tolerant (dict records with a non-empty string target,
 # resp. component+name): malformed entries keep failing per-record below,
 # and a single record with extra fields counts exactly once.
-dup_targets = _dup_keys(
-    data.get("records", []),
-    lambda r: _target_key(r["target"]) if isinstance(r, dict) and isinstance(r.get("target"), str) and r["target"] else None)
+# Freeze the canonical key of each record NOW, before any mutation: a record
+# that restores/removes a symlinked parent changes how later targets
+# resolve, so a live recomputation would let an initially-duplicate
+# record escape the duplicate set (deleting the new referent) or let two
+# initially-distinct records silently collide. The file loop compares
+# its current key against this snapshot and refuses on drift. Caveat:
+# the freeze is per-run - kept drift/duplicate records re-snapshot on the
+# next run, so they stay in the manual-review class of existing kept
+# duplicates rather than becoming executable by stealth. Extraction is
+# tolerant via _target_key_safe (None for a non-dict/non-string/empty
+# target or one that cannot be canonicalized): malformed entries are
+# reported by their own per-entry validation below, never by a global
+# traceback here.
+initial_target_keys = [
+    _target_key_safe(rec["target"]) if isinstance(rec, dict)
+    and isinstance(rec.get("target"), str) and rec["target"] else None
+    for rec in data.get("records", [])]
+dup_targets = _dup_keys(initial_target_keys, lambda k: k)
 dup_services = _dup_keys(
     data.get("services", []),
     lambda s: (s["component"], s["name"]) if isinstance(s, dict)
@@ -1707,7 +1758,7 @@ attributable_failures = 0
 scope_skips = 0
 PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
 
-for rec in records:
+for rec_index, rec in enumerate(records):
     if not isinstance(rec, dict):
         print(f"  [FAILED] malformed record (not an object): {rec!r}", file=sys.stderr)
         remaining_records.append(rec)
@@ -1740,6 +1791,12 @@ for rec in records:
             raise ValueError(f"malformed record (was_existing is not a real boolean): {rec!r}")
         if "backup_path" in rec and not isinstance(rec["backup_path"], str):
             raise ValueError(f"malformed record (backup_path is not a string): {rec!r}")
+        # Unusable paths (embedded NUL / unencodable) are malformed per
+        # record (the valid_record rule): refuse here, inside the try, so
+        # canonicalization and filesystem ops below never see them and a
+        # valid sibling still rolls back.
+        if _path_unusable(target) or (isinstance(rec.get("backup_path"), str) and _path_unusable(rec["backup_path"])):
+            raise ValueError(f"malformed record (path contains NUL or unencodable characters): {rec!r}")
         # Contradictory state: a created file cannot have an original
         # backup. Never let it reach the unlink/rmtree branch, which would
         # delete the target and ignore the backup.
@@ -1749,9 +1806,26 @@ for rec in records:
         # scope check / any mutation. Executing both copies sequentially
         # would restore-then-delete (or the reverse) and report success;
         # keep every copy, count an attributable failure, and continue
-        # with valid siblings.
-        if _target_key(target) in dup_targets:
+        # with valid siblings. The key is the frozen initial snapshot,
+        # never a live recomputation: an earlier record in this same run
+        # may have restored/removed a symlinked parent, changing how
+        # this target now resolves. A record frozen as a duplicate stays
+        # refused for the whole run; a non-duplicate whose current key
+        # drifted from its initial key is refused as drifted instead of
+        # silently operating on the new referent (which may be an
+        # unrelated original file). Kept records re-snapshot next run.
+        initial_key = initial_target_keys[rec_index] if rec_index < len(initial_target_keys) else None
+        if initial_key is None:
+            raise ValueError(f"malformed record (target cannot be canonicalized): {rec!r}")
+        if initial_key in dup_targets:
             print(f"  [FAILED] duplicate record for target {target}; keeping all duplicate records and leaving the target untouched.", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+            attributable_failures += 1
+            continue
+        current_key = _target_key_safe(target)
+        if current_key != initial_key:
+            print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}); keeping record and leaving the target untouched.", file=sys.stderr)
             remaining_records.append(rec)
             failures += 1
             attributable_failures += 1
