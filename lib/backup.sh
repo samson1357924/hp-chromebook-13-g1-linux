@@ -250,6 +250,51 @@ def _target_key_safe(t):
     except Exception:
         return None
 
+def _baseline_key(rec):
+    # Canonicalized usable "_canonical_key" baseline of a record, or
+    # None when the baseline is absent, not a usable non-empty string,
+    # or cannot be canonicalized. A present-but-invalid baseline is
+    # malformed per valid_record (callers check that first for matching
+    # records); this helper only supplies the union/drift comparisons
+    # for usable baselines, mirroring rollback's effective-key rule.
+    if not isinstance(rec, dict) or "_canonical_key" not in rec:
+        return None
+    baseline = rec["_canonical_key"]
+    if not isinstance(baseline, str) or not baseline or _path_unusable(baseline):
+        return None
+    return _target_key_safe(baseline)
+
+def _record_matches_key(rec, query_key):
+    # Union discovery for readers/writers: a record matches a query key
+    # when its live target canonicalizes to the key OR its usable
+    # persisted baseline canonicalizes to the key. Baseline-canonical
+    # matching is what lets a post-flip query by the original spelling
+    # still discover (and refuse) the drifted record instead of
+    # reporting the target untracked and continuing. Records without a
+    # usable baseline match exactly as before (live key only).
+    if not isinstance(rec, dict):
+        return False
+    target = rec.get("target")
+    if isinstance(target, str) and _target_key_safe(target) == query_key:
+        return True
+    baseline_key = _baseline_key(rec)
+    return baseline_key is not None and baseline_key == query_key
+
+def _record_drifted(rec):
+    # True when a usable baseline is present and the live target key no
+    # longer equals the canonicalized baseline: the record's referent
+    # flipped after the baseline was persisted. Absent/unusable
+    # baselines are not drift (unusable is malformed, handled by
+    # valid_record; absent is the legacy shape).
+    if not isinstance(rec, dict) or "_canonical_key" not in rec:
+        return False
+    baseline = rec["_canonical_key"]
+    if not isinstance(baseline, str) or not baseline or _path_unusable(baseline):
+        return False
+    target = rec.get("target")
+    live_key = _target_key_safe(target) if isinstance(target, str) else None
+    return live_key != _target_key_safe(baseline)
+
 def validate_entries(data):
     # Strict entry validation shared by the whole-manifest preflight and the
     # group removal reader. Raises ValueError naming the first bad entry.
@@ -279,6 +324,22 @@ def validate_entries(data):
         and isinstance(r.get("target"), str) and r["target"] else None)
     if dup_targets:
         raise ValueError(f"duplicate record for target {sorted(dup_targets)[0]!r}")
+    # Baseline duplicate pass: two records whose usable persisted
+    # "_canonical_key" baselines canonicalize to the same key claim the
+    # same pre-flip referent even when their live targets now resolve
+    # apart (an ancestor flipped between runs), so they are corrupt in
+    # combination exactly like a live duplicate. The per-entry loop
+    # above already rejected present-but-invalid baselines, so only
+    # usable string baselines reach this pass; records without a
+    # baseline are skipped and baseline-absent manifests are unchanged.
+    # A single drifted record (baseline != live) still validates: drift
+    # is structural, and refusing it is rollback's/readers' call.
+    dup_baselines = _dup_keys(
+        data.get("records", []),
+        lambda r: _target_key_safe(r["_canonical_key"]) if isinstance(r, dict)
+        and isinstance(r.get("_canonical_key"), str) else None)
+    if dup_baselines:
+        raise ValueError(f"duplicate record for target {sorted(dup_baselines)[0]!r} (duplicate _canonical_key baseline)")
     dup_services = _dup_keys(
         data.get("services", []),
         lambda s: (s["component"], s["name"]) if isinstance(s, dict)
@@ -427,10 +488,17 @@ query_key = _target_key_safe(target)
 if query_key is None:
     print(f"Error: corrupt install manifest {sys.argv[1]}: target path cannot be canonicalized: {target!r}", file=sys.stderr)
     sys.exit(2)
-matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key_safe(rec["target"]) == query_key]
+if _path_unusable(target):
+    print(f"Error: corrupt install manifest {sys.argv[1]}: target path unusable (contains NUL or unencodable characters): {target!r}", file=sys.stderr)
+    sys.exit(2)
+matching = [rec for rec in data.get("records", []) if _record_matches_key(rec, query_key)]
 for rec in matching:
     if not valid_record(rec):
         print(f"Error: corrupt install manifest {sys.argv[1]}: malformed record for {target}: {rec!r}", file=sys.stderr)
+        sys.exit(2)
+for rec in matching:
+    if _record_drifted(rec):
+        print(f"Error: corrupt install manifest {sys.argv[1]}: drifted record for {target} (live target no longer matches its _canonical_key baseline): {rec!r}", file=sys.stderr)
         sys.exit(2)
 if len(matching) > 1:
     print(f"Error: corrupt install manifest {sys.argv[1]}: duplicate valid records for {target}", file=sys.stderr)
@@ -490,9 +558,14 @@ data = load_or_exit(sys.argv[1])
 query_key = _target_key_safe(target)
 if query_key is None:
     sys.exit(2)
-matching = [rec for rec in data.get("records", []) if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key_safe(rec["target"]) == query_key]
+if _path_unusable(target):
+    sys.exit(2)
+matching = [rec for rec in data.get("records", []) if _record_matches_key(rec, query_key)]
 for rec in matching:
     if not valid_record(rec):
+        sys.exit(2)
+for rec in matching:
+    if _record_drifted(rec):
         sys.exit(2)
 if len(matching) > 1:
     sys.exit(2)
@@ -1280,7 +1353,10 @@ query_key = _target_key_safe(target)
 if query_key is None:
     print(f"Error: install manifest {manifest_path}: target path cannot be canonicalized: {target!r}; refusing to record it.", file=sys.stderr)
     sys.exit(1)
-matching = [r for r in data["records"] if isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key_safe(r["target"]) == query_key]
+if _path_unusable(target):
+    print(f"Error: install manifest {manifest_path}: target path unusable (contains NUL or unencodable characters): {target!r}; refusing to record it.", file=sys.stderr)
+    sys.exit(1)
+matching = [r for r in data["records"] if _record_matches_key(r, query_key)]
 # Fail closed on a matching malformed record: it may be the only copy of the
 # pre-install state, so never overwrite it with a new snapshot.
 if any(not valid_record(r) for r in matching):
@@ -1292,17 +1368,30 @@ if len(matching) > 1:
     # a winner, so refuse before the replace-all below.
     print(f"Error: install manifest {manifest_path}: duplicate valid records for {target}; refusing to overwrite them.", file=sys.stderr)
     sys.exit(1)
+if any(_record_drifted(r) for r in matching):
+    # A matching record whose live target drifted from its persisted
+    # baseline may name a different referent than the snapshot this
+    # writer would mint: refuse (byte-identical, no save) instead of
+    # laundering the drift into a fresh record for the new referent.
+    print(f"Error: install manifest {manifest_path}: matching record for {target} is drifted from its _canonical_key baseline; refusing to overwrite it.", file=sys.stderr)
+    sys.exit(1)
 # Never mint the contradictory state (created file with an original backup).
 if not existing and bp:
     print(f"Error: install manifest {manifest_path}: refusing to record a created file with a backup_path.", file=sys.stderr)
     sys.exit(1)
-data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and isinstance(r.get("target"), str) and _target_key_safe(r["target"]) == query_key)]
+data["records"] = [r for r in data["records"] if not _record_matches_key(r, query_key)]
 data["records"].append({
     "target": target,
     "component": comp,
     "was_existing": existing,
     "installed_at": ts,
-    "backup_path": bp
+    "backup_path": bp,
+    # Mint the own canonical baseline of this snapshot (never copy a replaced
+    # baseline): a later ancestor flip must drift-refuse
+    # against the referent this record was written for. Only reached on
+    # the successful save path above, so every refusal stays
+    # byte-identical.
+    "_canonical_key": query_key
 })
 save_or_exit(manifest_path, data)
 ' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" || return 1
@@ -1946,9 +2035,18 @@ for rec_index, rec in enumerate(records):
             failures += 1
             attributable_failures += 1
             continue
+        frozen_key = initial_target_keys[rec_index] if rec_index < len(initial_target_keys) else None
         current_key = _target_key_safe(target)
-        if current_key != initial_key:
-            print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
+        # Dual drift comparison: current must match BOTH the effective
+        # key (persisted baseline when usable, else the frozen
+        # snapshot) AND the frozen snapshot of this run. The frozen arm
+        # guards an in-run flip even when a stored baseline happens to
+        # equal the post-flip live key (which the effective arm alone
+        # would pass and then act on the new referent); the quarantine
+        # key below remains the effective key.
+        if current_key != initial_key or (frozen_key is not None and current_key != frozen_key):
+            snapshot_detail = f"; in-run snapshot was {frozen_key}" if frozen_key is not None and frozen_key != initial_key else ""
+            print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}{snapshot_detail}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
             rec_copy = dict(rec)
             rec_copy["_rollback_quarantine"] = {"reason": "drift", "key": initial_key}
             remaining_records.append(rec_copy)

@@ -2533,6 +2533,14 @@ test_rollback_manifest_write() {
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     '
     echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    # The aware path now mints a durable _canonical_key baseline, so
+    # strip it to the legacy shape this protective-abort case targets:
+    # with no baseline present rollback must persist one before any
+    # mutation, and that protective write is the one squatted on below.
+    # (With a baseline already durable no protective write is needed
+    # and the squatted .tmp would only fail the final write, after a
+    # legitimate restore.)
+    as_root python3 -c 'import json,sys; mp=sys.argv[1]; d=json.load(open(mp)); [r.pop("_canonical_key", None) for r in d.get("records", []) if isinstance(r, dict)]; json.dump(d, open(mp, "w"), indent=2)' "$manifest"
     mkdir "$manifest.tmp"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
@@ -9231,6 +9239,512 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 99. baseline ("_canonical_key") consumers, union semantics: validate
+#     dup-checks canonicalized baselines (a post-flip baselined dup pair
+#     with distinct live keys is rc2, a single drifted record is rc0),
+#     readers/writer discover records by live OR canonicalized baseline
+#     and refuse drifted matches (rc2/rc1, byte-identical for the
+#     writer) while unrelated targets stay usable, the writer mints
+#     the live canonical key as the baseline of a replaced record,
+#     rollback dual-drift refuses an in-run flip even when the stored
+#     baseline equals the post-flip live key, the EC preflight aborts
+#     on a baselined dup pair, malformed baselines are rc2/refused
+#     end to end, --list ignores the baseline field, and the aware
+#     path fails closed on a drifted tracked target
+# ---------------------------------------------------------------------------
+test_baseline_consumers() {
+    local sandbox manifest rc counts variant
+
+    # validate: baselined dup pair whose live keys are distinct after
+    # the flip (alias -> B) is a duplicate by baseline; a single
+    # drifted baselined record still validates (structural, rc0); a
+    # live dup without baselines is still rc2
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    ln -s "$sandbox/B" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": False,
+     "backup_path": "", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "2" "$rc" "baseline validate: baselined dup pair with distinct live keys is rc2"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "baseline validate: dup pair is reported as a duplicate"
+    assert_contains "$sandbox/A/f" "$(cat "$sandbox/out.txt")" "baseline validate: dup message names the baseline target key"
+    assert_no_match_in_files 'Traceback' "baseline validate: no traceback on the dup pair" "$sandbox/out.txt"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": False,
+     "backup_path": "", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "baseline validate: single drifted baselined record validates (rc=0)"
+    assert_no_match_in_files 'Traceback' "baseline validate: no traceback on the single drifted record" "$sandbox/out.txt"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f"},
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "2" "$rc" "baseline validate: live dup without baselines is still rc2"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "baseline validate: live dup is still reported"
+
+    # readers: a drifted alias/f record (baseline/sb/A/f, alias -> B)
+    # is rc2 by either spelling for both readers, while an unrelated
+    # valid target and an absent target are unaffected (isolation)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/etc" \
+        "$sandbox/backups/tsA$sandbox/A" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+    echo "ORIGINAL-OTHER" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    ln -s "$sandbox/B" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf", "_canonical_key": f"{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/alias/f" 2> "$2/has-alias.err" || r=$?
+        echo "$r" > "$2/has-alias.rc"
+        r=0; manifest_has_target "$2/A/f" 2> "$2/has-a.err" || r=$?
+        echo "$r" > "$2/has-a.rc"
+        r=0; manifest_has_target "$2/etc/other.conf" 2> "$2/has-other.err" || r=$?
+        echo "$r" > "$2/has-other.rc"
+        r=0; manifest_has_target "$2/etc/absent.conf" 2> "$2/has-absent.err" || r=$?
+        echo "$r" > "$2/has-absent.rc"
+        r=0; manifest_recorded_backup "$2/alias/f" > "$2/recorded-alias.out" 2> "$2/recorded-alias.err" || r=$?
+        echo "$r" > "$2/recorded-alias.rc"
+        r=0; manifest_recorded_backup "$2/A/f" > "$2/recorded-a.out" 2> "$2/recorded-a.err" || r=$?
+        echo "$r" > "$2/recorded-a.rc"
+        r=0; manifest_recorded_backup "$2/etc/other.conf" > "$2/recorded-other.out" 2> "$2/recorded-other.err" || r=$?
+        echo "$r" > "$2/recorded-other.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has-alias.rc")" "baseline readers: has_target by alias spelling on a drifted record is rc2"
+    assert_eq "2" "$(cat "$sandbox/has-a.rc")" "baseline readers: has_target by baseline spelling on a drifted record is rc2"
+    assert_eq "2" "$(cat "$sandbox/recorded-alias.rc")" "baseline readers: recorded_backup by alias spelling is rc2"
+    assert_eq "2" "$(cat "$sandbox/recorded-a.rc")" "baseline readers: recorded_backup by baseline spelling is rc2"
+    assert_eq "" "$(cat "$sandbox/recorded-alias.out")" "baseline readers: drifted recorded_backup prints nothing (drift check before containment output)"
+    assert_eq "" "$(cat "$sandbox/recorded-a.out")" "baseline readers: drifted recorded_backup by baseline prints nothing"
+    assert_eq "0" "$(cat "$sandbox/has-other.rc")" "baseline readers: unrelated valid target is rc0 while a drifted record is present"
+    assert_eq "0" "$(cat "$sandbox/recorded-other.rc")" "baseline readers: unrelated recorded_backup is rc0 while a drifted record is present"
+    assert_eq "$sandbox/backups/tsO$sandbox/etc/other.conf" "$(cat "$sandbox/recorded-other.out")" "baseline readers: unrelated recorded backup path is printed"
+    assert_eq "1" "$(cat "$sandbox/has-absent.rc")" "baseline readers: absent target is rc1 while a drifted record is present"
+    assert_no_match_in_files 'Traceback' "baseline readers: no traceback on drifted/unrelated queries" "$sandbox/has-alias.err" "$sandbox/has-a.err" "$sandbox/has-other.err" "$sandbox/recorded-alias.err" "$sandbox/recorded-a.err" "$sandbox/recorded-other.err"
+
+    # readers: a valid non-drifted baselined record (alias -> A, the
+    # live key still equals the baseline) is tracked by either
+    # spelling and its recorded backup is returned
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/alias/f" 2> "$2/has-alias.err" || r=$?
+        echo "$r" > "$2/has-alias.rc"
+        r=0; manifest_has_target "$2/A/f" 2> "$2/has-a.err" || r=$?
+        echo "$r" > "$2/has-a.rc"
+        r=0; manifest_recorded_backup "$2/alias/f" > "$2/recorded-alias.out" 2> "$2/recorded-alias.err" || r=$?
+        echo "$r" > "$2/recorded-alias.rc"
+        r=0; manifest_recorded_backup "$2/A/f" > "$2/recorded-a.out" 2> "$2/recorded-a.err" || r=$?
+        echo "$r" > "$2/recorded-a.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/has-alias.rc")" "baseline readers: non-drifted baselined record has_target by alias is rc0"
+    assert_eq "0" "$(cat "$sandbox/has-a.rc")" "baseline readers: non-drifted baselined record has_target by baseline spelling is rc0"
+    assert_eq "0" "$(cat "$sandbox/recorded-alias.rc")" "baseline readers: non-drifted recorded_backup by alias is rc0"
+    assert_eq "0" "$(cat "$sandbox/recorded-a.rc")" "baseline readers: non-drifted recorded_backup by baseline spelling is rc0"
+    assert_eq "$sandbox/backups/tsA$sandbox/A/f" "$(cat "$sandbox/recorded-a.out")" "baseline readers: non-drifted recorded backup path is printed"
+    assert_no_match_in_files 'Traceback' "baseline readers: no traceback on non-drifted queries" "$sandbox/has-alias.err" "$sandbox/has-a.err" "$sandbox/recorded-alias.err" "$sandbox/recorded-a.err"
+
+    # writer: adding by either spelling over a drifted record refuses
+    # rc1 byte-identical; an unrelated add succeeds and preserves the
+    # drifted (and other baselined) records verbatim
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/etc" \
+        "$sandbox/backups/tsA$sandbox/A" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+    echo "ORIGINAL-OTHER" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    ln -s "$sandbox/B" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf", "_canonical_key": f"{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/alias/f" "demo" "1" "$2/backups/tsA$2/A/f"
+    ')"
+    assert_eq "1" "$rc" "baseline writer: add_entry by alias spelling over a drifted record refuses (rc=1)"
+    assert_contains "drifted" "$(cat "$sandbox/out.txt")" "baseline writer: alias-spelling refusal names the drift"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline writer: alias-spelling refusal leaves the manifest byte-identical"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/A/f" "demo" "1" "$2/backups/tsA$2/A/f"
+    ')"
+    assert_eq "1" "$rc" "baseline writer: add_entry by baseline spelling over a drifted record refuses (rc=1)"
+    assert_contains "drifted" "$(cat "$sandbox/out.txt")" "baseline writer: baseline-spelling refusal names the drift"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline writer: baseline-spelling refusal leaves the manifest byte-identical"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/unrelated.conf" "demo" "1" ""
+    ')"
+    assert_eq "0" "$rc" "baseline writer: unrelated add succeeds beside a drifted record (rc=0)"
+    counts="$(python3 -c 'import json,sys; mp,sb=sys.argv[1:3]; r=json.load(open(mp))["records"]; by={x["target"]: x for x in r if isinstance(x, dict)}; exp={"target": f"{sb}/alias/f", "component": "demo", "was_existing": True, "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"}; print(len(r), by.get(f"{sb}/alias/f") == exp, by.get(f"{sb}/etc/other.conf", {}).get("_canonical_key"), by.get(f"{sb}/etc/unrelated.conf", {}).get("_canonical_key"))' "$manifest" "$sandbox")"
+    assert_eq "3 True $sandbox/etc/other.conf $sandbox/etc/unrelated.conf" "$counts" "baseline writer: unrelated add preserves drifted+other baselines verbatim and mints the live key for the new record"
+    assert_no_match_in_files 'Traceback' "baseline writer: no traceback on drift refusals/add" "$sandbox/out.txt"
+
+    # writer replace: a non-drifted baselined record addressed by its
+    # baseline spelling is replaced (not duplicated) and the new
+    # record mints the live canonical key, never the old baseline
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/backups/tsOld$sandbox/A" "$sandbox/backups/tsNew$sandbox/A" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "ORIGINAL-OLD" > "$sandbox/backups/tsOld$sandbox/A/f"
+    echo "ORIGINAL-NEW" > "$sandbox/backups/tsNew$sandbox/A/f"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsOld{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/A/f" "demo" "1" "$2/backups/tsNew$2/A/f"
+    ')"
+    assert_eq "0" "$rc" "baseline writer replace: replacing a non-drifted baselined record succeeds (rc=0)"
+    counts="$(python3 -c 'import json,sys; mp,sb=sys.argv[1:3]; r=json.load(open(mp))["records"]; d=[x for x in r if isinstance(x, dict) and x.get("_canonical_key") == f"{sb}/A/f"]; print(len(r), len(d), d[0].get("target") == f"{sb}/A/f" if len(d) == 1 else "count", d[0].get("backup_path") if len(d) == 1 else "count", sum(1 for x in r if isinstance(x, dict) and x.get("target") == f"{sb}/alias/f"))' "$manifest" "$sandbox")"
+    assert_eq "1 1 True $sandbox/backups/tsNew$sandbox/A/f 0" "$counts" "baseline writer replace: exactly one record, new backup, minted baseline is the live canonical key"
+
+    # unusable final-component query: _target_key appends the basename
+    # verbatim, so a surrogateescape byte in the final component does
+    # not make the query key None. A dc80-final-component query on a
+    # manifest WITHOUT such a record must still be rc2 for both
+    # readers (not rc1 "absent"), and the writer must refuse rc1
+    # byte-identical instead of minting a poisoned record that
+    # valid_record would reject. The 0x80 byte arrives as U+DC80 via
+    # surrogateescape argv decoding, as in the #95 dc80 reader case.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+    echo "ORIGINAL-OTHER" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf", "_canonical_key": f"{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        dc80_target="$(printf "%s/etc/bad\200.conf" "$2")"
+        r=0; manifest_has_target "$dc80_target" > "$2/has-dc80.out" 2> "$2/has-dc80.err" || r=$?
+        echo "$r" > "$2/has-dc80.rc"
+        r=0; manifest_recorded_backup "$dc80_target" > "$2/recorded-dc80.out" 2> "$2/recorded-dc80.err" || r=$?
+        echo "$r" > "$2/recorded-dc80.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has-dc80.rc")" "baseline unusable query: has_target with a \\udc80 final component and no such record is rc2 (not rc1 absent)"
+    assert_eq "2" "$(cat "$sandbox/recorded-dc80.rc")" "baseline unusable query: recorded_backup with a \\udc80 final component and no such record is rc2 (not rc1 absent)"
+    assert_eq "" "$(cat "$sandbox/recorded-dc80.out")" "baseline unusable query: recorded_backup prints nothing on the unusable query"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "baseline unusable query: no traceback in reader output" "$sandbox/has-dc80.err" "$sandbox/recorded-dc80.err"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        dc80_target="$(printf "%s/etc/bad\200.conf" "$2")"
+        manifest_add_entry "$dc80_target" "demo" "1" ""
+    ')"
+    assert_eq "1" "$rc" "baseline unusable writer: add_entry with a \\udc80 final-component target refuses (rc=1)"
+    assert_contains "target path unusable" "$(cat "$sandbox/out.txt")" "baseline unusable writer: refusal names the unusable target path"
+    assert_contains "refusing to record" "$(cat "$sandbox/out.txt")" "baseline unusable writer: refusal says it refuses to record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline unusable writer: refusal leaves the manifest byte-identical"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r))' "$manifest")"
+    assert_eq "1" "$counts" "baseline unusable writer: record count unchanged (no poisoned record minted)"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "baseline unusable writer: no traceback in writer output" "$sandbox/out.txt"
+
+    # rollback dual drift: the stored baseline of the child record
+    # equals the post-flip live key (B/f), so the effective-key arm
+    # alone would pass after the flipper restores alias -> B in-run;
+    # the frozen-snapshot arm must still drift-refuse, keep the
+    # record quarantined by the effective key, and leave B/f intact
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsAlias$sandbox" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    ln -s "$sandbox/B" "$sandbox/backups/tsAlias$sandbox/alias"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsAlias{sb}/alias"},
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": False,
+     "backup_path": "", "_canonical_key": f"{sb}/B/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "baseline rollback dual: in-run flip drift-refuses even though the baseline equals the post-flip live key (rc=1)"
+    assert_contains "$sandbox/alias/f changed during rollback" "$(cat "$sandbox/out.txt")" "baseline rollback dual: drift is reported"
+    assert_contains "in-run snapshot" "$(cat "$sandbox/out.txt")" "baseline rollback dual: drift message names the in-run snapshot when only the frozen arm fires"
+    assert_contains "in-run snapshot was $sandbox/A/f" "$(cat "$sandbox/out.txt")" "baseline rollback dual: drift message shows the frozen A/f snapshot key"
+    assert_no_match_in_files 'Traceback' "baseline rollback dual: no traceback" "$sandbox/out.txt"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "baseline rollback dual: flipper still restores alias to B"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline rollback dual: post-flip successor B/f sentinel intact"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline rollback dual: A/f intact"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), rec.get("target") == sys.argv[2], q.get("reason"), q.get("key"), rec.get("_canonical_key"))' "$manifest" "$sandbox/alias/f")"
+    assert_eq "1 True drift $sandbox/B/f $sandbox/B/f" "$counts" "baseline rollback dual: child kept, drift-quarantined by the effective (stored baseline) key"
+
+    # EC preflight: a baselined dup pair (distinct live keys, same
+    # baseline) aborts the real uninstall before any side effect
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest" "$sandbox/stub"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    install_ec_stubs "$sandbox"
+    printf '#!/usr/bin/env bash\nprintf "ec-control %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\n' > "$sandbox/ec-control"
+    chmod +x "$sandbox/ec-control"
+    ln -s "$sandbox/B" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": False,
+     "backup_path": "", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    : > "$sandbox/calls.log"
+    run_ec_uninstall_baseline_dup() {
+        run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+                CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
+                CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
+                CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
+                CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules"
+            repo="$1"
+            sb="$2"
+            set --
+            source "$repo/ec/install-ec.sh"
+            rc=0
+            uninstall_ec_tools || rc=$?
+            echo "$rc" > "$sb/rc"
+        '
+    }
+    run_ec_uninstall_baseline_dup > /dev/null
+    assert_eq "1" "$(cat "$sandbox/rc")" "baseline EC preflight: baselined dup pair aborts uninstall (rc=1)"
+    assert_eq "" "$(cat "$sandbox/calls.log")" "baseline EC preflight: no systemctl/hw side-effect command runs"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "baseline EC preflight: baselined duplicate is reported"
+    assert_contains "not trustworthy" "$(cat "$sandbox/out.txt")" "baseline EC preflight: manifest is reported as untrusted"
+    assert_no_match_in_files 'Traceback' "baseline EC preflight: no traceback in uninstall output" "$sandbox/out.txt"
+
+    # malformed baseline matrix: null/int/empty/NUL/surrogate baselines
+    # are malformed end to end (validate rc2, matching reader rc2,
+    # unrelated reader rc0, matching writer rc1 byte-identical)
+    for variant in null int empty nul surrogate; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        echo "CUSTOM" > "$sandbox/etc/demo.conf"
+        echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+        echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+        echo "ORIGINAL-OTHER" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+if variant == "null":
+    bad_baseline = None
+elif variant == "int":
+    bad_baseline = 123
+elif variant == "empty":
+    bad_baseline = ""
+elif variant == "nul":
+    bad_baseline = f"{sb}/etc/demo" + chr(0) + ".conf"
+else:
+    bad_baseline = f"{sb}/etc/demo" + chr(0xD800) + ".conf"
+records = [
+    {"target": f"{sb}/etc/demo.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf", "_canonical_key": bad_baseline},
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf", "_canonical_key": f"{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "baseline malformed $variant: manifest_validate is rc2"
+        assert_contains "malformed record" "$(cat "$sandbox/out.txt")" "baseline malformed $variant: validate names the malformed record"
+        assert_no_match_in_files 'Traceback' "baseline malformed $variant: no traceback in validate output" "$sandbox/out.txt"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            r=0; manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" || r=$?
+            echo "$r" > "$2/has.rc"
+            r=0; manifest_has_target "$2/etc/other.conf" 2> "$2/has-other.err" || r=$?
+            echo "$r" > "$2/has-other.rc"
+        '
+        assert_eq "2" "$(cat "$sandbox/has.rc")" "baseline malformed $variant: matching has_target is rc2"
+        assert_eq "0" "$(cat "$sandbox/has-other.rc")" "baseline malformed $variant: unrelated valid target has_target is rc0"
+        assert_no_match_in_files 'Traceback' "baseline malformed $variant: no traceback in reader output" "$sandbox/has.err" "$sandbox/has-other.err"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/demo.conf" "demo" "1" "$2/backups/tsA$2/etc/demo.conf"
+        ')"
+        assert_eq "1" "$rc" "baseline malformed $variant: matching add_entry refuses (rc=1)"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline malformed $variant: refusal leaves the manifest byte-identical"
+        assert_no_match_in_files 'Traceback' "baseline malformed $variant: no traceback in writer output" "$sandbox/out.txt"
+    done
+
+    # list: a baselined record lists normally (rc0, correct count),
+    # the baseline field never leaks into the output, and the
+    # manifest is unchanged
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    cat > "$manifest" << 'EOF'
+{"version":"2.0","records":[{"target":"/etc/demo.conf","component":"audio","was_existing":true,"installed_at":"2026-01-01 00:00:00","backup_path":"/var/backups/demo.conf","_canonical_key":"/etc/demo.conf"},{"target":"/etc/other.conf","component":"keyboard","was_existing":false,"installed_at":"2026-01-02 11:11:11","backup_path":""}],"services":[],"groups":[]}
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc=0
+    run_list "$sandbox" || rc=$?
+    assert_eq "0" "$rc" "baseline list: --list succeeds on a baselined manifest (rc=0)"
+    assert_contains "Total installed entries: 2" "$(cat "$sandbox/list.out")" "baseline list: record count is correct"
+    assert_no_match_in_files '_canonical_key' "baseline list: output does not contain the baseline field" "$sandbox/list.out"
+    assert_no_match_in_files 'Traceback|SyntaxError' "baseline list: no traceback in list output" "$sandbox/list.out" "$sandbox/list.err"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline list: --list leaves the manifest unchanged"
+
+    # aware: a drifted tracked target fails closed (rc1) by either
+    # spelling, with target and manifest untouched
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    ln -s "$sandbox/B" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/alias/f" "demo"
+    ')"
+    assert_eq "1" "$rc" "baseline aware: drifted tracked target by alias fails closed (rc=1)"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline aware: alias target untouched"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline aware: baseline referent untouched"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline aware: manifest untouched on drift refusal"
+    assert_no_match_in_files 'Traceback' "baseline aware: no traceback on drift refusal" "$sandbox/out.txt"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/A/f" "demo"
+    ')"
+    assert_eq "1" "$rc" "baseline aware: drifted tracked target by baseline spelling fails closed (rc=1)"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline aware: baseline-spelling target untouched"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline aware: manifest still untouched"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -9319,6 +9833,7 @@ run_test test_nul_and_unencodable_path_records
 run_test test_unusable_service_group_names
 run_test test_rollback_baseline_cross_component
 run_test test_rollback_manifest_replace_failure
+run_test test_baseline_consumers
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest
