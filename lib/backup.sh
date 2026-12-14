@@ -148,6 +148,17 @@ def valid_record(rec):
     # (e.g. LF) remain usable and are accepted.
     if _path_unusable(rec["target"]) or (isinstance(rec.get("backup_path"), str) and _path_unusable(rec["backup_path"])):
         return False
+    # A persisted canonical baseline ("_canonical_key", written by rollback
+    # before any mutation so a later run still recognizes the original
+    # referent after an ancestor flip): when present it must be a usable
+    # non-empty path string, or the record is malformed. Absent is the
+    # legacy shape and is fine; structural validity never requires the
+    # baseline to equal the live key (drift is the rollback call, not the
+    # readers call).
+    if "_canonical_key" in rec:
+        _baseline = rec["_canonical_key"]
+        if not isinstance(_baseline, str) or not _baseline or _path_unusable(_baseline):
+            return False
     # A created file has no original to restore: was_existing false with a
     # non-empty backup_path is contradictory (rollback would delete the
     # target and ignore the real backup). false+"" and false+missing are
@@ -1363,7 +1374,7 @@ sys.exit(0)
         allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
         local py_rc=0
         sudo python3 -c "$_MANIFEST_PY_HELPERS"'
-import glob, fnmatch, shutil, tempfile, subprocess
+import copy, glob, fnmatch, shutil, tempfile, subprocess
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
@@ -1578,7 +1589,9 @@ if kind == "corrupt":
     print(f"Error: corrupt install manifest {manifest_path}: {detail}", file=sys.stderr)
     sys.exit(1)
 
-original_records = list(data.get("records", []))
+# Deepcopy: the baseline fill below mutates record dicts in place, and the
+# final-write changed comparison must still see the pre-fill records.
+original_records = copy.deepcopy(data.get("records", []))
 original_services = list(data.get("services", []))
 
 # Duplicate keys are GLOBAL (computed over every record, not just the
@@ -1596,24 +1609,69 @@ original_services = list(data.get("services", []))
 # record escape the duplicate set (deleting the new referent) or let two
 # initially-distinct records silently collide. The file loop compares
 # its current key against this snapshot and refuses on drift. The freeze
-# itself is per-run (keys are re-snapshotted each run), but a duplicate
-# or drift refusal PERSISTS a "_rollback_quarantine" marker on the kept
-# record copy (see the file loop): on every later run the marker makes
-# the record invalid to validate/readers/writers and rollback refuses it
-# unchanged before the duplicate/drift checks, so a quarantined record
-# can never become executable by stealth on a rerun - only a manual
-# manifest repair that removes the marker (and the duplicate partner /
-# drift cause) lets it execute again. Scope-skip records are legitimately
-# kept and get NO marker; malformed/NUL records get none either (they
-# are invalid on every run by validation alone). Extraction is tolerant
-# via _target_key_safe (None for a non-dict/non-string/empty target or
-# one that cannot be canonicalized): malformed entries are reported by
-# their own per-entry validation below, never by a global traceback here.
+# is made DURABLE before any mutation: when this run selects at least
+# one record, every record whose target canonicalizes and that lacks a
+# "_canonical_key" baseline gets its initial key persisted as that
+# baseline (protective write below, before the service/file loops), so
+# a later invocation - possibly for a different component, possibly
+# after the ancestor flip this very run performed - trusts the stored
+# baseline (when a usable non-empty string) as the effective key
+# instead of re-snapshotting the flipped referent. If that protective
+# write fails, save_or_exit exits before any mutation, so no run can
+# lose the only copy of the old key; the quarantine markers written at
+# the end then only ever land on an already-baselined manifest.
+# Zero-match runs fill nothing and write nothing. On top of the
+# baseline, a duplicate or drift refusal also PERSISTS a
+# "_rollback_quarantine" marker on the kept record copy (see the file
+# loop): on every later run the marker makes the record invalid to
+# validate/readers/writers and rollback refuses it unchanged before
+# the duplicate/drift checks, so a quarantined record can never become
+# executable by stealth on a rerun - only a manual manifest repair
+# that removes the marker AND the baseline (and the duplicate partner
+# / drift cause) lets it execute again. Scope-skip records get NO
+# marker but DO get a baseline when a selected rollback runs: a
+# selected ancestor record may flip their referent, and the baseline
+# is what lets their own later run drift-refuse instead of acting on
+# the new referent. Malformed/NUL records get no marker; a record
+# whose target cannot canonicalize (initial key None) gets no baseline
+# either, and its own per-entry validation refuses it every run
+# regardless. Extraction is tolerant via _target_key_safe (None for a
+# non-dict/non-string/empty target or one that cannot be
+# canonicalized): malformed entries are reported by their own
+# per-entry validation below, never by a global traceback here.
 initial_target_keys = [
     _target_key_safe(rec["target"]) if isinstance(rec, dict)
     and isinstance(rec.get("target"), str) and rec["target"] else None
     for rec in data.get("records", [])]
-dup_targets = _dup_keys(initial_target_keys, lambda k: k)
+baseline_records = data.get("records", [])
+has_selected_record = any(
+    isinstance(rec, dict)
+    and isinstance(rec.get("component"), str) and rec["component"]
+    and (target_comp == "all" or rec["component"] == target_comp)
+    and initial_target_keys[i] is not None
+    for i, rec in enumerate(baseline_records))
+filled_baseline = False
+if has_selected_record:
+    for i, rec in enumerate(baseline_records):
+        if isinstance(rec, dict) and initial_target_keys[i] is not None \
+                and "_canonical_key" not in rec:
+            rec["_canonical_key"] = initial_target_keys[i]
+            filled_baseline = True
+    if filled_baseline:
+        # Persist baselines BEFORE the service/file loops mutate
+        # anything; save_or_exit exits(1) on failure with no traceback.
+        save_or_exit(manifest_path, data)
+# Effective key per record: the stored baseline when usable, else this
+# run frozen snapshot. Duplicate detection and the file-loop drift
+# comparison both use it, so a baseline written by an earlier run pins
+# the pre-flip referent across component boundaries and retries.
+effective_target_keys = [
+    rec["_canonical_key"] if isinstance(rec, dict)
+    and isinstance(rec.get("_canonical_key"), str) and rec["_canonical_key"]
+    and not _path_unusable(rec["_canonical_key"])
+    else (initial_target_keys[i] if i < len(initial_target_keys) else None)
+    for i, rec in enumerate(baseline_records)]
+dup_targets = _dup_keys(effective_target_keys, lambda k: k)
 dup_services = _dup_keys(
     data.get("services", []),
     lambda s: (s["component"], s["name"]) if isinstance(s, dict)
@@ -1827,6 +1885,17 @@ for rec_index, rec in enumerate(records):
         # valid sibling still rolls back.
         if _path_unusable(target) or (isinstance(rec.get("backup_path"), str) and _path_unusable(rec["backup_path"])):
             raise ValueError(f"malformed record (path contains NUL or unencodable characters): {rec!r}")
+        # A present "_canonical_key" baseline (written by an earlier
+        # run protective write) must be a usable non-empty string:
+        # an invalid-typed/empty/NUL/surrogate baseline is malformed
+        # per record (kept unmarked via the except path, siblings
+        # unaffected), mirroring valid_record. Absent is legacy-fine;
+        # equality with the live key is the drift check below, never
+        # required here.
+        if "_canonical_key" in rec:
+            _stored_baseline = rec["_canonical_key"]
+            if not isinstance(_stored_baseline, str) or not _stored_baseline or _path_unusable(_stored_baseline):
+                raise ValueError(f"malformed record (_canonical_key is not a non-empty usable string): {rec!r}")
         # Contradictory state: a created file cannot have an original
         # backup. Never let it reach the unlink/rmtree branch, which would
         # delete the target and ignore the backup.
@@ -1842,7 +1911,7 @@ for rec_index, rec in enumerate(records):
         # never reach here (validation above already raised), so they get
         # no marker; scope-skip records below likewise get none.
         if "_rollback_quarantine" in rec:
-            print(f"  [FAILED] quarantined record for target {target}; keeping record. record quarantined for manual review; remove _rollback_quarantine only after repairing the manifest.", file=sys.stderr)
+            print(f"  [FAILED] quarantined record for target {target}; keeping record. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
             remaining_records.append(rec)
             failures += 1
             attributable_failures += 1
@@ -1851,8 +1920,10 @@ for rec_index, rec in enumerate(records):
         # scope check / any mutation. Executing both copies sequentially
         # would restore-then-delete (or the reverse) and report success;
         # keep every copy, count an attributable failure, and continue
-        # with valid siblings. The key is the frozen initial snapshot,
-        # never a live recomputation: an earlier record in this same run
+        # with valid siblings. The key is the effective baseline (the
+        # persisted "_canonical_key" when usable, else the frozen
+        # snapshot), never a live recomputation: an earlier record in
+        # this same run
         # may have restored/removed a symlinked parent, changing how
         # this target now resolves. A record frozen as a duplicate stays
         # refused for the whole run; a non-duplicate whose current key
@@ -1860,12 +1931,13 @@ for rec_index, rec in enumerate(records):
         # silently operating on the new referent (which may be an
         # unrelated original file). Both refusals persist a
         # "_rollback_quarantine" marker on the kept copy so the refusal
-        # survives reruns until manual repair removes it.
-        initial_key = initial_target_keys[rec_index] if rec_index < len(initial_target_keys) else None
+        # survives reruns until manual repair removes it (and the
+        # persisted "_canonical_key" baseline).
+        initial_key = effective_target_keys[rec_index] if rec_index < len(effective_target_keys) else None
         if initial_key is None:
             raise ValueError(f"malformed record (target cannot be canonicalized): {rec!r}")
         if initial_key in dup_targets:
-            print(f"  [FAILED] duplicate record for target {target}; keeping all duplicate records and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine only after repairing the manifest.", file=sys.stderr)
+            print(f"  [FAILED] duplicate record for target {target}; keeping all duplicate records and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
             rec_copy = dict(rec)
             rec_copy["_rollback_quarantine"] = {"reason": "duplicate", "key": initial_key}
             remaining_records.append(rec_copy)
@@ -1874,7 +1946,7 @@ for rec_index, rec in enumerate(records):
             continue
         current_key = _target_key_safe(target)
         if current_key != initial_key:
-            print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine only after repairing the manifest.", file=sys.stderr)
+            print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
             rec_copy = dict(rec)
             rec_copy["_rollback_quarantine"] = {"reason": "drift", "key": initial_key}
             remaining_records.append(rec_copy)

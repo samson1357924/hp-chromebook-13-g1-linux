@@ -4297,7 +4297,12 @@ EOF
     assert_file_unchanged "$sandbox/etc/demo.conf" "$sandbox/target.before" "target byte-identical for an out-of-tree backup_path"
     assert_eq "$mode_before" "$(stat -c '%a' "$sandbox/etc/demo.conf")" "target mode unchanged for an out-of-tree backup_path"
     assert_contains "outside the backup directory" "$(cat "$sandbox/out.txt")" "out-of-tree backup_path is reported"
-    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "manifest byte-identical for an out-of-tree backup_path"
+    # The protective baseline write legitimately rewrites the manifest
+    # before the refusal: assert semantically that the record is kept
+    # with the initial canonical key as its _canonical_key baseline
+    # (which is exactly the target key here), no quarantine marker.
+    baseline_check="$(python3 -c 'import json,os,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r)==1 else {}; exp=os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(sys.argv[2])), os.path.basename(sys.argv[2]))); print(len(r), rec.get("_canonical_key")==exp, "_rollback_quarantine" in rec, rec.get("was_existing"))' "$sandbox/manifest/install-manifest.json" "$sandbox/etc/demo.conf")"
+    assert_eq "1 True False True" "$baseline_check" "out-of-tree backup_path: record kept with protective baseline only (no quarantine marker)"
 
     # relative-path escape out of the backup tree: still rejected
     make_sandbox sandbox
@@ -7971,7 +7976,8 @@ EOF
 #     and drift refusals persist a _rollback_quarantine marker, so a
 #     second rollback run refuses the kept records unchanged instead of
 #     executing the drifted/duplicated referent; removing the marker
-#     (and any duplicate partner) by manual repair makes it executable.
+#     and the _canonical_key baseline (and any duplicate partner) by
+#     manual repair makes it executable.
 # ---------------------------------------------------------------------------
 test_rollback_parent_symlink_drift() {
     local sandbox manifest rc remaining dup_count services quarantined
@@ -8073,6 +8079,7 @@ d = json.load(open(mp))
 d["records"] = [r for r in d["records"] if r.get("target") == f"{sb}/A/f"]
 for r in d["records"]:
     r.pop("_rollback_quarantine", None)
+    r.pop("_canonical_key", None)
 json.dump(d, open(mp, "w"), indent=2)
 EOF
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
@@ -8158,6 +8165,7 @@ mp = sys.argv[1]
 d = json.load(open(mp))
 for r in d["records"]:
     r.pop("_rollback_quarantine", None)
+    r.pop("_canonical_key", None)
 json.dump(d, open(mp, "w"), indent=2)
 EOF
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
@@ -8735,6 +8743,238 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 97. durable canonical baseline ("_canonical_key"): a rollback that
+#     selects any record persists every canonicalizing record's initial
+#     key as its baseline BEFORE mutating anything, so a later
+#     invocation for another component still drift/duplicate-refuses
+#     against the pre-flip referent instead of re-snapshotting the
+#     flipped one: (a) sequential parent->child components, (b) an
+#     initially-duplicate alias pair spanning components, (c) the
+#     same-referent control that must still execute, and (d) a
+#     scope-skipped sibling that is baselined but never marked.
+# ---------------------------------------------------------------------------
+test_rollback_baseline_cross_component() {
+    local sandbox outside manifest rc remaining counts quarantined baseline_check
+
+    # (a) Sequential parent then child: the parent run flips alias
+    # A->B; the unselected child alias/f record must be KEPT with its
+    # pre-flip A/f baseline (and no quarantine marker), so the child
+    # run drift-refuses it instead of deleting the unrelated B/f
+    # sentinel. Unrelated parent/child siblings execute in their runs.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/etc" \
+        "$sandbox/backups/tsAlias$sandbox" "$sandbox/backups/tsO$sandbox/etc" \
+        "$sandbox/backups/tsC$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+    echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    echo "CHILD-CUSTOM" > "$sandbox/etc/child.conf"
+    echo "CHILD-ORIGINAL" > "$sandbox/backups/tsC$sandbox/etc/child.conf"
+    ln -s "$sandbox/B" "$sandbox/backups/tsAlias$sandbox/alias"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsAlias{sb}/alias"},
+    {"target": f"{sb}/alias/f", "component": "child", "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/other.conf", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"},
+    {"target": f"{sb}/etc/child.conf", "component": "child", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsC{sb}/etc/child.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "parent"
+    ')"
+    assert_eq "0" "$rc" "baseline (a) parent run: rollback succeeds (rc=0)"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "baseline (a) parent run: alias restored to its backup symlink to B"
+    fi
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline (a) parent run: A/f untouched"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline (a) parent run: B/f sentinel intact"
+    assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "baseline (a) parent run: unrelated parent sibling restored"
+    assert_eq "CHILD-CUSTOM" "$(cat "$sandbox/etc/child.conf")" "baseline (a) parent run: unrelated child sibling untouched"
+    remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
+    assert_eq "2 $sandbox/alias/f $sandbox/etc/child.conf" "$remaining" "baseline (a) parent run: exactly the two child records remain"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec={x["target"]: x for x in r if isinstance(x, dict)}.get(sys.argv[2], {}); print(rec.get("_canonical_key"), "_rollback_quarantine" in rec, len(r))' "$manifest" "$sandbox/alias/f")"
+    assert_eq "$sandbox/A/f False 2" "$counts" "baseline (a) parent run: child record kept with pre-flip baseline and no quarantine marker"
+    assert_no_match_in_files 'changed during rollback|Traceback' "baseline (a) parent run: no drift refusal against the unselected child record, no traceback" "$sandbox/out.txt"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "child"
+    ')"
+    assert_eq "1" "$rc" "baseline (a) child run: drift-refused rollback fails (rc=1)"
+    assert_contains "$sandbox/alias/f changed during rollback" "$(cat "$sandbox/out.txt")" "baseline (a) child run: drift against the pre-flip baseline is reported"
+    assert_contains "remove _rollback_quarantine and _canonical_key" "$(cat "$sandbox/out.txt")" "baseline (a) child run: repair instruction names both removals"
+    assert_no_match_in_files 'Traceback' "baseline (a) child run: no traceback" "$sandbox/out.txt"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "baseline (a) child run: alias still restored to B"
+    fi
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline (a) child run: A/f still intact"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline (a) child run: B/f sentinel still intact"
+    assert_eq "CHILD-ORIGINAL" "$(cat "$sandbox/etc/child.conf")" "baseline (a) child run: unrelated child sibling restored despite the drift refusal"
+    remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
+    assert_eq "1 $sandbox/alias/f" "$remaining" "baseline (a) child run: exactly the drifted record remains"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), q.get("reason"), q.get("key"), rec.get("_canonical_key"))' "$manifest")"
+    assert_eq "1 drift $sandbox/A/f $sandbox/A/f" "$quarantined" "baseline (a) child run: record quarantined as drift keyed by the pre-flip baseline"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "2" "$rc" "baseline (a) child run: quarantined manifest validates rc2"
+
+    # (b) Cross-component initial duplicate: parent owns the alias
+    # record and an A/f record; child owns alias/f. Both A/f-spelled
+    # records initially share the A/f key. The parent run quarantines
+    # only its selected duplicate and baselines the child record; the
+    # child run must then refuse it (its effective key still collides
+    # with the parent record's baseline) instead of deleting B/f.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" \
+        "$sandbox/backups/tsAlias$sandbox" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    ln -s "$sandbox/B" "$sandbox/backups/tsAlias$sandbox/alias"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsAlias{sb}/alias"},
+    {"target": f"{sb}/A/f", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f"},
+    {"target": f"{sb}/alias/f", "component": "child", "was_existing": False, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "parent"
+    ')"
+    assert_eq "1" "$rc" "baseline (b) parent run: duplicate-refused rollback fails (rc=1)"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "baseline (b) parent run: alias restored to its backup symlink to B"
+    fi
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline (b) parent run: A/f untouched"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline (b) parent run: B/f sentinel intact"
+    assert_contains "duplicate record for target $sandbox/A/f" "$(cat "$sandbox/out.txt")" "baseline (b) parent run: the selected duplicate is reported"
+    assert_no_match_in_files 'Traceback' "baseline (b) parent run: no traceback" "$sandbox/out.txt"
+    remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
+    assert_eq "2 $sandbox/A/f $sandbox/alias/f" "$remaining" "baseline (b) parent run: exactly the duplicate pair remains"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; by={x["target"]: x for x in r if isinstance(x, dict)}; parent=by.get(sys.argv[2], {}); child=by.get(sys.argv[3], {}); pq=parent.get("_rollback_quarantine") if isinstance(parent.get("_rollback_quarantine"), dict) else {}; print(len(r), pq.get("reason"), child.get("_canonical_key"), "_rollback_quarantine" in child)' "$manifest" "$sandbox/A/f" "$sandbox/alias/f")"
+    assert_eq "2 duplicate $sandbox/A/f False" "$counts" "baseline (b) parent run: selected duplicate quarantined, child kept baselined but unmarked"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "child"
+    ')"
+    assert_eq "1" "$rc" "baseline (b) child run: refused rollback fails (rc=1)"
+    assert_no_match_in_files 'Traceback' "baseline (b) child run: no traceback" "$sandbox/out.txt"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline (b) child run: A/f still intact"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline (b) child run: B/f sentinel still intact"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; by={x["target"]: x for x in r if isinstance(x, dict)}; child=by.get(sys.argv[2], {}); q=child.get("_rollback_quarantine") if isinstance(child.get("_rollback_quarantine"), dict) else {}; print(q.get("reason"), q.get("key"), child.get("_canonical_key"))' "$manifest" "$sandbox/alias/f")"
+    assert_eq "duplicate $sandbox/A/f $sandbox/A/f" "$quarantined" "baseline (b) child run: child record quarantined as duplicate against the baselines after the flip"
+
+    # (c) Same-referent cross-component control: the alias backup
+    # symlink spells the same referent ($sb/./A vs current $sb/A), so
+    # the child's baseline still equals its live key in run 2 and the
+    # created file is removed through the alias with no false drift.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsAlias$sandbox" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    ln -s "$sandbox/./A" "$sandbox/backups/tsAlias$sandbox/alias"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/alias", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsAlias{sb}/alias"},
+    {"target": f"{sb}/alias/f", "component": "child", "was_existing": False, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "parent"
+    ')"
+    assert_eq "0" "$rc" "baseline (c) parent run: rollback succeeds (rc=0)"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec={x["target"]: x for x in r if isinstance(x, dict)}.get(sys.argv[2], {}); print(len(r), rec.get("_canonical_key"), "_rollback_quarantine" in rec)' "$manifest" "$sandbox/alias/f")"
+    assert_eq "1 $sandbox/A/f False" "$counts" "baseline (c) parent run: child kept with the normalized same-referent baseline"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "child"
+    ')"
+    assert_eq "0" "$rc" "baseline (c) child run: rollback succeeds without false drift (rc=0)"
+    assert_no_match_in_files 'changed during rollback|Traceback' "baseline (c) child run: no drift refusal, no traceback" "$sandbox/out.txt"
+    if [ ! -e "$sandbox/A/f" ] && [ ! -L "$sandbox/A/f" ]; then
+        ok
+    else
+        fail "baseline (c) child run: created A/f is deleted through the alias"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline (c) child run: B/f intact"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "baseline (c) child run: both records consumed"
+
+    # (d) Scope-skip baselined: a selected demo flipper restores while
+    # an out-of-scope sibling (target outside the allowed prefixes,
+    # valid backup inside the backup tree) is kept, baselined and
+    # unmarked, with its target untouched and the run still rc0.
+    make_sandbox sandbox
+    make_sandbox outside
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsAlias$sandbox" \
+        "$sandbox/backups/tsOut$outside/var/log" "$sandbox/manifest" "$outside/var/log"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "CUSTOM-OUT" > "$outside/var/log/foo.log"
+    echo "ORIGINAL-OUT" > "$sandbox/backups/tsOut$outside/var/log/foo.log"
+    ln -s "$sandbox/B" "$sandbox/backups/tsAlias$sandbox/alias"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" "$outside" << 'EOF'
+import json, sys
+mp, sb, out = sys.argv[1:4]
+records = [
+    {"target": f"{sb}/alias", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsAlias{sb}/alias"},
+    {"target": f"{out}/var/log/foo.log", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsOut{out}/var/log/foo.log"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "baseline (d) scope-skip: rollback succeeds (rc=0)"
+    assert_contains "SKIPPED OUT-OF-SCOPE TARGET" "$(cat "$sandbox/out.txt")" "baseline (d) scope-skip: out-of-scope record is skipped"
+    assert_no_match_in_files 'Traceback' "baseline (d) scope-skip: no traceback" "$sandbox/out.txt"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "baseline (d) scope-skip: selected flipper restored to B"
+    fi
+    assert_eq "CUSTOM-OUT" "$(cat "$outside/var/log/foo.log")" "baseline (d) scope-skip: out-of-scope target untouched"
+    baseline_check="$(python3 -c 'import json,os,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r)==1 else {}; exp=os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(sys.argv[2])), os.path.basename(sys.argv[2]))); print(len(r), rec.get("target")==sys.argv[2], rec.get("_canonical_key")==exp, "_rollback_quarantine" in rec)' "$manifest" "$outside/var/log/foo.log")"
+    assert_eq "1 True True False" "$baseline_check" "baseline (d) scope-skip: scope record kept with baseline filled and no quarantine marker"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -8821,6 +9061,7 @@ run_test test_remove_group_malformed_record
 run_test test_rollback_parent_symlink_drift
 run_test test_nul_and_unencodable_path_records
 run_test test_unusable_service_group_names
+run_test test_rollback_baseline_cross_component
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest
