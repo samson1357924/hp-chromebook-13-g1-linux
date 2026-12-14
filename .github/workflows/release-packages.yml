@@ -1,3 +1,105 @@
+# Source-only releases -- issue #65.
+#
+# This repository ships shell scripts, Python (github_bot), hardware configs,
+# tests and docs. It has no compiled code and no in-tree binary packaging
+# metadata (no debian/ directory, no RPM .spec, no PKGBUILD), so it cannot
+# honestly produce .deb / .rpm / .pkg.tar.zst release assets.
+#
+# The previous build-deb / build-rpm / build-arch jobs were copied from a
+# libfprint template: build-deb only wrote a placeholder README, build-rpm
+# downloaded a libfprint tarball and built nothing, and build-arch ran
+# `makepkg` in an empty directory. Because publish-release needed those three
+# plus build-source, the first `v*` tag would have failed outright.
+#
+# Releases are therefore source-only: `git archive` produces a tarball of the
+# COMMITTED (tracked) tree only. Untracked files (including ignored ones:
+# .git/, site/, dist/, a local .env, other junk) can never enter it; tracked
+# files ship even if ignored -- so secrets/generated files must never be
+# committed. The tracked tree
+# currently has .env.example but no .env, site/ or dist/ content. Re-runs
+# are byte-identical for a given commit and version/prefix with the same
+# git/zlib tooling (tar timestamps come from the archived commit's committer
+# date; the ubuntu-24.04 label reduces, but does not freeze, image drift).
+# publish-release (when its gate passes) attaches the tarball plus SHA256SUMS
+# to a GitHub Release.
+#
+# The workflow and file names are kept unchanged to avoid churn; they now
+# describe a source release only.
+#
+# Publish semantics: a `v*` tag push always publishes (no input needed).
+# workflow_dispatch publishes only with publish=true (dispatching a tag ref
+# with publish=false/the default builds only). Effective tag: the tag ref
+# wins; on a branch dispatch with publish=true the tag input is used (and is
+# required); a non-empty tag input conflicting with a tag ref fails closed.
+#
+# Provenance: before uploading, the publish job verifies via the GitHub API
+# (peeling annotated tags) that the release tag points at the archived commit.
+# A missing tag is created no-force at github.sha (the tagged commit on a tag
+# push, the dispatched commit on workflow_dispatch) and re-verified; an
+# existing tag at a different commit fails -- tags are never retargeted.
+# target_commitish is a creation-time hint; GitHub does not retarget an
+# existing tag from it (the action may still PATCH release metadata if it
+# differs). The Verify release tag and artifact provenance step
+# unconditionally pre-creates/verifies the tag before the Publish step, so
+# in-flow the hint is ignored for the existing tag. Verification is not
+# atomic against external tag/release mutation between the Verify release
+# tag and artifact provenance step and upload (trusted-actor residual).
+# After upload the existing-release asset check runs again against the
+# published release with both assets required (tag provenance is not
+# re-verified). A post-check failure means the release may already contain
+# assets; it may still be a draft, or may not be visible yet (eventual
+# consistency or concurrent deletion). For a missing asset the pre-check
+# allows it and Publish uploads it; a missing release is re-created by
+# Publish. Retry first; genuine drift or persistently unverifiable assets
+# require deleting BOTH assets (or the release) and re-running. A release
+# still in draft state after Publish reported success is rejected by the
+# post-check.
+#
+# Caveats: (i) a tag/release created with the default GITHUB_TOKEN
+# does not trigger downstream tag-push workflows. (ii) Creating a NEW
+# tag from workflow_dispatch with the default token may fail with 403
+# "Resource not accessible by integration" for some commits (notably
+# non-default-branch dispatches); in this workflow the tag-provenance
+# Verify step's POST git/refs is the first ref-creation attempt, and if it
+# fails and the tag is still missing, that step's re-read fails and it
+# exits before release upload.
+# Separately, GitHub's Create/Update Release may return 404/403 when the
+# resolved target adds/modifies .github/workflows/ relative to the default
+# branch, because GITHUB_TOKEN cannot be authorized for workflows
+# permission; that is softprops' release-creation/update path and may
+# surface later in the Publish step, after the Verify release tag and
+# artifact provenance step and the pre-upload asset check pass. Primary
+# flow: push a v* tag yourself
+# (normally from default-branch HEAD); do not add a broad PAT to work
+# around this (a tag push avoids the tag-provenance Verify step's POST
+# issue; the softprops workflows-permission check can still fail for a
+# tag whose commit diverges from the default branch with workflow
+# changes). (iii) Re-running a publish whose assets exist: existing
+# expected assets are digest-verified against the local files before
+# upload (GitHub asset digest where present and well-formed, otherwise
+# download-and-hash; unverifiable or mismatched assets abort the run).
+# Because overwrite_files: false would otherwise keep a stale asset and
+# pair it with a new one, the reliable recovery is deleting BOTH assets
+# (hp-chromebook-13-g1-linux-<tag>.tar.gz and SHA256SUMS.txt) -- or the
+# release -- and re-running; deleting only one may still abort, since the
+# survivor is compared against the freshly built pair and tooling drift can
+# legitimately change bytes for the same commit. Re-runs with identical
+# assets do not re-upload them, but softprops may still refresh release
+# metadata (generated release notes; possibly target_commitish). The
+# post-upload check detects (but cannot undo) missing or divergent assets
+# after a successful publish (e.g. a concurrent external change or eventual
+# consistency right after creation). It runs only if the Publish step
+# succeeds; a Publish-step failure can leave a draft release or a partial
+# asset set: re-run to verify survivors and upload missing assets; delete
+# BOTH assets (or the release) if a survivor does not match the freshly
+# built pair.
+#
+# To reintroduce binary packaging, first add real packaging metadata to this
+# repository (debian/ for .deb, a .spec file for RPM, a PKGBUILD for Arch),
+# build from the checkout / source tarball in that job, and make the upload
+# step fail when no package file matches. Do not resurrect the template jobs
+# described above.
+
 name: Release Packaging & Artifact Distribution
 
 on:
@@ -7,120 +109,24 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: 'Publish assets to GitHub Release'
+        description: 'Publish assets to a GitHub Release. On workflow_dispatch, true is required to publish; false (the default) only builds the source tarball artifact. A v* tag push always publishes (no input needed).'
         required: false
         type: boolean
         default: false
       tag:
-        description: 'Release tag name (e.g. v1.94.10)'
+        description: 'Release tag used when publishing via workflow_dispatch (e.g. v1.94.10). Required on a branch dispatch when publish=true. On a tag-ref dispatch the ref wins: leave empty or repeat it exactly -- a conflicting value fails the run. On a branch dispatch with publish=false, the tag input is ignored for artifact naming (short-SHA artifact).'
         required: false
         type: string
-        default: 'v1.94.10'
+        default: ''
 
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build-deb:
-    name: Build Debian/Ubuntu Package (.deb)
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git meson ninja-build pkg-config \
-            libglib2.0-dev libgudev-1.0-dev libgusb-dev libpixman-1-dev \
-            libnss3-dev gobject-introspection libgirepository1.0-dev dpkg-dev
-
-      - name: Build .deb package
-        run: |
-          echo "Skipped: Chell (HP Chromebook 13 G1) has no fingerprint driver packaging (c640-only)"
-          mkdir -p dist
-          echo "placeholder for Chell – no .deb produced (see docs)" > dist/README.txt
-
-      - name: Upload .deb artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: deb-package
-          path: dist/*.deb
-
-  build-rpm:
-    name: Build Fedora/RHEL RPM Package (.rpm)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build RPM in Fedora container
-        uses: docker://fedora:42@sha256:99e203b80b1c3d8f7e161ec10a68fd02b081ef83a3963553e513c82846b97814
-        with:
-          args: >
-            bash -c "
-            set -euo pipefail &&
-            dnf install -y rpm-build rpmdevtools curl gcc gcc-c++ meson ninja-build git \
-              glib2-devel libgusb-devel pixman-devel libgudev-devel \
-              json-glib-devel gobject-introspection-devel nss-devel openssl-devel systemd-devel &&
-            RPM_TOPDIR=$(rpm --eval '%{_topdir}') &&
-            mkdir -p "${RPM_TOPDIR}"/{BUILD,RPMS,SOURCES,SPECS,SRPMS} &&
-            curl -sSLo "${RPM_TOPDIR}/SOURCES/libfprint-56442591a5c302a906289f30988fb50fc3d82ed6.tar.gz" \
-              https://gitlab.freedesktop.org/3v1n0/libfprint/-/archive/56442591a5c302a906289f30988fb50fc3d82ed6/libfprint-56442591a5c302a906289f30988fb50fc3d82ed6.tar.gz &&
-            mkdir -p dist &&
-            find "${RPM_TOPDIR}/RPMS" -name '*.rpm' -exec cp {} dist/ \;
-            "
-
-      - name: Upload RPM artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: rpm-package
-          path: dist/*.rpm
-
-  build-arch:
-    name: Build Arch Linux Package (.pkg.tar.zst)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build Arch package in Arch container
-        uses: docker://archlinux:base-devel@sha256:aecf5b39bd3139a951090dfb3d940f9317e4c5fca038c65fb49ac03910f7133e
-        with:
-          args: >
-            bash -c "
-            set -euo pipefail &&
-            pacman -Syu --noconfirm base-devel git meson ninja pkgconf glib2 glib2-devel libgusb pixman libgudev json-glib gobject-introspection nss systemd &&
-            useradd -m builder &&
-            mkdir -p /home/builder/packaging &&
-            chown -R builder:builder /home/builder &&
-            su builder -c '
-              cd /home/builder/packaging &&
-              makepkg --noconfirm -s
-            ' &&
-            mkdir -p dist &&
-            find /home/builder/packaging -name '*.pkg.tar.zst' -exec cp {} dist/ \;
-            "
-
-      - name: Upload Arch artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: arch-package
-          path: dist/*.pkg.tar.zst
-
   build-source:
-    name: Build Standalone Source Tarball
-    runs-on: ubuntu-latest
+    name: Build Source Tarball
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -128,59 +134,1351 @@ jobs:
           persist-credentials: false
 
       - name: Create source tarball
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          COMMIT_SHA: ${{ github.sha }}
         run: |
-          echo "Creating source tarball for Chell enablement"
+          set -euo pipefail
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to create the source tarball" >&2; exit 1; }
+
+          # Version for the tarball name and its top-level prefix:
+          # tag ref wins; otherwise an explicit workflow_dispatch tag
+          # input is used only when publish=true; otherwise the short
+          # commit SHA (a build-only artifact named after the commit).
+          if [ "${REF_TYPE:-}" = "tag" ]; then
+            if [ -n "${INPUT_TAG:-}" ] && [ "${INPUT_TAG}" != "${REF_NAME:-}" ]; then
+              echo "::error::conflicting tag input: the 'tag' input $(printf '%q' "${INPUT_TAG}") does not match the tag ref $(printf '%q' "${REF_NAME:-}"); refusing to build from a conflicting tag input." >&2
+              exit 1
+            fi
+            version="${REF_NAME:-}"
+          elif [ "${EVENT_NAME:-}" = "workflow_dispatch" ] && [ "${INPUT_PUBLISH:-}" = "true" ]; then
+            if [ -z "${INPUT_TAG:-}" ]; then
+              echo "::error::No release tag supplied. On workflow_dispatch with publish=true, set the 'tag' input (e.g. v1.94.10); on a tag push the tag is taken from the ref." >&2
+              exit 1
+            fi
+            version="${INPUT_TAG}"
+          else
+            if [ -n "${INPUT_TAG:-}" ]; then
+              echo "::warning::Ignoring the 'tag' input $(printf '%q' "${INPUT_TAG}"): the tag input is ignored because publish is not true (publish=true on workflow_dispatch is required to name the tarball from the tag input); naming the tarball from the short commit SHA instead." >&2
+            fi
+            if [ -n "${COMMIT_SHA:-}" ]; then
+              version="$(printf '%.7s' "${COMMIT_SHA}")"
+            else
+              version="$(git rev-parse --short=7 HEAD)"
+            fi
+          fi
+
+          # Same validation rule as the Determine Release Tag step in
+          # publish-release: ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..',
+          # followed by `git check-ref-format refs/tags/<version>`.
+          # This rejects empty versions, a leading '.' or '-' (e.g.
+          # '-rf'), any '..', and characters outside the set (including
+          # newline, which would otherwise corrupt downstream output);
+          # check-ref-format additionally rejects names that pass the
+          # allowlist but are invalid git refs (e.g. 'v1.2.3.lock',
+          # 'v1.2.3.').
+          if ! [[ "${version}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${version}" == *".."* ]]; then
+            echo "::error::Invalid release version $(printf '%q' "${version}"): expected a tag like v1.2.3 or a short commit SHA (must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..')." >&2
+            exit 1
+          fi
+
+          if ! git check-ref-format "refs/tags/${version}"; then
+            echo "::error::Invalid release version $(printf '%q' "${version}"): invalid release version, failed 'git check-ref-format refs/tags/<version>' (not a valid git ref)." >&2
+            exit 1
+          fi
+
+          prefix="hp-chromebook-13-g1-linux-${version}"
+          tarball="${prefix}.tar.gz"
           mkdir -p dist
-          tar --exclude='.git' --exclude='site' --exclude='dist' -czf "dist/hp-chromebook-13-g1-linux-${GITHUB_SHA:-local}.tar.gz" .
+
+          # Archive integrity: when COMMIT_SHA is set, the checked-out
+          # HEAD must match it exactly, and the archive target is that
+          # explicit commit (never an implicit HEAD that could differ).
+          resolved_head="$(git rev-parse HEAD)"
+          if [ -n "${COMMIT_SHA:-}" ] && [ "${COMMIT_SHA}" != "${resolved_head}" ]; then
+            echo "::error::Checked-out HEAD $(printf '%q' "${resolved_head}") does not match expected commit $(printf '%q' "${COMMIT_SHA}"); refusing to archive a different commit than $(printf '%q' "${COMMIT_SHA}")." >&2
+            exit 1
+          fi
+          if [ -n "${COMMIT_SHA:-}" ]; then
+            archive_target="${COMMIT_SHA}"
+          else
+            archive_target="${resolved_head}"
+          fi
+
+          # git archive ships only the committed (tracked) tree: untracked/
+          # ignored junk (.git/, site/, dist/, a local .env) can never leak in,
+          # but tracked files ship verbatim, so secrets must never be committed.
+          # Entries follow tree order and mtimes default to the commit time;
+          # re-runs are byte-identical for a given commit and version/prefix
+          # with the same git/zlib tooling. There is no .gitattributes
+          # export-ignore, so all tracked files ship. Fail closed: no plain-tar
+          # fallback -- a working-tree tarball could ship local junk, so git
+          # archive is the only path.
+          git archive --format=tar.gz --prefix="${prefix}/" --output="dist/${tarball}" "${archive_target}"
+
+          sha256sum -- "dist/${tarball}"
 
       - name: Upload Source Tarball artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: source-tarball
           path: dist/*.tar.gz
+          if-no-files-found: error
 
   publish-release:
     name: Publish Release Assets
-    needs: [build-deb, build-rpm, build-arch, build-source]
+    needs: [build-source]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    # Serializes by effective release tag (tag ref wins, else the
+    # workflow_dispatch tag input when publish=true), mirroring the
+    # Determine Release Tag precedence. The running publish is never
+    # cancelled (cancel-in-progress: false); only the latest pending
+    # same-group run is retained (a queued run may be superseded by a
+    # newer arrival). The `release-packages-` prefix namespaces this
+    # group to this workflow, preventing collision with other
+    # workflows' concurrency groups (e.g. pages). Drift risk: update
+    # this group if that precedence changes.
+    concurrency:
+      group: release-packages-${{ (github.ref_type == 'tag' && github.ref_name) || (github.event_name == 'workflow_dispatch' && inputs.publish == true && inputs.tag) || format('build-{0}', github.ref) }}
+      cancel-in-progress: false
+    timeout-minutes: 30
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download all artifacts
+      - name: Download source tarball artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          name: source-tarball
           path: release-assets
           merge-multiple: true
-
-      - name: Generate SHA256SUMS
-        run: |
-          cd release-assets
-          sha256sum -- * > SHA256SUMS.txt
-          cat SHA256SUMS.txt
 
       - name: Determine Release Tag
         id: get_tag
         env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ startsWith(github.ref, 'refs/tags/v') }}" = "true" ]; then
-            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+
+          if [ "${REF_TYPE:-}" = "tag" ]; then
+            tag="${REF_NAME:-}"
           else
-            echo "tag=${INPUT_TAG}" >> "$GITHUB_OUTPUT"
+            tag="${INPUT_TAG:-}"
           fi
 
+          if [ "${REF_TYPE:-}" = "tag" ] && [ -n "${INPUT_TAG:-}" ] && [ "${INPUT_TAG}" != "${REF_NAME:-}" ]; then
+            echo "::error::conflicting tag input: the 'tag' input $(printf '%q' "${INPUT_TAG}") does not match the tag ref $(printf '%q' "${REF_NAME:-}"); refusing to publish from a conflicting tag input." >&2
+            exit 1
+          fi
+
+          if [ -z "${tag}" ]; then
+            echo "::error::No release tag supplied. On workflow_dispatch with publish=true, set the 'tag' input (e.g. v1.94.10); on a tag push the tag is taken from the ref." >&2
+            exit 1
+          fi
+
+          # Same validation rule as the build-source version guard:
+          # ^[A-Za-z0-9][A-Za-z0-9._-]*$ and no '..', followed by
+          # `git check-ref-format refs/tags/<tag>`. Validating before
+          # writing GITHUB_OUTPUT also blocks duplicate-key injection:
+          # a newline (or any other out-of-charset character) in the
+          # tag can never reach the output file; check-ref-format
+          # additionally rejects names that pass the allowlist but are
+          # invalid git refs (e.g. 'v1.2.3.lock', 'v1.2.3.').
+          if ! [[ "${tag}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${tag}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${tag}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'." >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${tag}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${tag}"): invalid release tag, failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref)." >&2
+            exit 1
+          fi
+
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+
+      # Authoritative tag resolution before any release upload: an existing
+      # tag must peel to the archived commit; a missing tag is created
+      # no-force at github.sha and then re-read. The API ignores
+      # target_commitish for existing tags, so this is the provenance
+      # boundary before any release upload.
+      - name: Verify release tag and artifact provenance
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_tag.outputs.tag }}
+          EXPECTED_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "${EXPECTED_COMMIT:-}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::EXPECTED_COMMIT $(printf '%q' "${EXPECTED_COMMIT:-}") is not a full commit SHA; refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::TAG is required to validate the release tag; refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "::error::GITHUB_REPOSITORY is required to validate the release tag; refusing to publish" >&2
+            exit 1
+          fi
+
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'; refusing to publish" >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+          command -v jq >/dev/null 2>&1 || { echo "::error::jq is required to validate the release tag; refusing to publish" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${TAG:-}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref); refusing to publish" >&2
+            exit 1
+          fi
+
+          err_file="$(mktemp)"
+          embedded_tmp="$(mktemp)"
+          trap 'rm -f -- "${err_file}" "${embedded_tmp}"' EXIT
+
+          resolve_tag_commit() {
+            local object_sha=""
+            local object_type=""
+            local response=""
+            local depth=0
+
+            if ! response="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>"${err_file}")"; then
+              if grep -qF '(HTTP 404)' "${err_file}"; then
+                return 10
+              fi
+              cat "${err_file}" >&2
+              echo "::error::Could not resolve release tag $(printf '%q' "${TAG}") via the GitHub API; refusing to publish" >&2
+              return 1
+            fi
+
+            object_sha="$(printf '%s' "${response}" | jq -er '.object.sha')" || { echo "::error::Release tag $(printf '%q' "${TAG}") ref response has an unreadable object sha; refusing to publish" >&2; return 1; }
+            object_type="$(printf '%s' "${response}" | jq -er '.object.type')" || { echo "::error::Release tag $(printf '%q' "${TAG}") ref response has an unreadable object type; refusing to publish" >&2; return 1; }
+
+            while [ "${object_type}" = "tag" ]; do
+              depth=$((depth + 1))
+              if [ "${depth}" -gt 5 ]; then
+                echo "::error::Release tag ${TAG} exceeds the maximum annotated-tag peel depth of 5; refusing to publish" >&2
+                return 1
+              fi
+              if ! response="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${object_sha}" 2>"${err_file}")"; then
+                cat "${err_file}" >&2
+                echo "::error::Could not peel annotated tag object $(printf '%q' "${object_sha}") for release tag $(printf '%q' "${TAG}"); refusing to publish" >&2
+                return 1
+              fi
+              object_sha="$(printf '%s' "${response}" | jq -er '.object.sha')" || { echo "::error::Release tag $(printf '%q' "${TAG}") peeled tag object $(printf '%q' "${object_sha}") has an unreadable object sha; refusing to publish" >&2; return 1; }
+              object_type="$(printf '%s' "${response}" | jq -er '.object.type')" || { echo "::error::Release tag $(printf '%q' "${TAG}") peeled tag object $(printf '%q' "${object_sha}") has an unreadable object type; refusing to publish" >&2; return 1; }
+            done
+
+            if [ "${object_type}" != "commit" ]; then
+              echo "::error::Release tag ${TAG} points to $(printf '%q' "${object_type}") ($(printf '%q' "${object_sha}")), not a commit; refusing to publish" >&2
+              return 1
+            fi
+
+            printf '%s' "${object_sha}"
+          }
+
+          expected_asset="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          shopt -s nullglob dotglob
+          entries=(release-assets/*)
+          if [ "${#entries[@]}" -ne 1 ] || [ "${entries[0]}" != "release-assets/${expected_asset}" ] || [ ! -f "release-assets/${expected_asset}" ]; then
+            echo "::error::expected exactly release-assets/${expected_asset} in release-assets/, found: $(printf '%q' "${entries[*]:-none}")" >&2
+            exit 1
+          fi
+
+          if ! gzip -dc -- "release-assets/${expected_asset}" > "${embedded_tmp}"; then
+            echo "::error::Failed to decompress ${expected_asset} (possible truncated/corrupt tarball); refusing to publish" >&2
+            exit 1
+          fi
+          if ! embedded_commit="$(git get-tar-commit-id < "${embedded_tmp}")"; then
+            echo "::error::${expected_asset} does not embed a git commit id; refusing to publish" >&2
+            exit 1
+          fi
+          if ! [[ "${embedded_commit}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::Release asset ${expected_asset} embeds commit $(printf '%q' "${embedded_commit}"), which is not a valid commit id; refusing to publish" >&2
+            exit 1
+          fi
+          if [ "${embedded_commit}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::Release asset ${expected_asset} embeds commit $(printf '%q' "${embedded_commit}"), not ${EXPECTED_COMMIT}; refusing to publish" >&2
+            exit 1
+          fi
+
+          remote_commit=""
+          missing=0
+          if remote_commit="$(resolve_tag_commit)"; then
+            :
+          else
+            rc=$?
+            if [ "${rc}" -eq 10 ]; then
+              missing=1
+            else
+              echo "::error::Could not verify release tag $(printf '%q' "${TAG:-}") provenance; refusing to continue" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "${missing}" -eq 1 ]; then
+            if ! create_output="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${EXPECTED_COMMIT}" 2>&1)"; then
+              echo "::warning::creating missing tag failed: $(printf '%q' "${create_output}")" >&2
+            fi
+            if ! remote_commit="$(resolve_tag_commit)"; then
+              echo "::error::tag ${TAG} still missing after create attempt; refusing to publish" >&2
+              exit 1
+            fi
+          fi
+
+          if ! [[ "${remote_commit}" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]]; then
+            echo "::error::Release tag ${TAG} resolved to invalid commit $(printf '%q' "${remote_commit}"); refusing to publish" >&2
+            exit 1
+          fi
+
+          if [ "${remote_commit}" != "${EXPECTED_COMMIT}" ]; then
+            echo "::error::Release tag ${TAG} points at ${remote_commit} but this run archives ${EXPECTED_COMMIT}; refusing to publish" >&2
+            exit 1
+          fi
+
+          echo "Verified ${TAG} -> ${remote_commit} and ${expected_asset} embeds it"
+
+      - name: Generate SHA256SUMS
+        env:
+          TAG: ${{ steps.get_tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # Re-validate the tag locally before it is interpolated into a
+          # filename or git ref argument (defense in depth; the step env
+          # comes from the Determine step output).
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): TAG is required; refusing to continue" >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag; refusing to continue" >&2; exit 1; }
+
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'; refusing to continue" >&2
+            exit 1
+          fi
+
+          if ! git check-ref-format "refs/tags/${TAG:-}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref); refusing to continue" >&2
+            exit 1
+          fi
+
+          # Hashes only the verified expected tarball.
+          expected="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          cd release-assets
+          test -f "${expected}" || { echo "::error::Expected release asset ${expected} not found in release-assets/; refusing to generate SHA256SUMS" >&2; exit 1; }
+          sha256sum -- "${expected}" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Verify existing release assets match local files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_tag.outputs.tag }}
+          REQUIRE_BOTH_ASSETS: 'false'
+        run: |
+          set -euo pipefail
+
+          # Shared verification body: the pre-upload step runs it with
+          # REQUIRE_BOTH_ASSETS=false (absent expected assets are uploaded
+          # by publish); the post-upload step (byte-identical run block)
+          # runs it with REQUIRE_BOTH_ASSETS=true (both assets must exist
+          # and match, and the release must not still be a draft).
+          # Present-but-mismatched or unverifiable assets abort in both
+          # modes.
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::TAG is required to verify existing release assets; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::GH_TOKEN is required to verify existing release assets; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "::error::GITHUB_REPOSITORY is required to verify existing release assets; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ "${REQUIRE_BOTH_ASSETS:-}" != "true" ] && [ "${REQUIRE_BOTH_ASSETS:-}" != "false" ]; then
+            echo "::error::REQUIRE_BOTH_ASSETS must be 'true' or 'false' (got $(printf '%q' "${REQUIRE_BOTH_ASSETS:-}")); refusing to continue" >&2
+            exit 1
+          fi
+
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'; refusing to continue" >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+          command -v gh >/dev/null 2>&1 || { echo "::error::gh is required to verify existing release assets; refusing to continue" >&2; exit 1; }
+          command -v jq >/dev/null 2>&1 || { echo "::error::jq is required to verify existing release assets; refusing to continue" >&2; exit 1; }
+          command -v sha256sum >/dev/null 2>&1 || { echo "::error::sha256sum is required to verify existing release assets; refusing to continue" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${TAG:-}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref); refusing to continue" >&2
+            exit 1
+          fi
+
+          tarball="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          sums="SHA256SUMS.txt"
+
+          # Mode-aware continuation hint (the shared body stays identical;
+          # only this value differs). A post-upload failure cannot claim
+          # the release is untouched.
+          if [ "${REQUIRE_BOTH_ASSETS}" = "true" ]; then
+            action_hint="post-upload verification failed: the release may already contain assets; delete BOTH assets ${tarball} and SHA256SUMS.txt (or the release) and re-run"
+          else
+            action_hint="delete BOTH assets ${tarball} and SHA256SUMS.txt (or delete the release) and re-run; refusing to publish"
+          fi
+
+          if [ ! -f "release-assets/${tarball}" ]; then
+            echo "::error::Expected release asset $(printf '%q' "${tarball}") not found in release-assets/; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ ! -f "release-assets/${sums}" ]; then
+            echo "::error::Expected release asset $(printf '%q' "${sums}") not found in release-assets/; refusing to continue" >&2
+            exit 1
+          fi
+
+          if ! (cd release-assets && sha256sum -c -- "${sums}" >/dev/null); then
+            echo "::error::local SHA256SUMS does not verify local tarball; refusing to continue" >&2
+            exit 1
+          fi
+
+          local_tar_sha=""
+          if ! local_tar_sha="$(sha256sum -- "release-assets/${tarball}" | awk '{print $1}')"; then
+            echo "::error::Could not hash local release files $(printf '%q' "release-assets/${tarball}") and $(printf '%q' "release-assets/${sums}") to compute their SHA-256 digests; refusing to continue" >&2
+            exit 1
+          fi
+          local_sums_sha=""
+          if ! local_sums_sha="$(sha256sum -- "release-assets/${sums}" | awk '{print $1}')"; then
+            echo "::error::Could not hash local release files $(printf '%q' "release-assets/${tarball}") and $(printf '%q' "release-assets/${sums}") to compute their SHA-256 digests; refusing to continue" >&2
+            exit 1
+          fi
+
+          if ! [[ "${local_tar_sha}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${local_sums_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not compute local SHA-256 digests for $(printf '%q' "${tarball}") and $(printf '%q' "${sums}"); refusing to continue" >&2
+            exit 1
+          fi
+
+          err_file=""
+          dl_file=""
+          assets_file=""
+          trap '[ -n "${err_file:-}" ] && rm -f -- "${err_file}"; [ -n "${dl_file:-}" ] && rm -f -- "${dl_file}"; [ -n "${assets_file:-}" ] && rm -f -- "${assets_file}"' EXIT
+          if ! err_file="$(mktemp)"; then
+            echo "::error::Could not create a temporary file for GitHub API errors; refusing to continue" >&2
+            exit 1
+          fi
+          if ! dl_file="$(mktemp)"; then
+            echo "::error::Could not create a temporary file for release asset downloads; refusing to continue" >&2
+            exit 1
+          fi
+          if ! assets_file="$(mktemp)"; then
+            echo "::error::Could not create a temporary file for the release asset list; refusing to continue" >&2
+            exit 1
+          fi
+
+          # Stdout is reserved for the resolved release JSON; rc 10 means
+          # no existing release, rc 1 means unverifiable.
+          resolve_release() {
+            local resp=""
+            local page=0
+            local n=0
+            local line=""
+            local cand_json=""
+            local cand_id=""
+            local cand_draft=""
+            local best_json=""
+            local best_id=0
+            local best_draft=""
+            local matches=""
+
+            if resp="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>"${err_file}")"; then
+              printf '%s' "${resp}"
+              return 0
+            fi
+
+            if ! grep -qF '(HTTP 404)' "${err_file}"; then
+              cat "${err_file}" >&2
+              echo "::error::Could not resolve release for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              return 1
+            fi
+
+            for ((page=1; page<=20; page++)); do
+              resp=""
+              if ! resp="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100&page=${page}" 2>"${err_file}")"; then
+                cat "${err_file}" >&2
+                echo "::error::Could not list existing releases for $(printf '%q' "${TAG}"); refusing to continue" >&2
+                return 1
+              fi
+              n=""
+              if ! n="$(printf '%s' "${resp}" | jq -er 'if type != "array" then error("releases not array") else length end')"; then
+                echo "::error::Existing releases response for $(printf '%q' "${TAG}") is unreadable or not a JSON array; refusing to continue" >&2
+                return 1
+              fi
+              matches=""
+              if ! matches="$(printf '%s' "${resp}" | jq -c --arg t "${TAG}" '.[] | select(.tag_name == $t)')"; then
+                echo "::error::Existing releases response for $(printf '%q' "${TAG}") is unreadable; refusing to continue" >&2
+                return 1
+              fi
+              if [ -n "${matches}" ]; then
+                while IFS= read -r line; do
+                  if [ -z "${line}" ]; then
+                    continue
+                  fi
+                  cand_json="${line}"
+                  cand_id=""
+                  if ! cand_id="$(printf '%s' "${cand_json}" | jq -er 'if (.id | type) == "number" then .id else error("id not number") end')"; then
+                    echo "::error::Existing release candidate for $(printf '%q' "${TAG}") has an unreadable or non-numeric release id; refusing to continue" >&2
+                    return 1
+                  fi
+                  if ! [[ "${cand_id}" =~ ^[0-9]+$ ]]; then
+                    echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid release id $(printf '%q' "${cand_id}"); refusing to continue" >&2
+                    return 1
+                  fi
+                  cand_draft=""
+                  # tostring: jq -e alone would exit 1 on a false draft.
+                  if ! cand_draft="$(printf '%s' "${cand_json}" | jq -er 'if .draft == true or .draft == false then (.draft | tostring) else error("draft not boolean") end')"; then
+                    echo "::error::Existing release candidate for $(printf '%q' "${TAG}") has an unreadable or non-boolean draft flag; refusing to continue" >&2
+                    return 1
+                  fi
+                  case "${cand_draft}" in
+                    true|false) ;;
+                    *)
+                      echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid draft flag $(printf '%q' "${cand_draft}"); refusing to continue" >&2
+                      return 1
+                      ;;
+                  esac
+                  if [ -z "${best_json}" ] || { [ "${best_draft}" = "true" ] && [ "${cand_draft}" = "false" ]; } || { [ "${best_draft}" = "${cand_draft}" ] && [ "${cand_id}" -lt "${best_id}" ]; }; then
+                    best_json="${cand_json}"
+                    best_id="${cand_id}"
+                    best_draft="${cand_draft}"
+                  fi
+                done <<< "${matches}"
+              fi
+              if [ "${n}" -lt 100 ]; then
+                break
+              fi
+              if [ "${page}" -eq 20 ]; then
+                echo "::error::Could not scan existing releases for $(printf '%q' "${TAG}") within 20 pages; refusing to continue" >&2
+                return 1
+              fi
+            done
+
+            if [ -z "${best_json}" ]; then
+              return 10
+            fi
+            printf '%s' "${best_json}"
+            return 0
+          }
+
+          # Stdout carries the remote SHA-256 (lowercase hex) on rc 0
+          # (match) and rc 2 (mismatch) only; rc 3 means the asset is
+          # absent, rc 1 means unverifiable.
+          remote_sha_for() {
+            local name="$1"
+            local local_sha="$2"
+            local shadow=""
+            local entries=""
+            local cnt=""
+            local entry=""
+            local state=""
+            local digest=""
+            local remote=""
+            local asset_id=""
+            local size=""
+            local actual_size=""
+
+            shadow=""
+            if ! shadow="$(jq -s --arg n "${name}" 'map(select(.name != $n and .label == $n)) | length' "${assets_file}")"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") label-shadow check is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if ! [[ "${shadow}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") label-shadow check is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if [ "${shadow}" -gt 0 ]; then
+              echo "::error::Existing release asset label-shadow: an asset labelled $(printf '%q' "${name}") under a different name shadows expected asset $(printf '%q' "${name}"); refusing to continue" >&2
+              return 1
+            fi
+
+            entries=""
+            if ! entries="$(jq -s --arg n "${name}" 'map(select(.name == $n))' "${assets_file}")"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") entry list is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            cnt=""
+            if ! cnt="$(printf '%s' "${entries}" | jq -er 'length')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") entry list is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if [ "${cnt}" -eq 0 ]; then
+              return 3
+            fi
+            if [ "${cnt}" -gt 1 ]; then
+              echo "::error::Existing release has duplicate assets named $(printf '%q' "${name}"); refusing to continue" >&2
+              return 1
+            fi
+            entry=""
+            if ! entry="$(printf '%s' "${entries}" | jq -c '.[0]')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") entry is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            state=""
+            if ! state="$(printf '%s' "${entry}" | jq -er 'if .state == null then "uploaded" elif (.state | type) == "string" then .state else error("state not string") end')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has an unreadable or non-string state; refusing to continue" >&2
+              return 1
+            fi
+            if [ "${state}" != "uploaded" ]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has state $(printf '%q' "${state}"), not uploaded; refusing to continue" >&2
+              return 1
+            fi
+            digest=""
+            # jq -r without -e: a null/missing digest yields no output,
+            # which -e would turn into exit 4; fall through to download.
+            if ! digest="$(printf '%s' "${entry}" | jq -r '.digest // empty')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") digest is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if [[ "${digest}" =~ ^sha256:([0-9a-fA-F]{64})$ ]]; then
+              remote=""
+              remote="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+              printf '%s' "${remote}"
+              if [ "${remote}" = "${local_sha}" ]; then
+                return 0
+              fi
+              return 2
+            fi
+            asset_id=""
+            if ! asset_id="$(printf '%s' "${entry}" | jq -er 'if (.id | type) == "number" then .id else error("id not number") end')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has an unreadable or non-numeric asset id; refusing to continue" >&2
+              return 1
+            fi
+            if ! [[ "${asset_id}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has invalid asset id $(printf '%q' "${asset_id}"); refusing to continue" >&2
+              return 1
+            fi
+            size=""
+            if ! size="$(printf '%s' "${entry}" | jq -er 'if .size == null then "" elif (.size | type) == "number" then .size else error("size not number") end')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has an unreadable or non-numeric size; refusing to continue" >&2
+              return 1
+            fi
+            if [ -n "${size}" ] && ! [[ "${size}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has invalid size $(printf '%q' "${size}"); refusing to continue" >&2
+              return 1
+            fi
+            if ! gh api "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" -H "Accept: application/octet-stream" > "${dl_file}" 2>"${err_file}"; then
+              cat "${err_file}" >&2
+              echo "::error::Could not download existing release asset $(printf '%q' "${name}"); refusing to continue" >&2
+              return 1
+            fi
+            if [ -n "${size}" ]; then
+              actual_size=""
+              actual_size="$(wc -c < "${dl_file}")"
+              actual_size="${actual_size//[[:space:]]/}"
+              if [ "${actual_size}" != "${size}" ]; then
+                echo "::error::Downloaded existing release asset $(printf '%q' "${name}") has size $(printf '%q' "${actual_size}"), expected $(printf '%q' "${size}"); refusing to continue" >&2
+                return 1
+              fi
+            fi
+            remote=""
+            if ! remote="$(sha256sum -- "${dl_file}" | awk '{print $1}')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") downloaded digest could not be computed; refusing to continue" >&2
+              return 1
+            fi
+            if ! [[ "${remote}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") downloaded digest is invalid; refusing to continue" >&2
+              return 1
+            fi
+            printf '%s' "${remote}"
+            if [ "${remote}" = "${local_sha}" ]; then
+              return 0
+            fi
+            return 2
+          }
+
+          found=0
+          release_json=""
+          resolve_rc=0
+          if release_json="$(resolve_release)"; then
+            found=1
+          else
+            resolve_rc=$?
+            if [ "${resolve_rc}" -eq 10 ]; then
+              found=0
+            else
+              echo "::error::Could not resolve existing release for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "${found}" -eq 0 ]; then
+            if [ "${REQUIRE_BOTH_ASSETS}" = "true" ]; then
+              echo "::error::Release $(printf '%q' "${TAG:-}") not found after upload although the Publish step reported success (possible eventual consistency or concurrent deletion); re-run, and if it persists inspect the Publish step" >&2
+              exit 1
+            fi
+            echo "No existing release for ${TAG}; publish will create it"
+            exit 0
+          fi
+
+          remote_tag=""
+          if ! remote_tag="$(printf '%s' "${release_json}" | jq -r '.tag_name // empty')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable tag_name; refusing to continue" >&2
+            exit 1
+          fi
+          if [ "${remote_tag}" != "${TAG}" ]; then
+            echo "::error::Existing release tag_name $(printf '%q' "${remote_tag}") does not match $(printf '%q' "${TAG}"); refusing to continue" >&2
+            exit 1
+          fi
+
+          release_id=""
+          if ! release_id="$(printf '%s' "${release_json}" | jq -er 'if (.id | type) == "number" then .id else error("id not number") end')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable or non-numeric release id; refusing to continue" >&2
+            exit 1
+          fi
+          if ! [[ "${release_id}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid release id $(printf '%q' "${release_id}"); refusing to continue" >&2
+            exit 1
+          fi
+
+          is_draft=""
+          # tostring: jq -e alone would exit 1 on a false flag.
+          if ! is_draft="$(printf '%s' "${release_json}" | jq -er 'if .draft == true or .draft == false then (.draft | tostring) else error("draft not boolean") end')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable or non-boolean draft flag; refusing to continue" >&2
+            exit 1
+          fi
+          is_prerelease=""
+          if ! is_prerelease="$(printf '%s' "${release_json}" | jq -er 'if .prerelease == true or .prerelease == false then (.prerelease | tostring) else error("prerelease not boolean") end')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable or non-boolean prerelease flag; refusing to continue" >&2
+            exit 1
+          fi
+          case "${is_draft}" in
+            true|false) ;;
+            *)
+              echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid draft flag $(printf '%q' "${is_draft}"); refusing to continue" >&2
+              exit 1
+              ;;
+          esac
+          case "${is_prerelease}" in
+            true|false) ;;
+            *)
+              echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid prerelease flag $(printf '%q' "${is_prerelease}"); refusing to continue" >&2
+              exit 1
+              ;;
+          esac
+          echo "Existing release ${TAG} (id ${release_id}, draft ${is_draft}, prerelease ${is_prerelease}); verifying its assets against local files"
+
+          # Pre mode accepts a draft (fallback lookup); post mode must not:
+          # Publish reported success, so a draft means the release was not
+          # actually accepted/published.
+          if [ "${REQUIRE_BOTH_ASSETS}" = "true" ] && [ "${is_draft}" = "true" ]; then
+            echo "::error::Release $(printf '%q' "${TAG:-}") is still a draft after upload (Publish reported success); refusing to accept it" >&2
+            exit 1
+          fi
+
+          if ! : > "${assets_file}"; then
+            echo "::error::Could not truncate the temporary release asset list $(printf '%q' "${assets_file}"); refusing to continue" >&2
+            exit 1
+          fi
+          page=0
+          n_assets=0
+          resp_assets=""
+          for ((page=1; page<=20; page++)); do
+            resp_assets=""
+            if ! resp_assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100&page=${page}" 2>"${err_file}")"; then
+              cat "${err_file}" >&2
+              echo "::error::Could not fetch existing release assets for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              exit 1
+            fi
+            n_assets=""
+            if ! n_assets="$(printf '%s' "${resp_assets}" | jq -er 'if type != "array" then error("release assets not array") else length end')"; then
+              echo "::error::Existing release assets response for $(printf '%q' "${TAG}") is not a JSON array; refusing to continue" >&2
+              exit 1
+            fi
+            if ! printf '%s' "${resp_assets}" | jq -c '.[]' >> "${assets_file}"; then
+              echo "::error::Could not record existing release assets for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              exit 1
+            fi
+            if [ "${n_assets}" -lt 100 ]; then
+              break
+            fi
+            if [ "${page}" -eq 20 ]; then
+              echo "::error::Could not scan existing release assets for $(printf '%q' "${TAG}") within 20 pages; refusing to continue" >&2
+              exit 1
+            fi
+          done
+
+          # Policy switch: REQUIRE_BOTH_ASSETS=false (pre-upload) allows
+          # an absent expected asset because publish will upload it; =true
+          # (post-upload) requires both assets to be present. A present
+          # asset that mismatches or cannot be verified aborts in both
+          # modes.
+          check_names=("${tarball}" "${sums}")
+          check_shas=("${local_tar_sha}" "${local_sums_sha}")
+          absent=0
+          for idx in "${!check_names[@]}"; do
+            name="${check_names[$idx]}"
+            local_sha="${check_shas[$idx]}"
+            remote_out=""
+            check_rc=0
+            if remote_out="$(remote_sha_for "${name}" "${local_sha}")"; then
+              check_rc=0
+            else
+              check_rc=$?
+            fi
+            case "${check_rc}" in
+              0)
+                echo "Existing release asset ${name} matches local file"
+                ;;
+              3)
+                if [ "${REQUIRE_BOTH_ASSETS}" = "true" ]; then
+                  echo "::error::Expected release asset '${name}' missing from release $(printf '%q' "${TAG:-}") after upload; re-run to upload the missing asset (the pre-check allows it), or delete BOTH assets ${tarball} and SHA256SUMS.txt (or the release) and re-run" >&2
+                  exit 1
+                fi
+                echo "existing asset ${name} absent; publish will upload it"
+                absent=1
+                ;;
+              2)
+                echo "::error::Existing release asset '$(printf '%q' "${name}")' sha256 $(printf '%q' "${remote_out}") does not match local $(printf '%q' "${local_sha}"); ${action_hint}" >&2
+                exit 1
+                ;;
+              *)
+                echo "::error::Could not verify existing release asset '$(printf '%q' "${name}")' on release $(printf '%q' "${TAG:-}") (digest or download unavailable/mismatched metadata; could not verify its contents); ${action_hint}" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+          if [ "${absent}" -eq 0 ]; then
+            echo "Existing release assets for ${TAG} match local files"
+          else
+            echo "Present existing release assets for ${TAG} match local files; missing assets will be uploaded by publish"
+          fi
       - name: Publish to GitHub Release
         uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: ${{ steps.get_tag.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: |
-            release-assets/*
+            release-assets/hp-chromebook-13-g1-linux-${{ steps.get_tag.outputs.tag }}.tar.gz
+            release-assets/SHA256SUMS.txt
           generate_release_notes: true
+          overwrite_files: false
+          fail_on_unmatched_files: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Post-upload verification runs last. A failure here means the
+      # release may already contain assets; it may still be a draft, or
+      # may not be visible yet (eventual consistency or concurrent
+      # deletion). For a missing asset the pre-check allows it and
+      # Publish uploads it; a missing release is re-created by Publish.
+      # Retry first; genuine drift or persistently unverifiable assets
+      # require deleting BOTH assets (or the release) and re-running. A
+      # release still in draft state after Publish reported success is
+      # rejected.
+      - name: Verify published release assets match local files
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.get_tag.outputs.tag }}
+          REQUIRE_BOTH_ASSETS: 'true'
+        run: |
+          set -euo pipefail
+
+          # Shared verification body: the pre-upload step runs it with
+          # REQUIRE_BOTH_ASSETS=false (absent expected assets are uploaded
+          # by publish); the post-upload step (byte-identical run block)
+          # runs it with REQUIRE_BOTH_ASSETS=true (both assets must exist
+          # and match, and the release must not still be a draft).
+          # Present-but-mismatched or unverifiable assets abort in both
+          # modes.
+
+          if [ -z "${TAG:-}" ]; then
+            echo "::error::TAG is required to verify existing release assets; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::GH_TOKEN is required to verify existing release assets; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ -z "${GITHUB_REPOSITORY:-}" ]; then
+            echo "::error::GITHUB_REPOSITORY is required to verify existing release assets; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ "${REQUIRE_BOTH_ASSETS:-}" != "true" ] && [ "${REQUIRE_BOTH_ASSETS:-}" != "false" ]; then
+            echo "::error::REQUIRE_BOTH_ASSETS must be 'true' or 'false' (got $(printf '%q' "${REQUIRE_BOTH_ASSETS:-}")); refusing to continue" >&2
+            exit 1
+          fi
+
+          if ! [[ "${TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || [[ "${TAG}" == *".."* ]]; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): must start with a letter or digit, contain only letters, digits, '.', '_' and '-', and contain no '..'; refusing to continue" >&2
+            exit 1
+          fi
+
+          command -v git >/dev/null 2>&1 || { echo "::error::git is required to validate the release tag" >&2; exit 1; }
+          command -v gh >/dev/null 2>&1 || { echo "::error::gh is required to verify existing release assets; refusing to continue" >&2; exit 1; }
+          command -v jq >/dev/null 2>&1 || { echo "::error::jq is required to verify existing release assets; refusing to continue" >&2; exit 1; }
+          command -v sha256sum >/dev/null 2>&1 || { echo "::error::sha256sum is required to verify existing release assets; refusing to continue" >&2; exit 1; }
+
+          if ! git check-ref-format "refs/tags/${TAG:-}"; then
+            echo "::error::Invalid release tag $(printf '%q' "${TAG:-}"): failed 'git check-ref-format refs/tags/<tag>' (not a valid git ref); refusing to continue" >&2
+            exit 1
+          fi
+
+          tarball="hp-chromebook-13-g1-linux-${TAG}.tar.gz"
+          sums="SHA256SUMS.txt"
+
+          # Mode-aware continuation hint (the shared body stays identical;
+          # only this value differs). A post-upload failure cannot claim
+          # the release is untouched.
+          if [ "${REQUIRE_BOTH_ASSETS}" = "true" ]; then
+            action_hint="post-upload verification failed: the release may already contain assets; delete BOTH assets ${tarball} and SHA256SUMS.txt (or the release) and re-run"
+          else
+            action_hint="delete BOTH assets ${tarball} and SHA256SUMS.txt (or delete the release) and re-run; refusing to publish"
+          fi
+
+          if [ ! -f "release-assets/${tarball}" ]; then
+            echo "::error::Expected release asset $(printf '%q' "${tarball}") not found in release-assets/; refusing to continue" >&2
+            exit 1
+          fi
+
+          if [ ! -f "release-assets/${sums}" ]; then
+            echo "::error::Expected release asset $(printf '%q' "${sums}") not found in release-assets/; refusing to continue" >&2
+            exit 1
+          fi
+
+          if ! (cd release-assets && sha256sum -c -- "${sums}" >/dev/null); then
+            echo "::error::local SHA256SUMS does not verify local tarball; refusing to continue" >&2
+            exit 1
+          fi
+
+          local_tar_sha=""
+          if ! local_tar_sha="$(sha256sum -- "release-assets/${tarball}" | awk '{print $1}')"; then
+            echo "::error::Could not hash local release files $(printf '%q' "release-assets/${tarball}") and $(printf '%q' "release-assets/${sums}") to compute their SHA-256 digests; refusing to continue" >&2
+            exit 1
+          fi
+          local_sums_sha=""
+          if ! local_sums_sha="$(sha256sum -- "release-assets/${sums}" | awk '{print $1}')"; then
+            echo "::error::Could not hash local release files $(printf '%q' "release-assets/${tarball}") and $(printf '%q' "release-assets/${sums}") to compute their SHA-256 digests; refusing to continue" >&2
+            exit 1
+          fi
+
+          if ! [[ "${local_tar_sha}" =~ ^[0-9a-f]{64}$ ]] || ! [[ "${local_sums_sha}" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not compute local SHA-256 digests for $(printf '%q' "${tarball}") and $(printf '%q' "${sums}"); refusing to continue" >&2
+            exit 1
+          fi
+
+          err_file=""
+          dl_file=""
+          assets_file=""
+          trap '[ -n "${err_file:-}" ] && rm -f -- "${err_file}"; [ -n "${dl_file:-}" ] && rm -f -- "${dl_file}"; [ -n "${assets_file:-}" ] && rm -f -- "${assets_file}"' EXIT
+          if ! err_file="$(mktemp)"; then
+            echo "::error::Could not create a temporary file for GitHub API errors; refusing to continue" >&2
+            exit 1
+          fi
+          if ! dl_file="$(mktemp)"; then
+            echo "::error::Could not create a temporary file for release asset downloads; refusing to continue" >&2
+            exit 1
+          fi
+          if ! assets_file="$(mktemp)"; then
+            echo "::error::Could not create a temporary file for the release asset list; refusing to continue" >&2
+            exit 1
+          fi
+
+          # Stdout is reserved for the resolved release JSON; rc 10 means
+          # no existing release, rc 1 means unverifiable.
+          resolve_release() {
+            local resp=""
+            local page=0
+            local n=0
+            local line=""
+            local cand_json=""
+            local cand_id=""
+            local cand_draft=""
+            local best_json=""
+            local best_id=0
+            local best_draft=""
+            local matches=""
+
+            if resp="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>"${err_file}")"; then
+              printf '%s' "${resp}"
+              return 0
+            fi
+
+            if ! grep -qF '(HTTP 404)' "${err_file}"; then
+              cat "${err_file}" >&2
+              echo "::error::Could not resolve release for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              return 1
+            fi
+
+            for ((page=1; page<=20; page++)); do
+              resp=""
+              if ! resp="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100&page=${page}" 2>"${err_file}")"; then
+                cat "${err_file}" >&2
+                echo "::error::Could not list existing releases for $(printf '%q' "${TAG}"); refusing to continue" >&2
+                return 1
+              fi
+              n=""
+              if ! n="$(printf '%s' "${resp}" | jq -er 'if type != "array" then error("releases not array") else length end')"; then
+                echo "::error::Existing releases response for $(printf '%q' "${TAG}") is unreadable or not a JSON array; refusing to continue" >&2
+                return 1
+              fi
+              matches=""
+              if ! matches="$(printf '%s' "${resp}" | jq -c --arg t "${TAG}" '.[] | select(.tag_name == $t)')"; then
+                echo "::error::Existing releases response for $(printf '%q' "${TAG}") is unreadable; refusing to continue" >&2
+                return 1
+              fi
+              if [ -n "${matches}" ]; then
+                while IFS= read -r line; do
+                  if [ -z "${line}" ]; then
+                    continue
+                  fi
+                  cand_json="${line}"
+                  cand_id=""
+                  if ! cand_id="$(printf '%s' "${cand_json}" | jq -er 'if (.id | type) == "number" then .id else error("id not number") end')"; then
+                    echo "::error::Existing release candidate for $(printf '%q' "${TAG}") has an unreadable or non-numeric release id; refusing to continue" >&2
+                    return 1
+                  fi
+                  if ! [[ "${cand_id}" =~ ^[0-9]+$ ]]; then
+                    echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid release id $(printf '%q' "${cand_id}"); refusing to continue" >&2
+                    return 1
+                  fi
+                  cand_draft=""
+                  # tostring: jq -e alone would exit 1 on a false draft.
+                  if ! cand_draft="$(printf '%s' "${cand_json}" | jq -er 'if .draft == true or .draft == false then (.draft | tostring) else error("draft not boolean") end')"; then
+                    echo "::error::Existing release candidate for $(printf '%q' "${TAG}") has an unreadable or non-boolean draft flag; refusing to continue" >&2
+                    return 1
+                  fi
+                  case "${cand_draft}" in
+                    true|false) ;;
+                    *)
+                      echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid draft flag $(printf '%q' "${cand_draft}"); refusing to continue" >&2
+                      return 1
+                      ;;
+                  esac
+                  if [ -z "${best_json}" ] || { [ "${best_draft}" = "true" ] && [ "${cand_draft}" = "false" ]; } || { [ "${best_draft}" = "${cand_draft}" ] && [ "${cand_id}" -lt "${best_id}" ]; }; then
+                    best_json="${cand_json}"
+                    best_id="${cand_id}"
+                    best_draft="${cand_draft}"
+                  fi
+                done <<< "${matches}"
+              fi
+              if [ "${n}" -lt 100 ]; then
+                break
+              fi
+              if [ "${page}" -eq 20 ]; then
+                echo "::error::Could not scan existing releases for $(printf '%q' "${TAG}") within 20 pages; refusing to continue" >&2
+                return 1
+              fi
+            done
+
+            if [ -z "${best_json}" ]; then
+              return 10
+            fi
+            printf '%s' "${best_json}"
+            return 0
+          }
+
+          # Stdout carries the remote SHA-256 (lowercase hex) on rc 0
+          # (match) and rc 2 (mismatch) only; rc 3 means the asset is
+          # absent, rc 1 means unverifiable.
+          remote_sha_for() {
+            local name="$1"
+            local local_sha="$2"
+            local shadow=""
+            local entries=""
+            local cnt=""
+            local entry=""
+            local state=""
+            local digest=""
+            local remote=""
+            local asset_id=""
+            local size=""
+            local actual_size=""
+
+            shadow=""
+            if ! shadow="$(jq -s --arg n "${name}" 'map(select(.name != $n and .label == $n)) | length' "${assets_file}")"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") label-shadow check is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if ! [[ "${shadow}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") label-shadow check is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if [ "${shadow}" -gt 0 ]; then
+              echo "::error::Existing release asset label-shadow: an asset labelled $(printf '%q' "${name}") under a different name shadows expected asset $(printf '%q' "${name}"); refusing to continue" >&2
+              return 1
+            fi
+
+            entries=""
+            if ! entries="$(jq -s --arg n "${name}" 'map(select(.name == $n))' "${assets_file}")"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") entry list is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            cnt=""
+            if ! cnt="$(printf '%s' "${entries}" | jq -er 'length')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") entry list is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if [ "${cnt}" -eq 0 ]; then
+              return 3
+            fi
+            if [ "${cnt}" -gt 1 ]; then
+              echo "::error::Existing release has duplicate assets named $(printf '%q' "${name}"); refusing to continue" >&2
+              return 1
+            fi
+            entry=""
+            if ! entry="$(printf '%s' "${entries}" | jq -c '.[0]')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") entry is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            state=""
+            if ! state="$(printf '%s' "${entry}" | jq -er 'if .state == null then "uploaded" elif (.state | type) == "string" then .state else error("state not string") end')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has an unreadable or non-string state; refusing to continue" >&2
+              return 1
+            fi
+            if [ "${state}" != "uploaded" ]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has state $(printf '%q' "${state}"), not uploaded; refusing to continue" >&2
+              return 1
+            fi
+            digest=""
+            # jq -r without -e: a null/missing digest yields no output,
+            # which -e would turn into exit 4; fall through to download.
+            if ! digest="$(printf '%s' "${entry}" | jq -r '.digest // empty')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") digest is unreadable; refusing to continue" >&2
+              return 1
+            fi
+            if [[ "${digest}" =~ ^sha256:([0-9a-fA-F]{64})$ ]]; then
+              remote=""
+              remote="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
+              printf '%s' "${remote}"
+              if [ "${remote}" = "${local_sha}" ]; then
+                return 0
+              fi
+              return 2
+            fi
+            asset_id=""
+            if ! asset_id="$(printf '%s' "${entry}" | jq -er 'if (.id | type) == "number" then .id else error("id not number") end')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has an unreadable or non-numeric asset id; refusing to continue" >&2
+              return 1
+            fi
+            if ! [[ "${asset_id}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has invalid asset id $(printf '%q' "${asset_id}"); refusing to continue" >&2
+              return 1
+            fi
+            size=""
+            if ! size="$(printf '%s' "${entry}" | jq -er 'if .size == null then "" elif (.size | type) == "number" then .size else error("size not number") end')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has an unreadable or non-numeric size; refusing to continue" >&2
+              return 1
+            fi
+            if [ -n "${size}" ] && ! [[ "${size}" =~ ^[0-9]+$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") has invalid size $(printf '%q' "${size}"); refusing to continue" >&2
+              return 1
+            fi
+            if ! gh api "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" -H "Accept: application/octet-stream" > "${dl_file}" 2>"${err_file}"; then
+              cat "${err_file}" >&2
+              echo "::error::Could not download existing release asset $(printf '%q' "${name}"); refusing to continue" >&2
+              return 1
+            fi
+            if [ -n "${size}" ]; then
+              actual_size=""
+              actual_size="$(wc -c < "${dl_file}")"
+              actual_size="${actual_size//[[:space:]]/}"
+              if [ "${actual_size}" != "${size}" ]; then
+                echo "::error::Downloaded existing release asset $(printf '%q' "${name}") has size $(printf '%q' "${actual_size}"), expected $(printf '%q' "${size}"); refusing to continue" >&2
+                return 1
+              fi
+            fi
+            remote=""
+            if ! remote="$(sha256sum -- "${dl_file}" | awk '{print $1}')"; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") downloaded digest could not be computed; refusing to continue" >&2
+              return 1
+            fi
+            if ! [[ "${remote}" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Existing release asset $(printf '%q' "${name}") downloaded digest is invalid; refusing to continue" >&2
+              return 1
+            fi
+            printf '%s' "${remote}"
+            if [ "${remote}" = "${local_sha}" ]; then
+              return 0
+            fi
+            return 2
+          }
+
+          found=0
+          release_json=""
+          resolve_rc=0
+          if release_json="$(resolve_release)"; then
+            found=1
+          else
+            resolve_rc=$?
+            if [ "${resolve_rc}" -eq 10 ]; then
+              found=0
+            else
+              echo "::error::Could not resolve existing release for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              exit 1
+            fi
+          fi
+
+          if [ "${found}" -eq 0 ]; then
+            if [ "${REQUIRE_BOTH_ASSETS}" = "true" ]; then
+              echo "::error::Release $(printf '%q' "${TAG:-}") not found after upload although the Publish step reported success (possible eventual consistency or concurrent deletion); re-run, and if it persists inspect the Publish step" >&2
+              exit 1
+            fi
+            echo "No existing release for ${TAG}; publish will create it"
+            exit 0
+          fi
+
+          remote_tag=""
+          if ! remote_tag="$(printf '%s' "${release_json}" | jq -r '.tag_name // empty')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable tag_name; refusing to continue" >&2
+            exit 1
+          fi
+          if [ "${remote_tag}" != "${TAG}" ]; then
+            echo "::error::Existing release tag_name $(printf '%q' "${remote_tag}") does not match $(printf '%q' "${TAG}"); refusing to continue" >&2
+            exit 1
+          fi
+
+          release_id=""
+          if ! release_id="$(printf '%s' "${release_json}" | jq -er 'if (.id | type) == "number" then .id else error("id not number") end')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable or non-numeric release id; refusing to continue" >&2
+            exit 1
+          fi
+          if ! [[ "${release_id}" =~ ^[0-9]+$ ]]; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid release id $(printf '%q' "${release_id}"); refusing to continue" >&2
+            exit 1
+          fi
+
+          is_draft=""
+          # tostring: jq -e alone would exit 1 on a false flag.
+          if ! is_draft="$(printf '%s' "${release_json}" | jq -er 'if .draft == true or .draft == false then (.draft | tostring) else error("draft not boolean") end')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable or non-boolean draft flag; refusing to continue" >&2
+            exit 1
+          fi
+          is_prerelease=""
+          if ! is_prerelease="$(printf '%s' "${release_json}" | jq -er 'if .prerelease == true or .prerelease == false then (.prerelease | tostring) else error("prerelease not boolean") end')"; then
+            echo "::error::Existing release for $(printf '%q' "${TAG}") has an unreadable or non-boolean prerelease flag; refusing to continue" >&2
+            exit 1
+          fi
+          case "${is_draft}" in
+            true|false) ;;
+            *)
+              echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid draft flag $(printf '%q' "${is_draft}"); refusing to continue" >&2
+              exit 1
+              ;;
+          esac
+          case "${is_prerelease}" in
+            true|false) ;;
+            *)
+              echo "::error::Existing release for $(printf '%q' "${TAG}") has invalid prerelease flag $(printf '%q' "${is_prerelease}"); refusing to continue" >&2
+              exit 1
+              ;;
+          esac
+          echo "Existing release ${TAG} (id ${release_id}, draft ${is_draft}, prerelease ${is_prerelease}); verifying its assets against local files"
+
+          # Pre mode accepts a draft (fallback lookup); post mode must not:
+          # Publish reported success, so a draft means the release was not
+          # actually accepted/published.
+          if [ "${REQUIRE_BOTH_ASSETS}" = "true" ] && [ "${is_draft}" = "true" ]; then
+            echo "::error::Release $(printf '%q' "${TAG:-}") is still a draft after upload (Publish reported success); refusing to accept it" >&2
+            exit 1
+          fi
+
+          if ! : > "${assets_file}"; then
+            echo "::error::Could not truncate the temporary release asset list $(printf '%q' "${assets_file}"); refusing to continue" >&2
+            exit 1
+          fi
+          page=0
+          n_assets=0
+          resp_assets=""
+          for ((page=1; page<=20; page++)); do
+            resp_assets=""
+            if ! resp_assets="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}/assets?per_page=100&page=${page}" 2>"${err_file}")"; then
+              cat "${err_file}" >&2
+              echo "::error::Could not fetch existing release assets for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              exit 1
+            fi
+            n_assets=""
+            if ! n_assets="$(printf '%s' "${resp_assets}" | jq -er 'if type != "array" then error("release assets not array") else length end')"; then
+              echo "::error::Existing release assets response for $(printf '%q' "${TAG}") is not a JSON array; refusing to continue" >&2
+              exit 1
+            fi
+            if ! printf '%s' "${resp_assets}" | jq -c '.[]' >> "${assets_file}"; then
+              echo "::error::Could not record existing release assets for $(printf '%q' "${TAG}"); refusing to continue" >&2
+              exit 1
+            fi
+            if [ "${n_assets}" -lt 100 ]; then
+              break
+            fi
+            if [ "${page}" -eq 20 ]; then
+              echo "::error::Could not scan existing release assets for $(printf '%q' "${TAG}") within 20 pages; refusing to continue" >&2
+              exit 1
+            fi
+          done
+
+          # Policy switch: REQUIRE_BOTH_ASSETS=false (pre-upload) allows
+          # an absent expected asset because publish will upload it; =true
+          # (post-upload) requires both assets to be present. A present
+          # asset that mismatches or cannot be verified aborts in both
+          # modes.
+          check_names=("${tarball}" "${sums}")
+          check_shas=("${local_tar_sha}" "${local_sums_sha}")
+          absent=0
+          for idx in "${!check_names[@]}"; do
+            name="${check_names[$idx]}"
+            local_sha="${check_shas[$idx]}"
+            remote_out=""
+            check_rc=0
+            if remote_out="$(remote_sha_for "${name}" "${local_sha}")"; then
+              check_rc=0
+            else
+              check_rc=$?
+            fi
+            case "${check_rc}" in
+              0)
+                echo "Existing release asset ${name} matches local file"
+                ;;
+              3)
+                if [ "${REQUIRE_BOTH_ASSETS}" = "true" ]; then
+                  echo "::error::Expected release asset '${name}' missing from release $(printf '%q' "${TAG:-}") after upload; re-run to upload the missing asset (the pre-check allows it), or delete BOTH assets ${tarball} and SHA256SUMS.txt (or the release) and re-run" >&2
+                  exit 1
+                fi
+                echo "existing asset ${name} absent; publish will upload it"
+                absent=1
+                ;;
+              2)
+                echo "::error::Existing release asset '$(printf '%q' "${name}")' sha256 $(printf '%q' "${remote_out}") does not match local $(printf '%q' "${local_sha}"); ${action_hint}" >&2
+                exit 1
+                ;;
+              *)
+                echo "::error::Could not verify existing release asset '$(printf '%q' "${name}")' on release $(printf '%q' "${TAG:-}") (digest or download unavailable/mismatched metadata; could not verify its contents); ${action_hint}" >&2
+                exit 1
+                ;;
+            esac
+          done
+
+          if [ "${absent}" -eq 0 ]; then
+            echo "Existing release assets for ${TAG} match local files"
+          else
+            echo "Present existing release assets for ${TAG} match local files; missing assets will be uploaded by publish"
+          fi
