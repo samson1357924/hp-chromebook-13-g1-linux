@@ -334,10 +334,24 @@ def validate_entries(data):
     # baseline are skipped and baseline-absent manifests are unchanged.
     # A single drifted record (baseline != live) still validates: drift
     # is structural, and refusing it is rollback's/readers' call.
-    dup_baselines = _dup_keys(
-        data.get("records", []),
-        lambda r: _target_key_safe(r["_canonical_key"]) if isinstance(r, dict)
-        and isinstance(r.get("_canonical_key"), str) else None)
+    # Cross-union: a usable baseline also collides with the LIVE key
+    # of any OTHER record (a baseless live record claiming the same
+    # referent the baselined record was minted for), so those pairs
+    # are duplicates too. A single record whose own live key equals
+    # its baseline counts once and never self-collides.
+    records = data.get("records", [])
+    live_keys = [
+        _target_key_safe(r["target"]) if isinstance(r, dict)
+        and isinstance(r.get("target"), str) and r["target"] else None
+        for r in records]
+    baseline_keys = [_baseline_key(rec) for rec in records]
+    dup_baselines = _dup_keys(baseline_keys, lambda k: k)
+    for i, baseline_key in enumerate(baseline_keys):
+        if baseline_key is None:
+            continue
+        if any(j != i and live_key == baseline_key
+               for j, live_key in enumerate(live_keys)):
+            dup_baselines.add(baseline_key)
     if dup_baselines:
         raise ValueError(f"duplicate record for target {sorted(dup_baselines)[0]!r} (duplicate _canonical_key baseline)")
     dup_services = _dup_keys(
@@ -1356,6 +1370,12 @@ if query_key is None:
 if _path_unusable(target):
     print(f"Error: install manifest {manifest_path}: target path unusable (contains NUL or unencodable characters): {target!r}; refusing to record it.", file=sys.stderr)
     sys.exit(1)
+if isinstance(comp, str) and _path_unusable(comp):
+    print(f"Error: install manifest {manifest_path}: component unusable (contains NUL or unencodable characters): {comp!r}; refusing to record it.", file=sys.stderr)
+    sys.exit(1)
+if isinstance(bp, str) and _path_unusable(bp):
+    print(f"Error: install manifest {manifest_path}: backup_path unusable (contains NUL or unencodable characters): {bp!r}; refusing to record it.", file=sys.stderr)
+    sys.exit(1)
 matching = [r for r in data["records"] if _record_matches_key(r, query_key)]
 # Fail closed on a matching malformed record: it may be the only copy of the
 # pre-install state, so never overwrite it with a new snapshot.
@@ -1752,16 +1772,25 @@ if has_selected_record:
         # Persist baselines BEFORE the service/file loops mutate
         # anything; save_or_exit exits(1) on failure with no traceback.
         save_or_exit(manifest_path, data)
-# Effective key per record: the stored baseline when usable, else this
-# run frozen snapshot. Duplicate detection and the file-loop drift
-# comparison both use it, so a baseline written by an earlier run pins
-# the pre-flip referent across component boundaries and retries.
-effective_target_keys = [
-    rec["_canonical_key"] if isinstance(rec, dict)
-    and isinstance(rec.get("_canonical_key"), str) and rec["_canonical_key"]
-    and not _path_unusable(rec["_canonical_key"])
-    else (initial_target_keys[i] if i < len(initial_target_keys) else None)
-    for i, rec in enumerate(baseline_records)]
+# Effective key per record: the canonicalized stored baseline when
+# usable (_baseline_key: a non-empty string, not _path_unusable, and
+# canonicalizable), else this run frozen snapshot. Canonicalizing
+# here mirrors the readers/validate helpers exactly, so a handcrafted
+# non-canonical baseline spelling ("/./" segments, a trailing slash)
+# reads undrifted everywhere instead of drift-quarantining only in
+# rollback; legit minted/filled baselines are already canonical, so
+# their effective key is unchanged. Duplicate detection and the
+# file-loop drift comparison both use it, so a baseline written by an
+# earlier run pins the pre-flip referent across component boundaries
+# and retries.
+effective_target_keys = []
+for i, rec in enumerate(baseline_records):
+    baseline_key = _baseline_key(rec)
+    if baseline_key is not None:
+        effective_target_keys.append(baseline_key)
+    else:
+        effective_target_keys.append(
+            initial_target_keys[i] if i < len(initial_target_keys) else None)
 dup_targets = _dup_keys(effective_target_keys, lambda k: k)
 dup_services = _dup_keys(
     data.get("services", []),

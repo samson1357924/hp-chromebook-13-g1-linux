@@ -9745,6 +9745,172 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 100. baseline canonicalization consistency + cross-union validate +
+#      writer argv guards: a handcrafted non-canonical _canonical_key
+#      spelling ("/./" segment or trailing slash) reads undrifted in
+#      readers/validate AND in rollback (rc0, original restored,
+#      record consumed), validate collides a usable baseline against
+#      the live keys of OTHER records (cross-union, rc2) while a
+#      single live==baseline record still validates, and
+#      manifest_add_entry refuses an unusable component argv or a
+#      non-empty unusable backup_path argv rc1 byte-identical (an
+#      empty backup_path stays allowed).
+# ---------------------------------------------------------------------------
+test_baseline_canonical_cross_and_writer_guards() {
+    local sandbox manifest rc counts variant
+
+    # non-canonical baseline spelling: readers rc0 and rollback rc0
+    # restores the original and consumes the record (pre-fix the raw
+    # stored baseline made rollback drift-quarantine it rc1)
+    for variant in dot trailing; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/A" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+        echo "CUSTOM-A" > "$sandbox/A/f"
+        echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+baseline = f"{sb}/./A/f" if variant == "dot" else f"{sb}/A/f/"
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": baseline},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            r=0; manifest_has_target "$2/A/f" 2> "$2/has.err" || r=$?
+            echo "$r" > "$2/has.rc"
+            r=0; manifest_recorded_backup "$2/A/f" > "$2/recorded.out" 2> "$2/recorded.err" || r=$?
+            echo "$r" > "$2/recorded.rc"
+        '
+        assert_eq "0" "$(cat "$sandbox/has.rc")" "canonical baseline $variant: has_target is rc0"
+        assert_eq "0" "$(cat "$sandbox/recorded.rc")" "canonical baseline $variant: recorded_backup is rc0"
+        assert_eq "$sandbox/backups/tsA$sandbox/A/f" "$(cat "$sandbox/recorded.out")" "canonical baseline $variant: recorded backup path is printed"
+        assert_no_match_in_files 'Traceback' "canonical baseline $variant: no traceback in readers" "$sandbox/has.err" "$sandbox/recorded.err"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "canonical baseline $variant: rollback succeeds (rc=0)"
+        assert_eq "ORIGINAL-A" "$(cat "$sandbox/A/f")" "canonical baseline $variant: rollback restores the original"
+        counts="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")"
+        assert_eq "0" "$counts" "canonical baseline $variant: rollback consumes the record"
+        assert_no_match_in_files 'changed during rollback|Traceback' "canonical baseline $variant: no drift refusal or traceback in rollback" "$sandbox/out.txt"
+    done
+
+    # validate cross-union: a baseless live A/f record plus an
+    # alias/f record (alias -> B) baselined at A/f is a duplicate by
+    # baseline-vs-other-live collision (rc2); a single record whose
+    # live key equals its baseline still validates (rc0, no
+    # self-collision)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    ln -s "$sandbox/B" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f"},
+    {"target": f"{sb}/alias/f", "component": "demo", "was_existing": False,
+     "backup_path": "", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "2" "$rc" "cross-union validate: baseline vs other record live key is rc2"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "cross-union validate: collision is reported as a duplicate"
+    assert_contains "$sandbox/A/f" "$(cat "$sandbox/out.txt")" "cross-union validate: message names the colliding key"
+    assert_contains "(duplicate _canonical_key baseline)" "$(cat "$sandbox/out.txt")" "cross-union validate: baseline-involved message keeps the baseline suffix"
+    assert_no_match_in_files 'Traceback' "cross-union validate: no traceback" "$sandbox/out.txt"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "cross-union validate: single live==baseline record still validates (rc=0)"
+    assert_no_match_in_files 'Traceback' "cross-union validate: no traceback on the single-record control" "$sandbox/out.txt"
+
+    # writer argv guards: an unusable backup_path argv or component
+    # argv (surrogateescape dc80) refuses rc1 before matching, leaving
+    # the manifest byte-identical and the record count unchanged,
+    # while an empty backup_path remains allowed
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+    echo "ORIGINAL-OTHER" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf", "_canonical_key": f"{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        dc80_bp="$(printf "%s/backups/bad\200.conf" "$2")"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" "$dc80_bp"
+    ')"
+    assert_eq "1" "$rc" "writer argv guard: add_entry with a \\udc80 backup_path refuses (rc=1)"
+    assert_contains "backup_path unusable" "$(cat "$sandbox/out.txt")" "writer argv guard: backup_path refusal names the unusable backup_path"
+    assert_contains "refusing to record it." "$(cat "$sandbox/out.txt")" "writer argv guard: backup_path refusal says it refuses to record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "writer argv guard: backup_path refusal leaves the manifest byte-identical"
+    counts="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")"
+    assert_eq "1" "$counts" "writer argv guard: backup_path refusal leaves the record count unchanged"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "writer argv guard: no traceback on the backup_path refusal" "$sandbox/out.txt"
+    # Reset to the pristine fixture so each sub-case is isolated (a
+    # regressed guard cannot poison the next sub-case's matching check);
+    # a correct refusal already left the manifest byte-identical.
+    cp "$sandbox/manifest.before" "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        dc80_comp="$(printf "bad\200comp")"
+        manifest_add_entry "$2/etc/demo.conf" "$dc80_comp" "1" ""
+    ')"
+    assert_eq "1" "$rc" "writer argv guard: add_entry with a \\udc80 component refuses (rc=1)"
+    assert_contains "component unusable" "$(cat "$sandbox/out.txt")" "writer argv guard: component refusal names the unusable component"
+    assert_contains "refusing to record it." "$(cat "$sandbox/out.txt")" "writer argv guard: component refusal says it refuses to record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "writer argv guard: component refusal leaves the manifest byte-identical"
+    counts="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")"
+    assert_eq "1" "$counts" "writer argv guard: component refusal leaves the record count unchanged"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "writer argv guard: no traceback on the component refusal" "$sandbox/out.txt"
+    cp "$sandbox/manifest.before" "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    assert_eq "0" "$rc" "writer argv guard: empty backup_path is still allowed (rc=0)"
+    counts="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")"
+    assert_eq "2" "$counts" "writer argv guard: empty backup_path add records the new entry"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "writer argv guard: no traceback on the empty backup_path add" "$sandbox/out.txt"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -9834,6 +10000,7 @@ run_test test_unusable_service_group_names
 run_test test_rollback_baseline_cross_component
 run_test test_rollback_manifest_replace_failure
 run_test test_baseline_consumers
+run_test test_baseline_canonical_cross_and_writer_guards
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest
