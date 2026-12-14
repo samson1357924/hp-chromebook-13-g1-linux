@@ -6750,8 +6750,9 @@ EOF
 # ---------------------------------------------------------------------------
 # 86. duplicate file records (individually valid, same target): rollback
 #     refuses every copy in both orders - contradictory was_existing,
-#     two different backups, identical copies - leaving the target and
-#     the manifest byte-identical while a valid sibling still rolls back;
+#     two different backups, identical copies - leaving the target
+#     untouched and both records kept with a persisted duplicate
+#     quarantine marker while a valid sibling still rolls back;
 #     cross-component duplicates are caught whichever component rolls
 #     back first (the file key is the target alone)
 # ---------------------------------------------------------------------------
@@ -6794,8 +6795,10 @@ EOF
         ')"
         if [ "$rc" -ne 0 ]; then ok; else fail "duplicate file $variant: rollback must fail (rc=$rc)"; fi
         assert_eq "CUSTOM" "$(cat "$target")" "duplicate file $variant: target untouched"
-        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "duplicate file $variant: both records kept byte-identical"
+        counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"), sum(1 for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]))' "$manifest" "$target")"
+        assert_eq "2 2 2" "$counts" "duplicate file $variant: both records kept and quarantined as duplicates"
         assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "duplicate file $variant: duplicate is reported"
+        assert_contains "record quarantined for manual review" "$(cat "$sandbox/out.txt")" "duplicate file $variant: quarantine is reported"
     done
 
     # sibling isolation: the duplicate target is refused, the valid
@@ -6828,8 +6831,8 @@ EOF
     if [ "$rc" -ne 0 ]; then ok; else fail "duplicate file sibling: rollback must fail overall (rc=$rc)"; fi
     assert_eq "CUSTOM" "$(cat "$target")" "duplicate file sibling: duplicate target untouched"
     assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "duplicate file sibling: valid sibling restored"
-    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if x.get("target") == sys.argv[2]), sum(1 for x in r if x.get("target") == sys.argv[3]))' "$manifest" "$target" "$sandbox/etc/other.conf")"
-    assert_eq "2 0" "$counts" "duplicate file sibling: duplicates kept, sibling consumed"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if x.get("target") == sys.argv[2]), sum(1 for x in r if x.get("target") == sys.argv[3]), sum(1 for x in r if "_rollback_quarantine" in x))' "$manifest" "$target" "$sandbox/etc/other.conf")"
+    assert_eq "2 0 2" "$counts" "duplicate file sibling: duplicates kept quarantined, sibling consumed"
     assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "duplicate file sibling: duplicate is reported"
 
     # cross-component: same target under demo and other. Whichever
@@ -6875,14 +6878,16 @@ EOF
         ' "$first_comp")"
         if [ "$rc" -ne 0 ]; then ok; else fail "cross-component $variant: first rollback ($first_comp) must fail (rc=$rc)"; fi
         assert_eq "CUSTOM" "$(cat "$target")" "cross-component $variant: target untouched by $first_comp rollback"
-        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "cross-component $variant: both records kept after $first_comp rollback"
+        counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x))' "$manifest")"
+        assert_eq "2 1" "$counts" "cross-component $variant: both records kept after $first_comp rollback, selected copy quarantined"
         rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
             source "$1/lib/backup.sh"
             rollback_component "$3"
         ' "$second_comp")"
         if [ "$rc" -ne 0 ]; then ok; else fail "cross-component $variant: second rollback ($second_comp) must fail (rc=$rc)"; fi
         assert_eq "CUSTOM" "$(cat "$target")" "cross-component $variant: target untouched by $second_comp rollback"
-        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "cross-component $variant: both records kept after $second_comp rollback"
+        counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+        assert_eq "2 2" "$counts" "cross-component $variant: both records kept quarantined after $second_comp rollback"
     done
 }
 
@@ -7368,6 +7373,8 @@ EOF
         assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "malformed+valid $variant: valid sibling restored"
         counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]), sum(1 for x in r if isinstance(x, dict) and x.get("target") == sys.argv[3]))' "$manifest" "$target" "$sandbox/etc/other.conf")"
         assert_eq "2 0" "$counts" "malformed+valid $variant: both same-target records kept, sibling consumed"
+        counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if "_rollback_quarantine" in x))' "$manifest")"
+        assert_eq "1" "$counts" "malformed+valid $variant: only the valid copy is quarantined, malformed partner unmarked"
         assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "malformed+valid $variant: valid copy is duplicate-refused"
     done
 
@@ -7496,8 +7503,8 @@ EOF
 # 91. alias duplicate targets: records whose target spellings differ only
 #     by /./, //, /../, a trailing slash (dir), or a symlinked parent dir
 #     name the SAME file, so they are duplicates by canonical key - in
-#     both orders rollback refuses every copy (target intact, manifest
-#     byte-identical when no sibling is consumed), manifest_validate and
+#     both orders rollback refuses every copy (target intact, both
+#     records kept quarantined when no sibling is consumed), manifest_validate and
 #     both file readers are rc2 for either spelling, a valid sibling
 #     still restores, and the EC uninstall preflight aborts before any
 #     side effect
@@ -7563,7 +7570,8 @@ EOF
             ')"
             if [ "$rc" -ne 0 ]; then ok; else fail "alias $variant $order: rollback must fail (rc=$rc)"; fi
             assert_eq "CUSTOM" "$(cat "$target")" "alias $variant $order: target untouched"
-            assert_file_unchanged "$manifest" "$sandbox/manifest.before" "alias $variant $order: both records kept byte-identical"
+            counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+            assert_eq "2 2" "$counts" "alias $variant $order: both records kept quarantined as duplicates"
             assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "alias $variant $order: duplicate is reported"
         done
     done
@@ -7612,7 +7620,8 @@ EOF
         ')"
         if [ "$rc" -ne 0 ]; then ok; else fail "alias slashdir $order: rollback must fail (rc=$rc)"; fi
         assert_eq "CUSTOM" "$(cat "$target/inner.conf")" "alias slashdir $order: directory target untouched"
-        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "alias slashdir $order: both records kept byte-identical"
+        counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+        assert_eq "2 2" "$counts" "alias slashdir $order: both records kept quarantined as duplicates"
         assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "alias slashdir $order: duplicate is reported"
     done
 
@@ -7958,10 +7967,14 @@ EOF
 #     (S2) and gate deferred services, and legitimate cases whose
 #     resolved referent does not change (same-referent spelling, parent
 #     created by an earlier resurrect) still roll back. Deleting the
-#     parent link is strict drift for a later child record.
+#     parent link is strict drift for a later child record. Duplicate
+#     and drift refusals persist a _rollback_quarantine marker, so a
+#     second rollback run refuses the kept records unchanged instead of
+#     executing the drifted/duplicated referent; removing the marker
+#     (and any duplicate partner) by manual repair makes it executable.
 # ---------------------------------------------------------------------------
 test_rollback_parent_symlink_drift() {
-    local sandbox manifest rc remaining dup_count services
+    local sandbox manifest rc remaining dup_count services quarantined
 
     # S1 initial duplicate: alias -> A now, its backup is a symlink to B,
     # rec2 A/f and rec3 alias/f initially share the A/f key. Restoring
@@ -8011,6 +8024,65 @@ EOF
     assert_eq "2" "$dup_count" "drift S1 initial-duplicate: both A/f and alias/f are duplicate-refused"
     assert_no_match_in_files 'changed during rollback' "drift S1 initial-duplicate: duplicate refusal preempts drift for rec3" "$sandbox/out.txt"
     assert_no_match_in_files 'Traceback' "drift S1 initial-duplicate: no traceback" "$sandbox/out.txt"
+    # Both duplicate refusals persist a duplicate quarantine marker keyed
+    # by the frozen initial key, and the quarantined manifest is rc2 to
+    # validate and to the matching file readers.
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x), sorted(x["_rollback_quarantine"]["reason"] for x in r), sorted(x["_rollback_quarantine"]["key"] for x in r))' "$manifest")"
+    assert_eq "2 2 ['duplicate', 'duplicate'] ['$sandbox/A/f', '$sandbox/A/f']" "$quarantined" "drift S1 initial-duplicate: both records quarantined as duplicates in the persisted manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_validate 2> "$2/validate.err" || r=$?
+        echo "$r" > "$2/validate.rc"
+        r=0; manifest_has_target "$3" 2> "$2/has.err" || r=$?
+        echo "$r" > "$2/has.rc"
+        r=0; manifest_recorded_backup "$3" > /dev/null 2> "$2/recorded.err" || r=$?
+        echo "$r" > "$2/recorded.rc"
+    ' "$sandbox/A/f"
+    assert_eq "2" "$(cat "$sandbox/validate.rc")" "drift S1 quarantine: manifest_validate is rc2 on the quarantined manifest"
+    assert_eq "2" "$(cat "$sandbox/has.rc")" "drift S1 quarantine: manifest_has_target matching a quarantined record is rc2"
+    assert_eq "2" "$(cat "$sandbox/recorded.rc")" "drift S1 quarantine: manifest_recorded_backup matching a quarantined record is rc2"
+    assert_no_match_in_files 'Traceback' "drift S1 quarantine: no traceback in validate/reader output" "$sandbox/validate.err" "$sandbox/has.err" "$sandbox/recorded.err"
+    # Second run: quarantined records are refused unchanged - they must
+    # not execute against the flipped alias referent on the rerun.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "drift S1 rerun: second rollback fails (rc=1)"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "drift S1 rerun: alias still restored to B"
+    fi
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "drift S1 rerun: A/f still untouched"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "drift S1 rerun: B/f sentinel still intact"
+    remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
+    assert_eq "2 $sandbox/A/f $sandbox/alias/f" "$remaining" "drift S1 rerun: exactly the two quarantined records remain"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x), sorted(x["_rollback_quarantine"]["reason"] for x in r))' "$manifest")"
+    assert_eq "2 2 ['duplicate', 'duplicate']" "$quarantined" "drift S1 rerun: records still exactly the two quarantined, marker not duplicated"
+    assert_contains "quarantined record for target" "$(cat "$sandbox/out.txt")" "drift S1 rerun: quarantine refusal is reported"
+    dup_count="$(grep -c 'duplicate record for target' "$sandbox/out.txt" || true)"
+    assert_eq "0" "$dup_count" "drift S1 rerun: quarantine check preempts the duplicate refusal"
+    assert_no_match_in_files 'Traceback' "drift S1 rerun: no traceback" "$sandbox/out.txt"
+    # Manual repair control (S1): remove the duplicate partner record
+    # and strip the marker from the survivor, then a rerun executes it.
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+d["records"] = [r for r in d["records"] if r.get("target") == f"{sb}/A/f"]
+for r in d["records"]:
+    r.pop("_rollback_quarantine", None)
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "drift S1 manual repair: rerun succeeds after partner removal and marker strip (rc=0)"
+    assert_eq "ORIGINAL-A" "$(cat "$sandbox/A/f")" "drift S1 manual repair: surviving record restores A/f"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "drift S1 manual repair: B/f sentinel intact"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "drift S1 manual repair: repaired record is consumed"
 
     # S2 initial distinct: rec2 is B/f (restored after rec1 flips alias
     # to B) and rec3 alias/f initially keys to A/f. After the flip rec3
@@ -8053,6 +8125,52 @@ EOF
     assert_eq "1 $sandbox/alias/f" "$remaining" "drift S2 initial-distinct: exactly the drifted record remains"
     assert_contains "$sandbox/alias/f changed during rollback" "$(cat "$sandbox/out.txt")" "drift S2 initial-distinct: drift is reported for alias/f"
     assert_no_match_in_files 'Traceback' "drift S2 initial-distinct: no traceback" "$sandbox/out.txt"
+    # The drift refusal persists a drift quarantine marker (keyed by the
+    # frozen initial A/f key) on the sole remaining record.
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x), r[0]["_rollback_quarantine"]["reason"] if len(r) == 1 else "count=%d" % len(r), r[0]["_rollback_quarantine"]["key"] if len(r) == 1 and "_rollback_quarantine" in r[0] else "nokey")' "$manifest")"
+    assert_eq "1 1 drift $sandbox/A/f" "$quarantined" "drift S2 initial-distinct: rec3 quarantined as drift in the persisted manifest"
+    # Second run: the quarantined record must not execute (on 5b3e412 it
+    # re-snapshotted to B/f and deleted ORIGINAL-B); B/f stays intact.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "drift S2 rerun: second rollback fails (rc=1)"
+    if [ -L "$sandbox/alias" ] && [ "$(readlink "$sandbox/alias")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "drift S2 rerun: alias still restored to B"
+    fi
+    assert_eq "ORIGINAL-B" "$(cat "$sandbox/B/f")" "drift S2 rerun: B/f is still ORIGINAL-B (not deleted)"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "drift S2 rerun: A/f still untouched"
+    remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
+    assert_eq "1 $sandbox/alias/f" "$remaining" "drift S2 rerun: drifted record still kept as the only remaining record"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x), r[0]["_rollback_quarantine"]["reason"] if len(r) == 1 else "count=%d" % len(r))' "$manifest")"
+    assert_eq "1 1 drift" "$quarantined" "drift S2 rerun: rec3 still kept quarantined, marker not duplicated"
+    assert_contains "quarantined record for target" "$(cat "$sandbox/out.txt")" "drift S2 rerun: quarantine refusal is reported"
+    assert_no_match_in_files 'changed during rollback|Traceback' "drift S2 rerun: no drift re-report and no traceback" "$sandbox/out.txt"
+    # Manual repair control (S2): strip the marker (the duplicate
+    # partner rec2 was already consumed in run1, so no partner remains
+    # to remove) and a rerun executes the remaining record normally.
+    python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+for r in d["records"]:
+    r.pop("_rollback_quarantine", None)
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "drift S2 manual repair: rerun succeeds after marker strip (rc=0)"
+    if [ ! -e "$sandbox/B/f" ] && [ ! -L "$sandbox/B/f" ]; then
+        ok
+    else
+        fail "drift S2 manual repair: repaired created record executes and removes B/f through the alias"
+    fi
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "drift S2 manual repair: repaired record is consumed"
 
     # Legitimate control: the restored symlink text spells the same
     # referent ($sb/./A vs current $sb/A), so the resolved key does not
@@ -8144,6 +8262,8 @@ EOF
     remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
     assert_eq "1 $sandbox/alias/f" "$remaining" "drift deleted-parent: child record kept as the only remaining record"
     assert_contains "$sandbox/alias/f changed during rollback" "$(cat "$sandbox/out.txt")" "drift deleted-parent: drift is reported"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "drift"))' "$manifest")"
+    assert_eq "1 1" "$quarantined" "drift deleted-parent: child record quarantined as drift"
 
     # Deferred gating: S2 plus a valid true/true service - the drift
     # failure must gate daemon-reload/enable/start and keep the service.
@@ -8195,8 +8315,10 @@ EOF
 #     restores a valid sibling in either order; validate and both file
 #     readers report it rc2, the writer preserves it while touching
 #     unrelated/valid records, and the EC preflight aborts before side
-#     effects. Other controls (LF) and surrogateescape bytes
-#     (\udc80-\udcff, e.g. \udc80) stay usable and validate rc0.
+#     effects. Any lone surrogate (incl. surrogateescape bytes such as
+#     \udc80) is likewise unusable: validate/readers rc2 and rollback
+#     isolates it per record. Other controls (LF) stay usable and
+#     validate rc0.
 # ---------------------------------------------------------------------------
 test_nul_and_unencodable_path_records() {
     local sandbox manifest rc counts variant order
@@ -8425,8 +8547,73 @@ EOF
         assert_no_match_in_files 'Traceback|UnicodeEncodeError' "EC preflight $variant: no traceback in dry-run output" "$sandbox/out.txt"
     done
 
-    # Policy controls: an LF in the target and a surrogateescape byte
-    # (\udc80) are fsencode-able paths and stay valid singletons
+    # DC80 target: rollback isolates it per record (malformed, no marker,
+    # no traceback) while the valid sibling is still restored
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc" "$sandbox/manifest"
+    echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+    echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+bad = {"target": f"{sb}/etc/bad" + chr(0xDC80) + ".conf", "component": "demo",
+       "was_existing": True, "backup_path": ""}
+sibling = {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+           "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"}
+json.dump({"version": "2.0", "records": [bad, sibling], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "dc80 target: rollback must fail (rc=$rc)"; fi
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "dc80 target: no traceback in rollback output" "$sandbox/out.txt"
+    assert_contains "path contains NUL or unencodable" "$(cat "$sandbox/out.txt")" "dc80 target: malformed record is reported in rollback"
+    assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "dc80 target: valid sibling restored"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("target"), str) and any(0xD800 <= ord(c) <= 0xDFFF for c in x["target"])), sum(1 for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]))' "$manifest" "$sandbox/etc/other.conf")"
+    assert_eq "1 0 1 0" "$counts" "dc80 target: bad record kept unmarked as sole remaining record, sibling consumed"
+
+    # DC80 in backup_path: validate and both matching readers are rc2
+    # (recorded_backup must be rc2, not the rc1 a stdout traceback gave)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+bad_bp = f"{sb}/backups/tsA{sb}/etc/demo" + chr(0xDC80) + ".conf"
+records = [{"target": f"{sb}/etc/demo.conf", "component": "demo", "was_existing": True, "backup_path": bad_bp}]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "2" "$rc" "dc80 backup_path: manifest_validate is rc2"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "dc80 backup_path: no traceback in validate output" "$sandbox/out.txt"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" || r=$?
+        echo "$r" > "$2/has.rc"
+        r=0; manifest_recorded_backup "$2/etc/demo.conf" > /dev/null 2> "$2/recorded.err" || r=$?
+        echo "$r" > "$2/recorded.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has.rc")" "dc80 backup_path: manifest_has_target matching the record is rc2"
+    assert_eq "2" "$(cat "$sandbox/recorded.rc")" "dc80 backup_path: manifest_recorded_backup is rc2 (not rc1-traceback)"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "dc80 backup_path: no traceback in reader output" "$sandbox/has.err" "$sandbox/recorded.err"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "dc80 backup_path: rollback must fail (rc=$rc)"; fi
+    assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "dc80 backup_path: target untouched"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "dc80 backup_path: no traceback in rollback output" "$sandbox/out.txt"
+
+    # Policy controls: an LF in the target stays a valid singleton, but
+    # a surrogateescape byte (\udc80) is unusable end-to-end (stdout/log
+    # printing raises) and is now malformed everywhere
     make_sandbox sandbox
     manifest="$sandbox/manifest/install-manifest.json"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -8451,7 +8638,100 @@ EOF
         source "$1/lib/backup.sh"
         manifest_validate
     ')"
-    assert_eq "0" "$rc" "policy control: surrogateescape \\udc80 target validates (rc=0)"
+    assert_eq "2" "$rc" "policy control: surrogateescape \\udc80 target is malformed (rc=2)"
+    assert_contains "malformed record" "$(cat "$sandbox/out.txt")" "policy control: \\udc80 validate names the malformed record"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "policy control: \\udc80 validate has no traceback" "$sandbox/out.txt"
+    # has_target with a dc80 query matching the dc80 record is rc2 (the
+    # query byte 0x80 arrives as U+DC80 via surrogateescape argv decoding).
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        dc80_target="$(printf "%s/etc/bad\200.conf" "$2")"
+        r=0; manifest_has_target "$dc80_target" 2> "$2/has-dc80.err" || r=$?
+        echo "$r" > "$2/has-dc80.rc"
+        r=0; manifest_recorded_backup "$dc80_target" > /dev/null 2> "$2/recorded-dc80.err" || r=$?
+        echo "$r" > "$2/recorded-dc80.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has-dc80.rc")" "policy control: has_target matching a \\udc80 record is rc2"
+    assert_eq "2" "$(cat "$sandbox/recorded-dc80.rc")" "policy control: recorded_backup matching a \\udc80 record is rc2"
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "policy control: \\udc80 readers have no traceback" "$sandbox/has-dc80.err" "$sandbox/recorded-dc80.err"
+}
+
+# ---------------------------------------------------------------------------
+# 96. unusable service/group names: valid_service/valid_group apply the
+#     _path_unusable rule to name/component/group/user strings, so a NUL
+#     unit name or a surrogate group name is malformed (validate rc2),
+#     and rollback isolates a NUL-named service per record - sibling
+#     service processed, bad record kept, no systemctl call, no traceback
+# ---------------------------------------------------------------------------
+test_unusable_service_group_names() {
+    local sandbox manifest rc counts variant needle
+
+    for variant in nul_service_name surrogate_service_component nul_service_component nul_group_name surrogate_group_name nul_group_user surrogate_group_user surrogate_group_component; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest"
+        case "$variant" in
+            nul_service_name | surrogate_service_component | nul_service_component) needle="malformed service record" ;;
+            *) needle="malformed group record" ;;
+        esac
+        python3 - "$manifest" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+d = {"version": "2.0", "records": [], "services": [], "groups": []}
+if variant == "nul_service_name":
+    d["services"] = [{"name": "bad" + chr(0) + ".service", "component": "demo", "was_enabled": False, "was_active": False}]
+elif variant == "surrogate_service_component":
+    d["services"] = [{"name": "demo.service", "component": "de" + chr(0xDC80) + "mo", "was_enabled": False, "was_active": False}]
+elif variant == "nul_service_component":
+    d["services"] = [{"name": "demo.service", "component": "de" + chr(0) + "mo", "was_enabled": False, "was_active": False}]
+elif variant == "nul_group_name":
+    d["groups"] = [{"group": "bad" + chr(0) + "grp", "user": "testuser", "component": "demo", "was_member": False}]
+elif variant == "surrogate_group_name":
+    d["groups"] = [{"group": "bad" + chr(0xDC80) + "grp", "user": "testuser", "component": "demo", "was_member": False}]
+elif variant == "nul_group_user":
+    d["groups"] = [{"group": "plugdev", "user": "bad" + chr(0) + "user", "component": "demo", "was_member": False}]
+elif variant == "surrogate_group_user":
+    d["groups"] = [{"group": "plugdev", "user": "bad" + chr(0xDC80) + "user", "component": "demo", "was_member": False}]
+else:
+    d["groups"] = [{"group": "plugdev", "user": "testuser", "component": "de" + chr(0xDC80) + "mo", "was_member": False}]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "unusable name $variant: manifest_validate is rc2"
+        assert_contains "$needle" "$(cat "$sandbox/out.txt")" "unusable name $variant: validate names the malformed record"
+        assert_no_match_in_files 'Traceback|UnicodeEncodeError' "unusable name $variant: no traceback in validate output" "$sandbox/out.txt"
+    done
+
+    # Rollback isolation: a NUL-named service is refused before any
+    # systemctl call, kept, and fails the run while its sibling tears down.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+services = [
+    {"name": "bad" + chr(0) + ".service", "component": "demo", "was_enabled": False, "was_active": False},
+    {"name": "sibling.service", "component": "demo", "was_enabled": False, "was_active": False},
+]
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "NUL service name: rollback must fail (rc=$rc)"; fi
+    assert_no_match_in_files 'Traceback|UnicodeEncodeError' "NUL service name: no traceback in rollback output" "$sandbox/out.txt"
+    assert_contains "malformed service record" "$(cat "$sandbox/out.txt")" "NUL service name: malformed service is reported"
+    assert_eq "$(printf 'disable sibling.service\nstop sibling.service' | sort)" "$(sort "$sandbox/systemctl.log")" "NUL service name: only the sibling service reaches systemctl"
+    counts="$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"]; print(len(s), sum(1 for x in s if x.get("name") == "sibling.service"), sum(1 for x in s if isinstance(x.get("name"), str) and chr(0) in x["name"]))' "$manifest")"
+    assert_eq "1 0 1" "$counts" "NUL service name: bad record kept, sibling consumed"
 }
 
 # ---------------------------------------------------------------------------
@@ -8540,6 +8820,7 @@ run_test test_alias_writer_and_slashed_targets
 run_test test_remove_group_malformed_record
 run_test test_rollback_parent_symlink_drift
 run_test test_nul_and_unencodable_path_records
+run_test test_unusable_service_group_names
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest

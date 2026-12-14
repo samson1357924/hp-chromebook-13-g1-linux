@@ -132,10 +132,20 @@ def valid_record(rec):
             # it, and a present-but-null path must not silently mean "none".
             and ("backup_path" not in rec or isinstance(rec["backup_path"], str))):
         return False
-    # Paths that cannot be used as filesystem paths at all (embedded NUL
-    # or characters os.fsencode cannot encode) are malformed, not merely
-    # uncanonicalizable: other control characters and surrogateescape
-    # bytes (\udc80-\udcff) remain usable and are accepted.
+    # A quarantined record (written by rollback when a duplicate/drift
+    # refusal persisted "_rollback_quarantine") is invalid for every
+    # reader/writer until a human repairs the manifest and removes the
+    # marker. Presence of the key at all - regardless of the value's
+    # shape - quarantines: simplest deterministic rule, no shape to forge
+    # past. This makes validate_entries, manifest_has_target,
+    # manifest_recorded_backup and manifest_add_entry's matching check
+    # all refuse it (rc2 / refuse), and the EC preflight block.
+    if "_rollback_quarantine" in rec:
+        return False
+    # Paths that cannot be used as filesystem paths at all (embedded NUL,
+    # any lone surrogate, or characters os.fsencode cannot encode) are
+    # malformed, not merely uncanonicalizable: other control characters
+    # (e.g. LF) remain usable and are accepted.
     if _path_unusable(rec["target"]) or (isinstance(rec.get("backup_path"), str) and _path_unusable(rec["backup_path"])):
         return False
     # A created file has no original to restore: was_existing false with a
@@ -147,20 +157,28 @@ def valid_record(rec):
     return True
 
 def valid_service(svc):
-    return (isinstance(svc, dict)
+    if not (isinstance(svc, dict)
             and isinstance(svc.get("name"), str) and bool(svc["name"])
             # mirror valid_group: a service without an attributable
             # component must never be acted on
             and isinstance(svc.get("component"), str) and bool(svc["component"])
             and isinstance(svc.get("was_enabled"), bool)
-            and isinstance(svc.get("was_active"), bool))
+            and isinstance(svc.get("was_active"), bool)):
+        return False
+    # Name/component strings carrying NUL or lone surrogates are unusable
+    # (the _path_unusable rule, applied to names): systemctl/log output
+    # cannot carry them end-to-end, so the record is malformed.
+    return not (_path_unusable(svc["name"]) or _path_unusable(svc["component"]))
 
 def valid_group(grp):
-    return (isinstance(grp, dict)
+    if not (isinstance(grp, dict)
             and isinstance(grp.get("group"), str) and bool(grp["group"])
             and isinstance(grp.get("user"), str) and bool(grp["user"])
             and isinstance(grp.get("component"), str) and bool(grp["component"])
-            and isinstance(grp.get("was_member"), bool))
+            and isinstance(grp.get("was_member"), bool)):
+        return False
+    return not (_path_unusable(grp["group"]) or _path_unusable(grp["user"])
+                or _path_unusable(grp["component"]))
 
 def _dup_keys(entries, keyfn):
     # Keys occurring more than once. Entries whose keyfn returns None are
@@ -194,10 +212,16 @@ def _target_key(t):
     return os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(s) or "."), base))
 
 def _path_unusable(p):
-    # A path is unusable when it contains an embedded NUL or cannot be
-    # encoded by the filesystem encoding. Other C0/DEL controls and
-    # surrogateescape bytes (\udc80-\udcff) encode fine and stay usable.
+    # A path is unusable when it contains an embedded NUL, any lone
+    # surrogate codepoint (U+D800-U+DFFF), or cannot be encoded by the
+    # filesystem encoding. Surrogateescape bytes (\udc80-\udcff) fsencode
+    # fine in isolation but are not usable end-to-end: printing them to
+    # stdout/logs raises UnicodeEncodeError under strict UTF-8, and the
+    # remaining lone surrogates cannot even encode. Other C0/DEL controls
+    # (e.g. LF) stay usable. Callers pass only strings (validated first).
     if "\x00" in p:
+        return True
+    if any(0xD800 <= ord(c) <= 0xDFFF for c in p):
         return True
     try:
         os.fsencode(p)
@@ -1571,14 +1595,20 @@ original_services = list(data.get("services", []))
 # resolve, so a live recomputation would let an initially-duplicate
 # record escape the duplicate set (deleting the new referent) or let two
 # initially-distinct records silently collide. The file loop compares
-# its current key against this snapshot and refuses on drift. Caveat:
-# the freeze is per-run - kept drift/duplicate records re-snapshot on the
-# next run, so they stay in the manual-review class of existing kept
-# duplicates rather than becoming executable by stealth. Extraction is
-# tolerant via _target_key_safe (None for a non-dict/non-string/empty
-# target or one that cannot be canonicalized): malformed entries are
-# reported by their own per-entry validation below, never by a global
-# traceback here.
+# its current key against this snapshot and refuses on drift. The freeze
+# itself is per-run (keys are re-snapshotted each run), but a duplicate
+# or drift refusal PERSISTS a "_rollback_quarantine" marker on the kept
+# record copy (see the file loop): on every later run the marker makes
+# the record invalid to validate/readers/writers and rollback refuses it
+# unchanged before the duplicate/drift checks, so a quarantined record
+# can never become executable by stealth on a rerun - only a manual
+# manifest repair that removes the marker (and the duplicate partner /
+# drift cause) lets it execute again. Scope-skip records are legitimately
+# kept and get NO marker; malformed/NUL records get none either (they
+# are invalid on every run by validation alone). Extraction is tolerant
+# via _target_key_safe (None for a non-dict/non-string/empty target or
+# one that cannot be canonicalized): malformed entries are reported by
+# their own per-entry validation below, never by a global traceback here.
 initial_target_keys = [
     _target_key_safe(rec["target"]) if isinstance(rec, dict)
     and isinstance(rec.get("target"), str) and rec["target"] else None
@@ -1802,6 +1832,21 @@ for rec_index, rec in enumerate(records):
         # delete the target and ignore the backup.
         if rec["was_existing"] is False and rec.get("backup_path"):
             raise ValueError(f"contradictory record (was_existing is false but backup_path is set): {rec!r}")
+        # Quarantined in an earlier run (duplicate/drift refusal persisted
+        # the marker): refuse unchanged BEFORE the duplicate/drift checks
+        # below, so the record can never execute on a rerun. The marker is
+        # already present - append rec unchanged (never rewrite or
+        # duplicate it) and count an attributable failure. The global dup
+        # snapshot above still counted the key of this record; harmless, since
+        # this check fires first for this record. Malformed/NUL records
+        # never reach here (validation above already raised), so they get
+        # no marker; scope-skip records below likewise get none.
+        if "_rollback_quarantine" in rec:
+            print(f"  [FAILED] quarantined record for target {target}; keeping record. record quarantined for manual review; remove _rollback_quarantine only after repairing the manifest.", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+            attributable_failures += 1
+            continue
         # Duplicate target (global key, any component): refuse BEFORE the
         # scope check / any mutation. Executing both copies sequentially
         # would restore-then-delete (or the reverse) and report success;
@@ -1813,20 +1858,26 @@ for rec_index, rec in enumerate(records):
         # refused for the whole run; a non-duplicate whose current key
         # drifted from its initial key is refused as drifted instead of
         # silently operating on the new referent (which may be an
-        # unrelated original file). Kept records re-snapshot next run.
+        # unrelated original file). Both refusals persist a
+        # "_rollback_quarantine" marker on the kept copy so the refusal
+        # survives reruns until manual repair removes it.
         initial_key = initial_target_keys[rec_index] if rec_index < len(initial_target_keys) else None
         if initial_key is None:
             raise ValueError(f"malformed record (target cannot be canonicalized): {rec!r}")
         if initial_key in dup_targets:
-            print(f"  [FAILED] duplicate record for target {target}; keeping all duplicate records and leaving the target untouched.", file=sys.stderr)
-            remaining_records.append(rec)
+            print(f"  [FAILED] duplicate record for target {target}; keeping all duplicate records and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine only after repairing the manifest.", file=sys.stderr)
+            rec_copy = dict(rec)
+            rec_copy["_rollback_quarantine"] = {"reason": "duplicate", "key": initial_key}
+            remaining_records.append(rec_copy)
             failures += 1
             attributable_failures += 1
             continue
         current_key = _target_key_safe(target)
         if current_key != initial_key:
-            print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}); keeping record and leaving the target untouched.", file=sys.stderr)
-            remaining_records.append(rec)
+            print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine only after repairing the manifest.", file=sys.stderr)
+            rec_copy = dict(rec)
+            rec_copy["_rollback_quarantine"] = {"reason": "drift", "key": initial_key}
+            remaining_records.append(rec_copy)
             failures += 1
             attributable_failures += 1
             continue
