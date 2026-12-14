@@ -161,29 +161,42 @@ elif [ "$(sudo grep -c '^options ' "$backup" || true)" -ne 1 ] ||
      [ "$(sudo grep -c '^options ' "$entry" || true)" -ne 1 ]; then
   echo "STOP: $backup or $entry does not have exactly one options line - fix it by hand." >&2
   false
-elif [ -n "$(sudo diff -u "$backup" "$entry" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )')" ]; then
-  echo "STOP: $entry differs from the backup by more than the options line." >&2
-  echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
-  false
 else
-  old="$(sudo sed -n 's/^options //p' "$backup")"
-  cur="$(sudo sed -n 's/^options //p' "$entry")"
-  d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
-                  <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
-       | grep -E '^[+-][^+-]' || true)"
-  if [ "$d" = "-$token" ] && [ "$op" = remove ]; then
-    sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"
-  elif [ "$d" = "+$token" ] && [ "$op" = add ]; then
-    sudo sed -i -E '/^options /{s/(^| )'"$token"'( |$)/\1/; s/ +$//}' "$entry"
-  elif [ -z "$d" ]; then
-    echo "Nothing to undo for $token."
-  else
-    echo "STOP: entry changed since the backup - reconcile by hand:" >&2
-    printf '%s\n' "$d" >&2
+  struct_raw="$(sudo diff -u "$backup" "$entry")"
+  struct_rc=$?
+  struct_diff="$(printf '%s\n' "$struct_raw" | grep -E '^[+-]' | grep -vE '^(---|\+\+\+|[+-]options )' || true)"
+  if [ "$struct_rc" -gt 1 ]; then
+    echo "STOP: could not read or diff $backup and $entry - fix it by hand." >&2
     false
-  fi &&
-    sudo grep -H '^options' "$entry" &&
-    sudo bootctl list
+  elif [ -n "$struct_diff" ]; then
+    echo "STOP: $entry differs from the backup by more than the options line." >&2
+    echo "Inspect with: sudo diff -u \"$backup\" \"$entry\"; fix the entry by hand." >&2
+    false
+  else
+    ok=1
+    old="$(sudo sed -n 's/^options //p' "$backup")" || ok=
+    cur="$(sudo sed -n 's/^options //p' "$entry")" || ok=
+    d_raw="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
+                    <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort))"
+    rc=$?
+    d="$(printf '%s\n' "$d_raw" | grep -E '^[+-][^+-]' || true)"
+    if [ -z "$ok" ] || [ "$rc" -gt 1 ]; then
+      echo "STOP: could not read or diff the options lines - reconcile by hand." >&2
+      false
+    elif [ "$d" = "-$token" ] && [ "$op" = remove ]; then
+      sudo sed -i '/^options /s/$/ '"$token"'/' "$entry"
+    elif [ "$d" = "+$token" ] && [ "$op" = add ]; then
+      sudo sed -i -E '/^options /{s/(^| )'"$token"'( |$)/\1/; s/ +$//}' "$entry"
+    elif [ -z "$d" ]; then
+      echo "Nothing to undo for $token."
+    else
+      echo "STOP: entry changed since the backup - reconcile by hand:" >&2
+      printf '%s\n' "$d" >&2
+      false
+    fi &&
+      sudo grep -H '^options' "$entry" &&
+      sudo bootctl list
+  fi
 fi
 ```
 

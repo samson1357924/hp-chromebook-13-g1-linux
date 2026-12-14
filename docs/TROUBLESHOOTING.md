@@ -685,10 +685,14 @@ if [ -z "$kernel" ] || ! sudo test -e "$kernel"; then
   false
 else
   sudo grubby --update-kernel="$kernel" --remove-args="pcie_aspm=force" &&
-    sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
-    ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw pcie_aspm=force &&
+    info="$(sudo grubby --info="$kernel")" &&
+    printf '%s\n' "$info" | grep -E '^kernel=' &&
+    args_line="$(printf '%s\n' "$info" | grep -E '^args=')" &&
+    printf '%s\n' "$args_line" &&
+    ! printf '%s\n' "$args_line" | grep -qw pcie_aspm=force &&
     sudo dracut --regenerate-all --force &&
-    sudo rm -f "$record"
+    sudo rm -f "$record" ||
+    { echo "STOP: removal was not verified or rebuild failed - $record kept; inspect the entry." >&2; false; }
 fi
 ```
 
@@ -770,7 +774,13 @@ backup="/var/backups/chell/systemd-boot/$backup_name"   # read-only: never edit 
 if ! sudo test -r "$backup" || ! sudo test -r "$entry"; then
   echo "STOP: cannot read $backup or $entry - nothing restored (after a completed ASPM rollback the backup is archived as $backup.done.*)." >&2
   false
-elif ! diff -q <(sudo sed '/^options /d' "$backup") <(sudo sed '/^options /d' "$entry") >/dev/null; then
+elif ! back_rest="$(sudo sed '/^options /d' "$backup")"; then
+  echo "STOP: cannot read $backup - nothing restored." >&2
+  false
+elif ! cur_rest="$(sudo sed '/^options /d' "$entry")"; then
+  echo "STOP: cannot read $entry - nothing restored." >&2
+  false
+elif [ "$back_rest" != "$cur_rest" ]; then
   echo "STOP: backup and entry differ in more than the options line - fix this entry by hand:" >&2
   sudo diff -u "$backup" "$entry" >&2
   false
@@ -778,12 +788,17 @@ else
   old_count="$(sudo grep -c '^options ' "$backup" || true)"
   cur_count="$(sudo grep -c '^options ' "$entry" || true)"
   if [ "${old_count:-0}" -eq 1 ] && [ "${cur_count:-0}" -eq 1 ]; then
-    old="$(sudo sed -n 's/^options //p' "$backup")"
-    cur="$(sudo sed -n 's/^options //p' "$entry")"
-    d="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
-                    <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort) \
-         | grep -E '^[+-][^+-]' || true)"
-    if [ "$d" = "-$token" ] && [ "$op" = remove ]; then
+    ok=1
+    old="$(sudo sed -n 's/^options //p' "$backup")" || ok=
+    cur="$(sudo sed -n 's/^options //p' "$entry")" || ok=
+    d_raw="$(diff -u <(printf '%s\n' "$old" | tr ' ' '\n' | sed '/^$/d' | sort) \
+                    <(printf '%s\n' "$cur" | tr ' ' '\n' | sed '/^$/d' | sort))"
+    rc=$?
+    d="$(printf '%s\n' "$d_raw" | grep -E '^[+-][^+-]' || true)"
+    if [ -z "$ok" ] || [ "$rc" -gt 1 ]; then
+      echo "STOP: could not read or diff the options lines - reconcile by hand." >&2
+      false
+    elif [ "$d" = "-$token" ] && [ "$op" = remove ]; then
       sudo sed -i '/^options /s/$/ '"$token"'/' "$entry" &&   # removed by the repair: put it back
         sudo grep -H '^options' "$entry"
     elif [ "$d" = "+$token" ] && [ "$op" = add ]; then
