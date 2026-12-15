@@ -147,6 +147,12 @@ sys.exit(0 if any(isinstance(r, dict) and r.get("target") == sys.argv[2] for r i
     fi
 }
 
+manifest_tmp_leftover_count() {
+    # $1=sandbox; prints the count of leftover manifest temp files
+    # (unique mkstemp temps and legacy fixed .tmp paths).
+    find "$1/manifest" \( -name '.install-manifest-*' -o -name '*.tmp*' \) 2> /dev/null | wc -l | tr -d ' '
+}
+
 install_sudo_shim() {
     # $1=sandbox: a sudo that just runs the command, so PATH-pinned stubs
     # (systemctl/gpasswd) are honored inside rollback's python subprocesses.
@@ -2522,8 +2528,10 @@ test_rollback_manifest_write() {
     # that wrote it
     assert_eq "0" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "successful rollback drops the record"
 
-    # 3. write error: a directory squatting on the .tmp path makes the
-    # write fail; rc must be 1 with a message, not an uncaught traceback
+    # 3. write error: inject a failure in the protective manifest replace
+    # (unique mkstemp temps no longer use the old fixed .tmp path, so the
+    # former directory squat no longer applies); rc must be 1 with a
+    # message, not an uncaught traceback
     make_sandbox sandbox
     manifest="$sandbox/manifest/install-manifest.json"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2536,18 +2544,21 @@ test_rollback_manifest_write() {
     # The aware path now mints a durable _canonical_key baseline, so
     # strip it to the legacy shape this protective-abort case targets:
     # with no baseline present rollback must persist one before any
-    # mutation, and that protective write is the one squatted on below.
+    # mutation, and that protective write is the one failed below.
     # (With a baseline already durable no protective write is needed
-    # and the squatted .tmp would only fail the final write, after a
+    # and the injected failure would only fail the final write, after a
     # legitimate restore.)
     as_root python3 -c 'import json,sys; mp=sys.argv[1]; d=json.load(open(mp)); [r.pop("_canonical_key", None) for r in d.get("records", []) if isinstance(r, dict)]; json.dump(d, open(mp, "w"), indent=2)' "$manifest"
-    mkdir "$manifest.tmp"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
         source "$1/lib/backup.sh"
         rollback_component "demo"
     ')"
     if [ "$rc" -ne 0 ]; then ok; else fail "manifest write error must fail the rollback (rc=$rc)"; fi
     assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "manifest write error is reported"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "manifest write error guard injected the failure"
     if grep -q "Traceback" "$sandbox/out.txt"; then
         fail "manifest write error must not produce a traceback"
     else
@@ -2555,6 +2566,7 @@ test_rollback_manifest_write() {
     fi
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "failed write keeps the record in the manifest"
     assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "manifest write error leaves the target untouched (protective abort)"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "failed write leaves no manifest temp file"
 
     # 4. manifest writers preserve an existing manifest's mode too
     make_sandbox sandbox
@@ -10464,6 +10476,463 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 103. shared target constants: defaults, CROS_ENABLEMENT_* test seams,
+#      canonical-value precedence, and exported inheritance across re-source
+# ---------------------------------------------------------------------------
+test_shared_target_constants() {
+    local sandbox values
+    make_sandbox sandbox
+
+    values="$(run_sandboxed "$sandbox" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        unset CROS_ENABLEMENT_WP_SUSPEND_TARGET CROS_ENABLEMENT_MODPROBE_TARGET
+        source "$1/lib/backup.sh"
+        printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+    ')"
+    assert_eq "/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf|/etc/modprobe.d/99-hp-chell-power.conf" "$values" "shared target constants default to production paths"
+
+    values="$(run_sandboxed "$sandbox" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/wp-override.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/mp-override.conf"
+        source "$1/lib/backup.sh"
+        printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+    ')"
+    assert_eq "$sandbox/wp-override.conf|$sandbox/mp-override.conf" "$values" "shared target constants honor CROS_ENABLEMENT_* overrides"
+
+    values="$(run_sandboxed "$sandbox" '
+        export CHELL_SHARED_WP_SUSPEND_TARGET="$2/canonical-wp.conf" CHELL_SHARED_MODPROBE_TARGET="$2/canonical-mp.conf"
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/cros-wp.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/cros-mp.conf"
+        source "$1/lib/backup.sh"
+        printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+    ')"
+    assert_eq "$sandbox/canonical-wp.conf|$sandbox/canonical-mp.conf" "$values" "shared target constants: preset canonical vars beat CROS_ENABLEMENT_* overrides"
+
+    cat > "$sandbox/child-source.sh" << 'EOF'
+#!/usr/bin/env bash
+export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/child-cros-wp.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/child-cros-mp.conf"
+source "$1/lib/backup.sh"
+printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+EOF
+    values="$(run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/parent-wp.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/parent-mp.conf"
+        source "$1/lib/backup.sh"
+        bash "$2/child-source.sh" "$1" "$2"
+    ')"
+    assert_eq "$sandbox/parent-wp.conf|$sandbox/parent-mp.conf" "$values" "shared target constants: exported canonical values survive a child re-source despite different CROS_ENABLEMENT_*"
+}
+
+# ---------------------------------------------------------------------------
+# 104. "components" schema: valid non-empty/empty owner lists (plus unknown
+#      keys and duplicate owners) are accepted; malformed shapes are
+#      rejected by manifest_validate, both readers, and the file writer for
+#      a matching target; an unrelated malformed dict is tolerated by
+#      readers/writer and preserved value-for-value
+# ---------------------------------------------------------------------------
+test_components_schema_validation() {
+    local sandbox manifest target rc bad_value
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/multi.conf", "component": "audio",
+     "components": ["audio", "power"], "was_existing": True,
+     "backup_path": "", "future_key": {"extra": 1}},
+    {"target": f"{sb}/etc/empty-components.conf", "component": "audio",
+     "components": [], "was_existing": True, "backup_path": ""},
+    {"target": f"{sb}/etc/duplicate-owners.conf", "component": "power",
+     "components": ["power", "power"], "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/legacy-no-components.conf", "component": "demo",
+     "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": [], "future_top": True}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "components schema: manifest_validate accepts non-empty, empty, duplicate owners, and unknown keys"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_has_target "$2/etc/multi.conf" || rc=$?
+        rc2=0
+        manifest_has_target "$2/etc/empty-components.conf" || rc2=$?
+        printf "%s|%s" "$rc" "$rc2" > "$2/valid-readers.out"
+    '
+    assert_eq "0|0" "$(cat "$sandbox/valid-readers.out")" "components schema: readers accept non-empty and empty components"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/multi.conf" "power" "1" ""
+        manifest_add_entry "$2/etc/empty-components.conf" "power" "1" ""
+    ')"
+    assert_eq "0" "$rc" "components schema: file writer accepts matching records with non-empty and empty components"
+
+    for bad_value in '"power"' '[1]' '[""]' '{}' 'null'; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        python3 - "$manifest" "$target" "$bad_value" << 'EOF'
+import json, sys
+mp, target, bad = sys.argv[1:4]
+rec = {"target": target, "component": "audio", "components": json.loads(bad),
+       "was_existing": True, "backup_path": ""}
+json.dump({"version": "2.0", "records": [rec], "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "malformed components ($bad_value): manifest_validate rejects (rc=2)"
+        assert_contains "malformed record" "$(cat "$sandbox/out.txt")" "malformed components ($bad_value): manifest_validate reports the record"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_has_target "$2/etc/shared.conf" 2> "$2/has.err" > "$2/has.out" || rc=$?
+            echo "$rc" > "$2/has.rc"
+            rc=0
+            manifest_recorded_backup "$2/etc/shared.conf" > "$2/recorded.out" 2> "$2/recorded.err" || rc=$?
+            echo "$rc" > "$2/recorded.rc"
+        '
+        assert_eq "2" "$(cat "$sandbox/has.rc")" "malformed components ($bad_value): manifest_has_target rejects matching record (rc=2)"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/has.err")" "malformed components ($bad_value): manifest_has_target reports corrupt manifest"
+        assert_eq "2" "$(cat "$sandbox/recorded.rc")" "malformed components ($bad_value): manifest_recorded_backup rejects matching record (rc=2)"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "power" "1" ""
+        ')"
+        assert_eq "1" "$rc" "malformed components ($bad_value): matching file write is refused (rc=1)"
+        assert_contains "is malformed; refusing to overwrite" "$(cat "$sandbox/out.txt")" "malformed components ($bad_value): writer refusal reports the malformed match"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "malformed components ($bad_value): writer refusal preserves the manifest"
+    done
+
+    # aware install aborts before taking a backup or rewriting the manifest
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+rec = {"target": target, "component": "audio", "components": [1],
+       "was_existing": True, "backup_path": ""}
+json.dump({"version": "2.0", "records": [rec], "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "malformed components: aware install must abort (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "malformed components: aware abort preserves the manifest"
+    assert_eq "0" "$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)" "malformed components: aware abort creates no backup"
+
+    # unrelated malformed "components" dict is tolerated by readers and
+    # preserved verbatim by the file writer
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/ts$sandbox/etc" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/ts$sandbox/etc/innocent.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/innocent.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True,
+     "backup_path": f"{sb}/backups/ts{sb}/etc/innocent.conf"},
+    {"target": f"{sb}/etc/unrelated.conf", "component": "audio",
+     "components": "power", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_has_target "$2/etc/innocent.conf" || rc=$?
+        rr=0
+        out="$(manifest_recorded_backup "$2/etc/innocent.conf")" || rr=$?
+        absent=0
+        manifest_has_target "$2/etc/absent.conf" || absent=$?
+        printf "%s|%s|%s|%s" "$rc" "$rr" "$absent" "$out" > "$2/readers.out"
+    '
+    assert_eq "0|0|1|$sandbox/backups/ts$sandbox/etc/innocent.conf" "$(cat "$sandbox/readers.out")" "unrelated malformed components: readers tolerate it for an innocent target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/added.conf" "power" "0" ""
+    ')"
+    assert_eq "0" "$rc" "unrelated malformed components: file writer succeeds for an innocent target"
+    assert_eq "3" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "unrelated malformed components: writer keeps the unrelated record"
+    assert_eq "power" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(next(x["components"] for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]))' "$manifest" "$sandbox/etc/unrelated.conf")" "unrelated malformed components: writer preserves the malformed value verbatim"
+}
+
+# ---------------------------------------------------------------------------
+# 105. non-object "records" entry is globally corrupt: readers refuse
+#      rc2 with the corrupt-manifest message; every writer using
+#      load_for_write_or_exit aborts rc1 byte-preserving without a traceback
+# ---------------------------------------------------------------------------
+test_non_object_record_global_rejection() {
+    local sandbox manifest target rc variant
+    for variant in str_after int_before null_only; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups/ts$sandbox/etc" "$sandbox/manifest"
+        echo "CUSTOMIZED" > "$target"
+        echo "ORIGINAL" > "$sandbox/backups/ts$sandbox/etc/demo.conf"
+        python3 - "$manifest" "$target" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, target, sb, variant = sys.argv[1:5]
+valid = {"target": target, "component": "audio", "was_existing": True,
+         "backup_path": f"{sb}/backups/ts{sb}/etc/demo.conf"}
+bad = {"str_after": "junk", "int_before": 42, "null_only": None}[variant]
+if variant == "str_after":
+    records = [valid, bad]
+elif variant == "int_before":
+    records = [bad, valid]
+else:
+    records = [bad]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" > "$2/has.out" || rc=$?
+            echo "$rc" > "$2/has.rc"
+            rc=0
+            manifest_recorded_backup "$2/etc/demo.conf" > "$2/recorded.out" 2> "$2/recorded.err" || rc=$?
+            echo "$rc" > "$2/recorded.rc"
+        '
+        assert_eq "2" "$(cat "$sandbox/has.rc")" "non-dict record ($variant): manifest_has_target returns rc2"
+        assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/has.err")" "non-dict record ($variant): manifest_has_target reports the non-object record"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/has.err")" "non-dict record ($variant): manifest_has_target uses the corrupt-manifest error"
+        assert_eq "2" "$(cat "$sandbox/recorded.rc")" "non-dict record ($variant): manifest_recorded_backup returns rc2"
+        assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/recorded.err")" "non-dict record ($variant): manifest_recorded_backup reports the non-object record"
+        assert_eq "" "$(cat "$sandbox/recorded.out")" "non-dict record ($variant): manifest_recorded_backup prints no backup path"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/new.conf" "demo" "0" ""
+        ')"
+        assert_eq "1" "$rc" "non-dict record ($variant): manifest_add_entry aborts rc1"
+        assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record ($variant): manifest_add_entry reports the non-object record"
+        assert_no_match_in_files 'Traceback' "non-dict record ($variant): manifest_add_entry prints no traceback" "$sandbox/out.txt"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record ($variant): manifest_add_entry preserves the manifest"
+    done
+
+    # Presence readers must also refuse an untrustworthy manifest before a
+    # matching-record short-circuit or a live systemctl/id query: seed BOTH
+    # a valid matching service/group record and a non-object record.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": ["junk"],
+           "services": [{"name": "demo.service", "component": "demo",
+                         "was_enabled": False, "was_active": False}],
+           "groups": [{"group": "plugdev", "user": "testuser",
+                       "component": "demo", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_service_record_state "demo.service" "demo" > "$2/svc.out" 2> "$2/svc.err" || rc=$?
+        echo "$rc" > "$2/svc.rc"
+        rc=0
+        manifest_group_recorded "plugdev" "testuser" "demo" > "$2/grp.out" 2> "$2/grp.err" || rc=$?
+        echo "$rc" > "$2/grp.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/svc.rc")" "non-dict record with a matching service: presence query returns rc2"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/svc.err")" "non-dict record with a matching service: presence query reports the non-object record"
+    assert_eq "2" "$(cat "$sandbox/grp.rc")" "non-dict record with a matching group: presence query returns rc2"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/grp.err")" "non-dict record with a matching group: presence query reports the non-object record"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "non-dict record with a matching service: add_service still aborts rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record with a matching service: manifest preserved"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "non-dict record with a matching group: add_group still aborts rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record with a matching group: manifest preserved"
+
+    # Every other writer entry point also rejects the non-object record.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": ["junk"], "services": [],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "non-dict record: manifest_add_service aborts rc1"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record: manifest_add_service reports the non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record: manifest_add_service preserves the manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "non-dict record: manifest_add_group aborts rc1"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record: manifest_add_group reports the non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record: manifest_add_group preserves the manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_remove_group_record "plugdev" "testuser" "demo"
+    ')"
+    assert_eq "1" "$rc" "non-dict record: manifest_remove_group_record aborts rc1"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record: manifest_remove_group_record reports the non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record: manifest_remove_group_record preserves the manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 106. unique manifest temp writes: save_or_exit and the rollback persist
+#      use mkstemp-style temp names (legacy .tmp squat ignored), clean up
+#      temps on success/failure, preserve mode/ownership, and create fresh
+#      manifests with mode 0644
+# ---------------------------------------------------------------------------
+test_manifest_unique_temp_and_mode() {
+    local sandbox manifest target rc
+
+    # 1. fresh manifest: legacy manifest.tmp squat is ignored, mkstemp temp
+    # is cleaned up, and the new manifest gets mode 0644 even under umask 077
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    mkdir "$manifest.tmp"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        umask 077
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    assert_eq "0" "$rc" "unique temp: save_or_exit ignores a legacy manifest.tmp squat"
+    assert_eq "644" "$(stat -c '%a' "$manifest")" "unique temp: fresh manifest has mode 0644"
+    if [ -d "$manifest.tmp" ]; then ok; else fail "unique temp: legacy manifest.tmp squat left untouched"; fi
+    rmdir "$manifest.tmp"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: no temp leftovers after fresh save_or_exit"
+
+    # 2. existing manifest mode/ownership preserved by save_or_exit
+    as_root chown 12345:12345 "$manifest"
+    as_root chmod 640 "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/other.conf" "power" "0" ""
+    ')"
+    assert_eq "0" "$rc" "unique temp: rewrite via save_or_exit succeeds"
+    assert_eq "640" "$(stat -c '%a' "$manifest")" "mode preservation: save_or_exit keeps existing manifest mode"
+    assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "ownership preservation: save_or_exit keeps existing manifest owner"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: no temp leftovers after rewrite"
+
+    # 3. save_or_exit replace failure: rc1, message, no traceback, temp cleaned
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "0" ""
+    ')"
+    assert_eq "1" "$rc" "unique temp: save_or_exit replace failure returns rc1"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "unique temp: save_or_exit replace failure is reported"
+    assert_no_match_in_files 'Traceback' "unique temp: save_or_exit replace failure prints no traceback" "$sandbox/out.txt"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "unique temp: replace guard injected the save_or_exit failure"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "unique temp: save_or_exit failure preserves the manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: save_or_exit failure cleans up the temp"
+
+    # 4. rollback persist success preserves mode/owner and cleans temp
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/demo.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/demo.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [
+    {"target": target, "component": "demo", "was_existing": True,
+     "backup_path": backup}
+], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    as_root chown 12345:12345 "$manifest"
+    as_root chmod 640 "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "unique temp: rollback persist succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "unique temp: rollback restores the original"
+    assert_eq "0" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "unique temp: rollback persist drops the restored record"
+    assert_eq "640" "$(stat -c '%a' "$manifest")" "mode preservation: rollback persist keeps existing manifest mode"
+    assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "ownership preservation: rollback persist keeps existing manifest owner"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: rollback persist success leaves no temp"
+
+    # 5. rollback final persist failure: temp cleaned, manifest untouched
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/demo.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/demo.conf" << 'EOF'
+import json, os, sys
+mp, target, backup = sys.argv[1:4]
+canon = os.path.normpath(os.path.join(
+    os.path.realpath(os.path.dirname(target)), os.path.basename(target)))
+json.dump({"version": "2.0", "records": [
+    {"target": target, "component": "demo", "was_existing": True,
+     "backup_path": backup, "_canonical_key": canon}
+], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "unique temp: rollback final persist replace failure returns rc1"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "unique temp: rollback final persist failure is reported"
+    assert_no_match_in_files 'Traceback' "unique temp: rollback final persist failure prints no traceback" "$sandbox/out.txt"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "unique temp: replace guard injected the rollback final persist failure"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "unique temp: rollback final persist failure preserves the manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: rollback final persist failure cleans up the temp"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -10576,6 +11045,10 @@ run_test test_list_backup_ls_failure
 run_test test_list_raw_utf8_ascii_locale
 run_test test_list_write_failures
 run_test test_list_bom_manifest
+run_test test_shared_target_constants
+run_test test_components_schema_validation
+run_test test_non_object_record_global_rejection
+run_test test_manifest_unique_temp_and_mode
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"

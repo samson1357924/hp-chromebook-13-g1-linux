@@ -15,11 +15,20 @@ BACKUP_BASE_DIR="${CROS_ENABLEMENT_BACKUP_DIR:-/var/backups/cros-enablement}"
 MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
+# Single source for the shared-file target paths (reference-counted across
+# installer components; adopted by installer scripts in later phases). The
+# exported canonical variable wins over the CROS_ENABLEMENT_* test seam,
+# which wins over the production default, so a child re-sourcing the lib
+# keeps the parent's exported value instead of re-deriving it from a
+# differing CROS_* variable.
+export CHELL_SHARED_WP_SUSPEND_TARGET="${CHELL_SHARED_WP_SUSPEND_TARGET:-${CROS_ENABLEMENT_WP_SUSPEND_TARGET:-/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf}}"
+export CHELL_SHARED_MODPROBE_TARGET="${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENABLEMENT_MODPROBE_TARGET:-/etc/modprobe.d/99-hp-chell-power.conf}}"
+
 # Shared Python manifest helpers, embedded in every reader/writer below so
 # all entry points classify the path and validate the schema identically.
 # read -d '' stores the here-doc verbatim and returns nonzero at EOF only.
 read -r -d '' _MANIFEST_PY_HELPERS << 'PY' || true
-import json, os, stat, sys
+import json, os, stat, sys, tempfile
 
 def manifest_state(mp):
     # Classify the path WITHOUT opening it: opening a FIFO would block
@@ -75,15 +84,27 @@ def load_or_exit(mp):
     print(f"Error: corrupt install manifest {mp}: {detail}", file=sys.stderr)
     sys.exit(2)
 
+def reject_non_object_records(data, mp, code):
+    # Global non-object record rejection: a non-object entry anywhere in
+    # "records" makes the manifest untrustworthy for readers/writers. Kept
+    # out of load_manifest so rollback can still isolate per-record
+    # failures and process valid siblings.
+    for rec in data.get("records", []):
+        if not isinstance(rec, dict):
+            print(f'Error: corrupt install manifest {mp}: "records" entry is not a JSON object', file=sys.stderr)
+            sys.exit(code)
+
 def load_for_write_or_exit(mp):
     # Writers must never open (let alone replace) a non-regular path: a
     # FIFO would hang and a directory would fail halfway through a write.
-    # Only the container is validated here: unrelated malformed entries are
-    # deliberately preserved (rollback reports them), never dropped by a
-    # writer that did not set out to change them. A writer targeting a
-    # matching malformed entry refuses instead of replacing it.
+    # Only the container and global record object shape are validated here:
+    # unrelated malformed dict entries are deliberately preserved (rollback
+    # reports them), never dropped by a writer that did not set out to
+    # change them. A writer targeting a matching malformed entry refuses
+    # instead of replacing it.
     data, kind, detail = load_manifest(mp)
     if kind == "ok":
+        reject_non_object_records(data, mp, 1)
         return data
     if kind == "absent":
         return {"version": "2.0", "records": [], "services": [], "groups": []}
@@ -94,32 +115,56 @@ def load_for_write_or_exit(mp):
     sys.exit(1)
 
 def save_or_exit(mp, data):
-    # Atomic write with OSError reported instead of an uncaught traceback.
-    # Preserve the manifest's mode/ownership on the temp file (mirroring
-    # rollback's final write): otherwise every write turns a root-owned
-    # 0600 manifest into the umask default (0644).
-    tmp = mp + ".tmp"
+    # Atomic write with errors reported instead of an uncaught traceback.
+    # Use a uniquely named mkstemp temp in the manifest directory so
+    # concurrent writers cannot clobber a shared ".tmp" path, and always
+    # remove it on failure. Preserve the manifest's mode/ownership on the
+    # temp file (fresh manifests are 0644): otherwise every write turns a
+    # root-owned 0600 manifest into the umask default (or 0600 from
+    # mkstemp).
+    tmp = None
+    fd = None
     try:
         try:
             st = os.stat(mp)
         except OSError:
             st = None
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(mp) or ".",
+                                   prefix=".install-manifest-")
         if st is not None:
-            os.chmod(tmp, stat.S_IMODE(st.st_mode))
             try:
-                os.chown(tmp, st.st_uid, st.st_gid)
+                os.fchown(fd, st.st_uid, st.st_gid)
             except OSError:
                 pass
+            os.fchmod(fd, stat.S_IMODE(st.st_mode))
+        else:
+            os.fchmod(fd, 0o644)
+        f = os.fdopen(fd, "w")
+        fd = None
+        with f:
+            json.dump(data, f, indent=2)
         os.replace(tmp, mp)
-    except OSError as e:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
+        tmp = None
+    except Exception as e:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
         print(f"Error: cannot write install manifest {mp}: {e}", file=sys.stderr)
         sys.exit(1)
+
+def valid_components(comps):
+    # Optional owner list: an empty list is legacy-readable (callers fall
+    # back to "component"), and every owner must be a non-empty string.
+    # Shape only: owner strings are deliberately not path-checked here
+    # (preview isolates unusable names), and duplicate owners are tolerated.
+    return isinstance(comps, list) and all(isinstance(c, str) and c for c in comps)
 
 def valid_record(rec):
     # Strict record typing: flags must be REAL JSON booleans. A missing
@@ -131,6 +176,11 @@ def valid_record(rec):
             # "backup_path": null is rejected deliberately: no writer emits
             # it, and a present-but-null path must not silently mean "none".
             and ("backup_path" not in rec or isinstance(rec["backup_path"], str))):
+        return False
+    # Optional "components" owner list: when present it must be a list of
+    # non-empty strings (empty list allowed for legacy fallback). Absent is
+    # fine; unknown keys stay accepted.
+    if "components" in rec and not valid_components(rec["components"]):
         return False
     # A quarantined record (written by rollback when a duplicate/drift
     # refusal persisted "_rollback_quarantine") is invalid for every
@@ -520,6 +570,7 @@ manifest_has_target() {
     manifest_python "$_MANIFEST_PY_HELPERS"'
 target = sys.argv[2]
 data = load_or_exit(sys.argv[1])
+reject_non_object_records(data, sys.argv[1], 2)
 # Scan ALL matching records, not just the first: writers refuse on ANY
 # malformed match and rollback processes each record, so a reader that
 # stops at the first must not hide a later malformed (or duplicate valid)
@@ -594,6 +645,7 @@ manifest_recorded_backup() {
 target = sys.argv[2]
 backup_base = sys.argv[3]
 data = load_or_exit(sys.argv[1])
+reject_non_object_records(data, sys.argv[1], 2)
 # Scan ALL matching records (see manifest_has_target): any malformed match
 # or more than one valid match makes the original ambiguous/untrusted.
 query_key = _target_key_safe(target)
@@ -910,6 +962,10 @@ manifest_service_record_state() {
     manifest_python "$_MANIFEST_PY_HELPERS"'
 mp, name, comp = sys.argv[1:4]
 data = load_or_exit(mp)
+# Global non-object record rejection: the manifest cannot be trusted, so a
+# presence query must refuse before a writer is reached or a live systemctl
+# query runs (matches the other readers rc2 policy).
+reject_non_object_records(data, mp, 2)
 state = 1
 valid_matches = 0
 for s in data.get("services", []):
@@ -1114,6 +1170,9 @@ manifest_group_recorded() {
     manifest_python "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp = sys.argv[1:5]
 data = load_or_exit(mp)
+# Global non-object record rejection (see manifest_service_record_state):
+# refuse an untrustworthy manifest before a writer or live query.
+reject_non_object_records(data, mp, 2)
 valid_matches = 0
 for g in data.get("groups", []):
     if isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp:
@@ -2252,27 +2311,41 @@ data["services"] = remaining_services
 # Persist successes even when some records failed: remaining_records holds
 # only other-component, out-of-scope, and failed records. Skip the write
 # entirely when nothing changed (a zero-match rollback must not rewrite
-# the manifest), preserve the original mode/ownership on the temp file,
-# and report write errors instead of dying with a traceback.
+# the manifest). A unique mkstemp temp in the manifest directory preserves
+# the original mode/ownership, is cleaned up on any failure, and reports
+# write errors instead of dying with a traceback.
 data["records"] = remaining_records
 changed = remaining_records != original_records or remaining_services != original_services
 if changed:
+    tmp_manifest = None
+    fd = None
     try:
         st = os.stat(manifest_path)
-        tmp_manifest = manifest_path + ".tmp"
-        with open(tmp_manifest, "w") as f:
+        fd, tmp_manifest = tempfile.mkstemp(
+            dir=os.path.dirname(manifest_path) or ".",
+            prefix=".install-manifest-")
+        try:
+            os.fchown(fd, st.st_uid, st.st_gid)
+        except OSError:
+            pass
+        os.fchmod(fd, stat.S_IMODE(st.st_mode))
+        f = os.fdopen(fd, "w")
+        fd = None
+        with f:
             json.dump(data, f, indent=2)
-        os.chmod(tmp_manifest, stat.S_IMODE(st.st_mode))
-        try:
-            os.chown(tmp_manifest, st.st_uid, st.st_gid)
-        except OSError:
-            pass
         os.replace(tmp_manifest, manifest_path)
-    except OSError as e:
-        try:
-            os.remove(manifest_path + ".tmp")
-        except OSError:
-            pass
+        tmp_manifest = None
+    except Exception as e:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_manifest is not None:
+            try:
+                os.remove(tmp_manifest)
+            except OSError:
+                pass
         print(f"Error: cannot write install manifest {manifest_path}: {e}", file=sys.stderr)
         sys.exit(1)
 
