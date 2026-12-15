@@ -63,7 +63,8 @@ if sudo install -d -m 700 /var/backups/chell &&
     echo "STOP: cannot read the args line for $kernel - nothing changed." >&2
     false
   elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
-    if sudo test -e "$record"; then
+    if sudo test -e "$record" ||
+       printf '%s\n' "$baseline_args" | grep -qw nomodeset; then
       echo "nomodeset is already removed from $kernel - the initramfs rebuild may still be pending; rerunning it."
       sudo dracut --regenerate-all --force
     else
@@ -359,7 +360,8 @@ if sudo install -d -m 700 /var/backups/chell &&
     echo "STOP: cannot read the args line for $kernel - nothing changed." >&2
     false
   elif ! printf '%s\n' "$cur_args" | grep -qw nomodeset; then
-    if sudo test -e "$record"; then
+    if sudo test -e "$record" ||
+       printf '%s\n' "$baseline_args" | grep -qw nomodeset; then
       echo "nomodeset is already removed from $kernel - the initramfs rebuild may still be pending; rerunning it."
       sudo dracut --regenerate-all --force
     else
