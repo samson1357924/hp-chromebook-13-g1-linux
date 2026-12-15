@@ -15219,6 +15219,31 @@ EOF
     chmod +x "$1/stub/sudo"
 }
 
+write_root_escalating_sudo_stub() {
+    # $1=sandbox — sudo façade for unprivileged permission-hidden tests:
+    # non-systemctl commands run through real sudo -n (so path_absent /
+    # manifest_python sudo probes really run as root), while systemctl is
+    # routed to the sandbox stateful stub as the invoking user.
+    cat > "$1/stub/sudo" << EOF
+#!/usr/bin/env bash
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "\$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "\${1:-}" = "systemctl" ]; then
+    shift
+    exec "$1/stub/systemctl" "\$@"
+fi
+exec /usr/bin/sudo -n "\$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
 setup_graphics_harness() {
     # $1=sandbox — dirs, a nomodeset GRUB file, an empty cmdline, and PATH
     # stubs for every privileged/display helper the real configure flow
@@ -16947,6 +16972,79 @@ test_graphics_real_default_flow_dry_run_corrupt() {
 }
 
 # ---------------------------------------------------------------------------
+# 194. Permission-hidden manifest dir (root-owned 0700) hides the manifest
+#      and pending marker from raw unprivileged [ -f ], while the manifest
+#      layer reads them via sudo -n. Repeat and marker-protected uninstalls
+#      must still use the sudo-aware presence checks: restored originals
+#      stay byte-identical, unit state is untouched, and no legacy
+#      disable/stop mutation happens.
+# ---------------------------------------------------------------------------
+test_graphics_uninstall_permission_hidden_manifest_dir() {
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "permission-hidden manifest dir (root bypasses DAC)"
+        return 0
+    fi
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    write_root_escalating_sudo_stub "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out-install.txt" --install-service)"
+    assert_eq "0" "$rc" "#194: install-service succeeds with the root-escalating sudo shim"
+    assert_eq "True|True" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#194: install-service captures enabled/active baseline"
+    cp "$service_file" "$sandbox/service.after-install"
+    cp "$script_file" "$sandbox/script.after-install"
+
+    # Hide the manifest directory (and root-owned manifest inside) from the
+    # unprivileged caller.
+    as_root chown root:root "$sandbox/manifest"
+    as_root chmod 700 "$sandbox/manifest"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out1.txt" --uninstall)"
+    assert_eq "0" "$rc" "#194: first uninstall succeeds under a permission-hidden manifest dir"
+    assert_eq "1/1/1" "$(graphics_systemd_flags "$sandbox")" "#194: first uninstall restores the recorded unit state"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#194: first uninstall restores the original service file"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#194: first uninstall restores the original script file"
+
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out2.txt" --uninstall)"
+    assert_eq "0" "$rc" "#194: repeat uninstall succeeds under a permission-hidden manifest dir"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#194: repeat uninstall keeps the restored service original"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#194: repeat uninstall keeps the restored script original"
+    assert_eq "1/1/1" "$(graphics_systemd_flags "$sandbox")" "#194: repeat uninstall leaves the restored unit state untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#194: repeat uninstall performs no legacy disable/stop mutation"
+
+    # Hidden pending marker: files restored by a previous (broken) attempt
+    # are untracked and the manifest is absent, but the root-owned marker
+    # inside the 0700 dir must still be found via the sudo-aware probe and
+    # keep the originals from being fallback-deleted or the unit disabled.
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    write_root_escalating_sudo_stub "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    as_root chown root:root "$sandbox/manifest"
+    as_root chmod 700 "$sandbox/manifest"
+    as_root bash -c "printf '%s\n' '$service_file' '$script_file' > '$sandbox/manifest/graphics-uninstall-pending'"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out3.txt" --uninstall)"
+    assert_eq "0" "$rc" "#194: uninstall with a hidden marker succeeds"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#194: hidden marker protects the restored service original"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#194: hidden marker protects the restored script original"
+    assert_eq "1/1/1" "$(graphics_systemd_flags "$sandbox")" "#194: hidden marker keeps the restored unit state untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#194: hidden marker uninstall performs no service mutation"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -17150,6 +17248,7 @@ run_test test_graphics_real_default_flow_repair_retry_stateful
 run_test test_graphics_real_default_flow_enable_retry_stateful
 run_test test_graphics_real_default_flow_enable_failure_retry_stateful
 run_test test_graphics_real_default_flow_dry_run_corrupt
+run_test test_graphics_uninstall_permission_hidden_manifest_dir
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"

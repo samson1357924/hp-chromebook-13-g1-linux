@@ -228,9 +228,20 @@ uninstall_graphics() {
     local service_tracked_rc=0
     manifest_has_target "$CDCLK_SCRIPT_FILE" || script_tracked_rc=$?
     manifest_has_target "$CDCLK_SERVICE_FILE" || service_tracked_rc=$?
+    # Manifest presence must not rely on a raw unprivileged [ -f ]: a
+    # root-owned 0700 MANIFEST_DIR is invisible to the invoking user even
+    # though the manifest layer reads it via sudo -n (manifest_has_target
+    # succeeds), and misclassifying it as absent would re-enable the
+    # legacy cleanup (pre-disable + fallback delete) on a tracked install.
+    # Use the sudo-aware tri-state: only provably absent is "absent";
+    # exists or unknown (2) both count as present (fail-safe).
     local manifest_present=0
-    if [ -n "${MANIFEST_FILE:-}" ] && [ -f "$MANIFEST_FILE" ]; then
-        manifest_present=1
+    if [ -n "${MANIFEST_FILE:-}" ]; then
+        local manifest_absent_rc=0
+        manifest_path_absent || manifest_absent_rc=$?
+        if [ "$manifest_absent_rc" -ne 0 ]; then
+            manifest_present=1
+        fi
     fi
 
     # Pending-uninstall marker (retry hazard): rollback persists its
@@ -261,13 +272,29 @@ uninstall_graphics() {
     # marker-write failure only warns and continues.
     local pending_marker="${MANIFEST_DIR:-}/graphics-uninstall-pending"
     local preexisting_marker_entries=""
-    if [ -n "${MANIFEST_DIR:-}" ] && [ -f "$pending_marker" ]; then
-        local marker_read_rc=0
-        preexisting_marker_entries="$(sudo cat "$pending_marker" 2> /dev/null)" || marker_read_rc=$?
-        if [ "$marker_read_rc" -ne 0 ]; then
-            log_error "Could not read pending-uninstall marker $pending_marker; cannot read the pending-uninstall state, aborting before rollback. Fix the marker permissions/sudo access and rerun the uninstall."
-            return 1
-        fi
+    # Same sudo-aware tri-state for the marker: a root-owned 0700 directory
+    # hides it from raw [ -f ], which would overwrite earlier retry state.
+    # Provably absent (0) = no prior marker; exists (1) = read via sudo,
+    # read failure aborts; unknown (2) = cannot confirm existence, abort
+    # before rolling back or rewriting the marker.
+    if [ -n "${MANIFEST_DIR:-}" ]; then
+        local marker_absent_rc=0
+        path_absent "$pending_marker" || marker_absent_rc=$?
+        case "$marker_absent_rc" in
+            0) ;;
+            1)
+                local marker_read_rc=0
+                preexisting_marker_entries="$(sudo cat "$pending_marker" 2> /dev/null)" || marker_read_rc=$?
+                if [ "$marker_read_rc" -ne 0 ]; then
+                    log_error "Could not read pending-uninstall marker $pending_marker; cannot read the pending-uninstall state, aborting before rollback. Fix the marker permissions/sudo access and rerun the uninstall."
+                    return 1
+                fi
+                ;;
+            *)
+                log_error "Could not determine pending-uninstall marker state at $pending_marker (manifest directory unreadable); cannot confirm the pending-uninstall state, aborting before rollback. Fix the manifest directory permissions/sudo access and rerun the uninstall."
+                return 1
+                ;;
+        esac
     fi
     local marker_content="$preexisting_marker_entries"
     if [ "$script_tracked_rc" -ne 1 ] && ! printf '%s\n' "$marker_content" | grep -Fxq -- "$CDCLK_SCRIPT_FILE"; then
