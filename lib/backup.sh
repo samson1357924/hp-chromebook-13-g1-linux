@@ -250,28 +250,53 @@ def _target_key_safe(t):
     except Exception:
         return None
 
+def _lexical_key(s):
+    # Purely lexical normalization of a usable non-empty path string
+    # (callers guard): preserves ".." segments verbatim, collapses
+    # leading/internal empty segments (so "///" and "//" become "/"),
+    # drops "." segments, and strips any trailing slash via the
+    # empty-segment drop. Never touches the filesystem.
+    absolute = s.startswith("/")
+    parts = [seg for seg in s.split("/") if seg not in ("", ".")]
+    joined = "/".join(parts)
+    return ("/" + joined if joined else "/") if absolute else (joined or ".")
+
 def _baseline_key(rec):
-    # Canonicalized usable "_canonical_key" baseline of a record, or
-    # None when the baseline is absent, not a usable non-empty string,
-    # or cannot be canonicalized. A present-but-invalid baseline is
-    # malformed per valid_record (callers check that first for matching
+    # Lexically normalized usable "_canonical_key" baseline of a
+    # record, or None when the baseline is absent or not a usable
+    # non-empty string. A present-but-invalid baseline is malformed
+    # per valid_record (callers check that first for matching
     # records); this helper only supplies the union/drift comparisons
     # for usable baselines, mirroring rollback's effective-key rule.
+    # The stored baseline is an immutable identity captured before
+    # mutation: it is read lexically and its ancestors are NEVER
+    # re-resolved against the live filesystem (realpath), so a later
+    # ancestor flip (a real dir restored as a symlink elsewhere)
+    # cannot silently remap it to the new referent. Minted (writer)
+    # and filled (rollback protective write) baselines are canonical
+    # keys from _target_key_safe, which are fixed points of this
+    # lexical normalization, so they read back unchanged. For any
+    # usable baseline this never returns None (relative/".." baselines
+    # return a lexical string, which then drift-refuses against the
+    # absolute live keys, fail-closed).
     if not isinstance(rec, dict) or "_canonical_key" not in rec:
         return None
     baseline = rec["_canonical_key"]
     if not isinstance(baseline, str) or not baseline or _path_unusable(baseline):
         return None
-    return _target_key_safe(baseline)
+    return _lexical_key(baseline)
 
 def _record_matches_key(rec, query_key):
     # Union discovery for readers/writers: a record matches a query key
     # when its live target canonicalizes to the key OR its usable
-    # persisted baseline canonicalizes to the key. Baseline-canonical
-    # matching is what lets a post-flip query by the original spelling
-    # still discover (and refuse) the drifted record instead of
-    # reporting the target untracked and continuing. Records without a
-    # usable baseline match exactly as before (live key only).
+    # persisted baseline, read lexically (never re-resolved), equals
+    # the key. Lexical-baseline matching is what lets a post-flip query
+    # by the original spelling still discover (and refuse, via the
+    # drift check) the drifted record instead of reporting the target
+    # untracked and continuing, while a query by the flipped referent
+    # still matches via the live arm and likewise drift-refuses.
+    # Records without a usable baseline match exactly as before (live
+    # key only).
     if not isinstance(rec, dict):
         return False
     target = rec.get("target")
@@ -282,18 +307,18 @@ def _record_matches_key(rec, query_key):
 
 def _record_drifted(rec):
     # True when a usable baseline is present and the live target key no
-    # longer equals the canonicalized baseline: the record's referent
-    # flipped after the baseline was persisted. Absent/unusable
-    # baselines are not drift (unusable is malformed, handled by
-    # valid_record; absent is the legacy shape).
-    if not isinstance(rec, dict) or "_canonical_key" not in rec:
-        return False
-    baseline = rec["_canonical_key"]
-    if not isinstance(baseline, str) or not baseline or _path_unusable(baseline):
+    # longer equals the baseline read lexically via _baseline_key
+    # (never re-resolved, so an ancestor flip cannot make both sides
+    # converge on the new referent and hide the drift): the record's
+    # referent flipped after the baseline was persisted.
+    # Absent/unusable baselines are not drift (unusable is malformed,
+    # handled by valid_record; absent is the legacy shape).
+    baseline_key = _baseline_key(rec)
+    if baseline_key is None:
         return False
     target = rec.get("target")
     live_key = _target_key_safe(target) if isinstance(target, str) else None
-    return live_key != _target_key_safe(baseline)
+    return live_key != baseline_key
 
 def validate_entries(data):
     # Strict entry validation shared by the whole-manifest preflight and the
@@ -325,13 +350,15 @@ def validate_entries(data):
     if dup_targets:
         raise ValueError(f"duplicate record for target {sorted(dup_targets)[0]!r}")
     # Baseline duplicate pass: two records whose usable persisted
-    # "_canonical_key" baselines canonicalize to the same key claim the
-    # same pre-flip referent even when their live targets now resolve
-    # apart (an ancestor flipped between runs), so they are corrupt in
-    # combination exactly like a live duplicate. The per-entry loop
-    # above already rejected present-but-invalid baselines, so only
-    # usable string baselines reach this pass; records without a
-    # baseline are skipped and baseline-absent manifests are unchanged.
+    # "_canonical_key" baselines, read lexically via _baseline_key
+    # (never re-resolved against the live filesystem), normalize to
+    # the same key claim the same pre-flip referent even when their
+    # live targets now resolve apart (an ancestor flipped between
+    # runs), so they are corrupt in combination exactly like a live
+    # duplicate. The per-entry loop above already rejected
+    # present-but-invalid baselines, so only usable string baselines
+    # reach this pass; records without a baseline are skipped and
+    # baseline-absent manifests are unchanged.
     # A single drifted record (baseline != live) still validates: drift
     # is structural, and refusing it is rollback's/readers' call.
     # Cross-union: a usable baseline also collides with the LIVE key
@@ -1410,7 +1437,8 @@ data["records"].append({
     # baseline): a later ancestor flip must drift-refuse
     # against the referent this record was written for. Only reached on
     # the successful save path above, so every refusal stays
-    # byte-identical.
+    # byte-identical. This minted key is read lexically thereafter
+    # (never re-resolved), of which it is a fixed point.
     "_canonical_key": query_key
 })
 save_or_exit(manifest_path, data)
@@ -1724,11 +1752,18 @@ original_services = list(data.get("services", []))
 # baseline (protective write below, before the service/file loops), so
 # a later invocation - possibly for a different component, possibly
 # after the ancestor flip this very run performed - trusts the stored
-# baseline (when a usable non-empty string) as the effective key
-# instead of re-snapshotting the flipped referent. If that protective
-# write fails, save_or_exit exits before any mutation, so no run can
-# lose the only copy of the old key; the quarantine markers written at
-# the end then only ever land on an already-baselined manifest.
+# baseline (when a usable non-empty string) as the effective key,
+# read lexically and never re-resolved, instead of re-snapshotting
+# the flipped referent. A stored baseline is trusted only lexically:
+# its ancestors are not re-resolved at read time, so when the
+# baseline own ancestor flips (a real dir restored as a symlink
+# elsewhere) the stored string still names the pre-flip referent and
+# the drift refuses; handcrafted symlink-spelled baselines likewise
+# drift-refuse for manual repair (deliberate fail-closed semantics).
+# If that protective write fails, save_or_exit exits before any
+# mutation, so no run can lose the only copy of the old key; the
+# quarantine markers written at the end then only ever land on an
+# already-baselined manifest.
 # Zero-match runs fill nothing and write nothing. On top of the
 # baseline, a duplicate or drift refusal also PERSISTS a
 # "_rollback_quarantine" marker on the kept record copy (see the file
@@ -1772,17 +1807,20 @@ if has_selected_record:
         # Persist baselines BEFORE the service/file loops mutate
         # anything; save_or_exit exits(1) on failure with no traceback.
         save_or_exit(manifest_path, data)
-# Effective key per record: the canonicalized stored baseline when
-# usable (_baseline_key: a non-empty string, not _path_unusable, and
-# canonicalizable), else this run frozen snapshot. Canonicalizing
-# here mirrors the readers/validate helpers exactly, so a handcrafted
-# non-canonical baseline spelling ("/./" segments, a trailing slash)
-# reads undrifted everywhere instead of drift-quarantining only in
-# rollback; legit minted/filled baselines are already canonical, so
-# their effective key is unchanged. Duplicate detection and the
-# file-loop drift comparison both use it, so a baseline written by an
-# earlier run pins the pre-flip referent across component boundaries
-# and retries.
+# Effective key per record: the stored baseline when usable
+# (_baseline_key: a non-empty string, not _path_unusable), read
+# lexically, else this run frozen snapshot. Lexical reading here
+# mirrors the readers/validate helpers exactly, so a handcrafted
+# baseline spelling that differs only lexically (empty segments such
+# as "//", "." segments, a trailing slash) reads undrifted everywhere
+# instead of drift-quarantining only in rollback; legit minted/filled
+# baselines are already canonical keys and fixed points of the
+# lexical normalization, so their effective key is unchanged. A
+# handcrafted symlink-spelled baseline is NOT remapped: it compares
+# lexically against the live key and drift-refuses for manual repair.
+# Duplicate detection and the file-loop drift comparison both use
+# it, so a baseline written by an earlier run pins the pre-flip
+# referent across component boundaries and retries.
 effective_target_keys = []
 for i, rec in enumerate(baseline_records):
     baseline_key = _baseline_key(rec)

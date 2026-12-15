@@ -9911,6 +9911,326 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 101. R54-22 baseline immutability: a stored "_canonical_key" is read
+#     lexically, never re-resolved, so when the baseline's own ancestor
+#     flips (a real dir A restored as a symlink to B by a parent-record
+#     rollback) the retained child record still drift-refuses in a
+#     later component run instead of both sides converging on B/f and
+#     deleting the unrelated B/f sentinel: (a) the cross-component
+#     parent-directory transition, (c) readers/writer post-flip on that
+#     same fixture (drift rc2/rc1 byte-identical, validate rc0, an
+#     unrelated valid target still rc0), and (d) lexical baseline
+#     guards (leading "//" normalizes lexically, a ".." forged baseline
+#     and a symlink-spelled handcrafted baseline drift-refuse). The
+#     symlink-spelled baseline in (d-iii) is a deliberate fail-closed
+#     semantic: it is not remapped to its referent and needs manual
+#     manifest repair. (b), the write-fault retry under this same
+#     parent transition, is deferred to Phase 2 and not tested here.
+# ---------------------------------------------------------------------------
+test_rollback_baseline_parent_dir_transition() {
+    local sandbox manifest rc remaining counts quarantined
+
+    # (a) Cross-component parent transition: A is a real dir at
+    # baseline-fill time, so the child record under A is baselined at
+    # the literal "$sb/A/f". The parent run restores A itself from its
+    # symlink backup, so A becomes a symlink to B (the old real dir,
+    # CUSTOM-A included, is legitimately consumed by the dir-restore
+    # trash - do not assert A/f == CUSTOM-A after the parent run).
+    # Re-resolving the stored A/f baseline at child-run time would
+    # also yield B/f and hide the drift, deleting the sentinel.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/B" "$sandbox/etc" \
+        "$sandbox/backups/tsA$sandbox" "$sandbox/backups/tsO$sandbox/etc" \
+        "$sandbox/backups/tsC$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "OTHER-CUSTOM" > "$sandbox/etc/other.conf"
+    echo "OTHER-ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    echo "CHILD2-CUSTOM" > "$sandbox/etc/other2.conf"
+    echo "CHILD2-ORIGINAL" > "$sandbox/backups/tsC$sandbox/etc/other2.conf"
+    ln -s "$sandbox/B" "$sandbox/backups/tsA$sandbox/A"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A"},
+    {"target": f"{sb}/A/f", "component": "child", "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/other.conf", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"},
+    {"target": f"{sb}/etc/other2.conf", "component": "child", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsC{sb}/etc/other2.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "parent"
+    ')"
+    assert_eq "0" "$rc" "baseline parent-transition (a) parent run: rollback succeeds (rc=0)"
+    if [ -L "$sandbox/A" ] && [ "$(readlink "$sandbox/A")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "baseline parent-transition (a) parent run: A restored to its backup symlink to B"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline parent-transition (a) parent run: B/f sentinel intact"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/A/f")" "baseline parent-transition (a) parent run: A/f reads the B sentinel through the restored symlink"
+    assert_eq "OTHER-ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "baseline parent-transition (a) parent run: unrelated parent sibling restored"
+    assert_eq "CHILD2-CUSTOM" "$(cat "$sandbox/etc/other2.conf")" "baseline parent-transition (a) parent run: unrelated child sibling untouched"
+    remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
+    assert_eq "2 $sandbox/A/f $sandbox/etc/other2.conf" "$remaining" "baseline parent-transition (a) parent run: exactly the two child records remain"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec={x["target"]: x for x in r if isinstance(x, dict)}.get(sys.argv[2], {}); print(len(r), rec.get("_canonical_key"), "_rollback_quarantine" in rec)' "$manifest" "$sandbox/A/f")"
+    assert_eq "2 $sandbox/A/f False" "$counts" "baseline parent-transition (a) parent run: child kept with literal A/f baseline and no quarantine marker"
+    assert_no_match_in_files 'changed during rollback|Traceback' "baseline parent-transition (a) parent run: no drift refusal against the unselected child record, no traceback" "$sandbox/out.txt"
+
+    # (c) Readers post-flip, on this same fixture before the child
+    # run (while the drift is as yet unquarantined): both spellings
+    # discover the drifted record and refuse rc2, an unrelated valid
+    # target stays rc0, and validate still accepts the single
+    # drifted record structurally. The writer half of (c) runs on an
+    # isolated fixture below, so a regressed writer cannot launder
+    # this (a) fixture before the child run.
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/A/f" 2> "$2/has-a.err" || r=$?
+        echo "$r" > "$2/has-a.rc"
+        r=0; manifest_has_target "$2/B/f" 2> "$2/has-b.err" || r=$?
+        echo "$r" > "$2/has-b.rc"
+        r=0; manifest_has_target "$2/etc/other2.conf" 2> "$2/has-other2.err" || r=$?
+        echo "$r" > "$2/has-other2.rc"
+        r=0; manifest_recorded_backup "$2/A/f" > "$2/recorded-a.out" 2> "$2/recorded-a.err" || r=$?
+        echo "$r" > "$2/recorded-a.rc"
+        r=0; manifest_recorded_backup "$2/etc/other2.conf" > "$2/recorded-other2.out" 2> "$2/recorded-other2.err" || r=$?
+        echo "$r" > "$2/recorded-other2.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has-a.rc")" "baseline parent-transition (c): has_target by the stored A/f spelling is rc2 (drifted discovery)"
+    assert_eq "2" "$(cat "$sandbox/has-b.rc")" "baseline parent-transition (c): has_target by the live B/f spelling is rc2 (drifted discovery)"
+    assert_eq "0" "$(cat "$sandbox/has-other2.rc")" "baseline parent-transition (c): unrelated valid has_target is rc0"
+    assert_eq "2" "$(cat "$sandbox/recorded-a.rc")" "baseline parent-transition (c): recorded_backup by A/f is rc2"
+    assert_eq "" "$(cat "$sandbox/recorded-a.out")" "baseline parent-transition (c): recorded_backup prints nothing on drift"
+    assert_eq "0" "$(cat "$sandbox/recorded-other2.rc")" "baseline parent-transition (c): unrelated recorded_backup is rc0"
+    assert_eq "$sandbox/backups/tsC$sandbox/etc/other2.conf" "$(cat "$sandbox/recorded-other2.out")" "baseline parent-transition (c): unrelated recorded backup path is printed"
+    assert_no_match_in_files 'Traceback' "baseline parent-transition (c): no traceback in post-flip readers" "$sandbox/has-a.err" "$sandbox/has-b.err" "$sandbox/has-other2.err" "$sandbox/recorded-a.err" "$sandbox/recorded-other2.err"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "baseline parent-transition (c): manifest_validate is rc0 on the single drifted record (structural only)"
+    assert_no_match_in_files 'Traceback' "baseline parent-transition (c): no traceback in validate" "$sandbox/out.txt"
+
+    # (a) Child run: the stored lexical A/f baseline no longer equals
+    # the live B/f key, so the created-file rollback drift-refuses,
+    # quarantines the record keyed by the stored baseline, leaves the
+    # sentinel untouched, and still restores the child sibling.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "child"
+    ')"
+    assert_eq "1" "$rc" "baseline parent-transition (a) child run: drift-refused rollback fails (rc=1)"
+    assert_contains "$sandbox/A/f changed during rollback" "$(cat "$sandbox/out.txt")" "baseline parent-transition (a) child run: drift against the stored baseline is reported"
+    assert_contains "(was $sandbox/A/f, now $sandbox/B/f" "$(cat "$sandbox/out.txt")" "baseline parent-transition (a) child run: report contrasts the stored A/f baseline with the live B/f key"
+    assert_contains "remove _rollback_quarantine and _canonical_key" "$(cat "$sandbox/out.txt")" "baseline parent-transition (a) child run: repair instruction names both removals"
+    assert_no_match_in_files 'Traceback' "baseline parent-transition (a) child run: no traceback" "$sandbox/out.txt"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline parent-transition (a) child run: B/f sentinel intact (not deleted as created)"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/A/f")" "baseline parent-transition (a) child run: A/f through the symlink still reads the sentinel intact"
+    assert_eq "CHILD2-ORIGINAL" "$(cat "$sandbox/etc/other2.conf")" "baseline parent-transition (a) child run: unrelated child sibling restored despite the drift refusal"
+    remaining="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), " ".join(sorted(x["target"] for x in r)))' "$manifest")"
+    assert_eq "1 $sandbox/A/f" "$remaining" "baseline parent-transition (a) child run: exactly the drifted record remains"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), rec.get("target") == sys.argv[2], q.get("reason"), q.get("key"), rec.get("_canonical_key"))' "$manifest" "$sandbox/A/f")"
+    assert_eq "1 True drift $sandbox/A/f $sandbox/A/f" "$quarantined" "baseline parent-transition (a) child run: sole record drift-quarantined keyed and baselined by the stored A/f"
+
+    # (a) Third run: the quarantined record refuses unchanged and the
+    # sentinel is still untouched.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "child"
+    ')"
+    assert_eq "1" "$rc" "baseline parent-transition (a) third run: quarantined rollback fails (rc=1)"
+    assert_contains "quarantined record for target $sandbox/A/f" "$(cat "$sandbox/out.txt")" "baseline parent-transition (a) third run: quarantined refusal is reported"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline parent-transition (a) third run: B/f sentinel still intact"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/A/f")" "baseline parent-transition (a) third run: A/f through the symlink still reads the sentinel intact"
+    assert_no_match_in_files 'Traceback' "baseline parent-transition (a) third run: no traceback" "$sandbox/out.txt"
+
+    # (c) Writer post-flip, isolated was_existing=true variant built
+    # directly in the post-flip state (A a symlink to B, record
+    # targeting A/f with the stored lexical A/f baseline, plus an
+    # unrelated valid sibling): the writer must refuse rc1
+    # byte-identical instead of laundering the drift into a fresh
+    # record minted for the B referent.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/B" "$sandbox/etc" \
+        "$sandbox/backups/tsA$sandbox/A" "$sandbox/backups/tsO$sandbox/etc" \
+        "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "SENTINEL-B" > "$sandbox/B/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+    echo "ORIGINAL-OTHER" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    ln -s "$sandbox/B" "$sandbox/A"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "child", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/A/f"},
+    {"target": f"{sb}/etc/other.conf", "component": "child", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf", "_canonical_key": f"{sb}/etc/other.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/A/f" "child" "1" ""
+    ')"
+    assert_eq "1" "$rc" "baseline parent-transition (c): manifest_add_entry by A/f post-flip refuses (rc=1)"
+    assert_contains "is drifted from its _canonical_key baseline" "$(cat "$sandbox/out.txt")" "baseline parent-transition (c): writer refusal names the drift"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "baseline parent-transition (c): writer refusal leaves the manifest byte-identical"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "baseline parent-transition (c): sentinel intact after the refused writer"
+    assert_no_match_in_files 'Traceback' "baseline parent-transition (c): no traceback on the writer refusal" "$sandbox/out.txt"
+
+    # (d-i) Leading "//" baseline: lexical normalization collapses the
+    # empty segments, so a handcrafted "//$sb/A/f" baseline on a valid
+    # A/f record (A a real dir) reads undrifted in readers and
+    # rollback restores/consumes it. (This spelling also passes with
+    # the old re-resolving comparison; it pins the normalization
+    # choice, unlike (d-ii)/(d-iii).)
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"/{sb}/A/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/A/f" 2> "$2/has.err" || r=$?
+        echo "$r" > "$2/has.rc"
+        r=0; manifest_recorded_backup "$2/A/f" > "$2/recorded.out" 2> "$2/recorded.err" || r=$?
+        echo "$r" > "$2/recorded.rc"
+    '
+    assert_eq "0" "$(cat "$sandbox/has.rc")" "baseline lexical guard (d-i) leading-//: has_target is rc0"
+    assert_eq "0" "$(cat "$sandbox/recorded.rc")" "baseline lexical guard (d-i) leading-//: recorded_backup is rc0"
+    assert_eq "$sandbox/backups/tsA$sandbox/A/f" "$(cat "$sandbox/recorded.out")" "baseline lexical guard (d-i) leading-//: recorded backup path is printed"
+    assert_no_match_in_files 'Traceback' "baseline lexical guard (d-i) leading-//: no traceback in readers" "$sandbox/has.err" "$sandbox/recorded.err"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "baseline lexical guard (d-i) leading-//: rollback succeeds (rc=0)"
+    assert_eq "ORIGINAL-A" "$(cat "$sandbox/A/f")" "baseline lexical guard (d-i) leading-//: rollback restores the original"
+    counts="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")"
+    assert_eq "0" "$counts" "baseline lexical guard (d-i) leading-//: rollback consumes the record"
+    assert_no_match_in_files 'changed during rollback|Traceback' "baseline lexical guard (d-i) leading-//: no drift refusal or traceback in rollback" "$sandbox/out.txt"
+
+    # (d-ii) Forged ".." baseline: a -> $sb/X2/Y, so re-resolving
+    # "$sb/a/../f" would collapse it to the live $sb/X2/f key and hide
+    # the forgery, but lexically ".." is preserved verbatim and never
+    # matches the absolute live key: readers refuse rc2 drift and
+    # rollback drift-refuses with the target untouched.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/X2/Y" "$sandbox/backups/tsX2$sandbox/X2" "$sandbox/manifest"
+    echo "CUSTOM-X2" > "$sandbox/X2/f"
+    echo "ORIGINAL-X2" > "$sandbox/backups/tsX2$sandbox/X2/f"
+    ln -s "$sandbox/X2/Y" "$sandbox/a"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/X2/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsX2{sb}/X2/f", "_canonical_key": f"{sb}/a/../f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/X2/f" 2> "$2/has.err" || r=$?
+        echo "$r" > "$2/has.rc"
+        r=0; manifest_recorded_backup "$2/X2/f" > "$2/recorded.out" 2> "$2/recorded.err" || r=$?
+        echo "$r" > "$2/recorded.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has.rc")" "baseline lexical guard (d-ii) dotdot baseline: has_target is rc2 (drift)"
+    assert_eq "2" "$(cat "$sandbox/recorded.rc")" "baseline lexical guard (d-ii) dotdot baseline: recorded_backup is rc2 (drift)"
+    assert_eq "" "$(cat "$sandbox/recorded.out")" "baseline lexical guard (d-ii) dotdot baseline: recorded_backup prints nothing on drift"
+    assert_no_match_in_files 'Traceback' "baseline lexical guard (d-ii) dotdot baseline: no traceback in readers" "$sandbox/has.err" "$sandbox/recorded.err"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "baseline lexical guard (d-ii) dotdot baseline: manifest_validate is rc0 (single drifted, structural only)"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "baseline lexical guard (d-ii) dotdot baseline: rollback drift-refuses (rc=1)"
+    assert_contains "changed during rollback" "$(cat "$sandbox/out.txt")" "baseline lexical guard (d-ii) dotdot baseline: rollback reports the drift"
+    assert_eq "CUSTOM-X2" "$(cat "$sandbox/X2/f")" "baseline lexical guard (d-ii) dotdot baseline: target untouched"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), rec.get("target") == sys.argv[2], q.get("reason"), q.get("key"), rec.get("_canonical_key"))' "$manifest" "$sandbox/X2/f")"
+    assert_eq "1 True drift $sandbox/a/../f $sandbox/a/../f" "$quarantined" "baseline lexical guard (d-ii) dotdot baseline: record drift-quarantined keyed by the lexical forged baseline"
+    assert_no_match_in_files 'Traceback' "baseline lexical guard (d-ii) dotdot baseline: no traceback in rollback" "$sandbox/out.txt"
+
+    # (d-iii) Symlink-spelled handcrafted baseline: alias -> A (real),
+    # target $sb/A/f, baseline "$sb/alias/f". Re-resolving the
+    # baseline would remap it to $sb/A/f and read undrifted; lexically
+    # the stored string is trusted as-is, so it drift-refuses for
+    # manual repair. This fail-closed treatment of a handcrafted
+    # symlink spelling is deliberate (minted/filled baselines are
+    # canonical and unaffected).
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/A" "$sandbox/backups/tsA$sandbox/A" "$sandbox/manifest"
+    echo "CUSTOM-A" > "$sandbox/A/f"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/A/f"
+    ln -s "$sandbox/A" "$sandbox/alias"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A/f", "_canonical_key": f"{sb}/alias/f"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        r=0; manifest_has_target "$2/A/f" 2> "$2/has.err" || r=$?
+        echo "$r" > "$2/has.rc"
+        r=0; manifest_recorded_backup "$2/A/f" > "$2/recorded.out" 2> "$2/recorded.err" || r=$?
+        echo "$r" > "$2/recorded.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/has.rc")" "baseline lexical guard (d-iii) symlink-spelled baseline: has_target is rc2 (drift, deliberate fail-closed)"
+    assert_eq "2" "$(cat "$sandbox/recorded.rc")" "baseline lexical guard (d-iii) symlink-spelled baseline: recorded_backup is rc2 (drift)"
+    assert_no_match_in_files 'Traceback' "baseline lexical guard (d-iii) symlink-spelled baseline: no traceback in readers" "$sandbox/has.err" "$sandbox/recorded.err"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "baseline lexical guard (d-iii) symlink-spelled baseline: manifest_validate is rc0 (single drifted, structural only)"
+    assert_no_match_in_files 'Traceback' "baseline lexical guard (d-iii) symlink-spelled baseline: no traceback in validate" "$sandbox/out.txt"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "baseline lexical guard (d-iii) symlink-spelled baseline: rollback drift-refuses (rc=1)"
+    assert_contains "changed during rollback" "$(cat "$sandbox/out.txt")" "baseline lexical guard (d-iii) symlink-spelled baseline: rollback reports the drift"
+    assert_eq "CUSTOM-A" "$(cat "$sandbox/A/f")" "baseline lexical guard (d-iii) symlink-spelled baseline: target untouched"
+    quarantined="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), rec.get("target") == sys.argv[2], q.get("reason"), q.get("key"), rec.get("_canonical_key"))' "$manifest" "$sandbox/A/f")"
+    assert_eq "1 True drift $sandbox/alias/f $sandbox/alias/f" "$quarantined" "baseline lexical guard (d-iii) symlink-spelled baseline: record drift-quarantined keyed by the stored alias/f spelling"
+    assert_no_match_in_files 'Traceback' "baseline lexical guard (d-iii) symlink-spelled baseline: no traceback in rollback" "$sandbox/out.txt"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -10001,6 +10321,7 @@ run_test test_rollback_baseline_cross_component
 run_test test_rollback_manifest_replace_failure
 run_test test_baseline_consumers
 run_test test_baseline_canonical_cross_and_writer_guards
+run_test test_rollback_baseline_parent_dir_transition
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest
