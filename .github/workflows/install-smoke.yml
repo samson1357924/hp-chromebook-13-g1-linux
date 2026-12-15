@@ -431,8 +431,24 @@ jobs:
           ln -s /usr/local/bin/udevadm "$uninstall_path/udevadm"
           ln -s /usr/bin/sudo "$uninstall_path/sudo"
           uninstall_log="$(mktemp)"
+          # The previous install step must leave the service active + enabled;
+          # assert that fixture state before uninstall without repairing it.
+          test -e /tmp/c640-fake-systemctl-state/enabled
+          test -e /tmp/c640-fake-systemctl-state/active
           cat > /usr/local/bin/c640-ec-control <<'STUB'
           #!/bin/bash
+          if [ "$1" = battery-full ]; then
+            state=/tmp/c640-fake-systemctl-state
+            if [ -e "$state/active" ] || [ -e "$state/enabled" ]; then
+              echo "::error::battery-full ran before the battery service was inactive and disabled"
+              exit 1
+            fi
+            if [ ! -f /usr/local/lib/c640-ec/logger.sh ] ||
+               [ ! -f /usr/local/lib/c640-ec/syscheck.sh ]; then
+              echo "::error::installed EC libraries were removed before battery-full"
+              exit 1
+            fi
+          fi
           printf '%s\n' "$*" >> "$UNINSTALL_LOG"
           exit 0
           STUB
@@ -446,7 +462,8 @@ jobs:
           test ! -e /etc/systemd/system/c640-battery-limit.service
           test ! -e /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
           test ! -e /etc/udev/rules.d/60-cros-ec.rules
-          # stub enabled state must be gone after uninstall
+          # The service must remain inactive and disabled after uninstall.
+          test ! -e /tmp/c640-fake-systemctl-state/active
           test ! -e /tmp/c640-fake-systemctl-state/enabled
           # installer-created plugdev membership must be removed
           if id -nG smoketest | tr ' ' '\n' | grep -qx plugdev; then
