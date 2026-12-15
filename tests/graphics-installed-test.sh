@@ -323,6 +323,10 @@ case "$verb" in
         exit 0
         ;;
     restart)
+        # NOTE: restart deliberately never touches action-seen
+        # (unlike enable/disable/start/stop above): graphics never
+        # uses restart post-apply (plain start only, by design), so
+        # the asymmetry is intentional and harmless.
         if [ -f "$STATE_DIR/fail-restart" ]; then
             exit 1
         fi
@@ -1065,6 +1069,11 @@ with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
 os.replace(tmp, mp)
 PYEOF
+    # Second-python write failure is NOT propagated (unconditional
+    # return 0; the real lib returns 1 on write failure): unreachable
+    # in this harness because the first-python pre-check above just
+    # validated the same file, and ADD_SERVICE_RC is the designed
+    # injection point for a lib failure at this call site.
     return 0
 }
 EOF
@@ -3154,6 +3163,37 @@ if [ "$backup_lib_count" -eq 1 ]; then
 else
     fail "R2 expected 1 direct backup_file_manifest_aware call (inside the helper), got $backup_lib_count"
 fi
+# Dangling-unit routing: post-apply selection must route on test -e
+# ONLY (a dangling symlink is not a loadable unit; with no loadable
+# file the manager queries decide present-vs-absent), and the
+# quiesce absent proof must require ! -e without ! -L (a dangling
+# link has no loadable referent, so the absent pair can still prove
+# absence). The positive pins match the exact code lines only: the
+# install-time existed_service test is '-e ... || -L ...' and
+# matches neither. The -L count pin counts code lines only
+# (comments excluded, as for the runner probes above) and must stay
+# at exactly 1 -- the install existed_service test, whose
+# backup/replace semantics intentionally treat a dangling link as
+# pre-existing. Re-adding -L routing to selection or quiesce raises
+# the count and fails here.
+svc_present_e_count="$(grep -cE 'if \[ -e "\$service_file" \]; then' "$GRAPHICS_SCRIPT" || true)"
+if [ "$svc_present_e_count" -eq 1 ]; then
+    ok
+else
+    fail "selection: expected exactly 1 'if [ -e \"\$service_file\" ]; then' present test (dangling falls through to manager queries), got $svc_present_e_count"
+fi
+quiesce_absent_e_count="$(grep -cE 'if \[ ! -e "\$service_file" \]; then' "$GRAPHICS_SCRIPT" || true)"
+if [ "$quiesce_absent_e_count" -eq 1 ]; then
+    ok
+else
+    fail "quiesce: expected exactly 1 'if [ ! -e \"\$service_file\" ]; then' absent-proof test (dangling allowed), got $quiesce_absent_e_count"
+fi
+service_file_l_count="$(grep -F '[ -L "$service_file" ]' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
+if [ "$service_file_l_count" -eq 1 ]; then
+    ok
+else
+    fail "expected exactly 1 code-line '[ -L \"\$service_file\" ]' (install existed_service only; selection/quiesce must not route on -L), got $service_file_l_count"
+fi
 
 # ---------------------------------------------------------------------------
 # 13. Stage A round-4 finding 1: install paths fail closed on a pending
@@ -3921,6 +3961,11 @@ rm -f "$JOURNAL_FILE"
 #     defence-in-depth unreachable in hermetic runs because the
 #     script capture preflight (exit 3) intercepts non-regular
 #     manifests before manifest_add_service; 14m2 does not exercise it.
+#     The stub writer's second-python write failure is likewise not
+#     propagated (unconditional return 0 vs the real lib's return 1 on
+#     write failure): unreachable in the harness because the
+#     first-python pre-check validated the same file just before, and
+#     ADD_SERVICE_RC is the designed lib-failure injection.
 reset_install_state
 seed_systemctl_state enabled active
 rm -f "$MANIFEST_JSON_FILE"

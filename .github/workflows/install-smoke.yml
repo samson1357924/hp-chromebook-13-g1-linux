@@ -470,7 +470,11 @@ jobs:
                       echo inactive
                       exit 3
                   fi
-                  if [ -f "$DISK" ] || [ -L "$DISK" ]; then
+                  # -f follows symlinks, so a symlink-to-regular unit
+                  # is inactive rc3; a dangling link (-f false) falls
+                  # through to inactive rc4 (absent), like real
+                  # systemd on a dangling /etc unit link.
+                  if [ -f "$DISK" ]; then
                       echo inactive
                       exit 3
                   fi
@@ -1156,7 +1160,7 @@ jobs:
           # Seed the original enabled+active state, then inject a
           # query (bus) error on both state verbs: the strict
           # baseline capture must abort before writing the worker
-          # or the unit and must not persist a guessed baseline.
+          # or the unit, with no new baseline written by this call.
           mkdir -p /tmp/systemctl-state/multi-user.target.wants
           : > /tmp/systemctl-state/multi-user.target.wants/chell-cdclk-fix.service
           : > /tmp/systemctl-state/active
@@ -1168,7 +1172,7 @@ jobs:
             exit 1
           fi
           cat /tmp/svc-baseline-fail.out
-          grep -qF "no guessed baseline persisted" /tmp/svc-baseline-fail.out
+          grep -qF "aborting before writing worker/unit; no new baseline written by this call (any pre-existing or legacy-proven record is untouched)" /tmp/svc-baseline-fail.out
           python3 -c '
           import json, os, sys
           p = "/var/lib/cros-enablement/install-manifest.json"

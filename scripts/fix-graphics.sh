@@ -1889,7 +1889,15 @@ uninstall_graphics() {
         local quiesce_unit_absent_proven=0
         local quiesce_en_state=""
         local quiesce_ac_state=""
-        if [ ! -e "$service_file" ] && [ ! -L "$service_file" ]; then
+        # Absent proof requires no loadable unit file (test -e
+        # false; a dangling symlink has no loadable referent, so
+        # it is allowed here and the manager queries below decide)
+        # plus the absent pair (is-enabled absent and is-active
+        # absent/inactive). Known non-absent query states are not
+        # proven absent, so stop/disable are attempted normally.
+        # The fresh-absent case (no file at all) is test -e false
+        # with no link either and is proven the same way.
+        if [ ! -e "$service_file" ]; then
             quiesce_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
             quiesce_ac_state="$(systemctl_query_state is-active chell-cdclk-fix.service)"
             if [ "$quiesce_en_state" = "absent" ] && { [ "$quiesce_ac_state" = "absent" ] || [ "$quiesce_ac_state" = "inactive" ]; }; then
@@ -2060,16 +2068,22 @@ uninstall_graphics() {
         local svc_en_state=""
         local svc_ac_state=""
         # Present/absent selection (bounded queries only): the
-        # unit is present for apply purposes when its file is on
-        # disk (regular file or symlink), or -- with no file --
-        # when the manager still knows it via a known non-absent
-        # state (is-enabled enabled/disabled, or is-active
-        # active; e.g. a generated/vendor unit). Absent requires
-        # is-enabled absent plus is-active absent/inactive. Any
-        # other combination (unknown involved) cannot establish
-        # present vs absent: fail closed below, retain the
-        # journal and skip the apply/verify actions entirely.
-        if [ -e "$service_file" ] || [ -L "$service_file" ]; then
+        # unit is present for apply purposes when a loadable unit
+        # file is on disk (test -e follows a symlink to a regular
+        # file, so symlink-to-regular counts present; a dangling
+        # symlink is NOT a loadable unit file and falls through).
+        # With no loadable file, manager queries decide: a known
+        # non-absent state (is-enabled enabled/disabled, or
+        # is-active active; e.g. a generated/vendor unit) counts
+        # present, while the absent pair (is-enabled absent plus
+        # is-active absent/inactive) counts absent. Any other
+        # combination (unknown involved) cannot establish present
+        # vs absent: fail closed below, retain the journal and
+        # skip the apply/verify actions entirely. Routing a
+        # dangling link to the present branch would make a
+        # desired-disabled disable fail against a unit the manager
+        # cannot load and could never converge.
+        if [ -e "$service_file" ]; then
             svc_file_present_for_apply=1
         else
             svc_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
