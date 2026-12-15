@@ -389,11 +389,19 @@ case "$cmd" in
         if [ "$now" -eq 1 ]; then
             if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ] && [ -e "$state/active" ]; then
                 # Model the final policy evaluation racing with the uninstall's
-                # first one-shot restoration, followed by failed best-effort
-                # ExecStop and TERM-trap restoration attempts.
+                # first one-shot restoration, followed by the two best-effort
+                # ExecStop and TERM-trap restoration attempts against shared
+                # EC state.
                 printf 'inhibit-charge\n' > "$C640_BAT0_DIR/charge_behaviour.truth"
                 printf '[inhibit-charge] auto force-discharge\n' > "$C640_BAT0_DIR/charge_behaviour"
-                printf 'systemctl-disable-now\npolicy-reassert\nstop-battery-attempt\nstop-battery-attempt\n' >> "${UNINSTALL_TIMELINE:?}"
+                printf 'systemctl-disable-now\npolicy-reassert\n' >> "${UNINSTALL_TIMELINE:?}"
+                for attempt in 1 2; do
+                    printf 'stop-battery-attempt\n' >> "${UNINSTALL_TIMELINE:?}"
+                    if [ "${FAKE_UNINSTALL_STOP_BATTERY_FAIL:-1}" != "1" ]; then
+                        printf 'auto\n' > "$C640_BAT0_DIR/charge_behaviour.truth"
+                        printf '[auto] inhibit-charge force-discharge\n' > "$C640_BAT0_DIR/charge_behaviour"
+                    fi
+                done
             fi
             rm -f "$state/active"
         fi
@@ -3890,10 +3898,9 @@ assert_contains "ectool available to sudo" "$RUN_OUT" "uninstall real fan-auto m
 assert_not_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall real fan-auto missing ectool: no battery retry"
 assert_contains "partially removed" "$RUN_OUT" "uninstall real fan-auto missing ectool: honest partial status"
 
-# A live policy writer can undo a successful pre-stop restoration. The fake
-# daemon reasserts inhibit-charge during synchronous disable --now, and its
-# best-effort stop-time battery restores fail. Only the installed
-# utility's checked post-stop battery-full can leave charging in auto.
+# A live policy writer can undo a successful pre-stop restoration. Exercise
+# both outcomes of the two shared-state best-effort stop restores against both
+# outcomes of the installed utility's checked post-stop battery-full.
 UNINSTALL_TIMELINE="$SANDBOX/uninstall-live-policy.timeline"
 UNINSTALL_EXPECTED_TIMELINE="systemctl-disable-now
 policy-reassert
@@ -3902,30 +3909,51 @@ stop-battery-attempt
 utility-battery-full
 utility-fan-auto"
 export UNINSTALL_TIMELINE
-reset_installer_bat_ok
-reset_systemctl 1
-: > "$UNINSTALL_CONTROL_LOG"
-: > "$UNINSTALL_TIMELINE"
-FAKE_UNINSTALL_LIVE_POLICY=1 UNINSTALL_POSTSTOP_BATTERY_FAIL=0 run_uninstaller
-assert_rc_eq 0 "$RUN_RC" "uninstall live policy: post-stop restoration succeeds"
-assert_contains "EC utilities removed." "$RUN_OUT" "uninstall live policy: clean status after checked post-stop restore"
-assert_contains "auto" "$(cat "$BAT_DIR/charge_behaviour.truth")" "uninstall live policy: final charge state is automatic"
-assert_rc_eq "$UNINSTALL_EXPECTED_TIMELINE" "$(cat "$UNINSTALL_TIMELINE")" "uninstall live policy: ordered stop-time and post-stop restoration events"
+for stop_fail in 1 0; do
+    if [ "$stop_fail" = "1" ]; then
+        stop_label="both stop restores fail"
+        mode_after_stop="inhibit-charge"
+    else
+        stop_label="both stop restores succeed"
+        mode_after_stop="auto"
+    fi
+    for poststop_fail in 0 1; do
+        case_label="uninstall live policy $stop_label, post-stop battery-full fail=$poststop_fail"
+        reset_installer_bat_ok
+        reset_systemctl 1
+        : > "$UNINSTALL_CONTROL_LOG"
+        : > "$UNINSTALL_TIMELINE"
+        FAKE_UNINSTALL_LIVE_POLICY=1 \
+            FAKE_UNINSTALL_STOP_BATTERY_FAIL="$stop_fail" \
+            UNINSTALL_POSTSTOP_BATTERY_FAIL="$poststop_fail" run_uninstaller
 
-# A specifically failing post-stop battery-full must make uninstall partial,
-# even though the daemon stopped cleanly and both battery-only stop attempts were
-# ignored by systemd.
-reset_installer_bat_ok
-reset_systemctl 1
-: > "$UNINSTALL_CONTROL_LOG"
-: > "$UNINSTALL_TIMELINE"
-FAKE_UNINSTALL_LIVE_POLICY=1 UNINSTALL_POSTSTOP_BATTERY_FAIL=1 run_uninstaller
-assert_rc_nonzero "$RUN_RC" "uninstall live policy post-stop failure: rc"
-assert_contains "partially removed" "$RUN_OUT" "uninstall live policy post-stop failure: partial status"
-assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall live policy post-stop failure: no clean status"
-assert_contains "inhibit-charge" "$(cat "$BAT_DIR/charge_behaviour.truth")" "uninstall live policy post-stop failure: inhibited state remains"
-assert_contains "Failed to restore automatic battery charging" "$RUN_OUT" "uninstall live policy post-stop failure: battery failure reported"
-assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall live policy post-stop failure: fan restoration still attempted"
+        if [ "$poststop_fail" = "0" ]; then
+            assert_rc_eq 0 "$RUN_RC" "$case_label: rc"
+            assert_contains "EC utilities removed." "$RUN_OUT" "$case_label: clean status"
+            assert_not_contains "partially removed" "$RUN_OUT" "$case_label: no partial status"
+            expected_truth="auto"
+        else
+            assert_rc_nonzero "$RUN_RC" "$case_label: rc"
+            assert_contains "partially removed" "$RUN_OUT" "$case_label: partial status"
+            assert_not_contains "EC utilities removed." "$RUN_OUT" "$case_label: no false success"
+            assert_contains "Failed to restore automatic battery charging" "$RUN_OUT" "$case_label: battery failure reported"
+            expected_truth="$mode_after_stop"
+        fi
+        assert_rc_eq "$expected_truth" "$(cat "$BAT_DIR/charge_behaviour.truth")" "$case_label: exact final charge truth"
+        if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+            fail "$case_label: service unexpectedly still active"
+        else
+            ok
+        fi
+        if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] || [ -e "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled" ]; then
+            fail "$case_label: service unexpectedly still enabled"
+        else
+            ok
+        fi
+        assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "$case_label: fan restoration attempted"
+        assert_rc_eq "$UNINSTALL_EXPECTED_TIMELINE" "$(cat "$UNINSTALL_TIMELINE")" "$case_label: ordered stop and post-stop timeline"
+    done
+done
 
 prepare_live_policy_rollback() {
     reset_installer_bat_ok
