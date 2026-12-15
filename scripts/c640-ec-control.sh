@@ -385,7 +385,7 @@ _warn_daemon_will_reapply() {
     # One-shot full/idle changes are undone by a running daemon, which
     # re-applies its startup-captured limit within one interval.
     if command -v systemctl > /dev/null 2>&1 && systemctl is-active --quiet c640-battery-limit.service; then
-        log_warn "c640-battery-limit service is active and will re-apply its captured limit within one interval, undoing this one-shot change; stop the service FIRST (sudo systemctl stop c640-battery-limit), then re-run this command for it to persist. Order matters: stopping restores normal charging (auto) via ExecStop/the daemon TERM trap, so a battery-idle issued before the stop is undone by it and must be re-run after."
+        log_warn "c640-battery-limit service is active and will re-apply its captured limit within one interval, undoing this one-shot change; stop the service FIRST (sudo systemctl stop c640-battery-limit), then re-run this command for it to persist. Stopping attempts best-effort auto restoration via ExecStop and the daemon TERM trap; successful stop does not confirm auto and may undo battery-idle. Stop first, then re-run this command and check its result."
     fi
 }
 
@@ -513,7 +513,7 @@ daemon_battery_limit() {
     _DAEMON_SLEEP_PID=""
     cleanup_daemon() {
         trap '' SIGTERM SIGINT SIGHUP
-        log_info "Stopping battery daemon; restoring normal charging..."
+        log_info "Stopping battery daemon; attempting best-effort restore to auto..."
         local cleanup_sleep_pid="$_DAEMON_SLEEP_PID"
         _DAEMON_SLEEP_PID=""
         if [ -n "$cleanup_sleep_pid" ]; then

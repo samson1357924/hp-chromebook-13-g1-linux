@@ -388,10 +388,8 @@ case "$cmd" in
         rm -f "$state/enabled" "$state/runtime-enabled"
         if [ "$now" -eq 1 ]; then
             if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ] && [ -e "$state/active" ]; then
-                # Model the final policy evaluation racing with the uninstall's
-                # first one-shot restoration, followed by the two best-effort
-                # ExecStop and TERM-trap restoration attempts against shared
-                # EC state.
+                # Reassert policy at disable --now to undo any premature
+                # restore, then model the best-effort ExecStop and TERM attempts.
                 printf 'inhibit-charge\n' > "$C640_BAT0_DIR/charge_behaviour.truth"
                 printf '[inhibit-charge] auto force-discharge\n' > "$C640_BAT0_DIR/charge_behaviour"
                 printf 'systemctl-disable-now\npolicy-reassert\n' >> "${UNINSTALL_TIMELINE:?}"
@@ -2136,6 +2134,8 @@ assert_contains "stop the service" "$RUN_OUT" "battery-full with active daemon: 
 assert_contains "FIRST" "$RUN_OUT" "battery-full with active daemon: stop-first ordering"
 assert_contains "then re-run this command" "$RUN_OUT" "battery-full with active daemon: re-run after stop"
 assert_contains "ExecStop" "$RUN_OUT" "battery-full with active daemon: stop restore warning"
+assert_contains "best-effort auto restoration" "$RUN_OUT" "battery-full with active daemon: stop restoration is best-effort"
+assert_contains "successful stop does not confirm auto" "$RUN_OUT" "battery-full with active daemon: stop success does not confirm auto"
 
 reset_bat
 set_behaviour "[inhibit-charge] auto"
@@ -2156,6 +2156,9 @@ assert_contains "stop the service" "$RUN_OUT" "battery-idle with active daemon: 
 assert_contains "FIRST" "$RUN_OUT" "battery-idle with active daemon: stop-first ordering"
 assert_contains "then re-run this command" "$RUN_OUT" "battery-idle with active daemon: re-run after stop"
 assert_contains "ExecStop" "$RUN_OUT" "battery-idle with active daemon: stop restore warning"
+assert_contains "best-effort auto restoration" "$RUN_OUT" "battery-idle with active daemon: stop restoration is best-effort"
+assert_contains "successful stop does not confirm auto" "$RUN_OUT" "battery-idle with active daemon: stop success does not confirm auto"
+assert_contains "may undo battery-idle" "$RUN_OUT" "battery-idle with active daemon: stop may undo idle"
 
 reset_bat
 set_behaviour "[auto] inhibit-charge"
@@ -3645,8 +3648,8 @@ if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ]; then
             && [ "${UNINSTALL_POSTSTOP_BATTERY_FAIL:-0}" = "1" ]; then
             exit 1
         fi
-        # A pre-stop success is intentionally undone by the policy
-        # writer at disable --now; a post-stop success is the final restore.
+        # A premature write would be overwritten by the simulated daemon
+        # during disable --now.
         printf 'auto\n' > "$C640_BAT0_DIR/charge_behaviour.truth"
         printf '[auto] inhibit-charge force-discharge\n' > "$C640_BAT0_DIR/charge_behaviour"
     fi

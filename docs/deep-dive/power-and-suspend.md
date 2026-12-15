@@ -23,8 +23,10 @@ Chell exposes `[s2idle] deep` (s2idle default, deep available; no hardware S0ix 
   effective. A missing/stale marker or mismatched limit fails installation;
   inspect `systemctl cat c640-battery-limit.service` (including drop-ins) and
   `journalctl -u c640-battery-limit` rather than removing local overrides.
-  For a manual battery-full/idle mode, stop the service first, then issue
-  the command (stopping itself restores automatic charging).
+  For a manual battery-full/idle mode, stop the service first, then run the
+  chosen command and check its result. Stopping attempts to restore automatic
+  charging on a best-effort basis; successful `systemctl stop` alone does not
+  confirm that restoration.
 - Keyboard backlight follow idle (opt-in): `power/kbd-follow-idle.sh` +
   `power/systemd/user/kbd-backlight-follow-idle.service`
   — enabled via `./ec/install-ec.sh --enable-kbd-follow-idle`
