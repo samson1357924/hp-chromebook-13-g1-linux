@@ -384,7 +384,20 @@ jobs:
           # are walked via /proc (procps is not installed in the minimal
           # container). Absence of a matching ancestor still exits 137 so
           # the injection is deterministic.
-          if [ -f "$STATE/kill-on-$verb" ]; then
+          # daemon-reload is two-phase with the merged lib: rollback_component
+          # calls it inside python BEFORE writing the reduced manifest, while
+          # the graphics script calls it again AFTER rollback (post-apply).
+          # For that verb only, wait for the second invocation so the kill
+          # lands in the intended window (records consumed, journal still
+          # authoritative). calls.log already has the current line appended.
+          kill_now=1
+          if [ "$verb" = "daemon-reload" ]; then
+              dr_count="$(grep -c '^daemon-reload ' "$STATE/calls.log" 2>/dev/null || true)"
+              if [ -z "$dr_count" ] || [ "$dr_count" -lt 2 ]; then
+                  kill_now=0
+              fi
+          fi
+          if [ -f "$STATE/kill-on-$verb" ] && [ "$kill_now" -eq 1 ]; then
               echo "stub systemd interruption injection: kill -9 on $verb" >&2
               kill_pids=""
               pid="${PPID:-1}"
@@ -1396,10 +1409,15 @@ jobs:
           fi
           cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
           cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
-          # I-b: kill at the post-rollback daemon-reload, after the lib
-          # consumed the manifest records and restored the sentinels but
-          # before the authoritative post-apply re-enables/starts. Only
-          # the journal can carry the desired state across this window.
+          # I-b: kill at graphics' post-rollback daemon-reload (the SECOND
+          # daemon-reload). With the merged two-phase lib, the first one
+          # belongs to rollback_component's python process and happens
+          # BEFORE it writes the reduced manifest; killing there would find
+          # unconsumed graphics records (old timestamps) still present.
+          # Waiting for the second reload puts the kill after the lib has
+          # consumed the records/restored the sentinels, but before the
+          # authoritative post-apply re-enables/starts, so the manifest is
+          # already drained and only the journal carries the desired state.
           seed_i_case
           : > /tmp/systemctl-state/kill-on-daemon-reload
           rc=0
