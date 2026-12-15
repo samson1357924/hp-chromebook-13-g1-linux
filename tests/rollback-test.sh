@@ -9925,7 +9925,7 @@ EOF
 #     symlink-spelled baseline in (d-iii) is a deliberate fail-closed
 #     semantic: it is not remapped to its referent and needs manual
 #     manifest repair. (b), the write-fault retry under this same
-#     parent transition, is deferred to Phase 2 and not tested here.
+#     parent transition, is covered separately by #102 (Phase 2).
 # ---------------------------------------------------------------------------
 test_rollback_baseline_parent_dir_transition() {
     local sandbox manifest rc remaining counts quarantined
@@ -10231,6 +10231,239 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 102. R54-22 acceptance (b): final-manifest-write failure under a
+#     parent-dir -> symlink transition. The protective write durably
+#     baselines the child at the literal "$sb/A/f" before A (a real
+#     dir) is restored from its symlink backup to B; the injected
+#     final-write failure therefore leaves every record baselined and
+#     the child unquarantined on disk, so the retry must drift-refuse
+#     the child against that stored baseline (read lexically, never
+#     re-resolved to B/f) instead of deleting the B/f sentinel. B1 is
+#     the same-component ("demo") shape with a sibling file + service
+#     and a third run pinning the persisted quarantine; B2 splits the
+#     parent and child records across components.
+# ---------------------------------------------------------------------------
+test_rollback_baseline_parent_transition_writefault() {
+    local sandbox manifest rc attempts disk quarantined
+
+    setup_parent_transition_writefault_base() {
+        mkdir -p "$sandbox/A" "$sandbox/B" \
+            "$sandbox/backups/tsA$sandbox" "$sandbox/manifest"
+        echo "CUSTOM-A" > "$sandbox/A/f"
+        echo "SENTINEL-B" > "$sandbox/B/f"
+        ln -s "$sandbox/B" "$sandbox/backups/tsA$sandbox/A"
+        install_systemctl_state_stub "$sandbox"
+        install_manifest_replace_guard "$sandbox"
+        : > "$sandbox/systemctl.log"
+        : > "$sandbox/replace-guard.log"
+    }
+
+    # B1 same-component: demo owns the parent A record (real dir,
+    # symlink backup to B), the created child A/f, a valid sibling
+    # etc/other.conf, and sibling.service (was_enabled/was_active
+    # false/false). Run 1 fails only the final manifest write: the
+    # protective write has already durably baselined every record
+    # (child at the literal "$sb/A/f"), the in-memory drift
+    # quarantine for the child is lost with the failed final write,
+    # and the disk manifest keeps all records + the service.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    setup_parent_transition_writefault_base
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsO$sandbox/etc"
+    echo "CUSTOM-OTHER" > "$sandbox/etc/other.conf"
+    echo "ORIGINAL" > "$sandbox/backups/tsO$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A"},
+    {"target": f"{sb}/A/f", "component": "demo", "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/other.conf", "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsO{sb}/etc/other.conf"},
+]
+services = [{"name": "sibling.service", "component": "demo",
+             "was_enabled": False, "was_active": False}]
+json.dump({"version": "2.0", "records": records, "services": services,
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=2
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "parent-transition writefault B1 run1 final: rollback fails (rc=1)"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "parent-transition writefault B1 run1 final: write failure is reported"
+    assert_contains "$sandbox/A/f changed during rollback" "$(cat "$sandbox/out.txt")" "parent-transition writefault B1 run1 final: in-run drift reported for the child"
+    assert_contains "(was $sandbox/A/f, now $sandbox/B/f" "$(cat "$sandbox/out.txt")" "parent-transition writefault B1 run1 final: drift contrasts the literal A/f baseline with the live B/f key"
+    assert_contains "engaged manifest=$manifest" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B1 run1 final: replace guard engaged in the rollback python"
+    assert_contains "result=pass-through" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B1 run1 final: protective replace passed through"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B1 run1 final: guard injected the final-write failure"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "2" "$attempts" "parent-transition writefault B1 run1 final: two manifest replaces attempted (protective pass, final injected)"
+    if [ -L "$sandbox/A" ] && [ "$(readlink "$sandbox/A")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "parent-transition writefault B1 run1 final: A restored to its backup symlink to B"
+    fi
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "parent-transition writefault B1 run1 final: sibling restored to ORIGINAL"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "parent-transition writefault B1 run1 final: B/f sentinel intact"
+    disk="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["records"]; by={x["target"]: x for x in r if isinstance(x, dict)}; rec=by.get(sys.argv[2], {}); svcs=d.get("services", []); print(len(r), len(svcs), sum(1 for x in r if isinstance(x, dict) and "_canonical_key" in x), rec.get("_canonical_key"), "_rollback_quarantine" in rec, sys.argv[3] in by, sys.argv[4] in by, any(isinstance(s, dict) and s.get("name") == "sibling.service" for s in svcs))' "$manifest" "$sandbox/A/f" "$sandbox/A" "$sandbox/etc/other.conf")"
+    assert_eq "3 1 3 $sandbox/A/f False True True True" "$disk" "parent-transition writefault B1 run1 final: disk manifest keeps parent+child+sibling records and the service, all baselined, child unquarantined"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "parent-transition writefault B1 run1 final: no manifest .tmp leftover"
+    fi
+    assert_no_match_in_files 'Traceback' "parent-transition writefault B1 run1 final: no traceback" "$sandbox/out.txt"
+
+    # B1 run 2: no injection. Every record is already baselined, so
+    # no protective write runs and only the final replace is
+    # attempted. The child on disk is NOT yet quarantined (run 1's
+    # final write failed), so the quarantine branch does not
+    # preempt: drift is reported again against the stored literal
+    # baseline, the child is drift-quarantined, and the parent,
+    # sibling, and service records are consumed.
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=0
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "parent-transition writefault B1 run2 retry: rollback fails (rc=1)"
+    assert_contains "$sandbox/A/f changed during rollback" "$(cat "$sandbox/out.txt")" "parent-transition writefault B1 run2 retry: drift re-reported (child not yet quarantined on disk, so the quarantine branch does not preempt)"
+    assert_contains "(was $sandbox/A/f, now $sandbox/B/f" "$(cat "$sandbox/out.txt")" "parent-transition writefault B1 run2 retry: drift contrasts the stored literal A/f baseline with the live B/f key"
+    assert_contains "remove _rollback_quarantine and _canonical_key" "$(cat "$sandbox/out.txt")" "parent-transition writefault B1 run2 retry: repair instruction names both removals"
+    assert_contains "engaged manifest=$manifest" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B1 run2 retry: replace guard engaged in the rollback python"
+    assert_contains "result=pass-through" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B1 run2 retry: no failure injected"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "1" "$attempts" "parent-transition writefault B1 run2 retry: only the final manifest replace attempted (no protective rewrite)"
+    if [ -L "$sandbox/A" ] && [ "$(readlink "$sandbox/A")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "parent-transition writefault B1 run2 retry: A still a symlink to B"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "parent-transition writefault B1 run2 retry: B/f sentinel intact (not deleted as created)"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/A/f")" "parent-transition writefault B1 run2 retry: A/f through the symlink still reads the sentinel intact"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/other.conf")" "parent-transition writefault B1 run2 retry: sibling still ORIGINAL"
+    quarantined="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), rec.get("target") == sys.argv[2], q.get("reason"), q.get("key"), rec.get("_canonical_key"), len(d.get("services", [])))' "$manifest" "$sandbox/A/f")"
+    assert_eq "1 True drift $sandbox/A/f $sandbox/A/f 0" "$quarantined" "parent-transition writefault B1 run2 retry: parent+sibling+service consumed; sole remaining child drift-quarantined keyed and baselined by the literal A/f"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "parent-transition writefault B1 run2 retry: no manifest .tmp leftover"
+    fi
+    assert_no_match_in_files 'Traceback' "parent-transition writefault B1 run2 retry: no traceback" "$sandbox/out.txt"
+
+    # B1 run 3: the persisted quarantine now preempts the drift
+    # check - the refusal is the unchanged quarantined record, no
+    # drift is re-reported, nothing changes (so no manifest replace
+    # is attempted at all), and the sentinel stays intact.
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=0
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "parent-transition writefault B1 run3 quarantined: rollback fails (rc=1)"
+    assert_contains "quarantined record for target $sandbox/A/f" "$(cat "$sandbox/out.txt")" "parent-transition writefault B1 run3 quarantined: quarantined refusal is reported"
+    assert_no_match_in_files 'changed during rollback|Traceback' "parent-transition writefault B1 run3 quarantined: quarantine branch preempts any drift re-report, no traceback" "$sandbox/out.txt"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "0" "$attempts" "parent-transition writefault B1 run3 quarantined: no manifest replace attempted (nothing changed)"
+    if [ -L "$sandbox/A" ] && [ "$(readlink "$sandbox/A")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "parent-transition writefault B1 run3 quarantined: A still a symlink to B"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "parent-transition writefault B1 run3 quarantined: B/f sentinel still intact"
+    quarantined="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["records"]; rec=r[0] if len(r) == 1 and isinstance(r[0], dict) else {}; q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; print(len(r), rec.get("target") == sys.argv[2], q.get("reason"), q.get("key"), rec.get("_canonical_key"), len(d.get("services", [])))' "$manifest" "$sandbox/A/f")"
+    assert_eq "1 True drift $sandbox/A/f $sandbox/A/f 0" "$quarantined" "parent-transition writefault B1 run3 quarantined: child remains the sole drift-quarantined record"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "parent-transition writefault B1 run3 quarantined: no manifest .tmp leftover"
+    fi
+
+    # B2 cross-component, fresh sandbox: the parent component owns
+    # A (backup symlink to B), the child component owns the created
+    # A/f. The parent run fails only its final write, leaving the
+    # child record durably baselined at the literal "$sb/A/f" and
+    # unmarked; the child run must then drift-quarantine it instead
+    # of deleting the B/f sentinel through the flipped A.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    setup_parent_transition_writefault_base
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/A", "component": "parent", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/A"},
+    {"target": f"{sb}/A/f", "component": "child", "was_existing": False, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=2
+        source "$1/lib/backup.sh"
+        rollback_component "parent"
+    ')"
+    assert_eq "1" "$rc" "parent-transition writefault B2 parent run1 final: rollback fails (rc=1)"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "parent-transition writefault B2 parent run1 final: write failure is reported"
+    assert_contains "engaged manifest=$manifest" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B2 parent run1 final: replace guard engaged in the rollback python"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B2 parent run1 final: guard injected the final-write failure"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "2" "$attempts" "parent-transition writefault B2 parent run1 final: two manifest replaces attempted (protective pass, final injected)"
+    assert_no_match_in_files 'changed during rollback|Traceback' "parent-transition writefault B2 parent run1 final: no drift refusal against the unselected child record, no traceback" "$sandbox/out.txt"
+    if [ -L "$sandbox/A" ] && [ "$(readlink "$sandbox/A")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "parent-transition writefault B2 parent run1 final: A restored to its backup symlink to B"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "parent-transition writefault B2 parent run1 final: B/f sentinel intact"
+    disk="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["records"]; by={x["target"]: x for x in r if isinstance(x, dict)}; rec=by.get(sys.argv[2], {}); print(len(r), rec.get("_canonical_key"), "_rollback_quarantine" in rec, sys.argv[3] in by, by.get(sys.argv[3], {}).get("_canonical_key"))' "$manifest" "$sandbox/A/f" "$sandbox/A")"
+    assert_eq "2 $sandbox/A/f False True $sandbox/A" "$disk" "parent-transition writefault B2 parent run1 final: disk manifest keeps parent and child, child baselined at the literal A/f and unmarked"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "parent-transition writefault B2 parent run1 final: no manifest .tmp leftover"
+    fi
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=0
+        source "$1/lib/backup.sh"
+        rollback_component "child"
+    ')"
+    assert_eq "1" "$rc" "parent-transition writefault B2 child run: drift-refused rollback fails (rc=1)"
+    assert_contains "$sandbox/A/f changed during rollback" "$(cat "$sandbox/out.txt")" "parent-transition writefault B2 child run: drift against the stored literal baseline is reported"
+    assert_contains "(was $sandbox/A/f, now $sandbox/B/f" "$(cat "$sandbox/out.txt")" "parent-transition writefault B2 child run: drift contrasts the stored A/f baseline with the live B/f key"
+    assert_contains "engaged manifest=$manifest" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B2 child run: replace guard engaged in the rollback python"
+    assert_contains "result=pass-through" "$(cat "$sandbox/replace-guard.log")" "parent-transition writefault B2 child run: no failure injected"
+    attempts="$(grep -c '^attempt ' "$sandbox/replace-guard.log" || true)"
+    assert_eq "1" "$attempts" "parent-transition writefault B2 child run: only the final manifest replace attempted"
+    assert_no_match_in_files 'Traceback' "parent-transition writefault B2 child run: no traceback" "$sandbox/out.txt"
+    if [ -L "$sandbox/A" ] && [ "$(readlink "$sandbox/A")" = "$sandbox/B" ]; then
+        ok
+    else
+        fail "parent-transition writefault B2 child run: A still a symlink to B"
+    fi
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/B/f")" "parent-transition writefault B2 child run: B/f sentinel intact (not deleted as created)"
+    assert_eq "SENTINEL-B" "$(cat "$sandbox/A/f")" "parent-transition writefault B2 child run: A/f through the symlink still reads the sentinel intact"
+    quarantined="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["records"]; by={x["target"]: x for x in r if isinstance(x, dict)}; rec=by.get(sys.argv[2], {}); q=rec.get("_rollback_quarantine") if isinstance(rec.get("_rollback_quarantine"), dict) else {}; parent=by.get(sys.argv[3], {}); print(len(r), q.get("reason"), q.get("key"), rec.get("_canonical_key"), sys.argv[3] in by, "_rollback_quarantine" in parent)' "$manifest" "$sandbox/A/f" "$sandbox/A")"
+    assert_eq "2 drift $sandbox/A/f $sandbox/A/f True False" "$quarantined" "parent-transition writefault B2 child run: child drift-quarantined keyed and baselined by the literal A/f, parent record kept unmarked"
+    if [ ! -e "$manifest.tmp" ] && [ ! -L "$manifest.tmp" ]; then
+        ok
+    else
+        fail "parent-transition writefault B2 child run: no manifest .tmp leftover"
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -10322,6 +10555,7 @@ run_test test_rollback_manifest_replace_failure
 run_test test_baseline_consumers
 run_test test_baseline_canonical_cross_and_writer_guards
 run_test test_rollback_baseline_parent_dir_transition
+run_test test_rollback_baseline_parent_transition_writefault
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest
