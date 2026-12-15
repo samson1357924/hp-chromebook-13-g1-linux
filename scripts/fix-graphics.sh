@@ -337,17 +337,23 @@ graphics_manifest_file() {
 # svc_was_enabled/svc_was_active (only when a graphics service record
 # for chell-cdclk-fix.service exists) and unit_was_existing (only
 # when a record for the unit target exists; first match wins).
-# Exit 3 = manifest unparseable, exit 4 = a matching record is
-# malformed (was_enabled/was_active/was_existing not boolean).
+# Exit 3 = manifest unparseable or not a regular file (a lexisting
+# FIFO/directory/dangling symlink is corrupt, never absent, and is
+# never opened), exit 4 = a matching record is malformed
+# (was_enabled/was_active/was_existing not boolean).
 # Runner selection (Stage R4): direct python3 when the file is
-# readable or provably absent (manifest dir searchable and the
-# entry does not exist), else `sudo python3` when passwordless sudo
-# confirms the entry exists -- this covers a root-owned 0700
+# readable or provably absent (manifest dir searchable and neither
+# -e nor -L matches), else `sudo python3` when passwordless sudo
+# confirms the entry exists via `test -e` OR `test -L` (the -L arm
+# covers a dangling symlink, which -e misses; mirrors
+# lib/backup.sh path_absent) -- this covers a root-owned 0700
 # manifest dir, where a non-root caller's direct
-# os.path.exists() fails on EACCES and would otherwise silently
-# report "absent". Falls back to direct python3 when sudo cannot
-# confirm existence (residual: absent-on-EACCES can only occur
-# when sudo is unavailable).
+# os.path.lexists() fails on EACCES and would otherwise silently
+# report "absent" (a dangling link would then escape the exit-3
+# lexists/isfile guard below). Falls back to direct python3 when
+# sudo cannot confirm existence (residual: absent-on-EACCES can
+# only occur when sudo is unavailable or cannot confirm, so a
+# dangling link in a 0700 dir then still reads absent).
 graphics_capture_manifest_service_state() {
     local manifest_file="$1"
     local target_service_file="$2"
@@ -358,7 +364,7 @@ graphics_capture_manifest_service_state() {
         py_runner=(python3)
     elif [ -d "$manifest_dir" ] && [ -x "$manifest_dir" ] && [ ! -e "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
         py_runner=(python3)
-    elif sudo -n true 2> /dev/null && sudo -n test -e "$manifest_file" 2> /dev/null; then
+    elif sudo -n true 2> /dev/null && { sudo -n test -e "$manifest_file" 2> /dev/null || sudo -n test -L "$manifest_file" 2> /dev/null; }; then
         py_runner=(sudo python3)
     else
         py_runner=(python3)
@@ -368,10 +374,12 @@ graphics_capture_manifest_service_state() {
 import json, os, sys
 
 manifest_path, service_file = sys.argv[1], sys.argv[2]
-if not os.path.exists(manifest_path):
+if not os.path.lexists(manifest_path):
     print("svc_record=0")
     print("unit_record=0")
     sys.exit(0)
+if not os.path.isfile(manifest_path):
+    sys.exit(3)
 try:
     with open(manifest_path) as f:
         data = json.load(f)
@@ -674,7 +682,7 @@ graphics_pending_regen_file() {
 graphics_pending_regen_exists() {
     local pending_file
     pending_file="$(graphics_pending_regen_file)"
-    if [ -e "$pending_file" ]; then
+    if [ -e "$pending_file" ] || [ -L "$pending_file" ]; then
         return 0
     fi
     return 1
@@ -693,49 +701,81 @@ graphics_pending_regen_write() {
             return 1
         fi
     fi
+    # Refuse a non-regular destination or staging name upfront (real
+    # directory, FIFO, or directory symlink): a plain rename would move
+    # the staged file INTO a directory destination instead of replacing
+    # it and then report success on the directory's existence. Regular
+    # files, symlinks to regular files, and dangling symlinks are
+    # allowed -- the rename below replaces the link itself.
+    if ! graphics_refuse_nonregular "$pending_file" "pending GRUB/boot regeneration marker"; then
+        log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+        return 1
+    fi
+    if ! graphics_refuse_nonregular "$pending_tmp" "staging file"; then
+        log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+        return 1
+    fi
     if [ -w "$pending_dir" ]; then
+        # Sweep a stale staging NAME first (regular file or symlink):
+        # writing through a planted symlink at the predictable tmp
+        # name would scribble on its referent instead of the stage.
+        if [ -e "$pending_tmp" ] || [ -L "$pending_tmp" ]; then
+            if ! rm -f "$pending_tmp" 2> /dev/null; then
+                log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+                return 1
+            fi
+        fi
         if ! printf '%s\n' "pending" > "$pending_tmp" 2> /dev/null; then
             rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
             return 1
         fi
-        if ! mv "$pending_tmp" "$pending_file" 2> /dev/null; then
+        if ! mv -fT "$pending_tmp" "$pending_file" 2> /dev/null; then
             rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
             return 1
         fi
     else
+        if [ -e "$pending_tmp" ] || [ -L "$pending_tmp" ]; then
+            if ! sudo rm -f "$pending_tmp"; then
+                log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+                return 1
+            fi
+        fi
         if ! printf '%s\n' "pending" | sudo tee "$pending_tmp" > /dev/null; then
             sudo rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
             return 1
         fi
-        if ! sudo mv "$pending_tmp" "$pending_file"; then
+        if ! sudo mv -fT "$pending_tmp" "$pending_file"; then
             sudo rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
             return 1
         fi
     fi
-    if [ -e "$pending_file" ]; then
-        return 0
+    # Hermetic-safe success check (mirrors the atomic writers): fail
+    # only on an actual symlink or an existing non-regular path -- the
+    # log-only sudo stub may never materialise the destination.
+    if [ -L "$pending_file" ] || { [ -e "$pending_file" ] && [ ! -f "$pending_file" ]; }; then
+        log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
+        return 1
     fi
-    log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
-    return 1
+    return 0
 }
 
 graphics_pending_regen_clear() {
     local pending_file
     pending_file="$(graphics_pending_regen_file)"
-    if [ ! -e "$pending_file" ]; then
+    if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
         return 0
     fi
     if rm -f "$pending_file" 2> /dev/null; then
-        if [ ! -e "$pending_file" ]; then
+        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
             return 0
         fi
     fi
     if sudo rm -f "$pending_file"; then
-        if [ ! -e "$pending_file" ]; then
+        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
             return 0
         fi
     fi
@@ -773,7 +813,7 @@ graphics_pending_service_state_file() {
 graphics_pending_service_state_exists() {
     local pending_file
     pending_file="$(graphics_pending_service_state_file)"
-    if [ -e "$pending_file" ]; then
+    if [ -e "$pending_file" ] || [ -L "$pending_file" ]; then
         return 0
     fi
     return 1
@@ -840,34 +880,66 @@ graphics_pending_service_state_write() {
             return 1
         fi
     fi
+    # Refuse a non-regular destination or staging name upfront (real
+    # directory, FIFO, or directory symlink): a plain rename would move
+    # the staged file INTO a directory destination instead of replacing
+    # it and then report success on the directory's existence. Regular
+    # files, symlinks to regular files, and dangling symlinks are
+    # allowed -- the rename below replaces the link itself.
+    if ! graphics_refuse_nonregular "$pending_file" "pending service-state journal"; then
+        log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+        return 1
+    fi
+    if ! graphics_refuse_nonregular "$pending_tmp" "staging file"; then
+        log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+        return 1
+    fi
     if [ -w "$pending_dir" ]; then
+        # Sweep a stale staging NAME first (regular file or symlink):
+        # writing through a planted symlink at the predictable tmp
+        # name would scribble on its referent instead of the stage.
+        if [ -e "$pending_tmp" ] || [ -L "$pending_tmp" ]; then
+            if ! rm -f "$pending_tmp" 2> /dev/null; then
+                log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+                return 1
+            fi
+        fi
         if ! printf '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":%s,"desired_active":%s,"source":"%s","sanitize_delete":%s}\n' "$enabled_json" "$active_json" "$source" "$sanitize_json" > "$pending_tmp" 2> /dev/null; then
             rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
             return 1
         fi
-        if ! mv "$pending_tmp" "$pending_file" 2> /dev/null; then
+        if ! mv -fT "$pending_tmp" "$pending_file" 2> /dev/null; then
             rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
             return 1
         fi
     else
+        if [ -e "$pending_tmp" ] || [ -L "$pending_tmp" ]; then
+            if ! sudo rm -f "$pending_tmp"; then
+                log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+                return 1
+            fi
+        fi
         if ! printf '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":%s,"desired_active":%s,"source":"%s","sanitize_delete":%s}\n' "$enabled_json" "$active_json" "$source" "$sanitize_json" | sudo tee "$pending_tmp" > /dev/null; then
             sudo rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
             return 1
         fi
-        if ! sudo mv "$pending_tmp" "$pending_file"; then
+        if ! sudo mv -fT "$pending_tmp" "$pending_file"; then
             sudo rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
             return 1
         fi
     fi
-    if [ -e "$pending_file" ]; then
-        return 0
+    # Hermetic-safe success check (mirrors the atomic writers): fail
+    # only on an actual symlink or an existing non-regular path -- the
+    # log-only sudo stub may never materialise the destination.
+    if [ -L "$pending_file" ] || { [ -e "$pending_file" ] && [ ! -f "$pending_file" ]; }; then
+        log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
+        return 1
     fi
-    log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
-    return 1
+    return 0
 }
 
 graphics_pending_service_state_read() {
@@ -877,14 +949,18 @@ graphics_pending_service_state_read() {
     pending_dir="$(dirname "$pending_file")"
     # Same runner selection as graphics_capture_manifest_service_state:
     # direct python when the file is readable or provably absent, else
-    # sudo python3 when sudo confirms the entry exists (root-owned 0700
-    # manifest dir), falling back to direct python.
+    # sudo python3 when sudo confirms the entry exists via `test -e`
+    # OR `test -L` (root-owned 0700 manifest dir; the -L arm covers a
+    # dangling symlink, which -e misses), falling back to direct
+    # python. Residual: absent-on-EACCES can only occur when sudo is
+    # unavailable or cannot confirm, so a dangling link in a 0700 dir
+    # then still reads absent (rc 1) instead of malformed (rc 2).
     local -a py_runner=(python3)
     if [ -r "$pending_file" ]; then
         py_runner=(python3)
     elif [ -d "$pending_dir" ] && [ -x "$pending_dir" ] && [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
         py_runner=(python3)
-    elif sudo -n true 2> /dev/null && sudo -n test -e "$pending_file" 2> /dev/null; then
+    elif sudo -n true 2> /dev/null && { sudo -n test -e "$pending_file" 2> /dev/null || sudo -n test -L "$pending_file" 2> /dev/null; }; then
         py_runner=(sudo python3)
     else
         py_runner=(python3)
@@ -894,8 +970,10 @@ graphics_pending_service_state_read() {
 import json, os, sys
 
 pending_path = sys.argv[1]
-if not os.path.exists(pending_path):
+if not os.path.lexists(pending_path):
     sys.exit(1)
+if not os.path.isfile(pending_path):
+    sys.exit(2)
 try:
     with open(pending_path) as f:
         state = json.load(f)
@@ -928,16 +1006,16 @@ PYEOF
 graphics_pending_service_state_clear() {
     local pending_file
     pending_file="$(graphics_pending_service_state_file)"
-    if [ ! -e "$pending_file" ]; then
+    if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
         return 0
     fi
     if rm -f "$pending_file" 2> /dev/null; then
-        if [ ! -e "$pending_file" ]; then
+        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
             return 0
         fi
     fi
     if sudo rm -f "$pending_file"; then
-        if [ ! -e "$pending_file" ]; then
+        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
             return 0
         fi
     fi
@@ -1728,8 +1806,11 @@ uninstall_graphics() {
     # a sanitized-away contradictory record above falls through to
     # (b), so its derivation source reads fresh-install-default),
     # (b) a fresh-install unit record (unit record present with
-    # was_existing=0: the installer created the unit, so the original
-    # end-state is disabled/inactive), or (c) the explicit
+    # was_existing=0 and NO vendor unit present: the installer
+    # created the unit, so the original end-state is
+    # disabled/inactive; a vendor unit present excludes (b) even
+    # with was_existing=0, so such a unit with no service record
+    # falls through to the unowned path), or (c) the explicit
     # CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with NO unit
     # record (desired disabled/inactive). unit_tracked (has_target)
     # and any pending-regeneration marker are NOT ownership signals:
@@ -1763,7 +1844,7 @@ uninstall_graphics() {
         desired_enabled="$svc_was_enabled"
         desired_active="$svc_was_active"
         desired_source="manifest-service-record"
-    elif [ "$unit_record_present" = "1" ] && [ "$unit_was_existing" = "0" ]; then
+    elif [ "$unit_record_present" = "1" ] && [ "$unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
         svc_owned=1
         desired_enabled=0
         desired_active=0

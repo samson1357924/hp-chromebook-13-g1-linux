@@ -975,6 +975,13 @@ manifest_add_service() {
     python3 - "$MANIFEST_FILE" "$1" "$2" << 'PYEOF' || rec_rc=$?
 import json, os, sys
 mp, name, comp = sys.argv[1:4]
+# Faithful to the real lib's manifest_state classification (section
+# 14m): a lexisting non-regular path (FIFO/directory/dangling
+# symlink) is corrupt (rc 2), never absent and never opened --
+# opening a FIFO would hang forever. Absent stays rc 1;
+# symlink-to-regular proceeds to open below.
+if os.path.lexists(mp) and not os.path.isfile(mp):
+    sys.exit(2)
 if not os.path.exists(mp):
     sys.exit(1)
 try:
@@ -3081,10 +3088,38 @@ assert_file_not_contains "chmod 644 \"\$MODPROBE_CONF\"" "$GRAPHICS_SCRIPT" "R2 
 assert_file_not_contains "\"\$SCRIPT_DIR/fix-graphics.sh\" \"\$installed_script\"" "$GRAPHICS_SCRIPT" "R2 no direct worker install into destination"
 
 atomic_mv_count="$(grep -c 'sudo mv -fT' "$GRAPHICS_SCRIPT")"
-if [ "$atomic_mv_count" -eq 2 ]; then
+if [ "$atomic_mv_count" -eq 4 ]; then
     ok
 else
-    fail "Stage B expected 2 sudo mv -fT call sites, got $atomic_mv_count"
+    fail "Stage B expected 4 sudo mv -fT call sites (2 atomic writers + 2 journal/marker sudo branches), got $atomic_mv_count"
+fi
+# Journal/marker writers (Stage 3): every pending rename is -fT (2
+# direct + 2 sudo) so a directory-symlink destination is replaced
+# itself, never entered; no plain pending rename remains. The pin
+# patterns match code lines only (no comment carries these strings).
+pending_mv_count="$(grep -cF 'mv -fT "$pending_tmp" "$pending_file"' "$GRAPHICS_SCRIPT")"
+if [ "$pending_mv_count" -eq 4 ]; then
+    ok
+else
+    fail "Stage 3 expected 4 pending mv -fT call sites (2 direct + 2 sudo), got $pending_mv_count"
+fi
+pending_plain_mv_count="$(grep -cF 'mv "$pending_tmp"' "$GRAPHICS_SCRIPT" || true)"
+if [ "$pending_plain_mv_count" -eq 0 ]; then
+    ok
+else
+    fail "Stage 3 expected 0 plain pending mv call sites, got $pending_plain_mv_count"
+fi
+# Runner probes (Stage 3 fixer): the capture and journal-read sudo
+# runners must confirm existence via test -L as well as test -e, so a
+# dangling symlink in a root-owned 0700 dir selects sudo python3
+# (where lexists/isfile classify it corrupt) instead of falling back
+# to a direct python3 that reads it absent on EACCES. Exactly the 2
+# code call sites; comment lines are excluded from the count.
+runner_l_probe_count="$(grep -F 'sudo -n test -L' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
+if [ "$runner_l_probe_count" -eq 2 ]; then
+    ok
+else
+    fail "Stage 3 expected 2 sudo -n test -L runner probes (capture + journal read), got $runner_l_probe_count"
 fi
 postcheck_count="$(grep -c 'not a regular file after atomic replace' "$GRAPHICS_SCRIPT")"
 if [ "$postcheck_count" -eq 2 ]; then
@@ -3632,6 +3667,349 @@ if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active"
 else
     fail "14i retry must end enabled+active"
 fi
+
+# ---------------------------------------------------------------------------
+# 14j-m. Stage 3 (round 6): vendor-unit exclusion from derivation
+#     branch (b), journal/marker destination hardening, and bounded
+#     non-regular reads. Flag-seeded like sections 9/10/14a-i, so
+#     every case is host-independent. Note on reachability: the
+#     uninstall journal READ runs before any write, so a directory
+#     or directory-symlink at the journal path aborts at the F3a
+#     read guard (malformed, rc 2) and a symlink to a regular file
+#     holding valid journal JSON loads authoritatively (the writer
+#     is skipped on journal-loaded runs). The writer-side refuse /
+#     rename-replacement is therefore pinned hermetically through
+#     the marker writer (which has no read intercept) in 14l(iii-iv)
+#     and statically in section 12f; the journal writer refuse is
+#     defence in depth for a path swapped between read and write.
+# ---------------------------------------------------------------------------
+
+# 14j Vendor derivation (b) unowned: a vendor unit present plus a
+#     was_existing=0 unit record and NO service record must NOT be
+#     derived installer-created (section 10d pins the vendor+svc
+#     record precedence path, unchanged). The service is left
+#     completely untouched (no stop/disable, no journal), while
+#     rollback and regeneration still run and consume the records.
+reset_rc2_state
+mkdir -p "$SANDBOX/vendor-systemd"
+printf '[Unit]\nDescription=vendor fixture\n' > "$SANDBOX/vendor-systemd/chell-cdclk-fix.service"
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [],
+  "groups": []
+}
+JSON
+RUN_OUT="$(CROS_GRAPHICS_VENDOR_UNIT_DIRS="$SANDBOX/vendor-systemd" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14j vendor-unit was_existing=0 no-svc-record uninstall"
+assert_run_contains "no captured original service state" "14j unowned warning present"
+assert_run_contains "verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service'" "14j manual-verify wording"
+assert_no_service_mutations "14j vendor unit falls through branch (b) unowned: no stop/disable"
+assert_journal_absent "14j unowned service never gets a journal"
+assert_rollback_called "14j rollback still performed"
+assert_manifest_graphics_clean "14j records consumed by rollback"
+assert_pending_marker_absent "14j marker cleared after regen success"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14j enabled+active flags must survive untouched (unowned vendor unit)"
+fi
+
+# 14k Journal destination is a directory: the uninstall aborts rc 1
+#     before marker/quiesce/rollback, writes nothing into the
+#     directory, and leaves the svc record intact. (The F3a read
+#     guard classifies a directory journal as malformed before the
+#     writer is reached; see the block note above.)
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+mkdir "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14k journal-path-directory uninstall aborts"
+assert_run_contains "pending service-state journal" "14k journal problem wording"
+assert_run_contains "is malformed" "14k journal directory read-malformed wording"
+assert_run_contains "Aborting before any rollback/removal/regeneration" "14k abort-before-mutation wording"
+if [ -d "$JOURNAL_FILE" ] && [ -z "$(find "$JOURNAL_FILE" -mindepth 1 -print -quit)" ]; then
+    ok
+else
+    fail "14k journal directory destination must stay empty"
+fi
+assert_no_service_mutations "14k no stop/disable on journal directory"
+assert_rollback_absent "14k no rollback on journal directory"
+assert_manifest_svc_record true true "14k svc record intact on journal directory abort"
+assert_pending_marker_absent "14k read abort precedes the marker write"
+rmdir "$JOURNAL_FILE"
+
+# 14k (marker) Marker destination is a directory: the marker writer
+#     refuses upfront, records nothing inside the directory, and
+#     aborts rc 1 before capture/rollback with records intact. The
+#     old plain rename moved the stage INTO the directory and then
+#     reported success on its existence.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+mkdir "$PENDING_REGEN_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14k marker-path-directory uninstall aborts"
+assert_run_contains "Refusing to replace" "14k marker directory refusal wording"
+assert_run_contains "Failed to record pending GRUB/boot regeneration in $PENDING_REGEN_FILE; aborting before editing the boot configuration." "14k marker not-recorded wording"
+if [ -d "$PENDING_REGEN_FILE" ] && [ -z "$(find "$PENDING_REGEN_FILE" -mindepth 1 -print -quit)" ]; then
+    ok
+else
+    fail "14k marker directory destination must stay empty"
+fi
+assert_no_service_mutations "14k marker directory: no stop/disable"
+assert_rollback_absent "14k marker directory: no rollback"
+assert_manifest_svc_record true true "14k marker directory: svc record intact"
+assert_journal_absent "14k marker directory abort precedes derivation/journal write"
+rmdir "$PENDING_REGEN_FILE"
+
+# 14l(i) Journal symlink to a directory: read-malformed rc 1 abort,
+#     referent directory untouched and empty, no mutation.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+mkdir -p "$SANDBOX/journal-referent-dir"
+ln -s "$SANDBOX/journal-referent-dir" "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14l(i) journal symlink-to-directory uninstall aborts"
+assert_run_contains "is malformed" "14l(i) journal symlink-to-directory read-malformed wording"
+if [ -d "$SANDBOX/journal-referent-dir" ] && [ -z "$(find "$SANDBOX/journal-referent-dir" -mindepth 1 -print -quit)" ]; then
+    ok
+else
+    fail "14l(i) referent directory must stay empty"
+fi
+assert_no_service_mutations "14l(i) no stop/disable on journal symlink-to-directory"
+assert_rollback_absent "14l(i) no rollback on journal symlink-to-directory"
+assert_manifest_svc_record true true "14l(i) svc record intact"
+assert_pending_marker_absent "14l(i) read abort precedes the marker write"
+rm -f "$JOURNAL_FILE"
+
+# 14l(ii) Journal symlink to a victim regular file holding valid
+#     journal JSON: the read loads it authoritatively through the
+#     link (writer skipped on a journal-loaded run), the §9k-shaped
+#     flow proceeds rc0, the clear at the end removes the LINK (not
+#     the referent), and the victim bytes are unchanged.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+printf '%s\n' '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":true,"desired_active":true,"source":"manifest-service-record","sanitize_delete":false}' > "$SANDBOX/journal-victim"
+cp "$SANDBOX/journal-victim" "$SANDBOX/journal-victim.saved"
+ln -s "$SANDBOX/journal-victim" "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14l(ii) journal symlink-to-victim-valid uninstall proceeds"
+assert_run_contains "Resuming interrupted uninstall from pending service-state journal" "14l(ii) valid journal loaded through the symlink"
+if cmp -s "$SANDBOX/journal-victim" "$SANDBOX/journal-victim.saved"; then
+    ok
+else
+    fail "14l(ii) victim content must be byte-unchanged"
+fi
+if [ ! -e "$JOURNAL_FILE" ] && [ ! -L "$JOURNAL_FILE" ]; then
+    ok
+else
+    fail "14l(ii) journal link must be cleared at end (link removed, not left as a symlink)"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14l(ii) must end enabled+active"
+fi
+assert_manifest_svc_absent "14l(ii) svc record consumed"
+
+# 14l(iii) Marker symlink to a victim regular file: the marker
+#     writer replaces the LINK itself (regular file, content
+#     "pending") and never writes through to the victim. Run 1
+#     injects a regen failure so the marker is retained for
+#     inspection; the retry regenerates and clears it.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+printf 'victim-sentinel\n' > "$SANDBOX/marker-victim"
+cp "$SANDBOX/marker-victim" "$SANDBOX/marker-victim.saved"
+ln -s "$SANDBOX/marker-victim" "$PENDING_REGEN_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_SUDO_FAIL_PATTERN='*grub*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14l(iii) marker symlink-to-victim regen-fail uninstall"
+if [ -f "$PENDING_REGEN_FILE" ] && [ ! -L "$PENDING_REGEN_FILE" ]; then
+    ok
+else
+    fail "14l(iii) marker must be a regular file (link replaced), not the planted symlink"
+fi
+assert_pending_marker_content "pending" "14l(iii) marker content after symlink replacement"
+if cmp -s "$SANDBOX/marker-victim" "$SANDBOX/marker-victim.saved"; then
+    ok
+else
+    fail "14l(iii) victim content must be byte-unchanged (no write-through)"
+fi
+assert_rollback_called "14l(iii) rollback performed after marker symlink replacement"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14l(iii) retry uninstall regenerates and clears"
+assert_pending_marker_absent "14l(iii) retry clears marker"
+if cmp -s "$SANDBOX/marker-victim" "$SANDBOX/marker-victim.saved"; then
+    ok
+else
+    fail "14l(iii) victim content must stay byte-unchanged after retry"
+fi
+
+# 14l(iv) Marker symlink to a directory: the writer refuses upfront
+#     rc 1 before rollback, the referent stays empty, and records
+#     are intact. (Old plain rename moved the stage into the
+#     referent and reported success.)
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+mkdir -p "$SANDBOX/marker-referent-dir"
+ln -s "$SANDBOX/marker-referent-dir" "$PENDING_REGEN_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14l(iv) marker symlink-to-directory uninstall aborts"
+assert_run_contains "Refusing to replace" "14l(iv) marker symlink-to-directory refusal wording"
+assert_run_contains "Failed to record pending GRUB/boot regeneration" "14l(iv) marker not-recorded wording"
+if [ -d "$SANDBOX/marker-referent-dir" ] && [ -z "$(find "$SANDBOX/marker-referent-dir" -mindepth 1 -print -quit)" ]; then
+    ok
+else
+    fail "14l(iv) referent directory must stay empty"
+fi
+assert_no_service_mutations "14l(iv) no stop/disable"
+assert_rollback_absent "14l(iv) no rollback"
+assert_manifest_svc_record true true "14l(iv) svc record intact"
+assert_journal_absent "14l(iv) abort precedes derivation/journal write"
+rm -f "$PENDING_REGEN_FILE"
+
+# 14m Journal FIFO: the read must refuse before open() (bounded
+#     rc 1 abort, never a hang -- timeout 124 would fail rc pin).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+mkfifo "$JOURNAL_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14m journal FIFO uninstall aborts bounded rc1 (not timeout)"
+assert_run_contains "is malformed" "14m journal FIFO read-malformed wording"
+assert_stub_not_contains "systemctl stop chell-cdclk-fix.service" "14m no stop on journal FIFO"
+assert_rollback_absent "14m no rollback on journal FIFO"
+assert_manifest_svc_record true true "14m svc record intact on journal FIFO abort"
+assert_pending_marker_absent "14m read abort precedes the marker write"
+rm -f "$JOURNAL_FILE"
+
+# 14m2 Manifest FIFO on install: the stub probe short-circuits on
+#     MANIFEST_HAS_TARGET_RC=1 without opening the manifest, so the
+#     script preflight capture guard (lexists/isfile, exit 3) is
+#     what must abort rc 1 bounded before any worker/unit write
+#     instead of opening the FIFO and hanging. MANIFEST_HAS_TARGET_RC=1
+#     passes the probe gate (only rc > 1 aborts there); the abort here
+#     is the capture-rc3 preflight. The non-regular guard for the
+#     manifest writers lives in the stub manifest_add_service's first
+#     python (exit 2 on lexists-but-not-isfile), mirroring the real
+#     lib manifest_service_record_state -> manifest_state
+#     classification; the stub manifest_has_target itself has no
+#     python (env RCs by design). That writer guard is
+#     defence-in-depth unreachable in hermetic runs because the
+#     script capture preflight (exit 3) intercepts non-regular
+#     manifests before manifest_add_service; 14m2 does not exercise it.
+reset_install_state
+seed_systemctl_state enabled active
+rm -f "$MANIFEST_JSON_FILE"
+mkfifo "$MANIFEST_JSON_FILE"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14m2 manifest FIFO install aborts bounded rc1 (not timeout)"
+assert_run_contains "manifest corrupt/unreadable" "14m2 manifest FIFO capture-rc3 preflight wording"
+assert_stub_not_contains "install -Dm755" "14m2 manifest FIFO worker NOT installed"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "14m2 manifest FIFO no success claim"
+rm -f "$MANIFEST_JSON_FILE"
+
+# 14m3 Manifest FIFO on uninstall precapture: the stub tracked
+#     gate does not open the manifest, so the script capture
+#     python's lexists/isfile guard is what must refuse (exit 3)
+#     bounded instead of opening the FIFO and hanging.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+rm -f "$MANIFEST_JSON_FILE"
+mkfifo "$MANIFEST_JSON_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14m3 manifest FIFO uninstall precapture aborts bounded rc1 (not timeout)"
+assert_run_contains "cannot parse manifest to capture service state; aborting before rollback" "14m3 manifest FIFO capture rc3 wording"
+assert_rollback_absent "14m3 manifest FIFO: no rollback"
+assert_pending_marker_exists "14m3 marker written before precapture persists"
+assert_journal_absent "14m3 capture abort precedes journal write"
+rm -f "$MANIFEST_JSON_FILE"
+
+# 14m4 Journal dangling symlink on owned uninstall: the read must
+#     classify a lexisting non-regular journal (symlink to a
+#     nonexistent target) as malformed (exit 2) bounded, never as
+#     absent (exit 1) and never clear it on the failed read. The
+#     readable sandbox dir makes the direct-python fallback reach
+#     lexists/isfile; STUB_SUDO_FAIL_PATTERN='-n true*' forces that
+#     fallback hermetically because the stub sudo is log-only/no-exec
+#     (a successful -n probe would select a no-op sudo python3). On a
+#     real system working sudo python3 classifies it identically;
+#     the runner test -L arm itself is pinned statically in 12f
+#     because a readable-dir hermetic run cannot distinguish it.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+rm -f "$SANDBOX/no-such-journal-target"
+ln -s "$SANDBOX/no-such-journal-target" "$JOURNAL_FILE"
+RUN_OUT="$(STUB_SUDO_FAIL_PATTERN='-n true*' MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14m4 journal dangling-symlink uninstall aborts bounded rc1 (not timeout)"
+assert_run_contains "is malformed" "14m4 journal dangling-symlink read-malformed (rc2) wording"
+assert_stub_not_contains "systemctl stop chell-cdclk-fix.service" "14m4 no stop on journal dangling symlink"
+assert_rollback_absent "14m4 no rollback on journal dangling symlink"
+assert_manifest_svc_record true true "14m4 svc record intact on journal dangling-symlink abort"
+assert_pending_marker_absent "14m4 read abort precedes the marker write"
+if [ -L "$JOURNAL_FILE" ]; then
+    ok
+else
+    fail "14m4 journal dangling link must still be present (not cleared by the failed read)"
+fi
+rm -f "$JOURNAL_FILE"
+
+# 14m5 Manifest dangling symlink on install: as in 14m2 the stub
+#     probe short-circuits on MANIFEST_HAS_TARGET_RC=1 (passes the
+#     probe gate; abort layer is the capture preflight, not the
+#     probe and not the stub manifest_add_service writer guard), so
+#     the script capture guard (lexists/isfile, exit 3) must abort
+#     rc 1 bounded before any worker write. Discriminant vs an old
+#     exists-based capture: os.path.exists(dangling)=False would
+#     print absent rc0 and proceed. STUB_SUDO_FAIL_PATTERN='-n true*'
+#     forces the direct-python fallback hermetically for the same
+#     log-only stub sudo reason as 14m4; the runner test -L arm is
+#     pinned statically in 12f.
+reset_install_state
+seed_systemctl_state enabled active
+rm -f "$MANIFEST_JSON_FILE" "$SANDBOX/no-such-manifest-target"
+ln -s "$SANDBOX/no-such-manifest-target" "$MANIFEST_JSON_FILE"
+RUN_OUT="$(STUB_SUDO_FAIL_PATTERN='-n true*' CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14m5 manifest dangling-symlink install aborts bounded rc1 (not timeout)"
+assert_run_contains "manifest corrupt/unreadable" "14m5 manifest dangling-symlink capture-rc3 preflight wording"
+assert_run_contains "capture rc=3" "14m5 manifest dangling-symlink abort is the capture layer"
+assert_stub_not_contains "install -Dm755" "14m5 manifest dangling-symlink worker NOT installed"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "14m5 manifest dangling-symlink no success claim"
+if [ -L "$MANIFEST_JSON_FILE" ]; then
+    ok
+else
+    fail "14m5 manifest dangling link must still be present (not cleared by the failed capture)"
+fi
+rm -f "$MANIFEST_JSON_FILE"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

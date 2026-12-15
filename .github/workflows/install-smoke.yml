@@ -1556,6 +1556,52 @@ jobs:
           '
           test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
 
+      - name: "Journal Directory Destination Refused"
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fix-graphics.sh
+          export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+          rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          rm -f /usr/local/bin/chell-cdclk-fix.sh /etc/systemd/system/chell-cdclk-fix.service
+          test ! -e /usr/local/bin/chell-cdclk-fix.sh
+          test ! -e /etc/systemd/system/chell-cdclk-fix.service
+          # Fresh install: no unit existed, so the baseline is
+          # false/false with a was_existing=false unit record, and
+          # the installer unit+worker are present for the uninstall
+          # below to refuse to roll back.
+          bash scripts/fix-graphics.sh --install-service
+          test -e /etc/systemd/system/chell-cdclk-fix.service
+          test -e /usr/local/bin/chell-cdclk-fix.sh
+          # Plant a directory at the pending-journal destination:
+          # the uninstall must refuse (nonzero) before quiesce or
+          # rollback, write nothing inside the directory, and leave
+          # the installer unit+worker in place. The read guard
+          # classifies a directory journal as malformed; the writer
+          # refuse is defence in depth for a swapped path.
+          JOURNAL=/var/lib/cros-enablement/graphics-service-state.pending.json
+          rm -f "$JOURNAL"
+          mkdir "$JOURNAL"
+          if bash scripts/fix-graphics.sh --uninstall > /tmp/svc-journal-dir.out 2>&1; then
+            echo "::error::graphics --uninstall must fail when the journal destination is a directory"
+            exit 1
+          fi
+          cat /tmp/svc-journal-dir.out
+          grep -qF "pending service-state journal" /tmp/svc-journal-dir.out
+          test -e /etc/systemd/system/chell-cdclk-fix.service
+          test -e /usr/local/bin/chell-cdclk-fix.sh
+          test -d "$JOURNAL"
+          test -z "$(find "$JOURNAL" -mindepth 1 -print -quit)"
+          # Remove the planted directory: the retry must now run
+          # clean -- owned fresh-install derivation, rollback removes
+          # the installer unit+worker, journal written then cleared.
+          rmdir "$JOURNAL"
+          bash scripts/fix-graphics.sh --uninstall
+          test ! -e /etc/systemd/system/chell-cdclk-fix.service
+          test ! -e /usr/local/bin/chell-cdclk-fix.sh
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
+
       - name: Interrupted Uninstall Journal Recovery
         run: |
           set -euo pipefail
