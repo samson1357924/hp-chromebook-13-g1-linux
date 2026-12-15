@@ -398,7 +398,10 @@ by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
     restoration, or service re-establishment fails, cleanup continues but
     uninstall reports a partial-removal error. When service re-establishment
     fails, its manifest record is retained for retry. If the utility is absent
-    (for example, on a repeated uninstall), hardware restoration is skipped.
+    (for example, on a repeated uninstall) with no restoration pending,
+    hardware restoration is skipped; failures recorded from an earlier
+    attempt are retained and retried via the checkout script
+    (`./scripts/c640-ec-control.sh`).
     New EC battery-service records distinguish runtime-only from persistent
     enablement; legacy boolean-only records cannot, so enabled is treated as
     persistent. Verify afterwards with

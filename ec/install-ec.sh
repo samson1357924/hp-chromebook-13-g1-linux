@@ -697,7 +697,73 @@ uninstall_ec_tools() {
     local daemon_reload_failed=0
     local battery_restore_failed=0
     local fan_restore_failed=0
+    local pending_battery=0
+    local pending_fan=0
+    local pending_daemon_reload=0
+    local pending_marker_present=0
+    local pending_read_failed=0
+    local marker_write_failed=0
+    local ec_remaining_rc=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
+        # A persisted pending marker records restorations that failed on
+        # an earlier uninstall (rollback may already have consumed the
+        # installed-utility record), so retries can resume exactly the
+        # still-pending modes instead of reporting false success.
+        local pending_modes=""
+        if ! pending_modes="$(manifest_pending_list 2> /dev/null)"; then
+            pending_read_failed=1
+            log_error "Could not read pending EC restoration state from $MANIFEST_FILE; treating uninstall as partial."
+        else
+            case " $pending_modes " in
+                *" battery "*) pending_battery=1 ;;
+            esac
+            case " $pending_modes " in
+                *" fan "*) pending_fan=1 ;;
+            esac
+            case " $pending_modes " in
+                *" daemon_reload "*) pending_daemon_reload=1 ;;
+            esac
+            if [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ] || [ "$pending_daemon_reload" = "1" ]; then
+                pending_marker_present=1
+            fi
+        fi
+        # Daemon-reload-only retry with nothing left to roll back: reload
+        # and finish without disabling/restoring anything. Only rc=1
+        # ("no ec records/services remain") qualifies; rc=0 (records
+        # remain) and rc=2 (manifest unreadable/malformed) fall through
+        # to the normal flow.
+        if [ "$pending_daemon_reload" = "1" ]; then
+            manifest_has_ec_records_or_services || ec_remaining_rc=$?
+        fi
+        if [ "$pending_daemon_reload" = "1" ] && [ "$pending_battery" = "0" ] && [ "$pending_fan" = "0" ] && [ "$pending_read_failed" = "0" ] && [ "$ec_remaining_rc" = "1" ]; then
+            if sudo systemctl daemon-reload; then
+                pending_daemon_reload=0
+                if ! manifest_pending_set 0 0 0; then
+                    log_error "Daemon reload succeeded but the pending EC restoration marker in $MANIFEST_FILE could not be cleared; treating uninstall as partial: retry uninstall."
+                    return 1
+                fi
+                log_success "EC utilities removed."
+                return 0
+            fi
+            log_error "EC utilities partially removed (restoration/disable/rollback/daemon-reload may have failed): sudo systemctl daemon-reload;"
+            return 1
+        fi
+        # Mixed pending state: attempt the pending reload early, then
+        # continue the normal flow (the final reload retries on failure).
+        # Skip the early attempt when the manifest could not be classified
+        # (rc=2): clearing pending state then would race the malformed
+        # manifest that rollback is about to reject.
+        if [ "$pending_daemon_reload" = "1" ] && [ "$ec_remaining_rc" != "2" ]; then
+            if sudo systemctl daemon-reload; then
+                pending_daemon_reload=0
+                if ! manifest_pending_set "$pending_battery" "$pending_fan" 0; then
+                    marker_write_failed=1
+                    log_error "Early daemon-reload succeeded but the pending EC restoration marker in $MANIFEST_FILE could not be updated; retrying the update before rollback."
+                fi
+            else
+                log_error "Pending daemon-reload could not be completed early; it remains recorded for retry."
+            fi
+        fi
         # A successful, complete systemd report is the only evidence that
         # allows skipping disable: the unit is absent and neither active nor
         # enabled. Probe errors/unknown states are treated conservatively.
@@ -728,24 +794,71 @@ uninstall_ec_tools() {
         fi
         # This is the fixed path used by install_ec_tools. Do not use PATH:
         # uninstall must restore the utility actually installed here.
+        # With no pending marker, attempt both modes (existing behavior).
+        # With a marker, attempt only the still-pending modes: first via
+        # the installed utility when executable, else via the checkout
+        # script derived from this script's real location ($ROOT_DIR).
         local ec_control="/usr/local/bin/c640-ec-control"
-        if [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
-            if [ ! -x "$ec_control" ]; then
-                battery_restore_failed=1
-                fan_restore_failed=1
-                log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
-            else
-                if ! "$ec_control" battery-full; then
+        local repo_control="$ROOT_DIR/scripts/c640-ec-control.sh"
+        local attempt_battery=1
+        local attempt_fan=1
+        if [ "$pending_marker_present" = "1" ]; then
+            attempt_battery="$pending_battery"
+            attempt_fan="$pending_fan"
+        fi
+        local executor=""
+        if [ -x "$ec_control" ]; then
+            executor="$ec_control"
+        elif [ "$pending_marker_present" = "1" ] && [ -x "$repo_control" ]; then
+            executor="$repo_control"
+        fi
+        if [ -n "$executor" ]; then
+            if [ "$attempt_battery" = "1" ]; then
+                if ! "$executor" battery-full; then
                     battery_restore_failed=1
-                    log_error "Failed to restore automatic battery charging with $ec_control battery-full."
-                fi
-                if ! "$ec_control" fan-auto; then
-                    fan_restore_failed=1
-                    log_error "Failed to restore automatic fan control with $ec_control fan-auto."
+                    pending_battery=1
+                    log_error "Failed to restore automatic battery charging with $executor battery-full."
+                else
+                    pending_battery=0
                 fi
             fi
+            if [ "$attempt_fan" = "1" ]; then
+                if ! "$executor" fan-auto; then
+                    fan_restore_failed=1
+                    pending_fan=1
+                    log_error "Failed to restore automatic fan control with $executor fan-auto."
+                else
+                    pending_fan=0
+                fi
+            fi
+        elif [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
+            if [ "$pending_marker_present" = "1" ]; then
+                if [ "$attempt_battery" = "1" ]; then
+                    battery_restore_failed=1
+                fi
+                if [ "$attempt_fan" = "1" ]; then
+                    fan_restore_failed=1
+                fi
+                log_error "No executable EC utility available ($ec_control is not executable and checkout utility $repo_control is unavailable); pending EC restoration could not be attempted and remains recorded for retry from a checkout."
+            else
+                battery_restore_failed=1
+                fan_restore_failed=1
+                pending_battery=1
+                pending_fan=1
+                log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
+            fi
         else
-            log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
+            if [ "$pending_marker_present" = "1" ] && { [ "$attempt_battery" = "1" ] || [ "$attempt_fan" = "1" ]; }; then
+                if [ "$attempt_battery" = "1" ]; then
+                    battery_restore_failed=1
+                fi
+                if [ "$attempt_fan" = "1" ]; then
+                    fan_restore_failed=1
+                fi
+                log_error "No executable EC utility available ($ec_control is absent and checkout utility $repo_control is unavailable); pending EC restoration could not be attempted and remains recorded for retry from a checkout."
+            else
+                log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
+            fi
         fi
         # Optional kbd follow idle cleanup (user service, not tracked in manifest)
         local real_user
@@ -759,6 +872,22 @@ uninstall_ec_tools() {
         fi
     fi
 
+    # Persist still-pending modes BEFORE rollback consumes records, so a
+    # later uninstall can resume them. A marker-write failure is a
+    # rollback failure. Rollback rewrites the manifest from loaded data,
+    # so the marker key survives it.
+    if [ "${DRY_RUN:-0}" != "1" ]; then
+        if [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ] || [ "$pending_daemon_reload" = "1" ] || [ "$pending_marker_present" = "1" ]; then
+            if manifest_pending_set "$pending_battery" "$pending_fan" "$pending_daemon_reload"; then
+                marker_write_failed=0
+            else
+                marker_write_failed=1
+                rollback_failed=1
+                log_error "Could not persist pending EC restoration state in $MANIFEST_FILE before rollback; treating rollback as failed."
+            fi
+        fi
+    fi
+
     # Capture rollback/daemon-reload too: under set -e a bare call here
     # would exit before the partial-removal guidance below. The ||
     # context also suppresses set -e inside rollback_component, so its
@@ -767,23 +896,50 @@ uninstall_ec_tools() {
     remove_group_membership "plugdev" "$(get_real_user)" "ec"
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
+        local daemon_was_pending="$pending_daemon_reload"
         sudo systemctl daemon-reload || daemon_reload_failed=1
+        if [ "$daemon_reload_failed" = "1" ]; then
+            pending_daemon_reload=1
+        elif [ "$rollback_failed" = "1" ] && [ "$daemon_was_pending" = "1" ]; then
+            # Reload succeeded but rollback failed: keep the mode pending
+            # rather than dropping it on a failed run.
+            pending_daemon_reload=1
+        else
+            pending_daemon_reload=0
+        fi
+        if [ "$daemon_reload_failed" = "1" ] || [ "$daemon_was_pending" = "1" ] || [ "$marker_write_failed" = "1" ]; then
+            if manifest_pending_set "$pending_battery" "$pending_fan" "$pending_daemon_reload"; then
+                marker_write_failed=0
+            else
+                marker_write_failed=1
+                rollback_failed=1
+                log_error "Could not persist pending EC restoration state in $MANIFEST_FILE after daemon-reload; treating rollback as failed."
+            fi
+        fi
         # Reload user daemon if kbd follow was enabled
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
     fi
-    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$battery_restore_failed" = "1" ] || [ "$fan_restore_failed" = "1" ]; then
+    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$battery_restore_failed" = "1" ] || [ "$fan_restore_failed" = "1" ] || [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ] || [ "$pending_daemon_reload" = "1" ] || [ "$pending_read_failed" = "1" ] || [ "$marker_write_failed" = "1" ]; then
         local remediation=""
-        if [ "$battery_restore_failed" = "1" ]; then
+        if [ "$battery_restore_failed" = "1" ] || [ "$pending_battery" = "1" ]; then
             remediation="${remediation} if rollback restored an intentional battery policy, do not retry battery-full; otherwise stop c640-battery-limit.service before retrying battery restoration: sudo ./scripts/c640-ec-control.sh battery-full;"
         fi
-        if [ "$fan_restore_failed" = "1" ]; then
+        if [ "$fan_restore_failed" = "1" ] || [ "$pending_fan" = "1" ]; then
             remediation="${remediation} retry fan restoration with ectool available to sudo: sudo ./scripts/c640-ec-control.sh fan-auto (ectool is optional; sysfs-only installations can report partial removal even without fan overrides);"
         fi
         if [ "$disable_failed" = "1" ]; then
             remediation="${remediation} unless rollback intentionally restored the prior service state, disable manually: sudo systemctl disable --now c640-battery-limit.service;"
         fi
-        if [ "$daemon_reload_failed" = "1" ]; then
+        if [ "$daemon_reload_failed" = "1" ] || [ "$pending_daemon_reload" = "1" ]; then
             remediation="${remediation} sudo systemctl daemon-reload;"
+        fi
+        if [ "$rollback_failed" = "1" ]; then
+            remediation="${remediation} resolve retained EC file/service records in $MANIFEST_FILE, then retry uninstall;"
+        fi
+        if [ "$pending_read_failed" = "1" ]; then
+            remediation="${remediation} repair the pending EC restoration state in $MANIFEST_FILE, then retry uninstall;"
+        elif [ "$marker_write_failed" = "1" ]; then
+            remediation="${remediation} fix write access to $MANIFEST_FILE so pending EC restoration can be recorded, then retry uninstall;"
         fi
         log_error "EC utilities partially removed (restoration/disable/rollback/daemon-reload may have failed):${remediation}"
         return 1

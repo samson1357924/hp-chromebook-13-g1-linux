@@ -330,7 +330,7 @@ esac
     部分完成；若服務狀態恢復失敗，會保留 manifest 中的服務記錄以供重試。
     新記錄的 EC 電池服務狀態會區分僅執行中與持久啟用；舊式僅含布林值的記錄
     無法區分，因此會將「已啟用」視為持久啟用。若工具不存在（例如重複解除
-    安裝），則略過還原。之後請以 `./scripts/c640-ec-control.sh status` 確認
+    安裝）且無待處理的還原失敗，則略過還原；先前失敗的還原會被保留，並改由專案目錄的腳本（`./scripts/c640-ec-control.sh`）重試。之後請以 `./scripts/c640-ec-control.sh status` 確認
     （已安裝的副本可能已遭移除）。移除後，只重試回報失敗的模式：在專案目錄執行
     `sudo ./scripts/c640-ec-control.sh battery-full` 和／或
     `sudo ./scripts/c640-ec-control.sh fan-auto`。若停用服務失敗，且回復流程

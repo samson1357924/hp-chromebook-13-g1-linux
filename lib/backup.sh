@@ -125,7 +125,7 @@ if not any(s.get("name") == name and s.get("component") == comp for s in data["s
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
     }
-    if comp == "ec" and name == "c640-battery-limit.service":
+    if comp == "ec" and name == "c640-battery-limit.service" and unit_file_state:
         service["unit_file_state"] = unit_file_state
     data["services"].append(service)
 tmp = mp + ".tmp"
@@ -229,6 +229,89 @@ with open(tmp, "w") as f:
     json.dump(d, f, indent=2)
 os.replace(tmp, mp)
 ' "$MANIFEST_FILE" "$1" "$2" "$3"
+}
+
+manifest_pending_list() {
+    # Print pending EC restoration modes ("battery fan daemon_reload"
+    # subset, space-separated). Missing manifest/marker prints nothing
+    # and succeeds; an unreadable/corrupt manifest or marker fails.
+    [ -f "$MANIFEST_FILE" ] || return 0
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+pending = data.get("pending_ec_restoration")
+if pending is None:
+    sys.exit(0)
+if not isinstance(pending, dict):
+    sys.exit(1)
+print(" ".join(m for m in ("battery", "fan", "daemon_reload") if pending.get(m)))
+' "$MANIFEST_FILE"
+}
+
+manifest_pending_set() {
+    # $1=battery $2=fan $3=daemon_reload (0/1) — replace the pending-state
+    # marker with exactly the true modes, removing the key when none
+    # remain. Loaded manifest data is rewritten with all other top-level
+    # keys preserved; a corrupt manifest fails without modification.
+    sudo mkdir -p "$MANIFEST_DIR" || return 1
+    sudo python3 -c '
+import json, os, sys
+mp = sys.argv[1]
+data = {"version": "2.0", "records": [], "services": [], "groups": []}
+if os.path.exists(mp):
+    try:
+        with open(mp, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+pending = {}
+for mode, flag in (("battery", sys.argv[2]), ("fan", sys.argv[3]), ("daemon_reload", sys.argv[4])):
+    if flag == "1":
+        pending[mode] = True
+if pending:
+    data["pending_ec_restoration"] = pending
+else:
+    data.pop("pending_ec_restoration", None)
+tmp = mp + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+os.replace(tmp, mp)
+' "$MANIFEST_FILE" "${1:-0}" "${2:-0}" "${3:-0}"
+}
+
+manifest_has_ec_records_or_services() {
+    # Return 0 if any ec file/service record remains, 1 if none (or no
+    # manifest), 2 if the manifest cannot be read.
+    [ -f "$MANIFEST_FILE" ] || return 1
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+records = data.get("records", [])
+services = data.get("services", [])
+if not isinstance(records, list) or not isinstance(services, list):
+    sys.exit(2)
+found = any(isinstance(r, dict) and r.get("component") == "ec" for r in records)
+found = found or any(isinstance(s, dict) and s.get("component") == "ec" for s in services)
+sys.exit(0 if found else 1)
+' "$MANIFEST_FILE"
 }
 
 backup_file() {
@@ -451,8 +534,10 @@ for rec in records:
 tmp_manifest = manifest_path + ".tmp"
 data["records"] = remaining_records
 if deferred_unit:
-    unresolved_component_records = any(r.get("component") == target_comp for r in remaining_records)
-    rollback_partial = False
+    unresolved_component_records = [r for r in remaining_records if r.get("component") == target_comp]
+    rollback_partial = bool(unresolved_component_records)
+    if unresolved_component_records:
+        print(f"Unresolved {target_comp} file records remain ({len(unresolved_component_records)}): original file(s) for {len(unresolved_component_records)} {target_comp} record(s) were not restored; record(s) retained in manifest for retry.", file=sys.stderr)
     kept_services = []
     for svc in data["services"]:
         if svc.get("name") != deferred_unit or svc.get("component") != target_comp:
@@ -472,7 +557,12 @@ if deferred_unit:
         try:
             subprocess.run(["systemctl", "daemon-reload"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
             unit_file_state = svc.get("unit_file_state")
-            if unit_file_state is None:
+            # Falsy (None/"") is a legacy boolean-only record: it cannot
+            # distinguish persistent from runtime enablement, so for an
+            # enabled record accept any rc-0 UnitFileState below instead
+            # of requiring the synthesised exact state.
+            legacy_unit_file_state = not unit_file_state
+            if legacy_unit_file_state:
                 unit_file_state = "enabled" if was_enabled else "disabled"
             if unit_file_state == "enabled-runtime":
                 subprocess.run(["systemctl", "enable", "--runtime", deferred_unit], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -487,13 +577,21 @@ if deferred_unit:
             state = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
             if not all(key in state for key in ("LoadState", "ActiveState", "UnitFileState")):
                 raise ValueError("incomplete systemctl show report")
+            if legacy_unit_file_state and was_enabled:
+                unit_file_state_ok = state["UnitFileState"] in ("enabled", "enabled-runtime", "static", "linked", "indirect")
+            else:
+                unit_file_state_ok = state["UnitFileState"] == unit_file_state
             if state["LoadState"] != "loaded" \
-                    or state["UnitFileState"] != unit_file_state \
+                    or not unit_file_state_ok \
                     or state["ActiveState"] != ("active" if was_active else "inactive"):
                 raise ValueError("systemd state does not match the recorded state")
         except (OSError, subprocess.CalledProcessError, ValueError) as error:
             kept_services.append(svc)
-            print(f"Could not restore {deferred_unit}: {error}. Record retained; run sudo systemctl daemon-reload and restore the recorded service state, then retry uninstall.", file=sys.stderr)
+            detail = str(error).strip()
+            captured_stderr = getattr(error, "stderr", "")
+            if isinstance(captured_stderr, str) and captured_stderr.strip():
+                detail = f"{detail}: {captured_stderr.strip()}"
+            print(f"Could not restore {deferred_unit}: {detail}. Record retained; run sudo systemctl daemon-reload and restore the recorded service state, then retry uninstall.", file=sys.stderr)
             rollback_partial = True
     data["services"] = kept_services
 with open(tmp_manifest, "w") as f:

@@ -52,6 +52,8 @@ export FAKE_BACKUP_MODE_LOG="$SANDBOX/backup-parent-modes.log"
 export FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
 export FAKE_SYSTEMCTL_FAIL=""
 export FAKE_SYSTEMCTL_SHOW_FAIL=0
+export FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON=""
+export FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=""
 export FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
 export FAKE_SYSTEMCTL_CRASH_AFTER_START=0
 export FAKE_SYSTEMCTL_EFFECTIVE_PCT=""
@@ -289,6 +291,7 @@ bump_gen() {
     fi
 }
 if [ -n "${FAKE_SYSTEMCTL_FAIL:-}" ] && [ "$FAKE_SYSTEMCTL_FAIL" = "$cmd" ]; then
+    echo "fake systemctl $cmd failure" >&2
     exit 1
 fi
 if [ "${FAKE_SYSTEMCTL_SHOW_FAIL:-0}" = "1" ] && [ "$cmd" = "show" ]; then
@@ -297,6 +300,15 @@ if [ "${FAKE_SYSTEMCTL_SHOW_FAIL:-0}" = "1" ] && [ "$cmd" = "show" ]; then
 fi
 case "$cmd" in
     daemon-reload)
+        reload_count=$(cat "$state/daemon-reload-count" 2> /dev/null || echo 0)
+        case "$reload_count" in
+            '' | *[!0-9]*) reload_count=0 ;;
+        esac
+        reload_count=$((reload_count + 1))
+        printf '%s\n' "$reload_count" > "$state/daemon-reload-count"
+        if [ -n "${FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON:-}" ] && [ "$reload_count" = "$FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON" ]; then
+            exit 1
+        fi
         if [ -n "$root" ] && [ -f "$root/etc/systemd/system/c640-battery-limit.service" ]; then
             touch "$state/present"
         else
@@ -343,6 +355,9 @@ case "$cmd" in
                 "$([ -e "$state/active" ] && printf active || printf inactive)"
         else
             unit_file_state="${unit_file_state:-disabled}"
+            if [ -n "${FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE:-}" ]; then
+                unit_file_state="$FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE"
+            fi
             printf 'UnitFileState=%s\nActiveState=%s\nLoadState=loaded\n' \
                 "$unit_file_state" \
                 "$([ -e "$state/active" ] && printf active || printf inactive)"
@@ -1073,6 +1088,8 @@ reset_systemctl() {
     : > "$FAKE_SYSTEMCTL_LOG"
     FAKE_SYSTEMCTL_FAIL=""
     FAKE_SYSTEMCTL_SHOW_FAIL=0
+    FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON=""
+    FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=""
     FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
     FAKE_SYSTEMCTL_CRASH_AFTER_START=0
     if [ "$seeded_active" = "1" ]; then
@@ -3603,7 +3620,7 @@ UNINSTALL_BIN="$SANDBOX/uninstall-bin"
 UNINSTALL_SHADOW="$SANDBOX/hostile-shadow"
 export UNINSTALL_REAL_CONTROL_CLI="$REPO_ROOT/scripts/c640-ec-control.sh"
 export UNINSTALL_MISSING_ECTOOL_BIN="$SANDBOX/nope/ectool"
-mkdir -p "$UNINSTALL_REPO/ec" "$(dirname "$UNINSTALL_TARGET")" "$UNINSTALL_BIN" "$UNINSTALL_SHADOW"
+mkdir -p "$UNINSTALL_REPO/ec" "$UNINSTALL_REPO/scripts" "$(dirname "$UNINSTALL_TARGET")" "$UNINSTALL_BIN" "$UNINSTALL_SHADOW"
 for required_fake in sudo systemctl getent; do
     if [ ! -x "$STUB_BIN/$required_fake" ]; then
         echo "FAIL: missing executable fake $required_fake at $STUB_BIN/$required_fake" >&2
@@ -3661,6 +3678,32 @@ esac
 exit 0
 EOF
 chmod +x "$UNINSTALL_TARGET"
+# Checkout-script fallback for pending restorations: install-ec.sh derives
+# ROOT_DIR from its own (substituted) location, so the repo script it
+# invokes on retries is $UNINSTALL_REPO/scripts/c640-ec-control.sh. Control
+# files in that repo root model failure modes hermetically:
+# repo-control-fail holds a mode name (or "all"); repo-ectool-missing makes
+# fan-auto fail as if ectool were unavailable.
+export UNINSTALL_REPO_CONTROL_LOG="$SANDBOX/uninstall-repo-control.log"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+cat > "$UNINSTALL_REPO/scripts/c640-ec-control.sh" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${UNINSTALL_REPO_CONTROL_LOG:?}"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+fail_mode=""
+if [ -f "$repo_root/repo-control-fail" ]; then
+    fail_mode=$(cat "$repo_root/repo-control-fail")
+fi
+case "$fail_mode" in
+    "$1" | all) exit 1 ;;
+esac
+if [ "$1" = "fan-auto" ] && [ -e "$repo_root/repo-ectool-missing" ]; then
+    echo "Automatic fan control not restored: ectool not found." >&2
+    exit 1
+fi
+exit 0
+EOF
+chmod +x "$UNINSTALL_REPO/scripts/c640-ec-control.sh"
 cat > "$UNINSTALL_SHADOW/c640-ec-control" << 'EOF'
 #!/usr/bin/env bash
 printf 'HOSTILE %s\n' "$*" >> "$UNINSTALL_CONTROL_LOG"
@@ -4028,6 +4071,7 @@ for failed_service_op in daemon-reload enable start; do
     assert_contains "partially removed" "$RUN_OUT" "uninstall live policy rollback $failed_service_op failure: partial status"
     assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall live policy rollback $failed_service_op failure: no clean status"
     assert_service_manifest_state present "uninstall live policy rollback $failed_service_op failure: valid service record retained"
+    assert_contains "fake systemctl $failed_service_op failure" "$RUN_OUT" "uninstall live policy rollback $failed_service_op failure: subprocess stderr included in diagnostic"
     if [ "$failed_service_op" = "daemon-reload" ]; then
         assert_not_contains "systemctl start c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall live policy rollback daemon-reload failure: start not attempted"
     fi
@@ -4042,25 +4086,338 @@ done
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMELINE
 
-# An existing non-executable fixed target is a partial failure, while a
-# genuinely absent target is allowed after the utility has been removed and
-# for repeated uninstall.
+assert_pending_modes() {
+    # $1=expected modes ("battery fan daemon_reload" subset/order) $2=label
+    local expected="$1" label="$2" actual=""
+    actual="$(
+        python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY'
+import json, os, sys
+path = sys.argv[1]
+modes = ""
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as stream:
+        pending = json.load(stream).get("pending_ec_restoration") or {}
+    if isinstance(pending, dict):
+        modes = " ".join(m for m in ("battery", "fan", "daemon_reload") if pending.get(m))
+print(modes)
+PY
+    )"
+    assert_rc_eq "$expected" "$actual" "$label"
+}
+
+assert_pending_marker_absent() {
+    # $1=label
+    local label="$1" rc=0
+    python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY' || rc=$?
+import json, os, sys
+path = sys.argv[1]
+if not os.path.exists(path):
+    sys.exit(0)
+with open(path, encoding="utf-8") as stream:
+    data = json.load(stream)
+sys.exit(0 if "pending_ec_restoration" not in data else 1)
+PY
+    assert_rc_eq 0 "$rc" "$label"
+}
+
+assert_ec_file_record_count() {
+    # $1=expected $2=label
+    local expected="$1" label="$2" actual=""
+    actual="$(
+        python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY'
+import json, os, sys
+path = sys.argv[1]
+count = -1
+if os.path.exists(path):
+    with open(path, encoding="utf-8") as stream:
+        records = json.load(stream).get("records", [])
+    count = sum(1 for r in records if isinstance(r, dict) and r.get("component") == "ec")
+print(count)
+PY
+    )"
+    assert_rc_eq "$expected" "$actual" "$label"
+}
+
+seed_unresolved_manifest() {
+    # $1=include_service(0/1) $2=was_enabled(true/false) $3=was_active
+    # $4=unit_file_state or __omit__. Seeds one ec file record whose
+    # recorded backup is missing, so deferred rollback cannot restore it.
+    local include_service="$1" was_enabled="$2" was_active="$3" unit_file_state="$4"
+    UNRESOLVED_TARGET="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-unresolved-test.conf"
+    mkdir -p "$(dirname "$UNRESOLVED_TARGET")"
+    printf 'CUSTOM\n' > "$UNRESOLVED_TARGET"
+    python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$UNRESOLVED_TARGET" \
+        "$CROS_ENABLEMENT_BACKUP_DIR/missing/original" "$include_service" \
+        "$was_enabled" "$was_active" "$unit_file_state" << 'PY'
+import json, sys
+mp, target, backup, include_service, was_enabled, was_active, unit_file_state = sys.argv[1:]
+service = {
+    "name": "c640-battery-limit.service", "component": "ec",
+    "was_enabled": was_enabled == "true", "was_active": was_active == "true",
+}
+if unit_file_state != "__omit__":
+    service["unit_file_state"] = unit_file_state
+data = {
+    "version": "2.0",
+    "records": [{
+        "target": target, "component": "ec", "was_existing": True,
+        "backup_path": backup,
+    }],
+    "services": [service] if include_service == "1" else [],
+    "groups": [],
+}
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+    export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/default/"
+}
+
+# An existing non-executable fixed target is a partial failure whose modes
+# are persisted as pending; the next uninstall retries them via the
+# checkout script. A genuinely absent target with no pending marker is
+# still allowed after the utility has been removed and for repeated
+# uninstall.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
+cp "$UNINSTALL_TARGET" "$SANDBOX/uninstall-target.stub.bak"
 chmod -x "$UNINSTALL_TARGET"
 run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall non-executable installed utility: rc"
 assert_contains "exists but is not executable" "$RUN_OUT" "uninstall non-executable installed utility: diagnosis"
+assert_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall non-executable installed utility: battery guidance"
 assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall non-executable installed utility: guidance"
+assert_pending_modes "battery fan" "uninstall non-executable installed utility: pending marker persisted"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall non-executable installed utility: no clean status"
 chmod +x "$UNINSTALL_TARGET"
 rm -f "$UNINSTALL_TARGET"
-: > "$UNINSTALL_CONTROL_LOG"
+rm -f "$UNINSTALL_REPO/repo-control-fail" "$UNINSTALL_REPO/repo-ectool-missing"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall pending retry via checkout script: rc"
+assert_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG")" "uninstall pending retry via checkout script: battery attempted"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_REPO_CONTROL_LOG")" "uninstall pending retry via checkout script: fan attempted"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall pending retry via checkout script: clean removal after clearing pending"
+assert_pending_marker_absent "uninstall pending retry via checkout script: marker removed"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall absent installed utility: tolerated"
 assert_contains "is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)." "$RUN_OUT" "uninstall absent installed utility: explicit skip"
 assert_contains "EC utilities removed." "$RUN_OUT" "uninstall absent utility: clean removal allowed"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall repeated absent installed utility: tolerated"
+cp "$SANDBOX/uninstall-target.stub.bak" "$UNINSTALL_TARGET"
+chmod +x "$UNINSTALL_TARGET"
+
+# GH-P2-1 (tools-only): an unresolved ec file record with no service
+# record at all is an independent partial condition.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+seed_unresolved_manifest 0 false false __omit__
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall unresolved tools-only: rc"
+assert_contains "Unresolved ec file records remain (1)" "$RUN_OUT" "uninstall unresolved tools-only: diagnostic names count/component"
+assert_contains "resolve retained EC file/service records" "$RUN_OUT" "uninstall unresolved tools-only: rollback remediation"
+assert_contains "partially removed" "$RUN_OUT" "uninstall unresolved tools-only: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall unresolved tools-only: no clean status"
+assert_not_contains "Rollback for component [ec] finished!" "$RUN_OUT" "uninstall unresolved tools-only: no rollback success claim"
+assert_ec_file_record_count 1 "uninstall unresolved tools-only: file record retained"
+assert_rc_eq "CUSTOM" "$(cat "$UNRESOLVED_TARGET")" "uninstall unresolved tools-only: original file left intact"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# GH-P2-1 (disabled+inactive prior service): unresolved records still
+# make the deferred rollback partial even though no service restore runs.
+reset_installer_bat_ok
+reset_systemctl 0 0 1
+seed_unresolved_manifest 1 false false __omit__
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall unresolved disabled+inactive service: rc"
+assert_contains "Unresolved ec file records remain (1)" "$RUN_OUT" "uninstall unresolved disabled+inactive service: diagnostic"
+assert_contains "partially removed" "$RUN_OUT" "uninstall unresolved disabled+inactive service: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall unresolved disabled+inactive service: no clean status"
+assert_ec_file_record_count 1 "uninstall unresolved disabled+inactive service: file record retained"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# GH-P2-1 (enabled+active prior service): existing semantics retained —
+# the service record is kept and not restored while files are unresolved.
+reset_installer_bat_ok
+reset_systemctl 1
+seed_unresolved_manifest 1 true true enabled
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall unresolved enabled+active service: rc"
+assert_contains "Unresolved ec file records remain (1)" "$RUN_OUT" "uninstall unresolved enabled+active service: diagnostic"
+assert_contains "Service state for c640-battery-limit.service not restored: unresolved ec file records remain" "$RUN_OUT" "uninstall unresolved enabled+active service: service restore deferred"
+assert_contains "partially removed" "$RUN_OUT" "uninstall unresolved enabled+active service: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall unresolved enabled+active service: no clean status"
+assert_ec_file_record_count 1 "uninstall unresolved enabled+active service: file record retained"
+assert_service_manifest_state present "uninstall unresolved enabled+active service: service record retained"
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled" ]; then
+    ok
+else
+    fail "uninstall unresolved enabled+active service: service must not be re-enabled/started while unresolved"
+fi
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# Legacy unit_file_state (m3): a boolean-only record (no unit_file_state
+# key, as seeded by prepare_live_policy_rollback) for a previously
+# enabled+active service accepts a static UnitFileState instead of
+# requiring the synthesised exact "enabled".
+prepare_live_policy_rollback
+: > "$UNINSTALL_CONTROL_LOG"
+FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=static run_uninstaller
+FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=""
+assert_rc_eq 0 "$RUN_RC" "uninstall legacy static service restore: rc"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall legacy static service restore: clean status"
+assert_service_manifest_state absent "uninstall legacy static service restore: service record consumed"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# Pending persistence (M2): both modes fail on the first uninstall, the
+# marker survives rollback consuming the installed-utility record, the
+# checkout script clears battery on retry while fan (no ectool) stays
+# pending, and a third run with ectool clears everything.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+cp "$UNINSTALL_TARGET" "$SANDBOX/uninstall-target.stub.bak"
+rm -f "$UNINSTALL_REPO/repo-control-fail" "$UNINSTALL_REPO/repo-ectool-missing"
+python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$UNINSTALL_TARGET" << 'PY'
+import json, sys
+mp, target = sys.argv[1:]
+data = {
+    "version": "2.0",
+    "records": [{
+        "target": target, "component": "ec", "was_existing": False,
+        "backup_path": "",
+    }],
+    "services": [], "groups": [],
+}
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/installed/"
+: > "$UNINSTALL_CONTROL_LOG"
+UNINSTALL_CONTROL_FAIL=all run_uninstaller
+unset UNINSTALL_CONTROL_FAIL
+assert_rc_nonzero "$RUN_RC" "uninstall pending first failure: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall pending first failure: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall pending first failure: no clean status"
+assert_pending_modes "battery fan" "uninstall pending first failure: marker persisted before rollback"
+if [ ! -e "$UNINSTALL_TARGET" ]; then
+    ok
+else
+    fail "uninstall pending first failure: utility file record must be consumed by rollback"
+fi
+assert_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall pending first failure: battery guidance"
+assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall pending first failure: fan guidance"
+touch "$UNINSTALL_REPO/repo-ectool-missing"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall pending retry fan missing ectool: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall pending retry fan missing ectool: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall pending retry fan missing ectool: no clean status"
+assert_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG")" "uninstall pending retry fan missing ectool: battery attempted via checkout script"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_REPO_CONTROL_LOG")" "uninstall pending retry fan missing ectool: fan attempted via checkout script"
+assert_pending_modes "fan" "uninstall pending retry fan missing ectool: battery cleared, fan remains pending"
+assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall pending retry fan missing ectool: fan-only remediation"
+assert_contains "ectool available to sudo" "$RUN_OUT" "uninstall pending retry fan missing ectool: ectool dependency guidance"
+assert_not_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall pending retry fan missing ectool: no battery remediation"
+rm -f "$UNINSTALL_REPO/repo-ectool-missing"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall pending retry with ectool: rc"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_REPO_CONTROL_LOG")" "uninstall pending retry with ectool: fan attempted via checkout script"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG")" "uninstall pending retry with ectool: cleared battery mode not re-attempted"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall pending retry with ectool: clean status after clearing all pending"
+assert_pending_modes "" "uninstall pending retry with ectool: no pending modes remain"
+assert_pending_marker_absent "uninstall pending retry with ectool: marker removed"
+cp "$SANDBOX/uninstall-target.stub.bak" "$UNINSTALL_TARGET"
+chmod +x "$UNINSTALL_TARGET"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# Pending daemon-reload (M2): the deferred rollback reload succeeds but
+# the shell reload after rollback fails; the retry reloads early and
+# succeeds without disabling the restored service.
+prepare_live_policy_rollback
+: > "$UNINSTALL_CONTROL_LOG"
+FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON=2 run_uninstaller
+FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON=""
+assert_rc_nonzero "$RUN_RC" "uninstall daemon-reload pending: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall daemon-reload pending: partial status"
+assert_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall daemon-reload pending: reload guidance"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall daemon-reload pending: no clean status"
+assert_pending_modes "daemon_reload" "uninstall daemon-reload pending: marker persisted"
+assert_service_manifest_state absent "uninstall daemon-reload pending: service record consumed by successful rollback"
+assert_contains "BATTERY_LIMIT=73" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit")" "uninstall daemon-reload pending: EnvFile restored by rollback"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall daemon-reload pending: restored service must be enabled+active after rollback"
+fi
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall daemon-reload pending retry: rc"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall daemon-reload pending retry: clean status"
+assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall daemon-reload pending retry: reload attempted"
+assert_not_contains "systemctl disable" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall daemon-reload pending retry: service not disabled"
+assert_pending_marker_absent "uninstall daemon-reload pending retry: marker removed"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall daemon-reload pending retry: restored service state must be preserved"
+fi
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# Regression: daemon_reload-only pending with a malformed manifest
+# (records is a non-list) must not take the daemon-reload-only early
+# return. Only rc=1 ("no ec records/services") qualifies; the rc=2
+# classification falls through to the normal flow, which fails in
+# rollback, and the marker is not cleared.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY'
+import json, sys
+data = {
+    "version": "2.0", "records": {"unexpected": True}, "services": [],
+    "groups": [], "pending_ec_restoration": {"daemon_reload": True},
+}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall daemon-only pending malformed manifest: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall daemon-only pending malformed manifest: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall daemon-only pending malformed manifest: no clean status"
+assert_pending_modes "daemon_reload" "uninstall daemon-only pending malformed manifest: marker not cleared via early-return path"
+
+# Corrupt manifest + failing restorations: the pre-rollback marker
+# persist fails closed without wiping or modifying the corrupt bytes.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+printf 'not json\n' > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
+cp "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$SANDBOX/corrupt-manifest-before.json"
+UNINSTALL_CONTROL_FAIL=all run_uninstaller
+unset UNINSTALL_CONTROL_FAIL
+assert_rc_nonzero "$RUN_RC" "uninstall corrupt manifest failing restoration: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall corrupt manifest failing restoration: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall corrupt manifest failing restoration: no clean status"
+if cmp -s "$SANDBOX/corrupt-manifest-before.json" "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"; then
+    ok
+else
+    fail "uninstall corrupt manifest failing restoration: corrupt manifest bytes must be unchanged"
+fi
+
+# Legacy negative (m3): a boolean-only enabled record whose deferred
+# restore reports UnitFileState=masked is outside the accepted rc-0
+# class, so restore is partial and the service record is retained.
+prepare_live_policy_rollback
+: > "$UNINSTALL_CONTROL_LOG"
+FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=masked run_uninstaller
+FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=""
+assert_rc_nonzero "$RUN_RC" "uninstall legacy masked service restore: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall legacy masked service restore: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall legacy masked service restore: no clean status"
+assert_service_manifest_state present "uninstall legacy masked service restore: service record retained"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 
 echo ""
 echo "ec-battery tests: $PASS passed, $FAIL failed"
