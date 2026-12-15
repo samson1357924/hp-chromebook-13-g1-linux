@@ -13954,6 +13954,1180 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 140. dry-run preview classification on a mixed fixture, cloned A/B:
+#      (i) valid own record, (ii) valid shared record rolled back by its
+#      non-first owner, (iii) malformed-components record attributed to
+#      the target, (iv) malformed-components record unattributed. The
+#      preview on A distinguishes kept/partial/untouched, mutates
+#      nothing, and never uses the fatal corrupt wording; the real
+#      rollback on B matches it (rc=1, (i) restored/dropped, (ii)
+#      released only, (iii)/(iv) kept) and names the requesting owner.
+# ---------------------------------------------------------------------------
+seed_preview_mixed_sandbox() {
+    local sandbox="$1"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    printf 'ORIGINAL-BADATTR\n' > "$sandbox/backups/manual/bad-attributed.conf"
+    printf 'CUSTOM-BADATTR\n' > "$sandbox/etc/bad-attributed.conf"
+    printf 'ORIGINAL-BADUNATTR\n' > "$sandbox/backups/manual/bad-unattributed.conf"
+    printf 'CUSTOM-BADUNATTR\n' > "$sandbox/etc/bad-unattributed.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+def record(name, component, components):
+    return {
+        "target": f"{sandbox}/etc/{name}",
+        "component": component,
+        "components": components,
+        "was_existing": True,
+        "backup_path": f"{sandbox}/backups/manual/{name}",
+    }
+records = [
+    record("own.conf", "demo", ["demo"]),
+    record("shared.conf", "other", ["other", "demo"]),
+    record("bad-attributed.conf", "demo", [123]),
+    record("bad-unattributed.conf", "othercomp", [123]),
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+}
+
+test_preview_mixed_fixture_parity() {
+    local sandbox_a sandbox_b rc
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    seed_preview_mixed_sandbox "$sandbox_a"
+    seed_preview_mixed_sandbox "$sandbox_b"
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/own.conf" "$sandbox_a/own.before"
+    cp "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before"
+    cp "$sandbox_a/etc/bad-attributed.conf" "$sandbox_a/bad-attributed.before"
+    cp "$sandbox_a/etc/bad-unattributed.conf" "$sandbox_a/bad-unattributed.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#140: dry-run mixed preview succeeds (rc=0)"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#140: dry-run leaves the mixed manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/own.conf" "$sandbox_a/own.before" "#140: dry-run leaves own file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before" "#140: dry-run leaves shared file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-attributed.conf" "$sandbox_a/bad-attributed.before" "#140: dry-run leaves attributed-malformed file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-unattributed.conf" "$sandbox_a/bad-unattributed.before" "#140: dry-run leaves unattributed-malformed file unchanged"
+    assert_contains "Dry-run rollback preview: shared record $sandbox_a/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews shared record kept for other owners with exact wording"
+    assert_contains "bad-attributed.conf" "$(cat "$sandbox_a/out.txt")" "#140: dry-run names the attributed malformed record"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews attributed malformed record as a per-record failure"
+    assert_contains "services may already have been restored before the failure" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews services-first partial rollback for the attributed failure"
+    assert_contains "partial rollback" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews a partial rollback, not a blanket failure"
+    assert_contains "bad-unattributed.conf" "$(cat "$sandbox_a/out.txt")" "#140: dry-run names the unattributed malformed record"
+    assert_contains "is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews unattributed malformed record as untouched/no-fail"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#140: mixed preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#140: mixed preview does not use the fatal corrupt wording"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#140: real mixed rollback fails on the attributed malformed record (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox_b/etc/own.conf")" "#140: real rollback restores the valid own record"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/own.conf")" "#140: real rollback drops the valid own record"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox_b/etc/shared.conf")" "#140: real rollback keeps the shared file for the other owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/shared.conf")" "#140: real rollback releases only demo from the shared record"
+    assert_contains "Processing rollback for: $sandbox_b/etc/shared.conf (component: demo)" "$(cat "$sandbox_b/out.txt")" "#140: Processing line names the requesting (non-first) owner"
+    assert_not_contains "Processing rollback for: $sandbox_b/etc/shared.conf (component: other)" "$(cat "$sandbox_b/out.txt")" "#140: Processing line does not name the legacy first owner for a non-first rollback"
+    assert_eq "CUSTOM-BADATTR" "$(cat "$sandbox_b/etc/bad-attributed.conf")" "#140: real rollback leaves the attributed malformed file intact"
+    assert_eq "[123]|demo|True" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-attributed.conf")" "#140: real rollback keeps the attributed malformed record unchanged"
+    assert_eq "CUSTOM-BADUNATTR" "$(cat "$sandbox_b/etc/bad-unattributed.conf")" "#140: real rollback leaves the unattributed malformed file untouched"
+    assert_eq "[123]|othercomp|True" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-unattributed.conf")" "#140: real rollback keeps the unattributed malformed record untouched"
+    assert_eq "3" "$(manifest_record_count "$sandbox_b")" "#140: real rollback keeps shared+malformed records, drops only own"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "1" "$rc" "#140: rollback all after demo still fails on the malformed records (rc=1)"
+    assert_contains "Processing rollback for: $sandbox_b/etc/shared.conf (component: other)" "$(cat "$sandbox_b/out.txt")" "#140: Processing line for all keeps the per-record component"
+}
+
+# ---------------------------------------------------------------------------
+# 141. unattributed-only malformed record: preview warns untouched/no-fail
+#      (not partial rollback), and the real rollback succeeds (rc=0) with
+#      the own record processed and the malformed record kept untouched
+# ---------------------------------------------------------------------------
+test_preview_unattributed_only_real_rc0() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    printf 'ORIGINAL-OTHER\n' > "$sandbox/backups/manual/other-bad.conf"
+    printf 'CUSTOM-OTHER\n' > "$sandbox/etc/other-bad.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/own.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/own.conf"},
+    {"target": f"{sandbox}/etc/other-bad.conf", "component": "othercomp", "components": [123], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/other-bad.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/own.conf" "$sandbox/own.before"
+    cp "$sandbox/etc/other-bad.conf" "$sandbox/other.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#141: dry-run unattributed-only preview succeeds (rc=0)"
+    assert_contains "$sandbox/etc/other-bad.conf" "$(cat "$sandbox/out.txt")" "#141: dry-run names the unattributed malformed record"
+    assert_contains "is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox/out.txt")" "#141: dry-run previews unattributed malformed record as untouched/no-fail"
+    assert_not_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#141: dry-run does not preview a partial rollback for an unattributed record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#141: unattributed-only preview does not use the fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#141: unattributed-only preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#141: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/own.conf" "$sandbox/own.before" "#141: dry-run leaves own file unchanged"
+    assert_file_unchanged "$sandbox/etc/other-bad.conf" "$sandbox/other.before" "#141: dry-run leaves unattributed file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#141: real rollback succeeds despite the unattributed malformed record (rc=0)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox/etc/own.conf")" "#141: real rollback restores the own record"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/own.conf")" "#141: real rollback drops the own record"
+    assert_eq "CUSTOM-OTHER" "$(cat "$sandbox/etc/other-bad.conf")" "#141: real rollback leaves the unattributed file untouched"
+    assert_eq "[123]|othercomp|True" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/other-bad.conf")" "#141: real rollback keeps the unattributed malformed record untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#141: only the unattributed malformed record remains"
+}
+
+# ---------------------------------------------------------------------------
+# 142. non-object record preview: per-record failure for every component
+#      (kept, partial rollback), not fatal-before-modifying; real rollback
+#      fails rc=1 while still restoring the valid sibling
+# ---------------------------------------------------------------------------
+test_preview_nondict_record_isolated() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/own.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/own.conf"},
+    "bogus-record",
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/own.conf" "$sandbox/own.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#142: dry-run non-object preview succeeds (rc=0)"
+    assert_contains "malformed record (not an object)" "$(cat "$sandbox/out.txt")" "#142: dry-run names the non-object record"
+    assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#142: dry-run previews non-object record as a failure for every component"
+    assert_contains "services may already have been restored before the failure" "$(cat "$sandbox/out.txt")" "#142: dry-run previews services-first partial rollback for the non-object record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#142: non-object preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#142: non-object preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#142: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/own.conf" "$sandbox/own.before" "#142: dry-run leaves own file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#142: real rollback fails on the non-object record (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox/etc/own.conf")" "#142: real rollback still restores the valid sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/own.conf")" "#142: real rollback drops the valid sibling record"
+    assert_eq '["bogus-record"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#142: real rollback keeps only the non-object record"
+}
+
+# ---------------------------------------------------------------------------
+# 143. non-string target/backup_path preview: attribution follows the
+#      real records loop (owners from valid components, else legacy
+#      component). Attributed target fails per-record; unattributed
+#      backup_path is kept untouched and does not fail the rollback
+# ---------------------------------------------------------------------------
+test_preview_bad_target_backup_path() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    printf 'CUSTOM-OTHER\n' > "$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/own.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/own.conf"},
+    {"target": 123, "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": ""},
+    {"target": f"{sandbox}/etc/other.conf", "component": "othercomp", "was_existing": True, "backup_path": 123},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/own.conf" "$sandbox/own.before"
+    cp "$sandbox/etc/other.conf" "$sandbox/other.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#143: dry-run bad-type preview succeeds (rc=0)"
+    assert_contains "(target is not a non-empty string) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#143: dry-run previews attributed non-string target as a per-record failure"
+    assert_contains "(backup_path is not a string) is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox/out.txt")" "#143: dry-run previews unattributed non-string backup_path as untouched/no-fail"
+    assert_contains "services may already have been restored before the failure" "$(cat "$sandbox/out.txt")" "#143: dry-run previews services-first partial rollback for the attributed type failure"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#143: bad-type preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#143: bad-type preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#143: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/own.conf" "$sandbox/own.before" "#143: dry-run leaves own file unchanged"
+    assert_file_unchanged "$sandbox/etc/other.conf" "$sandbox/other.before" "#143: dry-run leaves other file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#143: real rollback fails on the attributed non-string target (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox/etc/own.conf")" "#143: real rollback still restores the valid sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/own.conf")" "#143: real rollback drops the valid sibling record"
+    assert_eq "CUSTOM-OTHER" "$(cat "$sandbox/etc/other.conf")" "#143: real rollback leaves the unattributed bad-backup_path file untouched"
+    assert_eq "123" "$(manifest_record_field "$sandbox" "$sandbox/etc/other.conf" "backup_path")" "#143: real rollback keeps the unattributed record (backup_path still 123)"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and r.get("target") == 123 for r in json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#143: real rollback keeps the attributed bad-target record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#143: real rollback keeps both bad-type records"
+}
+
+# ---------------------------------------------------------------------------
+# 144. preview per-record isolation: an attributed NUL-byte target crashes
+#      os.path.realpath in the preview; it must be isolated as an
+#      unpreviewable ValueError note (partial rollback), still preview
+#      the valid shared sibling, mutate nothing, and avoid the fatal
+#      corrupt wording. The real rollback isolates it too.
+# ---------------------------------------------------------------------------
+test_preview_nul_target_isolation() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    printf 'ORIGINAL-BAD\n' > "$sandbox/backups/manual/bad.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/bad\x00.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/bad.conf"},
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#144: dry-run NUL-target preview succeeds (rc=0)"
+    assert_contains "unpreviewable record (ValueError)" "$(cat "$sandbox/out.txt")" "#144: dry-run isolates the NUL target as unpreviewable (ValueError)"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#144: dry-run previews the NUL record as an attributed per-record failure"
+    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#144: dry-run previews the NUL record as a partial rollback"
+    assert_contains "Dry-run rollback preview: shared record $sandbox/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#144: dry-run still previews the valid shared sibling after the NUL record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#144: NUL preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#144: NUL preview does not use the fatal corrupt wording"
+    assert_not_contains "could not complete" "$(cat "$sandbox/out.txt")" "#144: NUL preview completes per-record instead of a generic preview error"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#144: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/shared.conf" "$sandbox/shared.before" "#144: dry-run leaves the shared file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#144: real rollback fails on the NUL record (rc=1)"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox/etc/shared.conf")" "#144: real rollback keeps the shared file for the other owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "#144: real rollback releases only demo from the shared sibling"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and isinstance(r.get("target"), str) and chr(0) in r["target"] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#144: real rollback keeps the NUL-target record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#144: real rollback keeps the NUL and shared records"
+}
+
+# ---------------------------------------------------------------------------
+# 145. preview per-record isolation: an attributed high-surrogate target
+#      (\ud800 JSON escape) is rejected by the early _path_unusable check
+#      (like the real rollback, before quarantine/duplicate/drift) and
+#      isolated as an unpreviewable ValueError; it still previews the
+#      shared sibling, mutates nothing, and avoids fatal wording. The real
+#      side pins only the record-kept outcome (environment-dependent
+#      persist/crash path, matching PR61).
+# ---------------------------------------------------------------------------
+test_preview_high_surrogate_target_isolation() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    printf 'ORIGINAL-BAD\n' > "$sandbox/backups/manual/bad.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/bad\ud800.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/bad.conf"},
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#145: dry-run surrogate-target preview succeeds (rc=0)"
+    assert_contains "unpreviewable record (ValueError)" "$(cat "$sandbox/out.txt")" "#145: dry-run isolates the surrogate target as unpreviewable (ValueError)"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#145: dry-run previews the surrogate record as an attributed per-record failure"
+    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#145: dry-run previews the surrogate record as a partial rollback"
+    assert_contains "Dry-run rollback preview: shared record $sandbox/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#145: dry-run still previews the valid shared sibling after the surrogate record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#145: surrogate preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#145: surrogate preview does not use the fatal corrupt wording"
+    assert_not_contains "could not complete" "$(cat "$sandbox/out.txt")" "#145: surrogate preview completes per-record instead of a generic preview error"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#145: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/shared.conf" "$sandbox/shared.before" "#145: dry-run leaves the shared file unchanged"
+
+    run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ' > /dev/null
+    assert_eq "True" "$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and isinstance(r.get("target"), str) and "\ud800" in r["target"] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#145: real rollback keeps the surrogate-target record (either outcome)"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#145: real rollback keeps both records (either outcome)"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox/etc/shared.conf")" "#145: shared file content is untouched either way"
+}
+
+# ---------------------------------------------------------------------------
+# 146. preview per-record isolation: a high-surrogate co-owner in an
+#      otherwise valid shared record crashes the shared-kept print (join
+#      of remaining owners). It must be isolated (UnicodeEncodeError note)
+#      while the sibling previews, mutating nothing, without fatal wording.
+# ---------------------------------------------------------------------------
+test_preview_high_surrogate_coowner_isolation() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SURROGATE\n' > "$sandbox/backups/manual/surrogate-shared.conf"
+    printf 'CUSTOM-SURROGATE\n' > "$sandbox/etc/surrogate-shared.conf"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/surrogate-shared.conf", "component": "demo", "components": ["demo", "\ud800x"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/surrogate-shared.conf"},
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/surrogate-shared.conf" "$sandbox/surrogate.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#146: dry-run surrogate-co-owner preview succeeds (rc=0)"
+    assert_contains "unpreviewable record (UnicodeEncodeError)" "$(cat "$sandbox/out.txt")" "#146: dry-run isolates the surrogate co-owner record as unpreviewable"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#146: dry-run previews the surrogate co-owner record as attributed"
+    assert_contains "Dry-run rollback preview: shared record $sandbox/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#146: dry-run still previews the valid shared sibling"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview does not use the fatal corrupt wording"
+    assert_not_contains "could not complete" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview completes per-record instead of a generic preview error"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#146: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/surrogate-shared.conf" "$sandbox/surrogate.before" "#146: dry-run leaves the surrogate-shared file unchanged"
+    assert_file_unchanged "$sandbox/etc/shared.conf" "$sandbox/shared.before" "#146: dry-run leaves the shared file unchanged"
+}
+
+# ---------------------------------------------------------------------------
+# 147. absent-manifest dry-run pin: nothing-to-rollback path returns rc0,
+#      warns "Nothing to rollback automatically", creates no manifest and
+#      never reports corruption
+# ---------------------------------------------------------------------------
+test_preview_absent_manifest() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#147: dry-run rollback with no manifest succeeds (rc=0)"
+    assert_contains "Nothing to rollback automatically" "$(cat "$sandbox/out.txt")" "#147: absent-manifest dry-run reports nothing to roll back"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#147: absent manifest is not reported as corrupt"
+    if [ ! -e "$sandbox/manifest/install-manifest.json" ]; then
+        ok
+    else
+        fail "#147: absent-manifest dry-run creates no manifest"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 148. structural corruption keeps the exact main fatal warning wording
+#      (invalid JSON and non-list containers) with rc0 and no mutation
+# ---------------------------------------------------------------------------
+test_preview_structural_fatal_wording() {
+    local variant sandbox manifest target rc
+    for variant in invalid_json records_dict services_dict; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        case "$variant" in
+            invalid_json) printf '{invalid json\n' > "$manifest" ;;
+            records_dict) printf '{"records":{}}\n' > "$manifest" ;;
+            services_dict) printf '{"records":[],"services":{},"groups":[]}\n' > "$manifest" ;;
+        esac
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "#148: dry-run structural corrupt ($variant) returns rc0"
+        assert_contains "Dry-run rollback: install manifest $manifest is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually." "$(cat "$sandbox/out.txt")" "#148: structural corrupt ($variant) keeps the exact main fatal warning"
+        assert_contains "without modifying any files" "$(cat "$sandbox/out.txt")" "#148: structural corrupt ($variant) includes fatal-no-mutation wording"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#148: structural corrupt ($variant) manifest untouched"
+        assert_eq "CUSTOM" "$(cat "$target")" "#148: structural corrupt ($variant) target untouched"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 149. whole-schema fatal categories retain main validation-warning
+#      compatibility: malformed was_existing, invalid baseline,
+#      contradictory false+backup_path, malformed service/group flags
+# ---------------------------------------------------------------------------
+test_preview_fatal_schema_category_warnings() {
+    local variant sandbox manifest target rc
+    for variant in was_existing_null invalid_baseline contradictory service_flags group_flags; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        python3 - "$manifest" "$target" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, target, sb, variant = sys.argv[1:5]
+data = {"version": "2.0", "records": [], "services": [], "groups": []}
+if variant == "was_existing_null":
+    data["records"] = [{"target": target, "component": "demo", "was_existing": None, "backup_path": ""}]
+elif variant == "invalid_baseline":
+    data["records"] = [{"target": target, "component": "demo", "was_existing": True, "backup_path": "", "_canonical_key": 123}]
+elif variant == "contradictory":
+    data["records"] = [{"target": target, "component": "demo", "was_existing": False, "backup_path": f"{sb}/backups/bad"}]
+elif variant == "service_flags":
+    data["services"] = [{"name": "demo.service", "component": "demo", "was_enabled": 1, "was_active": False}]
+else:
+    data["groups"] = [{"group": "plugdev", "user": "testuser", "component": "demo", "was_member": "false"}]
+json.dump(data, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "#149: dry-run fatal category ($variant) returns rc0"
+        assert_contains "Dry-run rollback: install manifest $manifest is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually." "$(cat "$sandbox/out.txt")" "#149: fatal category ($variant) keeps exact main warning"
+        assert_not_contains "Dry-run rollback preview:" "$(cat "$sandbox/out.txt")" "#149: fatal category ($variant) does not emit preview classification lines"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#149: fatal category ($variant) manifest untouched"
+        assert_eq "CUSTOM" "$(cat "$target")" "#149: fatal category ($variant) target untouched"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 150. duplicate preview: duplicates are classified as would-be
+#      quarantine/refusal, never grouped or KEPT; main compatibility
+#      substrings ("duplicate record", "Dry-run rollback") preserved;
+#      duplicate services likewise preview without fatal wording
+# ---------------------------------------------------------------------------
+test_preview_duplicate_refusal_not_kept() {
+    local sandbox manifest target rc
+    # Main compatibility fixture: individually valid duplicate file records.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsB$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    echo "ORIGINAL-B" > "$sandbox/backups/tsB$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": False, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#150: dry-run duplicate preview succeeds (rc=0)"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "#150: duplicate preview reports duplicate record"
+    assert_contains "Dry-run rollback" "$(cat "$sandbox/out.txt")" "#150: duplicate preview carries Dry-run rollback wording"
+    assert_contains "record quarantined for manual review" "$(cat "$sandbox/out.txt")" "#150: duplicate preview classifies as would-be quarantine/refusal"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#150: duplicate preview never classifies as KEPT"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#150: duplicate preview leaves manifest byte-identical"
+    assert_eq "CUSTOM" "$(cat "$target")" "#150: duplicate preview leaves target untouched"
+
+    # Component-bearing shared duplicates would otherwise KEPT for the other
+    # owner; refusal must preempt the shared KEPT note.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "components": ["audio", "power"],
+     "was_existing": True, "backup_path": backup},
+    {"target": target, "component": "power", "components": ["audio", "power"],
+     "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#150: dry-run shared-duplicate preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate record for target $target" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview names duplicate target"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview never KEPT"
+    assert_not_contains "KEPT SHARED" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview never uses real KEPT wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview avoids fatal wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#150: shared-duplicate preview leaves manifest byte-identical"
+
+    # Duplicate services preview as refusal lines rather than fatal corruption.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+services = [
+    {"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False},
+    {"name": "dup.service", "component": "demo", "was_enabled": True, "was_active": True},
+]
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#150: dry-run duplicate-service preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate service record for component demo name dup.service" "$(cat "$sandbox/out.txt")" "#150: duplicate service preview names the duplicate"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#150: duplicate service preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#150: duplicate service preview leaves manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
+# 151. quarantined and drifted records preview refusal/quarantine, never
+#      KEPT, including a drifted legacy shared record with evidence
+# ---------------------------------------------------------------------------
+test_preview_quarantine_and_drift_refusal() {
+    local sandbox manifest target rc
+    # Existing quarantine marker preempts shared release.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup,
+    "_rollback_quarantine": {"reason": "duplicate", "key": target}
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#151: dry-run quarantined preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: quarantined record for target $target" "$(cat "$sandbox/out.txt")" "#151: quarantined record preview reports refusal"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#151: quarantined record is not previewed as KEPT"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#151: quarantined preview avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#151: quarantined preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#151: quarantined preview leaves manifest byte-identical"
+    assert_eq "CUSTOM" "$(cat "$target")" "#151: quarantined preview leaves target untouched"
+
+    # Drifted shared record preempts release and previews quarantine.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/shared.conf" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup, stale = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup, "_canonical_key": stale
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#151: dry-run drifted preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: target $target changed from its _canonical_key baseline" "$(cat "$sandbox/out.txt")" "#151: drifted record preview reports refusal"
+    assert_contains "quarantined for manual review for drift" "$(cat "$sandbox/out.txt")" "#151: drifted record preview says would-be quarantine"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#151: drifted record is not previewed as KEPT"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#151: drifted preview avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#151: drifted preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#151: drifted preview leaves manifest byte-identical"
+
+    # Drifted legacy shared record preempts materialization preview.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, stale = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["_canonical_key"] = stale
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt" "1")"
+    assert_eq "0" "$rc" "#151: dry-run drifted legacy preview succeeds (rc=0)"
+    assert_contains "changed from its _canonical_key baseline" "$(cat "$sandbox/out.txt")" "#151: drifted legacy preview reports drift refusal"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#151: drifted legacy record is not previewed as KEPT"
+    assert_not_contains "legacy shared record" "$(cat "$sandbox/out.txt")" "#151: drift preempts legacy materialization preview"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#151: drift does not log real materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#151: drifted legacy file untouched"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#151: drifted legacy manifest byte-identical"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#151: drifted legacy record remains legacy"
+}
+
+# ---------------------------------------------------------------------------
+# 152. legacy materialization preview on a singleton legacy shared record
+#      with counterpart evidence (both shared target pairs): exact wording,
+#      no mutation, no grouping
+# ---------------------------------------------------------------------------
+test_preview_legacy_materialization() {
+    local kind owner counterpart sandbox target evidence_target rc expected
+    for spec in "wp audio power" "modprobe power graphics"; do
+        read -r kind owner counterpart <<< "$spec"
+        make_sandbox sandbox
+        evidence_target="$sandbox/etc/evidence-only.conf"
+        target="$(seed_legacy_shared_case "$sandbox" "$kind" "$owner" "false" "$counterpart" "$evidence_target" "record")"
+        cp "$target" "$sandbox/shared.before"
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        rc="$(run_legacy_shared_rollback "$sandbox" "$owner" "$sandbox/out.txt" "1")"
+        assert_eq "0" "$rc" "#152: dry-run legacy materialization preview ($kind) succeeds (rc=0)"
+        expected="Dry-run rollback preview: legacy shared record $target would be KEPT via materialized co-owner $counterpart (evidence: record '$evidence_target' owned by $counterpart); a real rollback would release $owner without touching the file."
+        assert_contains "$expected" "$(cat "$sandbox/out.txt")" "#152: legacy materialization preview ($kind) uses exact wording"
+        assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#152: legacy materialization preview ($kind) does not use real log wording"
+        assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#152: legacy materialization preview ($kind) avoids fatal wording"
+        assert_file_unchanged "$target" "$sandbox/shared.before" "#152: legacy materialization preview ($kind) leaves file unchanged"
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#152: legacy materialization preview ($kind) leaves manifest byte-identical"
+        assert_eq 'null|'"$owner"'|False' "$(manifest_shared_summary "$sandbox" "$target")" "#152: legacy materialization preview ($kind) keeps record legacy"
+        assert_eq 'null|'"$counterpart"'|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#152: legacy materialization preview ($kind) keeps evidence record unchanged"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#152: legacy materialization preview ($kind) keeps record count"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 153. out-of-scope preview note: a legacy shared record with evidence
+#      outside ALLOWED_PREFIXES previews as skipped and kept untouched;
+#      out-of-scope preempts materialization, no mutation
+# ---------------------------------------------------------------------------
+test_preview_out_of_scope_note() {
+    local sandbox target evidence_target rc
+    make_sandbox sandbox
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$evidence_target" "record")"
+    cp "$target" "$sandbox/shared.before"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#153: out-of-scope dry-run preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: record $target would be skipped as out-of-scope and kept untouched." "$(cat "$sandbox/out.txt")" "#153: out-of-scope preview uses exact note"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#153: out-of-scope record is not previewed as KEPT"
+    assert_not_contains "legacy shared record" "$(cat "$sandbox/out.txt")" "#153: out-of-scope preempts materialization preview"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#153: out-of-scope preview avoids fatal wording"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#153: out-of-scope preview leaves file unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#153: out-of-scope preview leaves manifest byte-identical"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#153: out-of-scope preview leaves legacy record unchanged"
+}
+
+# ---------------------------------------------------------------------------
+# 154. non-object service preview: per-record service failure note once
+#      (partial rollback), not fatal-before-modifying; valid shared
+#      sibling still previews; real rollback fails rc=1, keeps the
+#      malformed service entry, and still releases the sibling
+# ---------------------------------------------------------------------------
+test_preview_nondict_service() {
+    local sandbox manifest target rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": ["bogus-service"], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#154: dry-run non-object service preview succeeds (rc=0)"
+    assert_contains "malformed service entry (not an object) would fail a real rollback (service failure counted, malformed service record kept)" "$(cat "$sandbox/out.txt")" "#154: dry-run previews the non-object service as a counted, kept service failure"
+    assert_contains "valid services and sibling records may still be processed and persisted (partial rollback)" "$(cat "$sandbox/out.txt")" "#154: dry-run previews the non-object service as partial, not fatal"
+    assert_contains "Dry-run rollback preview: shared record $target would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#154: dry-run still previews the valid shared sibling"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#154: non-object service preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#154: non-object service preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#154: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#154: dry-run leaves the shared file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#154: real rollback fails on the non-object service (rc=1)"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#154: real rollback keeps the shared file for the other owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox" "$target")" "#154: real rollback still releases demo from the shared sibling"
+    assert_eq '["bogus-service"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["services"]))' "$manifest")" "#154: real rollback keeps the malformed service entry"
+}
+
+# ---------------------------------------------------------------------------
+# 155. malformed-components preview attribution edge cases: component
+#      validation runs before owner-list parsing (real loop order), so an
+#      invalid/missing/empty legacy component fails every component even
+#      when "components" is malformed; a valid component keeps
+#      attributed/unattributed malformed-components semantics; all
+#      previewable without the fatal corrupt warning. Includes one real
+#      rollback parity check (rc=1, record kept untouched).
+# ---------------------------------------------------------------------------
+test_preview_malformed_components_attribution_edge() {
+    local edge sandbox manifest target rc
+    # Normal attributed malformed components.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "component": "demo", "components": [123],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#155: attributed malformed-components preview succeeds (rc=0)"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#155: attributed malformed components preview as per-record failure"
+    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#155: attributed malformed components preview partial rollback"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#155: attributed malformed preview avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: attributed malformed preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: attributed malformed preview leaves manifest byte-identical"
+
+    # Edge: missing/empty/numeric legacy component with malformed components
+    for edge in missing empty numeric; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/${edge}.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        python3 - "$manifest" "$target" "$edge" << 'EOF'
+import json, sys
+mp, target, edge = sys.argv[1:4]
+rec = {"target": target, "components": [123], "was_existing": True, "backup_path": ""}
+if edge == "empty":
+    rec["component"] = ""
+elif edge == "numeric":
+    rec["component"] = 123
+json.dump({"version": "2.0", "records": [rec], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "#155: malformed components edge ($edge) preview succeeds (rc=0)"
+        assert_contains "component is not a non-empty string" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) previews component validation failure first"
+        assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) previews as failure for every component"
+        assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) previews partial rollback"
+        assert_not_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) does not reach components parsing after invalid legacy component"
+        assert_not_contains "is not attributed to demo" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) is not previewed as unattributed/no-fail"
+        assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) avoids fatal wording"
+        assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) avoids fatal corrupt wording"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: malformed components edge ($edge) leaves manifest byte-identical"
+    done
+
+    # Real rollback parity for one edge (last loop case: numeric component
+    # plus malformed components): fails every component and keeps the record.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#155: real rollback fails on invalid legacy component + malformed components (rc=1)"
+    assert_eq "CUSTOM" "$(cat "$target")" "#155: real rollback keeps the invalid-component record's target untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#155: real rollback keeps the invalid-component record"
+    assert_eq "[123]|123|True" "$(manifest_shared_summary "$sandbox" "$target")" "#155: real rollback keeps the malformed record unchanged"
+    assert_contains "malformed record (component is not a non-empty string)" "$(cat "$sandbox/real.txt")" "#155: real rollback reports component validation before components parsing"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: real rollback leaves the malformed manifest byte-identical"
+
+    # target_comp "all" also validates the legacy component first: missing
+    # legacy component still fails every component before "components"
+    # parsing, so it is not attributed as a components-malformed failure.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/all.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "components": [123],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#155: invalid legacy component all-rollback preview succeeds (rc=0)"
+    assert_contains "component is not a non-empty string" "$(cat "$sandbox/out.txt")" "#155: all previews invalid legacy component failure"
+    assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#155: all invalid legacy component fails every component"
+    assert_not_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#155: all does not reach malformed components after invalid legacy component"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: all invalid-component preview avoids fatal corrupt wording"
+
+    # Standalone invalid/missing legacy component with valid components:
+    # previewable per-record failure for every component, not fatal corrupt.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/nocomp.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "components": ["demo"],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#155: missing legacy component preview succeeds (rc=0)"
+    assert_contains "component is not a non-empty string" "$(cat "$sandbox/out.txt")" "#155: missing legacy component preview names the malformed field"
+    assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#155: missing legacy component previews as failure for every component"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#155: missing legacy component avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: missing legacy component avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: missing legacy component preview leaves manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
+# 156. preview effective-key duplicate parity: a drifted baseline (old key)
+#      plus a live-collision record without a baseline are NOT duplicate
+#      targets in real rollback after protective baseline fill in memory;
+#      preview mirrors that (drift refusal for A, no duplicate label for B),
+#      mutates nothing, and real rollback drifts A, restores/drops B, rc=1
+# ---------------------------------------------------------------------------
+test_preview_effective_key_duplicate_parity() {
+    local sandbox manifest target backup_a backup_b stale rc counts
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    backup_a="$sandbox/backups/manual/a-demo.conf"
+    backup_b="$sandbox/backups/manual/b-demo.conf"
+    stale="$sandbox/etc/old-demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$backup_a"
+    echo "ORIGINAL-B" > "$backup_b"
+    python3 - "$manifest" "$target" "$backup_a" "$backup_b" "$stale" << 'EOF'
+import json, sys
+mp, target, backup_a, backup_b, stale = sys.argv[1:6]
+records = [
+    {"target": target, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": backup_a, "_canonical_key": stale},
+    {"target": target, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": backup_b},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/target.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#156: dry-run effective-key collision preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: target $target changed from its _canonical_key baseline" "$(cat "$sandbox/dry.txt")" "#156: drifted-baseline record previews drift refusal"
+    assert_contains "quarantined for manual review for drift" "$(cat "$sandbox/dry.txt")" "#156: drifted-baseline preview names would-be quarantine"
+    assert_not_contains "duplicate record" "$(cat "$sandbox/dry.txt")" "#156: live-collision record with distinct effective keys is not previewed as duplicate"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/dry.txt")" "#156: preview does not falsely classify the collision as kept"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#156: effective-key preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/dry.txt")" "#156: effective-key preview avoids fatal-before-modifying wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#156: dry-run leaves manifest byte-identical (no baseline fill persisted)"
+    assert_file_unchanged "$target" "$sandbox/target.before" "#156: dry-run leaves target untouched"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#156: real rollback fails on the drifted record (rc=1)"
+    assert_eq "ORIGINAL-B" "$(cat "$target")" "#156: real rollback restores the effective-key-distinct record's backup"
+    assert_contains "changed during rollback" "$(cat "$sandbox/real.txt")" "#156: real rollback reports drift refusal"
+    assert_not_contains "duplicate record for target" "$(cat "$sandbox/real.txt")" "#156: real rollback does not classify the effective-key-distinct pair as duplicates"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "drift"), sum(1 for x in r if isinstance(x, dict) and x.get("backup_path") == sys.argv[2]))' "$manifest" "$backup_a")"
+    assert_eq "1 1 1" "$counts" "#156: real rollback keeps only the drifted record quarantined"
+}
+
+# ---------------------------------------------------------------------------
+# 157. preview duplicate service/group scope: duplicate services for
+#      another component are skipped by real rollback and stay silent in
+#      preview (all still reports them); duplicate groups are never
+#      processed by rollback_component, so preview emits only a neutral
+#      manifest-validation note without claiming rollback refusal/failure,
+#      and real rollback succeeds leaving groups untouched
+# ---------------------------------------------------------------------------
+test_preview_service_group_duplicate_scope() {
+    local sandbox manifest rc
+    # Cross-component duplicate services: target demo, duplicates under other.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+services = [
+    {"name": "dup.service", "component": "other", "was_enabled": False, "was_active": False},
+    {"name": "dup.service", "component": "other", "was_enabled": True, "was_active": True},
+]
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: cross-component duplicate service preview succeeds (rc=0)"
+    assert_not_contains "duplicate service record" "$(cat "$sandbox/dry.txt")" "#157: duplicate service for another component is not previewed as this component's refusal"
+    assert_not_contains "fail the rollback" "$(cat "$sandbox/dry.txt")" "#157: cross-component duplicate service preview does not claim rollback failure"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: cross-component duplicate service preview leaves manifest byte-identical"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/all.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#157: duplicate service all-component preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate service record for component other name dup.service" "$(cat "$sandbox/all.txt")" "#157: duplicate service preview still reports when target_comp is all"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: duplicate service all-component preview leaves manifest byte-identical"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: real rollback ignores duplicate services for another component (rc=0)"
+    assert_not_contains "duplicate service record" "$(cat "$sandbox/real.txt")" "#157: real rollback does not report the other-component duplicate"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: real rollback leaves the other-component duplicate services untouched"
+
+    # Duplicate group records: rollback never processes groups; preview note
+    # is neutral and real rollback succeeds leaving both copies untouched.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+groups = [
+    {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False},
+    {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": True},
+]
+json.dump({"version": "2.0", "records": [], "services": [], "groups": groups}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: duplicate group preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate group record for component demo group cros-testgrp user testuser" "$(cat "$sandbox/dry.txt")" "#157: duplicate group preview emits the neutral note"
+    assert_contains "rollback does not process groups" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note states rollback does not process groups"
+    assert_not_contains "a real rollback would refuse" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note does not claim rollback refusal"
+    assert_not_contains "fail the rollback" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note does not claim rollback failure"
+    assert_not_contains "manual repair" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note does not claim rollback quarantine/manual repair"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#157: duplicate group preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: duplicate group preview leaves manifest byte-identical"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: real rollback ignores duplicate groups (rc=0)"
+    assert_not_contains "duplicate group record" "$(cat "$sandbox/real.txt")" "#157: real rollback never reports duplicate groups as rollback failures"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: real rollback leaves duplicate group records untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 158. preview path-unusable preemption: _path_unusable targets/backup_paths
+#      are isolated as unpreviewable ValueError before quarantine, duplicate
+#      and drift classification (no raw NUL stdout, no false refusal lines);
+#      previewable records with malformed schema fields fail those real-loop
+#      validations before quarantine too
+# ---------------------------------------------------------------------------
+test_preview_path_unusable_preemption() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+target_dup = f"{sb}/etc/dup\x00.conf"
+target_quarantine = f"{sb}/etc/q\x00.conf"
+target_drift = f"{sb}/etc/drift\x00.conf"
+records = [
+    {"target": target_dup, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": ""},
+    {"target": target_dup, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": ""},
+    {"target": target_quarantine, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": "",
+     "_rollback_quarantine": {"reason": "duplicate", "key": target_quarantine}},
+    {"target": target_drift, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": "",
+     "_canonical_key": f"{sb}/etc/old-drift.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#158: NUL-target preview succeeds (rc=0)"
+    assert_contains "unpreviewable record (ValueError)" "$(cat "$sandbox/dry.txt")" "#158: NUL targets are isolated as unpreviewable ValueError"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/dry.txt")" "#158: NUL target failures are attributed to the component"
+    assert_not_contains "duplicate record for target" "$(cat "$sandbox/dry.txt")" "#158: NUL duplicate targets are not classified as duplicates"
+    assert_not_contains "quarantined record for target" "$(cat "$sandbox/dry.txt")" "#158: NUL quarantined targets are not classified as quarantine refusals"
+    assert_not_contains "changed from its _canonical_key baseline" "$(cat "$sandbox/dry.txt")" "#158: NUL drifted targets are not classified as drift refusals"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#158: NUL-target preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/dry.txt")" "#158: NUL-target preview avoids fatal-before-modifying wording"
+    if python3 -c 'import sys; sys.exit(0 if b"\x00" not in open(sys.argv[1], "rb").read() else 1)' "$sandbox/dry.txt"; then
+        ok
+    else
+        fail "#158: NUL-target preview stdout contains no raw NUL bytes"
+    fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#158: NUL-target preview leaves manifest byte-identical"
+
+    # Quarantined record with non-boolean was_existing: real loop validates
+    # was_existing before the quarantine marker, so preview isolates it as
+    # unpreviewable rather than claiming a quarantine refusal.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+target = f"{sb}/etc/qbad.conf"
+record = {
+    "target": target, "component": "demo", "components": ["demo"],
+    "was_existing": 1, "backup_path": "",
+    "_rollback_quarantine": {"reason": "duplicate", "key": target},
+    "_canonical_key": target,
+}
+json.dump({"version": "2.0", "records": [record], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#158: quarantined malformed-was_existing preview succeeds (rc=0)"
+    assert_contains "unpreviewable record (ValueError)" "$(cat "$sandbox/dry.txt")" "#158: quarantined malformed was_existing fails schema validation first"
+    assert_not_contains "quarantined record for target" "$(cat "$sandbox/dry.txt")" "#158: quarantined malformed was_existing is not previewed as quarantine refusal"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#158: quarantined malformed was_existing preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#158: quarantined malformed was_existing preview leaves manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -14103,6 +15277,25 @@ run_test test_rollback_duplicate_shared_records_quarantined
 run_test test_rollback_shared_quarantine_and_drift_preempt_release
 run_test test_rollback_shared_release_persists_mode_owner_no_temp
 run_test test_rollback_owner_aware_baseline_selection
+run_test test_preview_mixed_fixture_parity
+run_test test_preview_unattributed_only_real_rc0
+run_test test_preview_nondict_record_isolated
+run_test test_preview_bad_target_backup_path
+run_test test_preview_nul_target_isolation
+run_test test_preview_high_surrogate_target_isolation
+run_test test_preview_high_surrogate_coowner_isolation
+run_test test_preview_absent_manifest
+run_test test_preview_structural_fatal_wording
+run_test test_preview_fatal_schema_category_warnings
+run_test test_preview_duplicate_refusal_not_kept
+run_test test_preview_quarantine_and_drift_refusal
+run_test test_preview_legacy_materialization
+run_test test_preview_out_of_scope_note
+run_test test_preview_nondict_service
+run_test test_preview_malformed_components_attribution_edge
+run_test test_preview_effective_key_duplicate_parity
+run_test test_preview_service_group_duplicate_scope
+run_test test_preview_path_unusable_preemption
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"

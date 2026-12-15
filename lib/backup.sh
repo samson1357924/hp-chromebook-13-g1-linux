@@ -351,6 +351,26 @@ def _baseline_key(rec):
         return None
     return _lexical_key(baseline)
 
+def _selected_for_baseline(rec, requested):
+    # Owner-aware selection for the protective baseline freeze: a valid
+    # non-empty "components" list wins, otherwise (absent, empty, or
+    # malformed) fall back to the legacy "component" field. Malformed
+    # lists still match via the legacy component so the protective
+    # baseline behavior is preserved for attributed records.
+    if not isinstance(rec, dict):
+        return False
+    comp = rec.get("component")
+    comp_ok = isinstance(comp, str) and bool(comp)
+    if requested == "all":
+        return comp_ok
+    if "components" in rec:
+        comps = rec["components"]
+        if (isinstance(comps, list)
+                and all(isinstance(c, str) and c for c in comps)
+                and comps):
+            return requested in comps
+    return comp_ok and comp == requested
+
 def _record_matches_key(rec, query_key):
     # Union discovery for readers/writers: a record matches a query key
     # when its live target canonicalizes to the key OR its usable
@@ -1824,6 +1844,9 @@ rollback_component() {
         log_warn "Unreadable install manifest at $MANIFEST_FILE (permission denied); dry-run preview only, a real rollback would abort."
     fi
 
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
         # Dry-run policy (mirrors backup_file_manifest_aware): a corrupt
@@ -1831,39 +1854,433 @@ rollback_component() {
         # preview nor mutates anything; a real rollback would fail before
         # touching any file. Validation tries plain python3 first and falls
         # back to sudo -n, so a valid world-readable manifest does not warn
-        # just because sudo is unavailable.
+        # just because sudo is unavailable. Per-record outcomes are
+        # classified as in the real records loop (services first and
+        # isolated per record): structural/whole-schema corruption is fatal
+        # (rc=2, main warning text), while previewable per-record shapes
+        # (malformed components, non-object entries, bad/unusable
+        # target/backup_path, quarantine/drift/duplicate refusals, scope
+        # skips, shared kept/materialized notes) are previewed without the
+        # fatal warning. The preview itself never mutates anything.
         if ! command -v python3 > /dev/null 2>&1; then
             log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
         else
-            local val_rc=0
+            local preview_rc=0
             manifest_python "$_MANIFEST_PY_HELPERS"'
-data, kind, detail = load_manifest(sys.argv[1])
+import fnmatch
+
+manifest_path = sys.argv[1]
+target_comp = sys.argv[2]
+shared_wp_target = sys.argv[3] if len(sys.argv) > 3 else ""
+shared_modprobe_target = sys.argv[4] if len(sys.argv) > 4 else ""
+allowed_prefixes = tuple(sys.argv[5].split()) if len(sys.argv) > 5 else ()
+
+def in_scope(path):
+    return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+
+data, kind, detail = load_manifest(manifest_path)
 if kind == "absent":
     sys.exit(1)
 if kind == "unreadable":
     sys.exit(3)
 if kind == "corrupt":
-    print(detail, file=sys.stderr)
+    print(f"Error: corrupt install manifest {manifest_path}: {detail}", file=sys.stderr)
     sys.exit(2)
-# Structurally valid is not enough: a malformed entry makes a real
-# rollback fail, so the preview must warn about it too (rc 0 either way).
+
+records = data.get("records", [])
+services = data.get("services", [])
+groups = data.get("groups", [])
+
+# Broader validate_entries-style duplicate keys (live target, persisted
+# baseline key + cross-union) kept ONLY for the fatal-stage compatibility
+# pass below: validate_entries would reject those keys, so records in one of
+# its duplicate sets are excluded from fatal_data and classified per record
+# instead of aborting the whole preview. Per-record duplicate classification
+# uses the real rollback effective keys (next block), not these sets.
+live_keys = [
+    _target_key_safe(r["target"]) if isinstance(r, dict)
+    and isinstance(r.get("target"), str) and r["target"] else None
+    for r in records]
+baseline_keys = [_baseline_key(r) for r in records]
+broad_effective_keys = [
+    baseline_keys[i] if baseline_keys[i] is not None else live_keys[i]
+    for i in range(len(records))]
+dup_live_targets = _dup_keys(live_keys, lambda k: k)
+dup_baselines = _dup_keys(baseline_keys, lambda k: k)
+for i, bkey in enumerate(baseline_keys):
+    if bkey is not None and any(
+            j != i and live_keys[j] == bkey for j in range(len(records))):
+        dup_baselines.add(bkey)
+dup_broad_effective_targets = _dup_keys(broad_effective_keys, lambda k: k)
+dup_service_keys = _dup_keys(
+    services,
+    lambda s: (s["component"], s["name"]) if isinstance(s, dict)
+    and isinstance(s.get("component"), str) and s["component"]
+    and isinstance(s.get("name"), str) and s["name"] else None)
+dup_group_keys = _dup_keys(
+    groups,
+    lambda g: (g["component"], g["group"], g["user"]) if isinstance(g, dict)
+    and isinstance(g.get("component"), str) and g["component"]
+    and isinstance(g.get("group"), str) and g["group"]
+    and isinstance(g.get("user"), str) and g["user"] else None)
+
+def is_previewable_record(rec):
+    # Per-record categories that must NOT use the fatal corrupt warning:
+    # non-object records, malformed/missing owner lists, malformed or
+    # unusable target/backup_path, invalid legacy component, quarantine
+    # markers (refused per-record below).
+    if not isinstance(rec, dict):
+        return True
+    if "components" in rec and not valid_components(rec["components"]):
+        return True
+    target = rec.get("target")
+    if not isinstance(target, str) or not target:
+        return True
+    if _path_unusable(target):
+        return True
+    if "backup_path" in rec:
+        bp = rec["backup_path"]
+        if not isinstance(bp, str):
+            return True
+        if _path_unusable(bp):
+            return True
+    comp = rec.get("component")
+    if not isinstance(comp, str) or not comp:
+        return True
+    if "_rollback_quarantine" in rec:
+        return True
+    return False
+
+def record_is_validate_duplicate(rec_index):
+    rec = records[rec_index]
+    if not isinstance(rec, dict):
+        return False
+    lk = live_keys[rec_index]
+    bk = baseline_keys[rec_index]
+    ek = broad_effective_keys[rec_index]
+    if lk is not None and lk in dup_live_targets:
+        return True
+    if bk is not None and bk in dup_baselines:
+        return True
+    if ek is not None and ek in dup_broad_effective_targets:
+        return True
+    if bk is not None and any(
+            j != rec_index and live_keys[j] == bk for j in range(len(records))):
+        return True
+    if lk is not None and any(
+            j != rec_index and baseline_keys[j] == lk for j in range(len(records))):
+        return True
+    return False
+
+# Rollback effective keys mirror the real records loop: freeze initial target
+# keys, simulate the protective baseline fill in memory (on copies; preview
+# never persists or mutates the manifest), then prefer each record usable
+# persisted baseline over its frozen live key. Duplicate classification uses
+# only this effective-key set, so a drifted baseline and a live-collision
+# record with distinct effective keys are not both called duplicates.
+initial_target_keys = [
+    _target_key_safe(r["target"]) if isinstance(r, dict)
+    and isinstance(r.get("target"), str) and r["target"] else None
+    for r in records]
+simulated_records = [
+    dict(r) if isinstance(r, dict) else r for r in records]
+has_selected_record = any(
+    _selected_for_baseline(rec, target_comp)
+    and initial_target_keys[i] is not None
+    for i, rec in enumerate(simulated_records))
+if has_selected_record:
+    for i, rec in enumerate(simulated_records):
+        if (isinstance(rec, dict)
+                and initial_target_keys[i] is not None
+                and not _path_unusable(initial_target_keys[i])
+                and "_canonical_key" not in rec):
+            rec["_canonical_key"] = initial_target_keys[i]
+effective_keys = []
+for i, rec in enumerate(simulated_records):
+    baseline_key = _baseline_key(rec)
+    if baseline_key is not None:
+        effective_keys.append(baseline_key)
+    else:
+        effective_keys.append(
+            initial_target_keys[i] if i < len(initial_target_keys) else None)
+dup_effective_targets = _dup_keys(effective_keys, lambda k: k)
+
+def record_is_duplicate(rec_index):
+    rec = records[rec_index]
+    if not isinstance(rec, dict):
+        return False
+    ek = effective_keys[rec_index]
+    return ek is not None and ek in dup_effective_targets
+
+# Whole-schema/structural compatibility: validate all non-previewable
+# entries with the shared validators (same error text as validate_entries),
+# skipping duplicate keys (classified per record below). Malformed
+# was_existing/baseline/contradictory records, malformed service/group
+# entries and non-list containers stay fatal with the main warning text.
+fatal_data = {"version": data.get("version", "2.0"),
+              "records": [], "services": [], "groups": []}
+for i, rec in enumerate(records):
+    if not isinstance(rec, dict):
+        continue
+    if is_previewable_record(rec):
+        continue
+    if not valid_record(rec):
+        print(f"Error: corrupt install manifest {manifest_path}: malformed record: {rec!r}", file=sys.stderr)
+        sys.exit(2)
+    if record_is_validate_duplicate(i):
+        continue
+    fatal_data["records"].append(rec)
+for svc in services:
+    if not isinstance(svc, dict):
+        continue
+    if not valid_service(svc):
+        print(f"Error: corrupt install manifest {manifest_path}: malformed service record: {svc!r}", file=sys.stderr)
+        sys.exit(2)
+    if (isinstance(svc.get("component"), str) and svc["component"]
+            and isinstance(svc.get("name"), str) and svc["name"]
+            and (svc["component"], svc["name"]) in dup_service_keys):
+        continue
+    fatal_data["services"].append(svc)
+for grp in groups:
+    if not valid_group(grp):
+        print(f"Error: corrupt install manifest {manifest_path}: malformed group record: {grp!r}", file=sys.stderr)
+        sys.exit(2)
+    if (isinstance(grp.get("component"), str) and grp["component"]
+            and isinstance(grp.get("group"), str) and grp["group"]
+            and isinstance(grp.get("user"), str) and grp["user"]
+            and (grp["component"], grp["group"], grp["user"]) in dup_group_keys):
+        continue
+    fatal_data["groups"].append(grp)
 try:
-    validate_entries(data)
+    validate_entries(fatal_data)
 except ValueError as e:
-    print(f"Error: corrupt install manifest {sys.argv[1]}: {e}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {manifest_path}: {e}", file=sys.stderr)
     sys.exit(2)
-sys.exit(0)
-' "$MANIFEST_FILE" || val_rc=$?
-            if [ "$val_rc" -eq 2 ] || [ "$val_rc" -eq 3 ]; then
+
+# Keep in sync with the real rollback copies of entry_owners/
+# counterpart_evidence/rec_owners below (evidence snapshot holds the
+# originals; the preview never mutates them).
+def entry_owners(entry):
+    if not isinstance(entry, dict):
+        return []
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+evidence_records = list(records)
+evidence_services = list(services)
+evidence_groups = list(groups)
+
+def counterpart_evidence(counterpart, exclude_rec, requesting_component):
+    for entry in evidence_records:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            entry_target = entry.get("target")
+            return f"record {entry_target!r} owned by {counterpart}"
+    for entry in evidence_services:
+        if entry is exclude_rec:
+            continue
+        if isinstance(entry, dict) and entry.get("component") == requesting_component:
+            continue
+        if counterpart in entry_owners(entry):
+            service_name = entry.get("name")
+            return f"service {service_name!r} owned by {counterpart}"
+    for entry in evidence_groups:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            group_name = entry.get("group")
+            group_user = entry.get("user")
+            return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
+    return None
+
+SHARED_TARGET_PAIRS = {}
+for _shared_target, _shared_pair in (
+        (shared_wp_target, ("audio", "power")),
+        (shared_modprobe_target, ("power", "graphics"))):
+    if _shared_target:
+        _shared_key = _target_key_safe(_shared_target)
+        if _shared_key is not None:
+            SHARED_TARGET_PAIRS[_shared_key] = _shared_pair
+
+def rec_owners(rec):
+    if "components" in rec:
+        comps = rec["components"]
+        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+            return None, True
+        if comps:
+            owners = []
+            for c in comps:
+                if c not in owners:
+                    owners.append(c)
+            return owners, False
+    comp = rec.get("component")
+    return ([comp] if isinstance(comp, str) and comp else []), False
+
+def type_problem(rec, target):
+    if not isinstance(target, str) or not target:
+        return "target is not a non-empty string"
+    if "backup_path" in rec and not isinstance(rec["backup_path"], str):
+        return "backup_path is not a string"
+    return None
+
+if any(not isinstance(svc, dict) for svc in services):
+    print("Dry-run rollback preview: malformed service entry (not an object) would fail a real rollback (service failure counted, malformed service record kept); valid services and sibling records may still be processed and persisted (partial rollback).")
+
+for svc in services:
+    if isinstance(svc, dict):
+        svc_name = svc.get("name")
+        svc_comp = svc.get("component")
+        if (isinstance(svc_name, str) and svc_name
+                and isinstance(svc_comp, str) and svc_comp
+                and (target_comp == "all" or svc_comp == target_comp)
+                and (svc_comp, svc_name) in dup_service_keys):
+            print(f"Dry-run rollback preview: duplicate service record for component {svc_comp} name {svc_name}; a real rollback would refuse it, keep all duplicate records, and fail the rollback.")
+# Groups are never processed by rollback_component (only used as legacy
+# materialization evidence): report duplicate group keys neutrally, without
+# falsely claiming a rollback refusal/failure.
+for grp in groups:
+    if not isinstance(grp, dict):
+        continue
+    grp_comp = grp.get("component")
+    grp_name = grp.get("group")
+    grp_user = grp.get("user")
+    if (isinstance(grp_comp, str) and grp_comp
+            and isinstance(grp_name, str) and grp_name
+            and isinstance(grp_user, str) and grp_user
+            and (grp_comp, grp_name, grp_user) in dup_group_keys):
+        print(f"Dry-run rollback preview: duplicate group record for component {grp_comp} group {grp_name} user {grp_user}; manifest validation rejects duplicate group keys, but rollback does not process groups and would leave them untouched.")
+
+PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
+
+for rec_index, rec in enumerate(records):
+    owners_list = []
+    owners_malformed = False
+    comp = ""
+    try:
+        if not isinstance(rec, dict):
+            print(f"Dry-run rollback preview: malformed record (not an object) {rec!r} would fail a real rollback for every component and be kept; services may already have been restored before the failure and valid sibling records may still be processed and persisted (partial rollback).")
+            continue
+        comp = rec.get("component", "")
+        target = rec.get("target", "")
+        # Component validation comes first in the real records loop (before
+        # owner-list parsing): an invalid/missing component fails every
+        # component even when "components" is also malformed.
+        if not isinstance(comp, str) or not comp:
+            print(f"Dry-run rollback preview: malformed record {rec!r} (component is not a non-empty string) would fail a real rollback for every component and be kept; services may already have been restored before the failure and valid sibling records may still be processed and persisted (partial rollback).")
+            continue
+        owners_list, owners_malformed = rec_owners(rec)
+        if owners_malformed:
+            if target_comp == "all" or comp == target_comp:
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            else:
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+            continue
+        problem = type_problem(rec, target)
+        if target_comp != "all" and target_comp not in owners_list:
+            if problem is not None:
+                print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+            continue
+        if problem is not None:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            continue
+        # Real per-record validation checks usable paths BEFORE quarantine,
+        # duplicate and drift refusal; isolate unusable targets/backup_paths
+        # first so raw NUL/surrogate targets are never printed in those lines.
+        if _path_unusable(target) or (isinstance(rec.get("backup_path"), str) and _path_unusable(rec["backup_path"])):
+            raise ValueError("malformed record (path contains NUL or unencodable characters)")
+        # Previewable records that also carry malformed schema fields (e.g. a
+        # quarantined record with non-boolean was_existing) fail those
+        # validations in the real loop before quarantine/duplicate/drift.
+        if not isinstance(rec.get("was_existing"), bool):
+            raise ValueError("malformed record (was_existing is not a real boolean)")
+        if "_canonical_key" in rec:
+            _stored_baseline = rec["_canonical_key"]
+            if not isinstance(_stored_baseline, str) or not _stored_baseline or _path_unusable(_stored_baseline):
+                raise ValueError("malformed record (_canonical_key is not a non-empty usable string)")
+        if rec["was_existing"] is False and rec.get("backup_path"):
+            raise ValueError("contradictory record (was_existing is false but backup_path is set)")
+        if "_rollback_quarantine" in rec:
+            print(f"Dry-run rollback preview: quarantined record for target {target}; a real rollback would refuse it, keep the record, and fail the rollback (quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest).")
+            continue
+        if effective_keys[rec_index] is None:
+            raise ValueError("malformed record (target cannot be canonicalized)")
+        if record_is_duplicate(rec_index):
+            print(f"Dry-run rollback preview: duplicate record for target {target}; a real rollback would refuse it, keep all duplicate records, and fail the rollback (record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest).")
+            continue
+        if _record_drifted(rec):
+            print(f"Dry-run rollback preview: target {target} changed from its _canonical_key baseline; a real rollback would refuse it, keep the record, and fail the rollback (record quarantined for manual review for drift).")
+            continue
+        normalized_target = target.rstrip("/") or "/"
+        if os.path.basename(normalized_target) in (".", ".."):
+            raise ValueError(f"malformed record (target final component is {os.path.basename(normalized_target)!r}): {rec!r}")
+        real = os.path.realpath(target)
+        if real in PROTECTED_DIRS or not in_scope(real):
+            print(f"Dry-run rollback preview: record {target} would be skipped as out-of-scope and kept untouched.")
+            continue
+        materialized_counterpart = None
+        materialized_evidence = None
+        target_key = _target_key_safe(target)
+        if (target_comp != "all"
+                and target_key in SHARED_TARGET_PAIRS
+                and ("components" not in rec or rec.get("components") == [])
+                and target_comp == comp):
+            pair = SHARED_TARGET_PAIRS[target_key]
+            if comp in pair:
+                counterpart = pair[1] if comp == pair[0] else pair[0]
+                evidence = counterpart_evidence(counterpart, rec, target_comp)
+                if evidence is not None:
+                    materialized_counterpart = counterpart
+                    materialized_evidence = evidence
+                    owners_list = [comp, counterpart]
+        if target_comp == "all":
+            remaining_owners = []
+        else:
+            remaining_owners = [owner for owner in owners_list if owner != target_comp]
+        if materialized_counterpart is not None:
+            print(f"Dry-run rollback preview: legacy shared record {target} would be KEPT via materialized co-owner {materialized_counterpart} (evidence: {materialized_evidence}); a real rollback would release {target_comp} without touching the file.")
+            continue
+        if remaining_owners:
+            remaining_str = ", ".join(remaining_owners)
+            print(f"Dry-run rollback preview: shared record {target} would be KEPT for other owners ({remaining_str}) after releasing {target_comp}; the file would be left in place.")
+    except Exception as e:
+        # Per-record isolation: the handler prints only {rec!r} (repr
+        # escapes NUL/lone surrogates) and the exception type name --
+        # never str(e) or a raw target, both of which may themselves be
+        # unencodable (e.g. a lone-surrogate target). No stdout
+        # reconfigure: strict encoding mirrors the real rollback, whose
+        # per-record try catches the same print/realpath failures.
+        problem = f"unpreviewable record ({type(e).__name__})"
+        safe_target_comp = target_comp.encode("ascii", "backslashreplace").decode("ascii") if isinstance(target_comp, str) else repr(target_comp)
+        attributed = (
+            target_comp == "all"
+            or not isinstance(rec, dict)
+            or (owners_malformed and comp == target_comp)
+            or (not owners_malformed and target_comp in owners_list)
+        )
+        if attributed:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+        else:
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
+        continue
+' "$MANIFEST_FILE" "$target_comp" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" "$allowed_prefixes" || preview_rc=$?
+            if [ "$preview_rc" -eq 2 ] || [ "$preview_rc" -eq 3 ]; then
                 log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
+            elif [ "$preview_rc" -ne 0 ]; then
+                log_warn "Dry-run rollback preview could not complete (unexpected preview error); treat per-record outcomes as unknown and fix the manifest/preview issue."
             fi
         fi
         return 0
     fi
 
     if command -v python3 > /dev/null 2>&1; then
-        local allowed_prefixes
-        allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
         local py_rc=0
         sudo python3 -c "$_MANIFEST_PY_HELPERS"'
 import copy, glob, fnmatch, shutil, tempfile, subprocess
@@ -2146,27 +2563,6 @@ initial_target_keys = [
     and isinstance(rec.get("target"), str) and rec["target"] else None
     for rec in data.get("records", [])]
 baseline_records = data.get("records", [])
-
-
-def _selected_for_baseline(rec, requested):
-    # Owner-aware selection for the protective baseline freeze: a valid
-    # non-empty "components" list wins, otherwise (absent, empty, or
-    # malformed) fall back to the legacy "component" field. Malformed
-    # lists still match via the legacy component so the protective
-    # baseline behavior is preserved for attributed records.
-    if not isinstance(rec, dict):
-        return False
-    comp = rec.get("component")
-    comp_ok = isinstance(comp, str) and bool(comp)
-    if requested == "all":
-        return comp_ok
-    if "components" in rec:
-        comps = rec["components"]
-        if (isinstance(comps, list)
-                and all(isinstance(c, str) and c for c in comps)
-                and comps):
-            return requested in comps
-    return comp_ok and comp == requested
 
 
 has_selected_record = any(
