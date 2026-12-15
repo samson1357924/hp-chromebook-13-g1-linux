@@ -1534,9 +1534,9 @@ sys.exit(0 if found else 1)
 }
 
 manifest_ec_ownership() {
-    # Print "<svc_owned> <util_owned>" (each 0/1) for the EC battery
-    # service and the installed c640-ec-control utility, determined
-    # from the manifest BEFORE any mutation:
+    # Print "<svc_owned> <util_owned> <util_file_owned>" (each 0/1)
+    # for the EC battery service and the installed c640-ec-control
+    # utility, determined from the manifest BEFORE any mutation:
     #   svc_owned: an ec service record for c640-battery-limit.service
     #     or an ec file record whose target ends with
     #     /c640-battery-limit.service (suffix match so
@@ -1549,24 +1549,32 @@ manifest_ec_ownership() {
     #     /c640-ec-control, or a pending battery/fan mode (pending
     #     battery/fan still implies the utility may be needed to
     #     finish the restoration).
+    #   util_file_owned: ONLY the ec file record for
+    #     /c640-ec-control (never pending). The uninstall executor
+    #     choice needs this distinction: with the file record still
+    #     present the binary at the fixed installed path is the
+    #     installer-owned utility and may execute, but a pending-only
+    #     retry (record already consumed by an earlier rollback) may
+    #     find a restored pre-install binary at that same path, which
+    #     must never be invoked as the installer executor.
     # Return codes: 0 = manifest readable (ownership flags may still
-    # be 0 0 for a readable not-owned manifest), 1 = manifest missing,
-    # 2 = manifest malformed/unreadable. On rc 1/2 both flags print 0:
+    # be 0 0 0 for a readable not-owned manifest), 1 = manifest missing,
+    # 2 = manifest malformed/unreadable. On rc 1/2 all flags print 0:
     # ownership is unproven and callers must not mutate on it.
     local absent_rc=0
     manifest_path_absent || absent_rc=$?
     case "$absent_rc" in
         0)
-            printf '0 0\n'
+            printf '0 0 0\n'
             return 1
             ;;
         2)
-            printf '0 0\n'
+            printf '0 0 0\n'
             return 2
             ;;
     esac
     if ! command -v python3 > /dev/null 2>&1; then
-        printf '0 0\n'
+        printf '0 0 0\n'
         return 2
     fi
     local rc=0 out=""
@@ -1591,8 +1599,10 @@ def ec_target_endswith(suffix):
 svc_owned = ec_target_endswith("/c640-battery-limit.service") or any(
     isinstance(s, dict) and s.get("component") == "ec"
     and s.get("name") == "c640-battery-limit.service" for s in services)
-util_owned = pending_battery_fan or ec_target_endswith("/c640-ec-control")
-print("%d %d" % (1 if svc_owned else 0, 1 if util_owned else 0))
+util_file_owned = ec_target_endswith("/c640-ec-control")
+util_owned = pending_battery_fan or util_file_owned
+print("%d %d %d" % (1 if svc_owned else 0, 1 if util_owned else 0,
+                    1 if util_file_owned else 0))
 ' "$MANIFEST_FILE")" || rc=$?
     case "$rc" in
         0)
@@ -1600,11 +1610,11 @@ print("%d %d" % (1 if svc_owned else 0, 1 if util_owned else 0))
             return 0
             ;;
         1)
-            printf '0 0\n'
+            printf '0 0 0\n'
             return 1
             ;;
         *)
-            printf '0 0\n'
+            printf '0 0 0\n'
             return 2
             ;;
     esac

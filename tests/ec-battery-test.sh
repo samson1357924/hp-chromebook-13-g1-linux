@@ -1427,6 +1427,22 @@ restart_count() {
     printf '%s' "${c:-0}"
 }
 
+assert_envfile_exact() {
+    # $1=expected content (trailing newlines stripped by $()) $2=label
+    assert_eq "$1" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null || true)" "$2"
+}
+
+assert_no_envfile_leftovers() {
+    # $1=label. No atomic temp or recovery-backup dirs may remain.
+    local leftovers=""
+    leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 2 \( -name '*.c640-tmp.*' -o -name '*.c640-backup.*' \) -print 2> /dev/null || true)"
+    if [ -z "$leftovers" ]; then
+        ok
+    else
+        fail "$1: no EnvFile temp/backup leftovers (found: $leftovers)"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # 0b. Fake systemctl contract (M1): hermetic fake vs the smoke fake
 # extracted from .github/workflows/install-smoke.yml (marker-delimited
@@ -4133,6 +4149,7 @@ assert_rc_nonzero "$RUN_RC" "installer zero InvocationID: rc nonzero"
 assert_contains "effective limit" "$RUN_OUT" "installer zero InvocationID: actionable diagnostic"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer zero InvocationID: no success banner"
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer zero InvocationID: advisory not invoked"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer zero InvocationID: previous EnvFile restored"
 
 # Tier2: manager InvocationID changes during the publication-poll
 # window (FAKE_SYSTEMCTL_INVOCATION_CHANGE_AFTER wired): the
@@ -4148,6 +4165,7 @@ assert_contains "effective limit" "$RUN_OUT" "installer invocation-change during
 assert_contains "missing, invalid, or changed" "$RUN_OUT" "installer invocation-change during poll: changed-generation diagnostic"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer invocation-change during poll: no success banner"
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer invocation-change during poll: advisory not invoked"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer invocation-change during poll: previous EnvFile restored"
 
 # Tier3 #8: same-limit re-enable (85 -> 85) on an active daemon
 # restarts anyway (pinned: no same-limit shortcut in the installer).
@@ -4193,6 +4211,10 @@ assert_contains "daemon not restarted with the new limit" "$RUN_OUT" "installer 
 assert_contains "restart manually: sudo systemctl restart c640-battery-limit" "$RUN_OUT" "installer restart-fail injection: manual restart hint"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer restart-fail injection: no success claim"
 assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer restart-fail injection: generation unchanged"
+assert_eq 1 "$(restart_count)" "installer restart-fail injection: exactly the failed restart (no restore-restart; daemon never launched with new limit)"
+assert_contains "original bytes and mode restored" "$RUN_OUT" "installer restart-fail injection: EnvFile rollback disclosed"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer restart-fail injection: previous EnvFile restored (new limit not left behind)"
+assert_no_envfile_leftovers "installer restart-fail injection"
 FAKE_SYSTEMCTL_FAIL=""
 
 reset_installer_bat_ok
@@ -4242,6 +4264,9 @@ assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RU
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer enable-fail injection: no success claim"
 assert_eq 0 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer enable-fail injection: generation unchanged"
 assert_eq 0 "$(restart_count)" "installer enable-fail injection: no restart issued"
+assert_contains "original bytes and mode restored" "$RUN_OUT" "installer enable-fail injection: EnvFile rollback disclosed"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer enable-fail injection: previous EnvFile restored (new limit not left behind)"
+assert_no_envfile_leftovers "installer enable-fail injection"
 FAKE_SYSTEMCTL_FAIL=""
 
 # A manager may be active while a drop-in changes the daemon's actual
@@ -4257,9 +4282,13 @@ assert_contains "drop-ins" "$RUN_OUT" "installer effective limit mismatch: menti
 assert_contains "journalctl -u c640-battery-limit" "$RUN_OUT" "installer effective limit mismatch: journal diagnostic"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer effective limit mismatch: no success claim"
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer effective limit mismatch: advisory not invoked"
-assert_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer effective limit mismatch: manager generation advanced"
+assert_eq 3 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer effective limit mismatch: manager generation advanced again by restore-restart"
+assert_eq 2 "$(restart_count)" "installer effective limit mismatch: initial restart + best-effort restore-restart"
+assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer effective limit mismatch: restore-restart disclosed"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer effective limit mismatch: previous EnvFile restored (new limit not left behind)"
+assert_no_envfile_leftovers "installer effective limit mismatch"
 assert_eq 90 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer effective limit mismatch: manager actual limit"
-assert_eq "00000000000000000000000000000002" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer effective limit mismatch: runtime belongs to fresh invocation"
+assert_eq "00000000000000000000000000000003" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer effective limit mismatch: runtime belongs to restore-restart invocation"
 assert_eq 90 "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer effective limit mismatch: runtime actual limit"
 
 # Missing runtime publication must fail before the advisory even when
@@ -4273,10 +4302,13 @@ assert_rc_nonzero "$RUN_RC" "installer missing invocation publication: rc"
 assert_contains "effective limit" "$RUN_OUT" "installer missing invocation publication: actionable diagnostic"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer missing invocation publication: no success claim"
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer missing invocation publication: advisory not invoked"
-assert_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer missing publication: manager restarted"
-assert_eq 85 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer missing publication: manager limit"
+assert_eq 3 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer missing publication: manager restarted + restore-restart"
+assert_eq 90 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer missing publication: manager limit recaptured from restored EnvFile"
+assert_eq 2 "$(restart_count)" "installer missing publication: initial restart + restore-restart"
 assert_eq "" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer missing publication: no runtime invocation"
 assert_eq "" "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer missing publication: old matching limit removed"
+assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer missing publication: restore-restart disclosed"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer missing publication: previous EnvFile restored"
 
 # The prior generation's marker cannot establish success merely because
 # its limit value matches; generation verification must reject it.
@@ -4290,8 +4322,10 @@ assert_rc_nonzero "$RUN_RC" "installer stale invocation marker: rc"
 assert_contains "effective limit" "$RUN_OUT" "installer stale invocation marker: actionable diagnostic"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer stale invocation marker: no success claim"
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer stale invocation marker: advisory not invoked"
-assert_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer stale marker: manager generation advanced"
-assert_eq 85 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer stale marker: manager limit is requested value"
+assert_eq 3 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer stale marker: manager generation advanced again by restore-restart"
+assert_eq 2 "$(restart_count)" "installer stale marker: initial restart + restore-restart"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer stale marker: previous EnvFile restored"
+assert_eq 90 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer stale marker: manager limit recaptured from restored EnvFile"
 assert_eq "00000000000000000000000000000001" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer stale marker: old invocation retained"
 
 # The advisory is not the final verification point: reject a manager
@@ -4308,6 +4342,9 @@ for advisory_race in invocation service-stop; do
     assert_contains "effective limit" "$RUN_OUT" "installer post-advisory $advisory_race: actionable diagnostic"
     assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer post-advisory $advisory_race: no success claim"
     assert_contains "c640-ec-control battery-eval 85" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer post-advisory $advisory_race: advisory was intercepted"
+    assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer post-advisory $advisory_race: restore-restart disclosed (recovery retained through post-advisory verify)"
+    assert_envfile_exact "BATTERY_LIMIT=90" "installer post-advisory $advisory_race: previous EnvFile restored"
+    assert_eq 2 "$(restart_count)" "installer post-advisory $advisory_race: initial restart + restore-restart"
 done
 
 # ---------------------------------------------------------------------------
@@ -4459,6 +4496,8 @@ assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RU
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer active+disabled enable-fail: no success claim"
 assert_eq 0 "$(restart_count)" "installer active+disabled enable-fail: no restart issued"
 assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer active+disabled enable-fail: generation unchanged"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer active+disabled enable-fail: previous EnvFile restored"
+assert_no_envfile_leftovers "installer active+disabled enable-fail"
 FAKE_SYSTEMCTL_FAIL=""
 
 # Inactive-but-enabled unit starts at generation 1 (no restart).
@@ -4490,7 +4529,71 @@ assert_contains "re-run installer or manually: sudo systemctl daemon-reload" "$R
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer daemon-reload-fail: no success claim"
 assert_eq 0 "$(restart_count)" "installer daemon-reload-fail: no restart issued"
 assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer daemon-reload-fail: generation unchanged"
+assert_contains "original bytes and mode restored" "$RUN_OUT" "installer daemon-reload-fail: EnvFile rollback disclosed"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer daemon-reload-fail: previous EnvFile restored (new limit not left behind)"
+assert_no_envfile_leftovers "installer daemon-reload-fail"
 FAKE_SYSTEMCTL_FAIL=""
+
+# Post-write manifest-record failure: the EnvFile write already
+# happened, so the failure must roll it back (previous contents
+# restored) instead of leaving the new limit behind a failed install.
+reset_installer_bat_ok
+reset_systemctl 1
+FAKE_SYSTEMCTL_FAIL=is-enabled
+run_installer_battery 85
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "installer manifest-record-fail after write: rc"
+assert_contains "Could not record the pre-install state" "$RUN_OUT" "installer manifest-record-fail after write: honest error"
+assert_contains "original bytes and mode restored" "$RUN_OUT" "installer manifest-record-fail after write: EnvFile rollback disclosed"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer manifest-record-fail after write: no success claim"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer manifest-record-fail after write: previous EnvFile restored"
+assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer manifest-record-fail after write: generation unchanged"
+assert_eq 0 "$(restart_count)" "installer manifest-record-fail after write: no restart issued"
+assert_no_envfile_leftovers "installer manifest-record-fail after write"
+
+# Absent previous EnvFile + daemon-reload failure after the write:
+# rollback must remove the newly written file (absence restored).
+reset_installer_bat_ok
+reset_systemctl 1
+env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+rm -f "$env_file"
+FAKE_SYSTEMCTL_FAIL=daemon-reload
+run_installer_battery 85
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "installer absent-prev daemon-reload-fail: rc"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer absent-prev daemon-reload-fail: no success claim"
+assert_contains "original bytes and mode restored" "$RUN_OUT" "installer absent-prev daemon-reload-fail: absence restoration disclosed"
+if [ ! -e "$env_file" ]; then
+    ok
+else
+    fail "installer absent-prev daemon-reload-fail: newly written EnvFile must be removed"
+fi
+assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer absent-prev daemon-reload-fail: generation unchanged"
+assert_eq 0 "$(restart_count)" "installer absent-prev daemon-reload-fail: no restart issued"
+assert_no_envfile_leftovers "installer absent-prev daemon-reload-fail"
+
+# Absent previous EnvFile + hard-verify mismatch after a successful
+# (re)start: rollback removes the written file and the best-effort
+# restore-restart recaptures the absent-file default.
+reset_installer_bat_ok
+reset_systemctl 1
+env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+rm -f "$env_file"
+FAKE_SYSTEMCTL_EFFECTIVE_PCT=80
+run_installer_battery 85
+FAKE_SYSTEMCTL_EFFECTIVE_PCT=""
+assert_rc_nonzero "$RUN_RC" "installer absent-prev effective mismatch: rc"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer absent-prev effective mismatch: no success claim"
+assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer absent-prev effective mismatch: restore-restart disclosed"
+if [ ! -e "$env_file" ]; then
+    ok
+else
+    fail "installer absent-prev effective mismatch: newly written EnvFile must be removed"
+fi
+assert_eq 3 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer absent-prev effective mismatch: generation from restart + restore-restart"
+assert_eq 2 "$(restart_count)" "installer absent-prev effective mismatch: initial restart + restore-restart"
+assert_eq 80 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer absent-prev effective mismatch: manager limit from drop-in override"
+assert_no_envfile_leftovers "installer absent-prev effective mismatch"
 
 # EnvFile normalization: seeded file has no trailing newline, an
 # indented BATTERY_LIMIT=999 duplicate, a space-before-= 999
@@ -5013,6 +5116,37 @@ if [ ! -e "$env_file" ]; then ok; else fail "installer F2 readback failure absen
 if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 readback failure absent: systemctl log empty"; fi
 assert_no_envfile_temps "installer F2 readback failure absent"
 
+# Post-write restore failure (daemon-reload): the rollback move of
+# the recovery copy fails, so the written file stays in place and the
+# recovery copy is retained and logged (never silently dropped); no
+# restore-restart is attempted because the previous contents could
+# not be put back.
+printf '# post-write recovery\nBATTERY_LIMIT=90\n' > "$SANDBOX/envfile-seed.bin"
+seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+cp -p "$env_file" "$SANDBOX/envfile-before.bin"
+FAKE_SYSTEMCTL_FAIL=daemon-reload
+FAKE_SUDO_RESTORE_FAIL=1
+run_installer_battery 85
+FAKE_SYSTEMCTL_FAIL=""
+FAKE_SUDO_RESTORE_FAIL=0
+assert_rc_nonzero "$RUN_RC" "installer post-write restore failure: rc"
+assert_contains "daemon-reload failed" "$RUN_OUT" "installer post-write restore failure: original failure named"
+assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "installer post-write restore failure: no success banner"
+assert_envfile_exact "$(printf '# post-write recovery\nBATTERY_LIMIT=85')" "installer post-write restore failure: written EnvFile retained in place (rollback disclosed below)"
+recovery_path="$(sed -n 's/.*RECOVERY COPY retained at \([^;]*\);.*/\1/p' <<< "$RUN_OUT" | head -n 1)"
+case "$recovery_path" in
+    "$FAKE_SYSTEMCTL_ROOT"/etc/default/*.c640-backup.*/original)
+        if [ -f "$recovery_path" ]; then ok; else fail "installer post-write restore failure: reported recovery path exists ($recovery_path)"; fi
+        if cmp -s "$SANDBOX/envfile-before.bin" "$recovery_path"; then ok; else fail "installer post-write restore failure: retained recovery copy exact"; fi
+        assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer post-write restore failure: generation unchanged"
+        assert_eq 0 "$(restart_count)" "installer post-write restore failure: no restore-restart when restore failed"
+        rm -rf "$(dirname "$recovery_path")"
+        ;;
+    *)
+        fail "installer post-write restore failure: reported recovery path must be inside fakeroot (got: ${recovery_path:-none})"
+        ;;
+esac
+
 # Missing sources: a copied ec+lib tree minus systemd sources must
 # refuse before any config mutation (install_ec_tools may run, the
 # battery enable must not touch the unit or the EnvFile).
@@ -5053,7 +5187,9 @@ assert_rc_nonzero "$RUN_RC" "installer crash-after-start: rc"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer crash-after-start: no success claim"
 assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RUN_OUT" "installer crash-after-start: manual enable guidance"
 assert_contains "restart manually: sudo systemctl restart c640-battery-limit" "$RUN_OUT" "installer crash-after-start: manual restart guidance"
-assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer crash-after-start: start bumped generation before dying"
+assert_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer crash-after-start: start bumped generation before dying, restore-restart bumped again"
+assert_eq 1 "$(restart_count)" "installer crash-after-start: best-effort restore-restart attempted"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer crash-after-start: previous EnvFile restored"
 if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
     ok
 else
@@ -5720,6 +5856,20 @@ done
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMELINE
 
+assert_no_battery_unit_verbs() {
+    # $1=label. The fake systemctl argv log must contain no
+    # disable/stop/start/restart for the battery unit (daemon-reload
+    # and probes are allowed). Used by pending-retry fixtures to prove
+    # the restored service is left completely untouched.
+    local label="$1"
+    local log_content=""
+    log_content="$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)"
+    assert_not_contains "systemctl disable" "$log_content" "$label: no disable argv"
+    assert_not_contains "systemctl stop c640-battery-limit" "$log_content" "$label: no stop argv"
+    assert_not_contains "systemctl start c640-battery-limit" "$log_content" "$label: no start argv"
+    assert_not_contains "systemctl restart c640-battery-limit" "$log_content" "$label: no restart argv"
+}
+
 assert_pending_modes() {
     # $1=expected modes ("battery fan daemon_reload" subset/order) $2=label
     local expected="$1" label="$2" actual=""
@@ -5775,16 +5925,25 @@ unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMEL
 # the untracked daemon is authoritative, and must keep the pending
 # mode with manual stop+rerun remediation. After a manual stop (the
 # enablement stays), the rerun completes the pending restoration via
-# the installed utility and clears the marker, leaving the restored
-# enablement untouched.
+# the checkout script (the ec file record was consumed by the Tier3
+# #9 rollback, so the binary at the fixed installed path may be a
+# restored pre-install utility and must never be the executor) and
+# clears the marker, leaving the restored enablement untouched.
 : > "$FAKE_SYSTEMCTL_LOG"
 : > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
 run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall pending retry active restored daemon: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall pending retry active restored daemon: partial status"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall pending retry active restored daemon: no clean status"
 assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall pending retry active restored daemon: no disable on pending alone"
+assert_no_battery_unit_verbs "uninstall pending retry active restored daemon"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall pending retry active restored daemon: generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall pending retry active restored daemon: InvocationID unchanged across retry"
 assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending retry active restored daemon: restoration not attempted while daemon active"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending retry active restored daemon: restoration not attempted via checkout either"
 assert_pending_modes "battery" "uninstall pending retry active restored daemon: pending retained"
 assert_contains "stop c640-battery-limit.service" "$RUN_OUT" "uninstall pending retry active restored daemon: remediation names manual stop"
 assert_contains "rerun uninstall" "$RUN_OUT" "uninstall pending retry active restored daemon: remediation names rerun"
@@ -5796,12 +5955,19 @@ fi
 PATH="$STUB_BIN:$PATH" systemctl stop c640-battery-limit.service
 : > "$FAKE_SYSTEMCTL_LOG"
 : > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall pending retry after manual stop: rc"
 assert_contains "No installer-owned EC records remain" "$RUN_OUT" "uninstall pending retry after manual stop: qualified banner (service not owned)"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall pending retry after manual stop: no unqualified banner"
 assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall pending retry after manual stop: still no disable"
-assert_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending retry after manual stop: battery restoration attempted via installed utility"
+assert_no_battery_unit_verbs "uninstall pending retry after manual stop"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall pending retry after manual stop: generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall pending retry after manual stop: InvocationID unchanged across retry"
+assert_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending retry after manual stop: battery restoration attempted via checkout script (pending-only: restored binary never invoked)"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending retry after manual stop: restored installed binary NOT invoked as executor"
 assert_pending_modes "" "uninstall pending retry after manual stop: pending cleared"
 if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
     ok
@@ -5825,20 +5991,35 @@ PY
 PATH="$STUB_BIN:$PATH" systemctl start c640-battery-limit.service
 : > "$FAKE_SYSTEMCTL_LOG"
 : > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
 run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall fan-only pending retry active daemon: rc"
 assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry active daemon: no disable on pending alone"
+assert_no_battery_unit_verbs "uninstall fan-only pending retry active daemon"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall fan-only pending retry active daemon: generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall fan-only pending retry active daemon: InvocationID unchanged across retry"
 assert_not_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry active daemon: fan restoration not attempted while daemon active"
+assert_not_contains "fan-auto" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry active daemon: fan restoration not attempted via checkout either"
 assert_pending_modes "fan" "uninstall fan-only pending retry active daemon: pending retained"
 assert_contains "stop c640-battery-limit.service" "$RUN_OUT" "uninstall fan-only pending retry active daemon: remediation names manual stop"
 PATH="$STUB_BIN:$PATH" systemctl stop c640-battery-limit.service
 : > "$FAKE_SYSTEMCTL_LOG"
 : > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall fan-only pending retry after manual stop: rc"
 assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: still no disable"
-assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: fan restoration attempted via installed utility"
-assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: cleared battery mode not attempted"
+assert_no_battery_unit_verbs "uninstall fan-only pending retry after manual stop"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: InvocationID unchanged across retry"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: fan restoration attempted via checkout script (pending-only)"
+assert_not_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: restored installed binary NOT invoked as executor"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: cleared battery mode not attempted via installed utility"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: cleared battery mode not attempted via checkout"
 assert_pending_modes "" "uninstall fan-only pending retry after manual stop: pending cleared"
 if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
     ok
@@ -5879,6 +6060,148 @@ PY
     )"
     assert_eq "$expected" "$actual" "$label"
 }
+
+# Combined pending (battery|fan + daemon_reload) with the service
+# record already consumed and the prior policy restored (73% fixture
+# lineage above): the early daemon-reload attempt clears ONLY the
+# daemon_reload marker; the hardware mode is retained while the
+# untracked restored daemon is active (no disable/stop/start/restart,
+# generation/InvocationID unchanged), and after a manual stop the
+# rerun completes the hardware restoration via the checkout script
+# (pending-only executor rule) and clears everything.
+seed_pending_only() {
+    # $1=pending JSON object literal
+    python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$1" << 'PY'
+import json, sys
+mp, modes = sys.argv[1:]
+data = {
+    "version": "2.0", "records": [], "services": [], "groups": [],
+    "pending_ec_restoration": json.loads(modes),
+}
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+}
+
+# Leg 1: early reload FAILS while the restored daemon is active:
+# both pending modes are retained, nothing touches the unit.
+seed_pending_only '{"battery": true, "daemon_reload": true}'
+PATH="$STUB_BIN:$PATH" systemctl start c640-battery-limit.service
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
+FAKE_SYSTEMCTL_FAIL=daemon-reload run_uninstaller
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "uninstall combined battery+reload pending (reload fails, daemon active): rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall combined battery+reload pending (reload fails, daemon active): partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall combined battery+reload pending (reload fails, daemon active): no clean status"
+assert_contains "Pending daemon-reload could not be completed early" "$RUN_OUT" "uninstall combined battery+reload pending (reload fails, daemon active): early reload failure named"
+assert_pending_modes "battery daemon_reload" "uninstall combined battery+reload pending (reload fails, daemon active): both modes retained"
+assert_no_battery_unit_verbs "uninstall combined battery+reload pending (reload fails, daemon active)"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall combined battery+reload pending (reload fails, daemon active): generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall combined battery+reload pending (reload fails, daemon active): InvocationID unchanged across retry"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending (reload fails, daemon active): no battery-full via installed utility"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending (reload fails, daemon active): no battery-full via checkout"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall combined battery+reload pending (reload fails, daemon active): restored service must stay enabled+active"
+fi
+
+# Leg 2: early reload SUCCEEDS while the restored daemon is active:
+# only the daemon_reload marker clears; battery stays pending.
+seed_pending_only '{"battery": true, "daemon_reload": true}'
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall combined battery+reload pending (daemon active): rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall combined battery+reload pending (daemon active): partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall combined battery+reload pending (daemon active): no clean status"
+assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending (daemon active): early reload attempted"
+assert_pending_modes "battery" "uninstall combined battery+reload pending (daemon active): reload marker cleared early, battery retained"
+assert_no_battery_unit_verbs "uninstall combined battery+reload pending (daemon active)"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall combined battery+reload pending (daemon active): generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall combined battery+reload pending (daemon active): InvocationID unchanged across retry"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending (daemon active): no battery-full via installed utility"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending (daemon active): no battery-full via checkout"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall combined battery+reload pending (daemon active): restored service must stay enabled+active"
+fi
+
+# Leg 3: after a manual stop, the combined retry clears both modes:
+# early reload, battery-full via the checkout script only, marker gone.
+PATH="$STUB_BIN:$PATH" systemctl stop c640-battery-limit.service
+seed_pending_only '{"battery": true, "daemon_reload": true}'
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall combined battery+reload pending after manual stop: rc"
+assert_contains "No installer-owned EC records remain" "$RUN_OUT" "uninstall combined battery+reload pending after manual stop: qualified banner"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall combined battery+reload pending after manual stop: no unqualified banner"
+assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending after manual stop: reload attempted"
+assert_no_battery_unit_verbs "uninstall combined battery+reload pending after manual stop"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall combined battery+reload pending after manual stop: generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall combined battery+reload pending after manual stop: InvocationID unchanged across retry"
+assert_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending after manual stop: battery-full via checkout script"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined battery+reload pending after manual stop: restored installed binary NOT invoked"
+assert_pending_modes "" "uninstall combined battery+reload pending after manual stop: all pending cleared"
+assert_pending_marker_absent "uninstall combined battery+reload pending after manual stop: marker removed"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall combined battery+reload pending after manual stop: enablement untouched, service left stopped"
+fi
+
+# Leg 4: fan + daemon_reload combined, daemon active: reload marker
+# clears early, fan stays pending, unit untouched, generation fixed.
+seed_pending_only '{"fan": true, "daemon_reload": true}'
+PATH="$STUB_BIN:$PATH" systemctl start c640-battery-limit.service
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall combined fan+reload pending (daemon active): rc"
+assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall combined fan+reload pending (daemon active): early reload attempted"
+assert_pending_modes "fan" "uninstall combined fan+reload pending (daemon active): reload marker cleared early, fan retained"
+assert_no_battery_unit_verbs "uninstall combined fan+reload pending (daemon active)"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall combined fan+reload pending (daemon active): generation unchanged across retry"
+assert_eq "$retry_inv_before" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "uninstall combined fan+reload pending (daemon active): InvocationID unchanged across retry"
+assert_not_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined fan+reload pending (daemon active): no fan-auto via installed utility"
+assert_not_contains "fan-auto" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" 2> /dev/null || true)" "uninstall combined fan+reload pending (daemon active): no fan-auto via checkout"
+PATH="$STUB_BIN:$PATH" systemctl stop c640-battery-limit.service
+
+# Pending-only with NEITHER executor available: the restored binary
+# at the fixed path must not be invoked, the checkout is missing, so
+# pending is retained with checkout/reinstall guidance and rc 1.
+seed_pending_only '{"battery": true}'
+mv "$UNINSTALL_REPO/scripts/c640-ec-control.sh" "$SANDBOX/repo-control.stub.bak"
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
+run_uninstaller
+mv "$SANDBOX/repo-control.stub.bak" "$UNINSTALL_REPO/scripts/c640-ec-control.sh"
+chmod +x "$UNINSTALL_REPO/scripts/c640-ec-control.sh"
+assert_rc_nonzero "$RUN_RC" "uninstall pending-only no executor: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall pending-only no executor: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall pending-only no executor: no clean status"
+assert_contains "was not invoked" "$RUN_OUT" "uninstall pending-only no executor: restored binary non-invocation disclosed"
+assert_contains "rerun uninstall from a checkout" "$RUN_OUT" "uninstall pending-only no executor: checkout retry guidance"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending-only no executor: restored installed binary NOT invoked"
+assert_pending_modes "battery" "uninstall pending-only no executor: pending retained for retry"
+assert_eq "$retry_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)" "uninstall pending-only no executor: generation unchanged"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 
 seed_unresolved_manifest() {
     # $1=include_service(0/1) $2=was_enabled(true/false) $3=was_active
