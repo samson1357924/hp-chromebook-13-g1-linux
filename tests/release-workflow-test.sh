@@ -339,6 +339,34 @@ assert_no_tarball() {
     fi
 }
 
+# awk_here <awk-program> <text>
+# Feeds <text> to awk through a herestring instead of a
+# `printf ... | awk` pipe. Under `set -o pipefail`, an awk program that
+# exits early (e.g. after finding a section marker) closes the pipe while
+# printf may still be writing: once the text approaches the 64 KiB pipe
+# capacity printf dies with SIGPIPE (rc 141) or, when SIGPIPE is inherited
+# ignored (CI), reports "printf: Broken pipe" and exits 1 -- a timing and
+# buffering dependent flake (#78). A herestring has no writer pipeline
+# (bash feeds it itself: an anonymous pipe below the pipe capacity, a
+# temp file above it) and awk's exit status is the command status, so
+# `set -e` still fails on a real awk error.
+awk_here() {
+    local program="$1" text="$2"
+    awk "$program" <<< "$text"
+}
+
+# Regression (#78): an early-exiting awk program over a >64 KiB text.
+# The old `printf ... | awk` feed fails deterministically here (rc 141,
+# or rc 1 with "printf: Broken pipe" when SIGPIPE is inherited ignored);
+# the herestring feed passes.
+awk_regression_text="$(awk 'BEGIN { for (i = 1; i <= 60000; i++) print "regression line " i }')"
+awk_regression_err="$SANDBOX/awk-here-regression.err"
+awk_regression_rc=0
+awk_regression_out="$(awk_here 'NR == 1 { print; exit }' "$awk_regression_text" 2> "$awk_regression_err")" || awk_regression_rc=$?
+assert_eq "0" "$awk_regression_rc" "#78 early-exit awk on >64 KiB herestring exits 0"
+assert_eq "regression line 1" "$awk_regression_out" "#78 early-exit awk still prints its first line"
+assert_file_empty "$awk_regression_err" "#78 early-exit awk writes no broken-pipe error"
+
 # extract_run_block <step-name> <out-file>
 # Extracts the `run: |` block of the step named <step-name> from the
 # workflow with awk: find `- name: <step>`, then the following
@@ -834,24 +862,24 @@ publish_inputs_section="$(awk '{ sub(/\r$/, "") } /^      publish:/ {in_section 
 tag_inputs_section="$(awk '{ sub(/\r$/, "") } /^      tag:/ {in_section = 1} /^permissions:/ {in_section = 0} in_section {print}' "$WORKFLOW")"
 build_step_section="$(awk '{ sub(/\r$/, "") } /- name: Create source tarball/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$WORKFLOW")"
 det_step_section="$(awk '{ sub(/\r$/, "") } /- name: Determine Release Tag/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$WORKFLOW")"
-build_checkout_section="$(awk '{ sub(/\r$/, "") } /- name: Checkout repository/ {in_step = 1} in_step && !/- name: Checkout repository/ && /^[[:space:]]*- name:/ {exit} in_step {print}' <<< "$build_section")"
-build_upload_step_section="$(awk '{ sub(/\r$/, "") } /- name: Upload Source Tarball artifact/ {in_step = 1} in_step && !/- name: Upload Source Tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}' <<< "$build_section")"
-build_step_env_section="$(printf '%s\n' "$build_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
-det_step_env_section="$(printf '%s\n' "$det_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
-download_step_section="$(awk '{ sub(/\r$/, "") } /- name: Download source tarball artifact/ {in_step = 1} in_step && !/- name: Download source tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}' <<< "$publish_section")"
-verify_step_section="$(awk '{ sub(/\r$/, "") } /- name: Verify release tag and artifact provenance/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' <<< "$publish_section")"
-gen_step_section="$(awk '{ sub(/\r$/, "") } /- name: Generate SHA256SUMS/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' <<< "$publish_section")"
-pre_step_section="$(awk '{ sub(/\r$/, "") } /- name: Verify existing release assets match local files/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' <<< "$publish_section")"
-post_step_section="$(awk '{ sub(/\r$/, "") } /- name: Verify published release assets match local files/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' <<< "$publish_section")"
-publish_step_section="$(printf '%s\n' "$publish_section" | awk '{ sub(/\r$/, "") } /- name: Publish to GitHub Release/ {in_step = 1} in_step {print}')"
+build_checkout_section="$(awk_here '{ sub(/\r$/, "") } /- name: Checkout repository/ {in_step = 1} in_step && !/- name: Checkout repository/ && /^[[:space:]]*- name:/ {exit} in_step {print}' "$build_section")"
+build_upload_step_section="$(awk_here '{ sub(/\r$/, "") } /- name: Upload Source Tarball artifact/ {in_step = 1} in_step && !/- name: Upload Source Tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}' "$build_section")"
+build_step_env_section="$(awk_here '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }' "$build_step_section")"
+det_step_env_section="$(awk_here '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }' "$det_step_section")"
+download_step_section="$(awk_here '{ sub(/\r$/, "") } /- name: Download source tarball artifact/ {in_step = 1} in_step && !/- name: Download source tarball artifact/ && /^[[:space:]]*- name:/ {exit} in_step {print}' "$publish_section")"
+verify_step_section="$(awk_here '{ sub(/\r$/, "") } /- name: Verify release tag and artifact provenance/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$publish_section")"
+gen_step_section="$(awk_here '{ sub(/\r$/, "") } /- name: Generate SHA256SUMS/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$publish_section")"
+pre_step_section="$(awk_here '{ sub(/\r$/, "") } /- name: Verify existing release assets match local files/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$publish_section")"
+post_step_section="$(awk_here '{ sub(/\r$/, "") } /- name: Verify published release assets match local files/ {in_step = 1} in_step {print} in_step && /^[[:space:]]*run:[[:space:]]*\|[[:space:]]*$/ {exit}' "$publish_section")"
+publish_step_section="$(awk_here '{ sub(/\r$/, "") } /- name: Publish to GitHub Release/ {in_step = 1} in_step {print}' "$publish_section")"
 publish_full_step_section="$(extract_full_step_section "Publish to GitHub Release")"
 pre_full_step_section="$(extract_full_step_section "Verify existing release assets match local files")"
 post_full_step_section="$(extract_full_step_section "Verify published release assets match local files")"
-verify_step_env_section="$(printf '%s\n' "$verify_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
-gen_step_env_section="$(printf '%s\n' "$gen_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
-pre_step_env_section="$(printf '%s\n' "$pre_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
-post_step_env_section="$(printf '%s\n' "$post_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
-publish_step_stripped_section="$(printf '%s\n' "$publish_step_section" | awk '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }')"
+verify_step_env_section="$(awk_here '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }' "$verify_step_section")"
+gen_step_env_section="$(awk_here '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }' "$gen_step_section")"
+pre_step_env_section="$(awk_here '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }' "$pre_step_section")"
+post_step_env_section="$(awk_here '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }' "$post_step_section")"
+publish_step_stripped_section="$(awk_here '{ sub(/\r$/, ""); sub(/^[[:space:]]*/, ""); print }' "$publish_step_section")"
 
 # Publish gate: extract the job-level `if:` line from the
 # publish-release section, squeeze internal whitespace, and compare
@@ -861,8 +889,8 @@ publish_step_stripped_section="$(printf '%s\n' "$publish_step_section" | awk '{ 
 # jobs.<job> key level in this file); step-level `if:` keys are
 # indented further, so the exact expression on a step cannot pass.
 # This fail-closes if the workflow is ever reindented.
-publish_if_raw="$(awk '/^    if:/ {sub(/^    if:[[:space:]]*/, ""); print; exit}' <<< "$publish_section")"
-publish_if_line="$(printf '%s' "$publish_if_raw" | awk '{ sub(/\r$/, ""); gsub(/[ \t]+/, " "); print }' | sed -e 's/^ //' -e 's/ $//')"
+publish_if_raw="$(awk_here '/^    if:/ {sub(/^    if:[[:space:]]*/, ""); print; exit}' "$publish_section")"
+publish_if_line="$(awk_here '{ sub(/\r$/, ""); gsub(/[ \t]+/, " "); print }' "$publish_if_raw" | sed -e 's/^ //' -e 's/ $//')"
 expected_gate="(github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.publish == true)"
 
 assert_file_matches '^  build-source:' "$WORKFLOW" "job key build-source exists"
@@ -913,8 +941,8 @@ assert_contains_line 'tag_name: ${{ steps.get_tag.outputs.tag }}' "$publish_step
 # jobs.<job>.concurrency.<key>) inside the publish section and
 # whitespace-normalized like the gate assert above.
 assert_not_matches '^concurrency:' "$header_section" "no workflow-level concurrency before jobs:"
-publish_group_raw="$(awk '/^      group:/ {sub(/^      group:[[:space:]]*/, ""); print; exit}' <<< "$publish_section")"
-publish_group_line="$(printf '%s' "$publish_group_raw" | awk '{ sub(/\r$/, ""); gsub(/[ \t]+/, " "); print }' | sed -e 's/^ //' -e 's/ $//')"
+publish_group_raw="$(awk_here '/^      group:/ {sub(/^      group:[[:space:]]*/, ""); print; exit}' "$publish_section")"
+publish_group_line="$(awk_here '{ sub(/\r$/, ""); gsub(/[ \t]+/, " "); print }' "$publish_group_raw" | sed -e 's/^ //' -e 's/ $//')"
 expected_concurrency_group='release-packages-${{ (github.ref_type == '\''tag'\'' && github.ref_name) || (github.event_name == '\''workflow_dispatch'\'' && inputs.publish == true && inputs.tag) || format('\''build-{0}'\'', github.ref) }}'
 assert_eq "$expected_concurrency_group" "$publish_group_line" "publish concurrency group exactly matches required expression"
 assert_matches '^      cancel-in-progress:[[:space:]]*false[[:space:]]*$' "$publish_section" "publish concurrency cancel-in-progress is false (anchored)"
@@ -949,7 +977,7 @@ assert_matches '^[[:space:]]*merge-multiple:[[:space:]]*true[[:space:]]*$' "$dow
 # Verify step sits between Determine and Generate in publish-release,
 # the pre-upload asset check between Generate and Publish, and the
 # post-upload asset check after Publish.
-verify_step_order="$(printf '%s\n' "$publish_section" | awk '/- name: Determine Release Tag/ {det = NR} /- name: Verify release tag and artifact provenance/ {ver = NR} /- name: Generate SHA256SUMS/ {gen = NR} /- name: Verify existing release assets match local files/ {pre = NR} /- name: Publish to GitHub Release/ {pub = NR} /- name: Verify published release assets match local files/ {post = NR} END {print (det > 0 && ver > det && gen > ver && pre > gen && pub > pre && post > pub) ? 1 : 0}')"
+verify_step_order="$(awk_here '/- name: Determine Release Tag/ {det = NR} /- name: Verify release tag and artifact provenance/ {ver = NR} /- name: Generate SHA256SUMS/ {gen = NR} /- name: Verify existing release assets match local files/ {pre = NR} /- name: Publish to GitHub Release/ {pub = NR} /- name: Verify published release assets match local files/ {post = NR} END {print (det > 0 && ver > det && gen > ver && pre > gen && pub > pre && post > pub) ? 1 : 0}' "$publish_section")"
 assert_eq "1" "$verify_step_order" "step order is Determine < Verify < Generate < PreCheck < Publish < PostCheck"
 
 # Verify/Generate/pre/post step env contracts, checked on stripped

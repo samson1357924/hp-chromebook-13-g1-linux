@@ -188,17 +188,44 @@ install_power() {
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # Record pre-install service state so uninstall can restore it.
-        # m9: manifest_add_service now logs and fails when the unit cannot
-        # be read. Continuing (with the warning) is safe here, not an
-        # ownership shortcut: a cat failure means the unit is absent, so
-        # the enable --now below fails too and there is no service state
-        # to record; a corrupt manifest is unreachable at this point
-        # because the bare backup_file_manifest_aware calls above would
-        # already have aborted the install under set -e.
-        manifest_add_service "thermald" "power" || log_warn "Pre-install state of thermald service was not recorded; rollback will not restore it."
-        manifest_add_service "tlp" "power" || log_warn "Pre-install state of tlp service was not recorded; rollback will not restore it."
-        sudo systemctl enable --now thermald 2> /dev/null || true
-        sudo systemctl enable --now tlp 2> /dev/null || true
+        # Both captures must succeed before either unit is enabled: a
+        # failed capture would leave installer-created state untracked.
+        #
+        # Why this gates instead of warn-and-continue (the pre-#54 m9
+        # caller wrapped each capture with `|| log_warn ...` and carried
+        # on): that reasoning was specific to the old `systemctl cat`
+        # probe, where a capture failure meant the unit was absent, the
+        # enable --now below would fail too, and there was no state to
+        # record. On the #54 recording calls a confirmed-absent unit is
+        # NOT a capture failure (it records was_enabled/was_active
+        # false/false), so rc!=0 here means the state is unknown (bus
+        # down, timeout, missing tooling) or the manifest cannot be
+        # trusted — continuing could enable a unit whose prior state
+        # rollback cannot restore. A corrupt manifest is normally
+        # unreachable at this point (the bare backup_file_manifest_aware
+        # calls above abort under set -e first), but the gate stays as
+        # defense if every source file above was skipped. Enable
+        # failures likewise propagate below instead of being hidden
+        # behind `|| true` and a success banner.
+        local svc_rc=0
+        manifest_add_service "thermald" "power" || svc_rc=1
+        manifest_add_service "tlp" "power" || svc_rc=1
+        if [ "$svc_rc" -ne 0 ]; then
+            log_error "Could not record the previous service state; thermald/tlp will NOT be enabled."
+            return 1
+        fi
+        # Both enables are attempted (best-effort across the pair), but a
+        # failure must propagate: claiming success while thermald/tlp are
+        # not enabled would hide a broken install. There are no later
+        # steps after the enables except the success section, so return 1
+        # here, before it.
+        local enable_rc=0
+        sudo systemctl enable --now thermald 2> /dev/null || enable_rc=1
+        sudo systemctl enable --now tlp 2> /dev/null || enable_rc=1
+        if [ "$enable_rc" -ne 0 ]; then
+            log_error "Failed to enable thermald/tlp (systemctl enable --now); power services may not be running. Check 'systemctl status thermald tlp'."
+            return 1
+        fi
     fi
 
     log_section "Power optimizations installed successfully! ⚡"
@@ -241,14 +268,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-case "$ACTION" in
-    install)
-        install_power
-        ;;
-    check)
-        check_power_status
-        ;;
-    uninstall)
-        uninstall_power
-        ;;
-esac
+# Allow the hermetic tests to source the functions without running the CLI.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "$ACTION" in
+        install)
+            install_power
+            ;;
+        check)
+            check_power_status
+            ;;
+        uninstall)
+            uninstall_power
+            ;;
+    esac
+fi

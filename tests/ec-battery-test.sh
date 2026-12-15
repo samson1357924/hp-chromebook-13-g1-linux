@@ -1059,7 +1059,11 @@ case "$cmd" in
                 fi
                 ;;
         esac
-        if [ "${FAKE_SUDO_PROBE_FAIL:-0}" = "1" ] && [[ "${args[*]}" == *"FileNotFoundError"* ]]; then
+        # Target only the EnvFile presence-probe snapshot (its script
+        # prints "ERROR:probe failed"): the shared #54 manifest helpers
+        # also contain FileNotFoundError, and matching that would make
+        # the injection fire on ordinary manifest writes instead.
+        if [ "${FAKE_SUDO_PROBE_FAIL:-0}" = "1" ] && [[ "${args[*]}" == *"ERROR:probe failed"* ]]; then
             echo "fake privileged probe failure" >&2
             exit 41
         fi

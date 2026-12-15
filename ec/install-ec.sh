@@ -18,6 +18,18 @@ source "$ROOT_DIR/lib/backup.sh"
 # type -t guards in install_ec_tools and the EC sub-installers (#42).
 source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
+# Install locations, overridable so hermetic tests (or a relocated package)
+# can neutralize the real system paths.
+EC_CONTROL_BIN="${CROS_EC_CONTROL_BIN:-/usr/local/bin/c640-ec-control}"
+EC_LIB_DIR="${CROS_EC_LIB_DIR:-/usr/local/lib/c640-ec}"
+EC_KBD_FOLLOW_SCRIPT="${CROS_EC_KBD_FOLLOW_SCRIPT:-/usr/local/bin/kbd-follow-idle.sh}"
+EC_ETOOL_BIN="${CROS_EC_ETOOL_BIN:-/usr/local/bin/ectool}"
+EC_UDEV_RULE="${CROS_EC_UDEV_RULE:-/etc/udev/rules.d/60-cros-ec.rules}"
+EC_UDEV_KBD_RULE="${CROS_EC_UDEV_KBD_RULE:-/etc/udev/rules.d/61-chromeos-kbd-backlight.rules}"
+EC_BATTERY_SERVICE="${CROS_EC_BATTERY_SERVICE:-/etc/systemd/system/c640-battery-limit.service}"
+EC_SLEEP_HOOK="${CROS_EC_SLEEP_HOOK:-/usr/lib/systemd/system-sleep/c640-ec-sleep.sh}"
+EC_BATTERY_DEFAULT="${CROS_EC_BATTERY_DEFAULT:-/etc/default/c640-battery-limit}"
+
 # Print the normalized (decimal) battery-limit percentage for $1, or
 # return 1. The length-bounded digit regex runs BEFORE any arithmetic
 # test: a huge digit string would overflow [ -lt ]/[ -gt ] (rc 2,
@@ -212,7 +224,7 @@ install_ec_tools() {
     fi
     syscheck_require_mutation_allowed ec || return 1
 
-    local bin_dst="/usr/local/bin/c640-ec-control"
+    local bin_dst="$EC_CONTROL_BIN"
     local bin_src="$ROOT_DIR/scripts/c640-ec-control.sh"
 
     log_step 1 3 "Installing c640-ec-control to $bin_dst..."
@@ -229,7 +241,7 @@ install_ec_tools() {
 
     # Install runtime libraries required by c640-ec-control (logger + syscheck).
     # Without these the installed binary fails on every boot (missing libs).
-    local lib_dst_dir="/usr/local/lib/c640-ec"
+    local lib_dst_dir="$EC_LIB_DIR"
     log_step 2 3 "Installing runtime libraries to $lib_dst_dir..."
     local lib_files=("logger.sh" "syscheck.sh")
     for lib in "${lib_files[@]}"; do
@@ -248,7 +260,7 @@ install_ec_tools() {
 
     # Deploy bundled ectool if the user placed one in ec/bin/ (optional)
     if [ -f "$ROOT_DIR/ec/bin/ectool" ]; then
-        local ectool_dst="/usr/local/bin/ectool"
+        local ectool_dst="$EC_ETOOL_BIN"
         if ! backup_file_manifest_aware "$ectool_dst" "ec"; then
             log_error "Install manifest could not be updated for $ectool_dst (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
             return 1
@@ -262,8 +274,8 @@ install_ec_tools() {
     fi
 
     # Install udev rules for /dev/cros_ec and keyboard backlight
-    local udev_dst="/etc/udev/rules.d/60-cros-ec.rules"
-    local udev_kbd_dst="/etc/udev/rules.d/61-chromeos-kbd-backlight.rules"
+    local udev_dst="$EC_UDEV_RULE"
+    local udev_kbd_dst="$EC_UDEV_KBD_RULE"
     local udev_kbd_src="$SCRIPT_DIR/61-chromeos-kbd-backlight.rules"
     if ! backup_file_manifest_aware "$udev_dst" "ec"; then
         log_error "Install manifest could not be updated for $udev_dst (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
@@ -294,15 +306,64 @@ install_ec_tools() {
         fi
         local real_user
         real_user="$(get_real_user)"
+        local group_failed=0
         if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
             if id -u "$real_user" > /dev/null 2>&1; then
-                local was_member=0
-                id -nG "$real_user" 2> /dev/null | tr ' ' '\n' | grep -qx "plugdev" && was_member=1
-                sudo usermod -aG plugdev "$real_user" || true
-                if ! manifest_add_group "plugdev" "$real_user" "ec" "$was_member"; then
-                    log_error "Install manifest could not record plugdev membership for $real_user (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
-                    return 1
+                local was_member=0 had_record=0 rec_rc=0 qrc=0
+                manifest_group_recorded "plugdev" "$real_user" "ec" || rec_rc=$?
+                case "$rec_rc" in
+                    0) had_record=1 ;;
+                    1) had_record=0 ;;
+                    *)
+                        log_error "Cannot trust the recorded plugdev state; not changing '$real_user' membership."
+                        group_failed=1
+                        ;;
+                esac
+                if [ "$group_failed" -eq 0 ] && [ "$had_record" -eq 1 ]; then
+                    # A valid record already exists: first record wins, so
+                    # manifest_add_group below short-circuits without
+                    # needing a live snapshot. Skip the id -nG query (a
+                    # transient lookup failure must not break a reinstall);
+                    # was_member is a dummy here (1 also keeps the
+                    # "added to plugdev" re-login warning below from firing
+                    # for a membership this run did not newly create).
+                    # usermod still runs below to re-assert membership.
+                    was_member=1
+                elif [ "$group_failed" -eq 0 ]; then
+                    group_contains_member "plugdev" "$real_user" || qrc=$?
+                    if [ "$qrc" -eq 2 ]; then
+                        log_error "Cannot determine whether '$real_user' is already in plugdev; not changing membership."
+                        group_failed=1
+                    elif [ "$qrc" -eq 0 ]; then
+                        was_member=1
+                    else
+                        was_member=0
+                    fi
                 fi
+                if [ "$group_failed" -eq 0 ]; then
+                    # Persist the pre-install state BEFORE mutating: if the
+                    # record cannot be written there is nothing for uninstall
+                    # to undo, so do not change the group at all.
+                    if ! manifest_add_group "plugdev" "$real_user" "ec" "$was_member"; then
+                        log_error "Failed to record plugdev membership state; not adding '$real_user' to plugdev. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
+                        group_failed=1
+                    elif ! sudo usermod -aG plugdev "$real_user"; then
+                        log_error "Failed to add '$real_user' to plugdev."
+                        group_failed=1
+                        # Undo only a record this run created: an older
+                        # record describes a membership that may exist.
+                        if [ "$had_record" -eq 0 ]; then
+                            if ! manifest_remove_group_record "plugdev" "$real_user" "ec"; then
+                                log_warn "Could not remove the just-written group record; uninstall may retry the removal."
+                            fi
+                        fi
+                    fi
+                fi
+            elif getent passwd "$real_user" > /dev/null 2>&1; then
+                # id failed but the user EXISTS: an NSS/lookup failure, not
+                # a missing user. Treat as unknown so install fails closed.
+                log_error "Cannot determine the UID of '$real_user' although a passwd entry exists; not changing plugdev membership."
+                group_failed=1
             else
                 log_warn "User '$real_user' does not exist; skipping plugdev membership."
             fi
@@ -312,10 +373,16 @@ install_ec_tools() {
         sudo udevadm trigger --subsystem-match=misc 2> /dev/null || true
         sudo udevadm trigger --subsystem-match=leds 2> /dev/null || true
         [ -e /dev/cros_ec ] && sudo chmod 0660 /dev/cros_ec 2> /dev/null || true
+        if [ "${group_failed:-0}" -ne 0 ]; then
+            log_error "Files and udev rules were installed, but plugdev membership is incomplete; rerun after fixing the error above."
+            return 1
+        fi
         # 0660 via plugdev + uaccess for leds; persistent after reboot via udev,
         # transient chmod for immediate use. Requires re-login for new group.
+        # Only announced on the success path: a failed group step above must
+        # not be reported as configured udev access.
         log_success "Configured udev access for /dev/cros_ec and chromeos::kbd_backlight."
-        if [ -n "${real_user:-}" ] && [ "${was_member:-1}" = "0" ] 2> /dev/null; then
+        if [ -n "${real_user:-}" ] && [ "${group_failed:-0}" -eq 0 ] && [ "${was_member:-1}" = "0" ]; then
             log_warn "User '$real_user' added to plugdev; re-login or 'newgrp plugdev' required for kbd_backlight without sudo."
         fi
     fi
@@ -342,11 +409,11 @@ enable_battery_service() {
         return 1
     fi
     log_section "Enabling ${pct}% Battery Protection Service & Sleep Hook"
-    local srv_dst="/etc/systemd/system/c640-battery-limit.service"
+    local srv_dst="$EC_BATTERY_SERVICE"
     local srv_src="$SCRIPT_DIR/systemd/c640-battery-limit.service"
-    local sleep_dst="/usr/lib/systemd/system-sleep/c640-ec-sleep.sh"
+    local sleep_dst="$EC_SLEEP_HOOK"
     local sleep_src="$SCRIPT_DIR/systemd/c640-ec-sleep.sh"
-    local default_file="/etc/default/c640-battery-limit"
+    local default_file="$EC_BATTERY_DEFAULT"
     local canonical_count=""
     local total_count=""
     local envfile_tmp=""
@@ -846,7 +913,7 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # charge state right now. The daemon keeps retrying even
         # if this fails, so it warns (with a success-banner suffix)
         # but must not fail the install.
-        if ! sudo env C640_BATTERY_EVAL_INTERNAL=1 /usr/local/bin/c640-ec-control battery-eval "$pct"; then
+        if ! sudo env C640_BATTERY_EVAL_INTERNAL=1 "$EC_CONTROL_BIN" battery-eval "$pct"; then
             advisory_ok=0
         fi
         if ! verify_battery_generation "$current_invocation"; then
@@ -886,6 +953,25 @@ uninstall_ec_tools() {
     local ownership_unproven=0
     local untracked_service_left=0
     local untracked_util_left=0
+    # Read-only preflight BEFORE any hardware/service/file side effect:
+    # rollback would refuse an untrusted manifest later anyway, so stop
+    # here instead of half-uninstalling. The ownership/pending probes
+    # below still run on a trusted manifest (and remain as defense if
+    # the manifest changes under us); on an untrusted one their rc2
+    # paths would only repeat the same verdict less precisely, so the
+    # partial-removal guidance is reported here directly.
+    if ! manifest_validate; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            # Same dry-run policy as backup.sh: warn and preview, never
+            # abort a preview (nothing is mutated in dry-run anyway).
+            log_warn "EC uninstall dry-run: install manifest is not trustworthy; a real run would abort. Preview only."
+        else
+            log_error "Could not prove EC ownership from $MANIFEST_FILE (malformed/unreadable manifest); leaving the battery service and utility untouched until the manifest is repaired."
+            log_error "EC uninstall aborted: install manifest is not trustworthy; no changes were made."
+            log_error "EC utilities partially removed (restoration/disable/rollback/daemon-reload may have failed): repair the manifest, then retry uninstall."
+            return 1
+        fi
+    fi
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # A persisted pending marker records restorations that failed on
         # an earlier uninstall (rollback may already have consumed the
@@ -952,7 +1038,7 @@ uninstall_ec_tools() {
         # marker implies ownership for its modes (Phase 2). A missing
         # or malformed manifest proves nothing, so it is treated as
         # not-owned: never mutate on unproven ownership.
-        local ec_control="/usr/local/bin/c640-ec-control"
+        local ec_control="$EC_CONTROL_BIN"
         local repo_control="$ROOT_DIR/scripts/c640-ec-control.sh"
         local ownership_out="" ownership_rc=0
         ownership_out="$(manifest_ec_ownership 2> /dev/null)" || ownership_rc=$?
@@ -1143,7 +1229,7 @@ uninstall_ec_tools() {
             local user_sd
             user_sd="$(getent passwd "$real_user" | cut -d: -f6)/.config/systemd/user/kbd-backlight-follow-idle.service"
             [ -f "$user_sd" ] && rm -f "$user_sd" 2> /dev/null || true
-            sudo rm -f /usr/local/bin/kbd-follow-idle.sh 2> /dev/null || true
+            sudo rm -f "$EC_KBD_FOLLOW_SCRIPT" 2> /dev/null || true
         fi
     fi
 
@@ -1220,7 +1306,7 @@ uninstall_ec_tools() {
             remediation="${remediation} retained plugdev membership for $(get_real_user) could not be removed (manifest group record kept for retry); retry uninstall or verify manually: sudo gpasswd -d $(get_real_user) plugdev;"
         fi
         if [ "$missing_manifest_partial" = "1" ]; then
-            remediation="${remediation} no install manifest at $MANIFEST_FILE but EC paths are present (ownership unproven); remove manually if installer-owned: sudo systemctl disable --now c640-battery-limit.service; sudo ./scripts/c640-ec-control.sh battery-full; sudo ./scripts/c640-ec-control.sh fan-auto; sudo rm -f /usr/local/bin/c640-ec-control;"
+            remediation="${remediation} no install manifest at $MANIFEST_FILE but EC paths are present (ownership unproven); remove manually if installer-owned: sudo systemctl disable --now c640-battery-limit.service; sudo ./scripts/c640-ec-control.sh battery-full; sudo ./scripts/c640-ec-control.sh fan-auto; sudo rm -f $EC_CONTROL_BIN;"
         fi
         if [ "$ownership_unproven" = "1" ]; then
             remediation="${remediation} EC ownership could not be proven from the malformed/unreadable manifest $MANIFEST_FILE; repair the manifest, then retry uninstall;"
@@ -1377,11 +1463,11 @@ enable_kbd_follow_idle() {
     fi
     sudo -u "$real_user" mkdir -p "$user_systemd_dir" 2> /dev/null || mkdir -p "$user_systemd_dir" 2> /dev/null || true
     # Install script to /usr/local/bin (track backup/manifest)
-    if ! backup_file_manifest_aware "/usr/local/bin/kbd-follow-idle.sh" "ec"; then
-        log_error "Install manifest could not be updated for /usr/local/bin/kbd-follow-idle.sh (corrupt/unreadable manifest?); aborting keyboard follow-idle install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-kbd-follow-idle."
+    if ! backup_file_manifest_aware "$EC_KBD_FOLLOW_SCRIPT" "ec"; then
+        log_error "Install manifest could not be updated for $EC_KBD_FOLLOW_SCRIPT (corrupt/unreadable manifest?); aborting keyboard follow-idle install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-kbd-follow-idle."
         return 1
     fi
-    sudo install -D -m 0755 "$script_src" /usr/local/bin/kbd-follow-idle.sh
+    sudo install -D -m 0755 "$script_src" "$EC_KBD_FOLLOW_SCRIPT"
     # Install user service if present
     if [ -f "$src_dir/kbd-backlight-follow-idle.service" ]; then
         sudo -u "$real_user" mkdir -p "$user_systemd_dir"
@@ -1397,22 +1483,25 @@ enable_kbd_follow_idle() {
     fi
 }
 
-case "$ACTION" in
-    install)
-        # Plain call on purpose: set -e stays active inside
-        # install_ec_tools. Wrapping it in || exit, if, or a pipeline
-        # would put it in a tested context and swallow interior
-        # failures. set -e at top level already aborts when the
-        # mutation gate inside returns 1.
-        install_ec_tools
-        if [ "$ENABLE_BATTERY" = "1" ]; then
-            enable_battery_service "$BATTERY_PCT"
-        fi
-        if [ "$ENABLE_KBD_FOLLOW" = "1" ]; then
-            enable_kbd_follow_idle
-        fi
-        ;;
-    uninstall)
-        uninstall_ec_tools
-        ;;
-esac
+# Allow the hermetic tests to source the functions without running the CLI.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "$ACTION" in
+        install)
+            # Plain call on purpose: set -e stays active inside
+            # install_ec_tools. Wrapping it in || exit, if, or a pipeline
+            # would put it in a tested context and swallow interior
+            # failures. set -e at top level already aborts when the
+            # mutation gate inside returns 1.
+            install_ec_tools
+            if [ "$ENABLE_BATTERY" = "1" ]; then
+                enable_battery_service "$BATTERY_PCT"
+            fi
+            if [ "$ENABLE_KBD_FOLLOW" = "1" ]; then
+                enable_kbd_follow_idle
+            fi
+            ;;
+        uninstall)
+            uninstall_ec_tools
+            ;;
+    esac
+fi

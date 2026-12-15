@@ -1286,7 +1286,7 @@ assert_run_not_contains "refusing to mutate" "copy without syscheck check-s0ix.s
 RUN_OUT="$(bash "$NOSYSCHECK_COPY/ec/install-ec.sh" --uninstall --dry-run 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "copy without syscheck ec --uninstall --dry-run"
-assert_run_contains "EC utilities removed" "copy without syscheck ec --uninstall --dry-run"
+assert_run_contains "Dry run complete; nothing was removed." "copy without syscheck ec --uninstall --dry-run"
 assert_run_not_contains "refusing to mutate" "copy without syscheck ec --uninstall --dry-run"
 assert_run_not_contains "syscheck_require_mutation_allowed helper missing" "copy without syscheck ec --uninstall --dry-run"
 
