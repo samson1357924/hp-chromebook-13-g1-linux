@@ -105,7 +105,10 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
   mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
   sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
   # kernels installed after the baseline: their pre-change records
-  sudo grep -H -E '^(kernel|args)=' /var/backups/chell/grubby-before.d/*.txt 2>/dev/null
+  # (the directory is mode 700: expand the glob as root inside sudo, not in your shell)
+  sudo sh -c 'set -- /var/backups/chell/grubby-before.d/*.txt
+    [ -e "$1" ] || { echo "no per-kernel records under /var/backups/chell/grubby-before.d/"; exit 0; }
+    grep -H -E "^(kernel|args)=" -- "$@"'
   # per entry, restore only the exact tokens that differ (never use
   # --update-kernel=ALL to restore: it rewrites every entry):
   sudo grubby --info=ALL | grep -E '^(kernel|args)='
@@ -121,8 +124,11 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
     sudo dracut --regenerate-all --force
   # To remove a token instead:
   # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
-  #   sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
-  #   ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw -- "$token" &&
+  #   info="$(sudo grubby --info="$kernel")" &&
+  #   printf '%s\n' "$info" | grep -Fx "kernel=\"$kernel\"" &&
+  #   args_line="$(printf '%s\n' "$info" | grep -E '^args=')" &&
+  #   printf '%s\n' "$args_line" &&
+  #   ! printf '%s\n' "$args_line" | grep -qw -- "$token" &&
   #   sudo dracut --regenerate-all --force
 else
   echo "STOP: baseline missing/empty or snapshot failed - no boot-config changes." >&2

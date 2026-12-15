@@ -78,7 +78,10 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
   mv /var/backups/chell/grubby-current.txt.tmp /var/backups/chell/grubby-current.txt'; then
   sudo diff -u /var/backups/chell/grubby-before.txt /var/backups/chell/grubby-current.txt
   # 基線之後安裝的 kernel：其變更前記錄
-  sudo grep -H -E '^(kernel|args)=' /var/backups/chell/grubby-before.d/*.txt 2>/dev/null
+  # （目錄權限為 700：請在 sudo 內以 root 展開 glob，勿在您的 shell 展開）
+  sudo sh -c 'set -- /var/backups/chell/grubby-before.d/*.txt
+    [ -e "$1" ] || { echo "no per-kernel records under /var/backups/chell/grubby-before.d/"; exit 0; }
+    grep -H -E "^(kernel|args)=" -- "$@"'
   # 逐條目，僅還原實際不同的參數（絕不使用
   # --update-kernel=ALL 還原：它會重寫所有條目）：
   sudo grubby --info=ALL | grep -E '^(kernel|args)='
@@ -94,8 +97,11 @@ if sudo test -s /var/backups/chell/grubby-before.txt &&
     sudo dracut --regenerate-all --force
   # 若要改為移除參數：
   # sudo grubby --update-kernel="$kernel" --remove-args="$token" &&
-  #   sudo grubby --info="$kernel" | grep -E '^(kernel|args)=' &&
-  #   ! sudo grubby --info="$kernel" | grep -E '^args=' | grep -qw -- "$token" &&
+  #   info="$(sudo grubby --info="$kernel")" &&
+  #   printf '%s\n' "$info" | grep -Fx "kernel=\"$kernel\"" &&
+  #   args_line="$(printf '%s\n' "$info" | grep -E '^args=')" &&
+  #   printf '%s\n' "$args_line" &&
+  #   ! printf '%s\n' "$args_line" | grep -qw -- "$token" &&
   #   sudo dracut --regenerate-all --force
 else
   echo "STOP: baseline missing/empty or snapshot failed - no boot-config changes." >&2
