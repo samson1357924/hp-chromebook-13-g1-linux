@@ -110,26 +110,44 @@ graphics_require_backup_libs() {
     return 0
 }
 
-# R2 (round 3 finding 2): symlink-safe atomic writes. A named pipe,
-# directory or device at a destination (or at our staging path) must
-# never be written through: `cat > fifo` would block and a device would
-# be clobbered. Symlinks ARE allowed, including dangling ones: cp -a
-# backs up the link itself and a same-directory `mv -f` replaces the
-# link, leaving its referent untouched.
+# R2 (round 3 finding 2) + Stage B (round 4 finding 2): symlink-safe
+# atomic writes. A named pipe, directory or device at a destination (or
+# at our staging path) must never be written through: `cat > fifo` would
+# block and a device would be clobbered. Regular symlinks ARE allowed,
+# including dangling ones: cp -a backs up the link itself and a
+# same-directory `mv -fT` replaces the link, leaving its referent
+# untouched. A symlink to a DIRECTORY is NOT allowed: plain `mv -f src
+# link-to-dir` moves src INTO the directory (the link's referent)
+# instead of replacing the link, so the staged bytes land in an
+# unexpected place and the link survives. `-T` treats the destination
+# as a plain file and replaces the link itself; it is a GNU coreutils /
+# uutils option (already relied upon in scripts/sysreport.sh) and
+# busybox is not relied upon here. We also refuse directory symlinks
+# UPFRONT as defence in depth, so the rename is never asked to clean up
+# one. This predicate therefore rejects any existing path that is
+# neither a regular file nor a symlink, and any symlink whose referent
+# is a directory. The "Refusing to replace" prefix and "not a regular
+# file" phrase are kept for the install-smoke S4 fifo check.
 graphics_refuse_nonregular() {
     local path="$1"
     local what="$2"
-    if { [ -e "$path" ] || [ -L "$path" ]; } && [ ! -f "$path" ] && [ ! -L "$path" ]; then
-        log_error "Refusing to replace $what $path: it exists and is not a regular file or symlink; remove it manually and re-run."
+    if { [ -e "$path" ] || [ -L "$path" ]; } && { { [ ! -f "$path" ] && [ ! -L "$path" ]; } || { [ -L "$path" ] && [ -d "$path" ]; }; }; then
+        log_error "Refusing to replace $what $path: it exists and is not a regular file or symlink, or is a symlink to a directory; remove it manually and re-run."
         return 1
     fi
     return 0
 }
 
 # PID-suffixed staging path in the destination's own directory, so the
-# final `mv -f` is an atomic same-filesystem rename. The deterministic
-# $$ name (rather than mktemp) keeps the hermetic log-only sudo stub's
-# staging path reproducible.
+# final `mv -fT` is an atomic same-filesystem rename (same directory =>
+# one filesystem; distinct concurrent PIDs never collide with each
+# other or with a live destination). The deterministic $$ name (rather
+# than mktemp) keeps the hermetic log-only sudo stub's staging path
+# reproducible -- that stub never materialises the file, so a random
+# mktemp name would make its log lines unpredictable. The destination
+# directories here are root-owned, which is why staging, the rename and
+# the stale-name sweep all run through sudo. `-T` is GNU/uutils (see
+# scripts/sysreport.sh), not an assumed busybox feature.
 graphics_staging_path() {
     local dest="$1"
     local dest_dir
@@ -142,7 +160,11 @@ graphics_prepare_atomic_tmp() {
     graphics_refuse_nonregular "$tmp" "staging file" || return 1
     if [ -e "$tmp" ] || [ -L "$tmp" ]; then
         # Stale staging file (or a symlink planted at that name) from an
-        # interrupted run: remove the NAME, not the referent.
+        # interrupted run: remove the NAME, not the referent. `sudo rm
+        # -f` only sweeps regular files and symlinks; a directory or a
+        # symlink-to-directory planted at the deterministic staging name
+        # is refused by graphics_refuse_nonregular above, so rm -f is
+        # never asked to remove a directory here.
         if ! sudo rm -f "$tmp"; then
             log_error "Failed to remove stale staging file $tmp; aborting."
             return 1
@@ -181,9 +203,23 @@ graphics_atomic_write_file() {
         sudo rm -f "$tmp" || true
         return 1
     fi
-    if ! sudo mv -f "$tmp" "$dest"; then
+    if ! sudo mv -fT "$tmp" "$dest"; then
         log_error "Failed to move staging file $tmp to $dest; aborting."
         sudo rm -f "$tmp" || true
+        return 1
+    fi
+    # Stage B (round 4 finding 2): verify the replace landed as a regular
+    # file. -T never dereferences a directory symlink at dest, and the
+    # upfront refusal already rejected one, so this catches a link (or
+    # other non-regular path) replanted between that refusal and the
+    # rename. Hermetic-safe: the log-only sudo stub never materialises
+    # dest, so fail only on an actual symlink or an existing non-regular
+    # path -- NOT a strict [ ! -f ] (which would fail every stubbed
+    # test). The staged bytes were already moved to dest on this path,
+    # so do NOT rm dest or tmp: abort without a success claim and let
+    # the operator inspect.
+    if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+        log_error "Post-install verification failed: $dest is not a regular file after atomic replace (possibly replanted concurrently); staged content was moved there. Inspect manually and re-run; aborting without success claim."
         return 1
     fi
     return 0
@@ -210,9 +246,18 @@ graphics_atomic_install_file() {
         sudo rm -f "$tmp" || true
         return 1
     fi
-    if ! sudo mv -f "$tmp" "$dest"; then
+    if ! sudo mv -fT "$tmp" "$dest"; then
         log_error "Failed to move staging file $tmp to $dest; aborting."
         sudo rm -f "$tmp" || true
+        return 1
+    fi
+    # Same hermetic-safe post-check as graphics_atomic_write_file: -T
+    # prevents a directory symlink from redirecting the staged bytes,
+    # and this catches any non-regular path replanted at dest after the
+    # upfront refusal. Do NOT rm dest/tmp here -- the staged content was
+    # already moved to dest, so abort without a success claim only.
+    if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+        log_error "Post-install verification failed: $dest is not a regular file after atomic replace (possibly replanted concurrently); staged content was moved there. Inspect manually and re-run; aborting without success claim."
         return 1
     fi
     return 0
@@ -2192,6 +2237,14 @@ case "$ACTION" in
         ;;
 esac
 
+# Stage B (round 4 finding 2): the modprobe config path is used by both
+# the default-path UPFRONT refusal below and the later per-site refusal
+# in the modprobe section, so define it once here -- just after CLI
+# dispatch, before the non-dry branch -- instead of deep in that
+# section. Dry-run fall-through still sees it for its preview lines;
+# the refuses themselves stay inside the non-dry branch below.
+MODPROBE_CONF="/etc/modprobe.d/99-hp-chell-power.conf"
+
 # Mutation gate (#42) for the default install path: this fall-through edits
 # GRUB, installs the i915 modprobe config and (below) the CDCLK service, so
 # it must pass the same gate as --install-service before ANY mutation. The
@@ -2227,6 +2280,18 @@ if [ "${DRY_RUN:-0}" != "1" ]; then
     # discard). Dry-run has no preview here; install_autofix_service
     # previews later in its dry-run block.
     graphics_check_uninstall_journal || exit 1
+
+    # Stage B (round 4 finding 2): refuse directory/non-regular
+    # destinations UPFRONT, before log_section, the GRUB backup/sed and
+    # any modprobe/worker/unit mutation. A directory symlink at one of
+    # these paths would otherwise make a plain `mv -f` drop staged
+    # content INTO its referent instead of replacing the link. These
+    # mirror the per-site refuses in install_autofix_service (worker and
+    # unit) and in the modprobe section below (defence in depth). The
+    # dry-run branch never reaches this block.
+    graphics_refuse_nonregular "/usr/local/bin/chell-cdclk-fix.sh" "worker script" || exit 1
+    graphics_refuse_nonregular "/etc/systemd/system/chell-cdclk-fix.service" "unit file" || exit 1
+    graphics_refuse_nonregular "$MODPROBE_CONF" "modprobe config" || exit 1
 fi
 
 log_section "Graphics & Display Pipeline Diagnosis for Chell (HD515 i915)"
@@ -2323,8 +2388,8 @@ if [ "$needs_regen" = "1" ]; then
     fi
 fi
 
-# 2. Check and configure modprobe parameters
-MODPROBE_CONF="/etc/modprobe.d/99-hp-chell-power.conf"
+# 2. Check and configure modprobe parameters (MODPROBE_CONF is defined
+#    once just after CLI dispatch for the UPFRONT refusal above).
 if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
     log_info "Configuring i915 tuning in $MODPROBE_CONF..."
     if [ "${DRY_RUN:-0}" = "1" ]; then

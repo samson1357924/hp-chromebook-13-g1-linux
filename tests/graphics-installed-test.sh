@@ -459,8 +459,8 @@ assert_stub_not_contains_re() {
     fi
 }
 
-UNIT_MV_RE='mv -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+ /etc/systemd/system/chell-cdclk-fix\.service$'
-WORKER_MV_RE='mv -f /usr/local/bin/\.chell-cdclk\.tmp\.[0-9]+ /usr/local/bin/chell-cdclk-fix\.sh$'
+UNIT_MV_RE='mv -fT /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+ /etc/systemd/system/chell-cdclk-fix\.service$'
+WORKER_MV_RE='mv -fT /usr/local/bin/\.chell-cdclk\.tmp\.[0-9]+ /usr/local/bin/chell-cdclk-fix\.sh$'
 
 assert_file_contains() {
     # $1=needle $2=file $3=label
@@ -2794,7 +2794,7 @@ assert_journal_absent "11f journal cleared after successful owned apply"
 
 # 12a Unit final mv fails: rc1, cleanup attempted, no daemon/enable/success.
 reset_install_state
-RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*mv -f * /etc/systemd/system/chell-cdclk-fix.service*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*mv -fT * /etc/systemd/system/chell-cdclk-fix.service*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "12a unit mv failure aborts"
 assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12a unit mv failure wording"
@@ -2832,7 +2832,7 @@ assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12c no enab
 
 # 12d Worker final mv fails: worker staging cleaned, unit never touched.
 reset_install_state
-RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*mv -f * /usr/local/bin/chell-cdclk-fix.sh' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*mv -fT * /usr/local/bin/chell-cdclk-fix.sh' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "12d worker mv failure aborts"
 assert_run_contains "Failed to install /usr/local/bin/chell-cdclk-fix.sh" "12d worker mv failure wording"
@@ -2857,8 +2857,11 @@ assert_stub_not_contains_re "$UNIT_MV_RE" "12e no unit mv after mkdir failure"
 assert_stub_not_contains "systemctl daemon-reload" "12e no daemon-reload after mkdir failure"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12e no enable after mkdir failure"
 
-# 12f Static structure pins for the locked design.
-assert_file_contains 'mv -f "$tmp" "$dest"' "$GRAPHICS_SCRIPT" "R2 atomic rename via mv -f staging to dest"
+# 12f Static structure pins for the locked design (R2 + Stage B).
+assert_file_contains 'mv -fT "$tmp" "$dest"' "$GRAPHICS_SCRIPT" "R2/Stage B atomic rename via mv -fT staging to dest"
+assert_file_not_contains 'sudo mv -f "' "$GRAPHICS_SCRIPT" "Stage B no non-T sudo mv remains"
+assert_file_contains '[ -L "$path" ] && [ -d "$path" ]' "$GRAPHICS_SCRIPT" "Stage B directory-symlink refusal predicate"
+assert_file_contains 'not a regular file after atomic replace' "$GRAPHICS_SCRIPT" "Stage B post-install verification wording"
 assert_file_contains '.chell-cdclk.tmp.$$' "$GRAPHICS_SCRIPT" "R2 deterministic PID-staged tmp name"
 assert_file_contains 'graphics_refuse_nonregular "$installed_script"' "$GRAPHICS_SCRIPT" "R2 worker non-regular refusal"
 assert_file_contains 'graphics_refuse_nonregular "$service_file"' "$GRAPHICS_SCRIPT" "R2 unit non-regular refusal"
@@ -2870,11 +2873,32 @@ assert_file_not_contains "chmod 644 \"\$service_file\"" "$GRAPHICS_SCRIPT" "R2 n
 assert_file_not_contains "chmod 644 \"\$MODPROBE_CONF\"" "$GRAPHICS_SCRIPT" "R2 no separate modprobe chmod"
 assert_file_not_contains "\"\$SCRIPT_DIR/fix-graphics.sh\" \"\$installed_script\"" "$GRAPHICS_SCRIPT" "R2 no direct worker install into destination"
 
-atomic_mv_count="$(grep -c 'sudo mv -f' "$GRAPHICS_SCRIPT")"
+atomic_mv_count="$(grep -c 'sudo mv -fT' "$GRAPHICS_SCRIPT")"
 if [ "$atomic_mv_count" -eq 2 ]; then
     ok
 else
-    fail "R2 expected 2 sudo mv -f call sites, got $atomic_mv_count"
+    fail "Stage B expected 2 sudo mv -fT call sites, got $atomic_mv_count"
+fi
+postcheck_count="$(grep -c 'not a regular file after atomic replace' "$GRAPHICS_SCRIPT")"
+if [ "$postcheck_count" -eq 2 ]; then
+    ok
+else
+    fail "Stage B expected 2 post-install verification messages, got $postcheck_count"
+fi
+modprobe_refuse_count="$(grep -cF 'graphics_refuse_nonregular "$MODPROBE_CONF"' "$GRAPHICS_SCRIPT")"
+if [ "$modprobe_refuse_count" -eq 2 ]; then
+    ok
+else
+    fail "Stage B expected 2 modprobe non-regular refusals (upfront + per-site), got $modprobe_refuse_count"
+fi
+# The UPFRONT default-path refusal must precede the GRUB sed (the later
+# per-site modprobe refusal sits after it, so compare FIRST occurrences).
+modprobe_refuse_line="$(grep -nF 'graphics_refuse_nonregular "$MODPROBE_CONF"' "$GRAPHICS_SCRIPT" 2> /dev/null | head -1 | cut -d: -f1)"
+grub_sed_line="$(grep -nF 'sudo sed -i ' "$GRAPHICS_SCRIPT" 2> /dev/null | head -1 | cut -d: -f1)"
+if [ -n "$modprobe_refuse_line" ] && [ -n "$grub_sed_line" ] && [ "$modprobe_refuse_line" -lt "$grub_sed_line" ]; then
+    ok
+else
+    fail "Stage B first modprobe refusal (line '$modprobe_refuse_line') must precede the GRUB sed (line '$grub_sed_line')"
 fi
 backup_checked_count="$(grep -c 'graphics_backup_checked "' "$GRAPHICS_SCRIPT")"
 if [ "$backup_checked_count" -eq 4 ]; then
