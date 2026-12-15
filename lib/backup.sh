@@ -28,7 +28,7 @@ export CHELL_SHARED_MODPROBE_TARGET="${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENAB
 # all entry points classify the path and validate the schema identically.
 # read -d '' stores the here-doc verbatim and returns nonzero at EOF only.
 read -r -d '' _MANIFEST_PY_HELPERS << 'PY' || true
-import json, os, stat, sys, tempfile
+import copy, json, os, stat, sys, tempfile
 
 def manifest_state(mp):
     # Classify the path WITHOUT opening it: opening a FIFO would block
@@ -165,6 +165,21 @@ def valid_components(comps):
     # Shape only: owner strings are deliberately not path-checked here
     # (preview isolates unusable names), and duplicate owners are tolerated.
     return isinstance(comps, list) and all(isinstance(c, str) and c for c in comps)
+
+def validate_records_components_global(data, mp, code):
+    # Service/group writers have no single file target to scope record
+    # validation to, so any non-object record or present-but-malformed
+    # "components" owner list anywhere aborts byte-preserving. Container
+    # and non-object shape are also checked by load_for_write_or_exit;
+    # unrelated malformed dict fields other than "components" remain
+    # deliberately preserved.
+    for rec in data.get("records", []):
+        if not isinstance(rec, dict):
+            print(f'Error: corrupt install manifest {mp}: "records" entry is not a JSON object', file=sys.stderr)
+            sys.exit(code)
+        if "components" in rec and not valid_components(rec["components"]):
+            print(f'Error: corrupt install manifest {mp}: "components" is not a list of non-empty strings', file=sys.stderr)
+            sys.exit(code)
 
 def valid_record(rec):
     # Strict record typing: flags must be REAL JSON booleans. A missing
@@ -625,6 +640,63 @@ sys.exit(0 if matching else 1)
     esac
 }
 
+manifest_has_service() {
+    # $1=unit $2=component; returns 0 if a service state entry matching both
+    # name and component exists, 1 if the manifest is absent or has no
+    # match, and 2 if the manifest cannot be trusted (corrupt JSON/schema,
+    # unreadable, non-list "services", or a non-object record anywhere in
+    # "records" - kept consistent with the other manifest readers). Non-
+    # object entries in "services" are skipped rather than making every
+    # lookup corrupt: a malformed sibling says nothing about whether THIS
+    # unit's presence record exists, and callers only use the match to
+    # decide whether the capture step still has to run (rollback reports
+    # and keeps malformed service entries separately). Read-only.
+    local name="$1" component="$2" rc=0
+    if ! command -v python3 > /dev/null 2>&1; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "python3 not found; cannot validate install manifest at $MANIFEST_FILE. Dry-run preview only; a real install/uninstall would abort here."
+        else
+            log_error "python3 not found; cannot validate install manifest at $MANIFEST_FILE; refusing to continue."
+        fi
+        return 2
+    fi
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+name = sys.argv[2]
+comp = sys.argv[3]
+data = load_or_exit(sys.argv[1])
+reject_non_object_records(data, sys.argv[1], 2)
+for s in data.get("services", []):
+    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp:
+        sys.exit(0)
+sys.exit(1)
+' "$MANIFEST_FILE" "$name" "$component" || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+        3)
+            # Permission problem that even the sudo -n retry could not fix.
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_warn "Unreadable install manifest at $MANIFEST_FILE (permission denied); dry-run preview only, a real install/uninstall would abort here."
+            else
+                log_error "Unreadable install manifest at $MANIFEST_FILE (permission denied); refusing to continue."
+            fi
+            return 2
+            ;;
+        *)
+            # rc=2 from python (corrupt), or an unexpected python failure:
+            # either way the manifest cannot be trusted, so refuse instead
+            # of reporting the service as untracked. Dry-run only downgrades
+            # the log level, matching manifest_has_target.
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_warn "Corrupt install manifest at $MANIFEST_FILE; dry-run preview only, a real install/uninstall would abort here. Fix or remove it manually."
+            else
+                log_error "Refusing to trust corrupt install manifest at $MANIFEST_FILE; fix or remove it manually before installing/uninstalling."
+            fi
+            return 2
+            ;;
+    esac
+}
+
 manifest_recorded_backup() {
     # $1=target; prints the recorded backup_path and returns 0 when the
     # target is tracked with exactly one valid record carrying a non-empty
@@ -751,6 +823,16 @@ backup_file_manifest_aware() {
                     ;;
                 1 | 2)
                     log_info "Reinstall: keeping original backup for $target"
+                    # Co-owner registration only: explicit merge mode ($5=0)
+                    # appends $component idempotently without touching the
+                    # baseline backup/was_existing/installed_at, and
+                    # require-existing ($6=1) refuses to create a record if
+                    # the track vanished in between. In dry-run
+                    # manifest_add_entry is a no-op preview.
+                    if ! manifest_add_entry "$target" "$component" "$existed" "" 0 1; then
+                        log_error "Failed to record component '$component' as co-owner of $target in install manifest; aborting."
+                        return 1
+                    fi
                     return 0
                     ;;
             esac
@@ -758,6 +840,10 @@ backup_file_manifest_aware() {
             # Legacy record without a recorded path: keep the first backup
             # (rollback's legacy glob fallback still applies).
             log_info "Reinstall: keeping original backup for $target"
+            if ! manifest_add_entry "$target" "$component" "$existed" "" 0 1; then
+                log_error "Failed to record component '$component' as co-owner of $target in install manifest; aborting."
+                return 1
+            fi
             return 0
         else
             # rc>=2 (incl. unreadable) or rc=0 with empty output: the reader
@@ -773,7 +859,10 @@ backup_file_manifest_aware() {
 
     BACKUP_LAST_PATH=""
     backup_file "$target" || return 1
-    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}"; then
+    # Explicit writer mode: force=1 refreshes the baseline while preserving
+    # existing co-owners; force=0 creates a fresh record (or merges without
+    # refreshing if a record appeared in the window).
+    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}" "$force"; then
         log_error "Failed to record backup for $target in install manifest; aborting."
         # The backup just created is referenced by nothing; leaving it
         # behind lets a later legacy-glob rollback mistake it for the
@@ -786,6 +875,86 @@ backup_file_manifest_aware() {
         fi
         return 1
     fi
+}
+
+register_dependency_if_tracked() {
+    # $1=target $2=component — register $2 as a co-owner of $1 only when
+    # $1 is already tracked in the manifest (e.g. a component that depends
+    # on a shared file deployed by another component and whose own content
+    # is already correct, so it must not claim/backup the file itself).
+    # Explicit outcomes for callers:
+    #   0 = tracked, and $2 is now registered (already-owner also 0)
+    #       (in DRY_RUN, preview only — nothing is registered)
+    #   1 = untracked: intentional no-op, NO record is created (an
+    #       untracked user file stays unclaimed); also returned when the
+    #       record vanishes between the check and the write
+    #       (manifest_add_entry rc=3 with require-existing), or the
+    #       post-failure re-check finds the target untracked
+    #   2 = manifest cannot be trusted for this query
+    #       (manifest_has_target rc>1: unparseable, wrong shape,
+    #       matching-target malformed components, or a non-object
+    #       record anywhere)
+    #   3 = tracked, but the registration write failed (manifest_add_entry
+    #       returned nonzero other than rc=3, and a re-check still finds
+    #       the target tracked); rc=3 failures are already logged by the
+    #       writer (its python stderr / log lines), so this helper adds
+    #       no second log line of its own
+    #   4 = usage error: $1 or $2 empty/missing (nothing is registered)
+    # Callers under set -e MUST capture the outcome
+    # (rc=0; register_dependency_if_tracked ... || rc=$?) and branch on $rc
+    # — a bare call aborts on the intentional rc=1 no-op, and `if !` loses
+    # the rc=1/rc=2 distinction.
+    # Dry-run contract: manifest_has_target still returns 2 for a corrupt
+    # manifest under DRY_RUN (only the log is downgraded), while
+    # manifest_add_entry is a no-op preview returning 0 before any python
+    # runs. So in DRY_RUN this helper previews without mutating: tracked ->
+    # 0, untracked -> 1, corrupt-for-target -> 2.
+    local target="${1:-}" component="${2:-}"
+    if [ -z "$target" ] || [ -z "$component" ]; then
+        log_error "Usage: register_dependency_if_tracked <target> <component> (both arguments must be non-empty)."
+        return 4
+    fi
+    local has_rc=0
+    manifest_has_target "$target" || has_rc=$?
+    if [ "$has_rc" -gt 1 ]; then
+        return 2
+    fi
+    if [ "$has_rc" -ne 0 ]; then
+        return 1
+    fi
+    # Call manifest_add_entry directly with require-existing instead of
+    # backup_file_manifest_aware: aware's tracked branch is exactly this
+    # merge call with force=0 (the merge ignores the existed arg when a
+    # record exists and refresh is 0, so "" is safe), but aware re-checks
+    # tracked-ness — a TOCTOU fall-through to backup+new-record if the
+    # record vanishes in between, and corruption appearing in the window
+    # misreported as rc=3 — and logs a misleading "Reinstall: keeping
+    # original backup" INFO that does not apply to this path.
+    # Residual race: concurrent writers can still overwrite between read
+    # and os.replace (pre-existing; flock is a follow-up).
+    local add_rc=0
+    manifest_add_entry "$target" "$component" "" "" "0" "1" || add_rc=$?
+    if [ "$add_rc" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$add_rc" -eq 3 ]; then
+        return 1
+    fi
+    # Any other write failure: re-classify against the current manifest
+    # rather than assuming rc=3 — corruption or vanishing in the window
+    # must surface as rc=2/rc=1, not as a generic write failure. stderr
+    # is suppressed so a manifest that went corrupt in the window does
+    # not duplicate the writer's python error line above; the rc alone
+    # drives the classification.
+    local recheck_rc=0
+    manifest_has_target "$target" 2> /dev/null || recheck_rc=$?
+    if [ "$recheck_rc" -gt 1 ]; then
+        return 2
+    fi
+    if [ "$recheck_rc" -ne 0 ]; then
+        return 1
+    fi
+    return 3
 }
 
 backup_meson_install_plan() {
@@ -989,6 +1158,34 @@ sys.exit(state)
     esac
 }
 
+manifest_records_components_preflight() {
+    # Read-only global "components" preflight for the service/group writers:
+    # a manifest whose records carry malformed ownership anywhere (or a
+    # non-object record) must be refused BEFORE the first-wins probes and
+    # live systemctl/id queries below, so a matching record cannot
+    # short-circuit the corrupt-manifest refusal and a query failure cannot
+    # mask it. Returns 0 for a clean/absent manifest, 1 for untrustworthy.
+    local rc=0
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+data, kind, detail = load_manifest(sys.argv[1])
+if kind == "absent":
+    sys.exit(0)
+if kind == "unreadable":
+    # Exit 3 so manifest_python retries the read via sudo -n before this
+    # preflight refuses an apparently-unreadable manifest.
+    sys.exit(3)
+if kind != "ok":
+    print(f"Error: corrupt install manifest {sys.argv[1]}: {detail}", file=sys.stderr)
+    sys.exit(2)
+validate_records_components_global(data, sys.argv[1], 2)
+sys.exit(0)
+' "$MANIFEST_FILE" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
 manifest_add_service() {
     # $1=unit $2=component — record the enable/active state of a systemd
     # unit at install time so rollback can restore it on uninstall.
@@ -1001,7 +1198,12 @@ manifest_add_service() {
     # Check the recorded state BEFORE querying the live system: a valid
     # record means first-wins (a transient bus-down must not break a
     # reinstall), a malformed one is refused, and only a clean slate needs
-    # the is-enabled/is-active queries below.
+    # the is-enabled/is-active queries below. Global ownership preflight
+    # first so an unrelated corrupt record aborts before either path.
+    if ! manifest_records_components_preflight; then
+        log_error "Install manifest for $1 is corrupt/unreadable; refusing to record service state."
+        return 1
+    fi
     local rec_rc=0
     manifest_service_record_state "$1" "$2" || rec_rc=$?
     if [ "$rec_rc" -eq 0 ]; then
@@ -1036,6 +1238,7 @@ data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
+validate_records_components_global(data, mp, 1)
 
 def is_match(s):
     return isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
@@ -1097,6 +1300,12 @@ manifest_add_group() {
     # return without an id -nG query that could fail on a reinstall; an
     # untrusted/malformed matching record (or manifest) refuses here,
     # exactly as the writer below refuses it, without querying or writing.
+    # Global ownership preflight first so an unrelated corrupt record
+    # aborts before either path.
+    if ! manifest_records_components_preflight; then
+        log_error "Install manifest for $2@$1 is corrupt/unreadable; refusing to record group membership."
+        return 1
+    fi
     local rec_rc=0
     manifest_group_recorded "$1" "$2" "$3" || rec_rc=$?
     if [ "$rec_rc" -eq 0 ]; then
@@ -1132,6 +1341,7 @@ data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
+validate_records_components_global(data, mp, 1)
 
 def is_match(g):
     return isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp
@@ -1416,19 +1626,42 @@ backup_file() {
 }
 
 manifest_add_entry() {
+    # $1=target $2=component $3=was_existing $4=backup_path
+    # [$5=refresh mode] [$6=require-existing]
+    # Mode $5:
+    #   omitted  = legacy replace/replace-baseline semantics for existing
+    #              direct 4-arg callers (main compatibility);
+    #   "0"      = merge preserving the first-install baseline (co-owner
+    #              append, idempotent same-owner no-op skips the save);
+    #   "1"      = force refresh: update was_existing/installed_at/
+    #              backup_path to the newly taken backup while preserving
+    #              existing co-owners (plus the caller if new).
+    # With $6=1 the write only merges into an already-tracked record: if
+    # no record for $1 exists when the python writer re-reads the manifest
+    # it exits rc=3 before any write (and this wrapper returns 3) instead
+    # of creating a new record or manifest file. Other failures return 1.
+    # Records are keyed by canonical target and reference-counted by owner:
+    # "components" holds the deduplicated owner list (first owner mirrored
+    # in legacy "component"); an ownership-neutral sole-owner write keeps a
+    # legacy record without "components" legacy (popping "components" also
+    # normalizes [] to absent). A record dict unchanged by the merge skips
+    # save_or_exit so reinstall stays byte-identical.
     local target="$1"
     local component="$2"
     local was_existing="$3" # 1 = yes, 0 = created new
     local backup_path="${4:-}"
+    local refresh_mode="${5-default}"
+    local require_existing="${6:-0}"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
         return 0
     fi
 
-    # Append entry using python with atomic file write. The writer creates
-    # the manifest when absent; it must never pre-create it with tee, which
-    # would block forever on a FIFO manifest path.
+    # Append/merge entry using python with atomic file write. The writer
+    # creates the manifest when absent (except require-existing); it must
+    # never pre-create it with tee, which would block forever on a FIFO
+    # manifest path.
     if ! command -v python3 > /dev/null 2>&1; then
         log_warn "python3 not found; install manifest cannot be updated. Rollback for this file will be unavailable."
         return 1
@@ -1436,6 +1669,7 @@ manifest_add_entry() {
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     local timestamp
     timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
+    local py_rc=0
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
 manifest_path = sys.argv[1]
 target = sys.argv[2]
@@ -1443,6 +1677,8 @@ comp = sys.argv[3]
 existing = sys.argv[4] == "1"
 ts = sys.argv[5]
 bp = sys.argv[6] if len(sys.argv) > 6 else ""
+refresh_mode = sys.argv[7] if len(sys.argv) > 7 else "default"
+require_existing = len(sys.argv) > 8 and sys.argv[8] == "1"
 
 data = load_for_write_or_exit(manifest_path)
 data.setdefault("version", "2.0")
@@ -1464,14 +1700,16 @@ if isinstance(bp, str) and _path_unusable(bp):
     sys.exit(1)
 matching = [r for r in data["records"] if _record_matches_key(r, query_key)]
 # Fail closed on a matching malformed record: it may be the only copy of the
-# pre-install state, so never overwrite it with a new snapshot.
+# pre-install state, so never overwrite it with a new snapshot. valid_record
+# includes the components owner-list schema, so a matching malformed
+# "components" is refused here too.
 if any(not valid_record(r) for r in matching):
     print(f"Error: install manifest {manifest_path}: matching record for {target} is malformed; refusing to overwrite it.", file=sys.stderr)
     sys.exit(1)
 if len(matching) > 1:
     # More than one valid record for one target is ambiguous corrupt state
-    # (writers dedup by target): replacing all of them would silently pick
-    # a winner, so refuse before the replace-all below.
+    # (writers key by target): refuse rather than collapsing rules silently
+    # picking a winner.
     print(f"Error: install manifest {manifest_path}: duplicate valid records for {target}; refusing to overwrite them.", file=sys.stderr)
     sys.exit(1)
 if any(_record_drifted(r) for r in matching):
@@ -1485,23 +1723,81 @@ if any(_record_drifted(r) for r in matching):
 if not existing and bp:
     print(f"Error: install manifest {manifest_path}: refusing to record a created file with a backup_path.", file=sys.stderr)
     sys.exit(1)
-data["records"] = [r for r in data["records"] if not _record_matches_key(r, query_key)]
-data["records"].append({
-    "target": target,
-    "component": comp,
-    "was_existing": existing,
-    "installed_at": ts,
-    "backup_path": bp,
-    # Mint the own canonical baseline of this snapshot (never copy a replaced
-    # baseline): a later ancestor flip must drift-refuse
-    # against the referent this record was written for. Only reached on
-    # the successful save path above, so every refusal stays
-    # byte-identical. This minted key is read lexically thereafter
-    # (never re-resolved), of which it is a fixed point.
-    "_canonical_key": query_key
-})
+if require_existing and not matching:
+    # Require-existing: the record vanished since the caller check.
+    # Nothing has been written yet, so exit rc=3 byte-preserving (and do
+    # not create a manifest file for an absent manifest) instead of
+    # creating a new record.
+    print(f"Error: cannot register co-owner for {target}: target is not tracked in install manifest {manifest_path} (require-existing); refusing to create a new record", file=sys.stderr)
+    sys.exit(3)
+
+refresh = refresh_mode in ("1", "default")
+if matching:
+    rec = matching[0]
+    original = copy.deepcopy(rec)
+    # Existing owner list: valid non-empty components, else legacy
+    # [component] when non-empty. Dedup in encounter order for comparison
+    # so duplicate hand-written owners normalize on an actual rewrite.
+    if isinstance(rec.get("components"), list) and rec.get("components"):
+        candidate_owners = rec["components"]
+    elif isinstance(rec.get("component"), str) and rec.get("component"):
+        candidate_owners = [rec["component"]]
+    else:
+        candidate_owners = []
+    owners_before = []
+    for owner in candidate_owners:
+        if owner not in owners_before:
+            owners_before.append(owner)
+    all_legacy = ("components" not in rec) or rec.get("components") == []
+    owners = list(owners_before)
+    if comp and comp not in owners:
+        owners.append(comp)
+    changed_owners = owners != owners_before
+
+    # Ownership-neutral sole-owner retain (generalized to all targets):
+    # keep a legacy record without "components" legacy instead of turning
+    # uncertain legacy ownership into an authoritative singleton list.
+    # Popping also normalizes an empty [] owner list to absent. A rewrite
+    # that changes owners or dedups components writes the explicit list.
+    if all_legacy and not changed_owners and len(owners) == 1:
+        rec.pop("components", None)
+    elif changed_owners or rec.get("components") != owners:
+        rec["components"] = owners
+    if changed_owners or refresh:
+        rec["component"] = owners[0] if owners else comp
+        rec["target"] = target
+        rec["_canonical_key"] = query_key
+    if refresh:
+        rec["was_existing"] = existing
+        rec["installed_at"] = ts
+        rec["backup_path"] = bp
+    if rec == original:
+        # Ownership-neutral no-op: preserve the manifest byte-for-byte
+        # (no temp file, no os.replace).
+        sys.exit(0)
+else:
+    data["records"].append({
+        "target": target,
+        "component": comp,
+        "components": [comp] if comp else [],
+        "was_existing": existing,
+        "installed_at": ts,
+        "backup_path": bp,
+        # Mint the own canonical baseline of this snapshot (never copy a
+        # replaced baseline): a later ancestor flip must drift-refuse
+        # against the referent this record was written for.
+        "_canonical_key": query_key
+    })
 save_or_exit(manifest_path, data)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" || return 1
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh_mode" "$require_existing" || py_rc=$?
+    # Propagate the writer rc=3 (require-existing: record vanished)
+    # distinctly; every other failure keeps the historical rc=1.
+    if [ "$py_rc" -eq 3 ]; then
+        return 3
+    fi
+    if [ "$py_rc" -ne 0 ]; then
+        return 1
+    fi
 }
 
 rollback_component() {

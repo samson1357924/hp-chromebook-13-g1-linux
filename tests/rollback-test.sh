@@ -153,6 +153,55 @@ manifest_tmp_leftover_count() {
     find "$1/manifest" \( -name '.install-manifest-*' -o -name '*.tmp*' \) 2> /dev/null | wc -l | tr -d ' '
 }
 
+manifest_shared_summary() {
+    # $1=sandbox $2=target; prints "<components-json>|<component>|<was_existing>"
+    # for the first record for $2, or NORECORD/NOMANIFEST. Legacy records
+    # without "components" print "null" for the components field.
+    python3 -c '
+import json, os, sys
+mp, target = sys.argv[1], sys.argv[2]
+if not os.path.exists(mp):
+    print("NOMANIFEST")
+    raise SystemExit
+for r in json.load(open(mp)).get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        print("%s|%s|%s" % (json.dumps(r.get("components")), r.get("component"), r.get("was_existing")))
+        raise SystemExit
+print("NORECORD")
+' "$1/manifest/install-manifest.json" "$2"
+}
+
+manifest_record_count() {
+    # $1=sandbox; prints the number of records in the sandbox manifest
+    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$1/manifest/install-manifest.json"
+}
+
+manifest_record_field() {
+    # $1=sandbox $2=target $3=field; prints the field value, "<absent>"
+    # when the record has no such field, or NORECORD/NOMANIFEST
+    python3 -c '
+import json, os, sys
+mp, target, field = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.exists(mp):
+    print("NOMANIFEST")
+    raise SystemExit
+for r in json.load(open(mp)).get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        print(r[field] if field in r else "<absent>")
+        raise SystemExit
+print("NORECORD")
+' "$1/manifest/install-manifest.json" "$2" "$3"
+}
+
+assert_not_contains() {
+    # $1=needle $2=haystack $3=message
+    if printf '%s' "$2" | grep -qF -- "$1"; then
+        fail "$3 (unexpected: '$1')"
+    else
+        ok
+    fi
+}
+
 install_sudo_shim() {
     # $1=sandbox: a sudo that just runs the command, so PATH-pinned stubs
     # (systemctl/gpasswd) are honored inside rollback's python subprocesses.
@@ -10933,6 +10982,1383 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 107. manifest_add_entry mode matrix and main compatibility: omitted $5
+#      keeps legacy replace/replace-baseline behaviour for direct 4-arg
+#      callers; explicit "0" merges owners while preserving the baseline;
+#      explicit "1" refreshes the baseline while preserving owners; new
+#      records write components + _canonical_key; ownership-neutral merge
+#      skips the save (byte/inode identical)
+# ---------------------------------------------------------------------------
+test_writer_modes_and_legacy_compat() {
+    local sandbox manifest target rc inode_before inode_after first_ts first_bp
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "CURRENT" > "$target"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "$2/backups/manual/original.conf"
+    ')"
+    assert_eq "0" "$rc" "#107: default 4-arg add creates a new record"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: new record writes components [audio]"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#107: new record mints _canonical_key"
+    first_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "$sandbox/backups/manual/original.conf" "$first_bp" "#107: new record records backup_path"
+    first_ts="$(manifest_record_field "$sandbox" "$target" "installed_at")"
+    if [ -n "$first_ts" ] && [ "$first_ts" != "<absent>" ]; then ok; else fail "#107: new record records installed_at"; fi
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "power" "1" "$2/backups/manual/other.conf" "0"
+    ')"
+    assert_eq "0" "$rc" "#107: explicit merge mode appends co-owner"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: merge keeps first owner in component and appends power"
+    assert_eq "$first_bp" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#107: merge preserves baseline backup_path"
+    assert_eq "$first_ts" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#107: merge preserves baseline installed_at"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#107: merge pins canonical key"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$manifest")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "power" "1" "$2/backups/manual/other.conf" "0"
+    ')"
+    assert_eq "0" "$rc" "#107: repeated explicit merge succeeds"
+    inode_after="$(stat -c '%i' "$manifest")"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#107: ownership-neutral merge leaves manifest byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#107: ownership-neutral merge does not replace the manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#107: no-op merge leaves no temp files"
+
+    as_root python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r.get("target") == target:
+        r["was_existing"] = False
+        r["backup_path"] = ""
+        r["installed_at"] = "2000-01-01 00:00:00"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "$2/backups/manual/refreshed.conf" "1"
+    ')"
+    assert_eq "0" "$rc" "#107: explicit refresh succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: refresh preserves co-owners and updates was_existing"
+    assert_eq "$sandbox/backups/manual/refreshed.conf" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#107: refresh updates backup_path"
+    if [ "$(manifest_record_field "$sandbox" "$target" "installed_at")" != "2000-01-01 00:00:00" ]; then ok; else fail "#107: refresh updates installed_at"; fi
+
+    ln -s "$sandbox/etc" "$sandbox/alias"
+    as_root python3 - "$manifest" "$target" "$sandbox/alias/demo.conf" << 'EOF'
+import json, sys
+mp, target, alias_target = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r.get("target") == target:
+        r["target"] = alias_target
+        r["backup_path"] = "/old/backup"
+        r["installed_at"] = "2000-01-01 00:00:00"
+        r.pop("_canonical_key", None)
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "$2/backups/manual/replaced.conf"
+    ')"
+    assert_eq "0" "$rc" "#107: omitted-mode 4-arg replace succeeds"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#107: omitted-mode replace keeps one record"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "target")" "#107: omitted-mode replace writes requested target spelling"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#107: omitted-mode replace mints the live canonical key"
+    assert_eq "$sandbox/backups/manual/replaced.conf" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#107: omitted-mode replace updates backup_path"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: omitted-mode replace retains owner list"
+}
+
+# ---------------------------------------------------------------------------
+# 108. tracked aware reinstall: co-owner merge preserves the first baseline
+#      and one backup; same-owner reinstall is an ownership-neutral no-op
+#      (byte/inode identical, no save); legacy representation is retained
+#      on all targets; components=[] normalizes to absent on rewrite
+# ---------------------------------------------------------------------------
+test_writer_merge_retain_noop() {
+    local sandbox target rc inode_before inode_after bp1
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: first install writes components [audio]"
+    bp1="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#108: first install takes one baseline backup"
+
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: same-owner reinstall leaves the manifest byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#108: same-owner reinstall skips the manifest replace"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: same-owner reinstall keeps owners unchanged"
+    assert_eq "$bp1" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#108: same-owner reinstall keeps the baseline backup_path"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#108: same-owner reinstall creates no new backup"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#108: same-owner reinstall leaves no temp files"
+
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: tracked aware install appends the co-owner"
+    assert_eq "$bp1" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#108: co-owner merge preserves baseline backup_path"
+    assert_eq "CUSTOM-A" "$(cat "$target")" "#108: co-owner registration does not modify the file"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#108: co-owner registration creates no backup"
+
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: repeated co-owner aware reinstall is byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#108: repeated co-owner aware reinstall skips replace"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: repeated co-owner adds no duplicate owner"
+
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: first-owner reinstall with co-owners is byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#108: first-owner reinstall skips replace"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: first-owner reinstall keeps both owners"
+
+    # Legacy representation (no components key) retained on a non-shared
+    # target too: ownership-neutral sole-owner merge skips the save.
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": True,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/legacy.conf" "audio"
+    ')"
+    assert_eq "0" "$rc" "#108: legacy same-owner reinstall succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: legacy record stays without components"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "components")" "#108: components key stays absent"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#108: legacy baseline installed_at preserved"
+    assert_eq "CUSTOM" "$(cat "$target")" "#108: legacy reinstall leaves file content unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: legacy ownership-neutral reinstall is byte-identical"
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "$inode_before" "$inode_after" "#108: legacy ownership-neutral reinstall skips replace"
+
+    # components=[] normalizes to absent on an actual rewrite.
+    make_sandbox sandbox
+    target="$sandbox/etc/empty.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": [],
+    "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+    "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    assert_eq '[]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: seeded components=[] record"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/empty.conf" "audio"
+    ')"
+    assert_eq "0" "$rc" "#108: same-owner aware reinstall on components=[] succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: components=[] normalized to absent"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "components")" "#108: components key removed by normalization"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#108: [] normalization preserves installed_at"
+    if cmp -s "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"; then
+        fail "#108: components=[] normalization should rewrite the manifest"
+    else
+        ok
+    fi
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#108: normalization leaves no temp files"
+}
+
+# ---------------------------------------------------------------------------
+# 109. require-existing writer contract: absent manifest stays absent and
+#      untracked target returns rc3 before any write; tracked target merges
+#      rc0; other writer failures map to rc1 (not rc3)
+# ---------------------------------------------------------------------------
+test_writer_require_existing() {
+    local sandbox manifest target rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/target.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#109: require-existing on absent manifest returns rc3"
+    if [ ! -e "$manifest" ]; then ok; else fail "#109: require-existing absent manifest creates no manifest file"; fi
+    assert_contains "require-existing" "$(cat "$sandbox/out.txt")" "#109: require-existing refusal names the contract"
+
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/user.conf" "graphics" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#109: require-existing untracked target returns rc3"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: require-existing untracked refusal preserves the manifest"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#109: require-existing untracked refusal creates no record"
+
+    python3 - "$manifest" "$sandbox/etc/shared.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio"],
+    "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+    "backup_path": "/old/backup"
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0" "1"
+    ')"
+    assert_eq "0" "$rc" "#109: require-existing tracked target merges rc0"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "#109: require-existing tracked target appends owner"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$sandbox/etc/shared.conf" "installed_at")" "#109: require-existing merge preserves baseline installed_at"
+
+    printf '{bad json\n' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "1" "$rc" "#109: corrupt manifest with require-existing maps to rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: corrupt manifest refusal preserves bytes"
+
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","components":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox/etc/target.conf" > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "1" "$rc" "#109: malformed matching record with require-existing maps to rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: malformed matching refusal preserves bytes"
+
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","was_existing":true,"backup_path":""},{"target":"%s","component":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox/etc/target.conf" "$sandbox/etc/target.conf" > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "1" "$rc" "#109: duplicate valid records with require-existing map to rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: duplicate valid refusal preserves bytes"
+}
+
+# ---------------------------------------------------------------------------
+# 110. force refresh: aware force preserves co-owners and updates baseline;
+#      force by a non-owner appends the caller; legacy records stay legacy
+#      while the baseline is refreshed; force on untracked creates a fresh
+#      components-bearing record
+# ---------------------------------------------------------------------------
+test_writer_force_refresh_preserves_owners() {
+    local sandbox target rc bp1 bp2 bp3
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    bp1="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: co-owner install recorded"
+
+    as_root python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r.get("target") == target:
+        r["installed_at"] = "2000-01-01 00:00:00"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    echo "V2" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio" 1
+    ')"
+    assert_eq "0" "$rc" "#110: force refresh succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: force refresh preserves co-owners"
+    bp2="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ -f "$bp2" ]; then ok; else fail "#110: force refresh records a new backup path ($bp2)"; fi
+    assert_eq "V2" "$(cat "$bp2" 2> /dev/null || true)" "#110: force refresh baseline backup holds V2"
+    assert_eq "2" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#110: force refresh keeps both backups on disk"
+    if [ "$(manifest_record_field "$sandbox" "$target" "installed_at")" != "2000-01-01 00:00:00" ]; then ok; else fail "#110: force refresh updates installed_at"; fi
+
+    echo "V3" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "graphics" 1
+    ')"
+    assert_eq "0" "$rc" "#110: force refresh by non-owner succeeds"
+    assert_eq '["audio", "power", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: force refresh by non-owner appends caller and preserves owners"
+    bp3="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$bp3" ] && [ "$bp3" != "$bp2" ] && [ "$(cat "$bp3" 2> /dev/null || true)" = "V3" ]; then ok; else fail "#110: force refresh by non-owner updates baseline to V3"; fi
+    assert_eq "3" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#110: force refresh by non-owner keeps three backups"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#110: force refresh leaves no temp files"
+
+    # legacy record force refresh retains legacy representation, refreshes baseline
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-LEGACY" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": False,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/legacy.conf" "audio" 1
+    ')"
+    assert_eq "0" "$rc" "#110: legacy force refresh succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: legacy force refresh retains legacy components and refreshes was_existing"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "components")" "#110: legacy force refresh keeps components absent"
+    local legacy_bp
+    legacy_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$legacy_bp" ] && [ -f "$legacy_bp" ] && [ "$(cat "$legacy_bp")" = "CUSTOM-LEGACY" ]; then ok; else fail "#110: legacy force refresh records backup of current file"; fi
+    if [ "$(manifest_record_field "$sandbox" "$target" "installed_at")" != "2024-01-01 00:00:00" ]; then ok; else fail "#110: legacy force refresh updates installed_at"; fi
+
+    # force on an untracked target creates a fresh components-bearing record
+    make_sandbox sandbox
+    target="$sandbox/etc/fresh.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "FRESH" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/fresh.conf" "demo" 1
+    ')"
+    assert_eq "0" "$rc" "#110: force on untracked target succeeds"
+    assert_eq '["demo"]|demo|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: force on untracked writes components [demo]"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#110: force on untracked mints canonical key"
+    local fresh_bp
+    fresh_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$fresh_bp" ] && [ -f "$fresh_bp" ] && [ "$(cat "$fresh_bp")" = "FRESH" ]; then ok; else fail "#110: force on untracked backs up current file"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 111. register_dependency_if_tracked contract: tracked rc0 merge,
+#      already-owner rc0 no-op skip, usage rc4, write failure rc3,
+#      untracked rc1 no record, vanish-in-window rc1 (require-existing
+#      rc3), matching malformed/non-dict rc2, unrelated malformed
+#      preserved, tracked-but-missing file pure manifest merge, dry-run
+#      preview semantics (tracked 0/untracked 1/corrupt 2, no mutation),
+#      and direct require-existing absent-manifest rc3 with no file
+# ---------------------------------------------------------------------------
+test_register_dependency_if_tracked_matrix() {
+    local sandbox manifest target rc baseline_bp bad
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM" > "$target"
+    baseline_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: helper tracked setup has one record"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: tracked registration returns rc0"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: tracked registration appends co-owner"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: tracked registration keeps one record"
+    assert_eq "CUSTOM" "$(cat "$target")" "#111: tracked registration leaves file content unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: tracked registration creates no backup"
+    assert_eq "$baseline_bp" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#111: tracked registration preserves baseline backup_path"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "audio"
+    ')"
+    assert_eq "0" "$rc" "#111: already-owner registration returns rc0"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: already-owner adds no duplicate"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: already-owner registration is a no-op byte-identical skip"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" ""
+    ')"
+    assert_eq "4" "$rc" "#111: empty component returns rc4"
+    assert_contains "Usage: register_dependency_if_tracked" "$(cat "$sandbox/out.txt")" "#111: empty component logs usage"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: empty component leaves manifest unchanged"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "" "graphics"
+    ')"
+    assert_eq "4" "$rc" "#111: empty target returns rc4"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: empty target leaves manifest unchanged"
+
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "python3" ]; then
+    echo "Error: corrupt install manifest: simulated manifest write failure" >&2
+    exit 1
+fi
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "power"
+    ')"
+    assert_eq "3" "$rc" "#111: tracked write failure returns rc3"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: write failure leaves owners unchanged"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: write failure leaves manifest byte-identical"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: write failure does not add a backup"
+    assert_eq "1" "$(grep -c 'simulated manifest write failure' "$sandbox/out.txt")" "#111: write failure logs the writer error once"
+    assert_eq "0" "$(grep -c 'Failed to register component' "$sandbox/out.txt" || true)" "#111: helper adds no duplicate log line"
+
+    echo "CUSTOM-USER" > "$sandbox/etc/user.conf"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/user.conf" "graphics" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#111: direct require-existing untracked returns rc3"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: direct require-existing untracked preserves manifest"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: direct require-existing untracked adds no record"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/user.conf")" "#111: direct require-existing untracked creates no target record"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0" "1"
+    ')"
+    assert_eq "0" "$rc" "#111: direct require-existing tracked returns rc0"
+    assert_eq '["audio", "graphics", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: direct require-existing tracked merges co-owner"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: direct require-existing tracked keeps one record"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-USER" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "graphics" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#111: require-existing on absent manifest returns rc3"
+    if [ ! -f "$manifest" ]; then ok; else fail "#111: require-existing on absent manifest creates no manifest"; fi
+
+    # vanish-in-window: stub removes the record before the real writer runs
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM" > "$target"
+    as_root chmod 666 "$manifest"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "python3" ]; then
+    python3 -c '
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+d["records"] = [r for r in d.get("records", []) if not (isinstance(r, dict) and r.get("target") == target)]
+json.dump(d, open(mp, "w"), indent=2)
+' "${4:-}" "${5:-}"
+fi
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "1" "$rc" "#111: vanish-in-window returns rc1"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#111: vanish-in-window creates no new record"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#111: vanish-in-window record count stays 0"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: vanish-in-window creates no new backup"
+    assert_eq "CUSTOM" "$(cat "$target")" "#111: vanish-in-window leaves file content unchanged"
+    assert_contains "require-existing" "$(cat "$sandbox/out.txt")" "#111: vanish-in-window logs the require-existing refusal"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-USER" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "1" "$rc" "#111: untracked target returns rc1"
+    assert_eq "CUSTOM-USER" "$(cat "$target")" "#111: untracked target file untouched"
+    if [ ! -f "$manifest" ]; then ok; else fail "#111: untracked target creates no manifest"; fi
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        set -e
+        rc=0
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics" || rc=$?
+        echo "survived-$rc"
+    ')"
+    assert_eq "0" "$rc" "#111: set -e caller capture survives untracked no-op"
+    assert_contains "survived-1" "$(cat "$sandbox/out.txt")" "#111: set -e caller captures rc1"
+
+    for bad in '"power"' '[""]'; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOMIZED" > "$target"
+        printf '{"version":"2.0","records":[{"target":"%s","component":"audio","components":%s,"was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$target" "$bad" > "$manifest"
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            register_dependency_if_tracked "$2/etc/shared.conf" "power"
+        ')"
+        assert_eq "2" "$rc" "#111: matching malformed components $bad returns rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: matching malformed components $bad preserves manifest"
+        assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: matching malformed components $bad keeps record count"
+        assert_eq "0" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: matching malformed components $bad creates no backup"
+    done
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    as_root python3 - "$manifest" "$sandbox/etc/unrelated.conf" << 'EOF'
+import json, sys
+mp, unrelated = sys.argv[1:3]
+d = json.load(open(mp))
+d["records"].append({"target": unrelated, "component": "audio", "components": "power", "was_existing": True, "backup_path": ""})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    echo "CUSTOM" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: unrelated malformed components does not block registration"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: unrelated malformed registration appends owner"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#111: unrelated malformed registration keeps record count"
+    assert_eq "CUSTOM" "$(cat "$target")" "#111: unrelated malformed registration leaves file unchanged"
+    assert_eq '"power"|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/unrelated.conf")" "#111: unrelated malformed record preserved"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    baseline_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    rm "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: tracked-but-missing registration returns rc0"
+    if [ ! -e "$target" ]; then ok; else fail "#111: tracked-but-missing registration does not recreate target"; fi
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: tracked-but-missing appends owner, preserves baseline"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: tracked-but-missing creates no backup"
+    assert_eq "$baseline_bp" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#111: tracked-but-missing preserves baseline backup_path"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": ""},
+    123,
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "2" "$rc" "#111: non-object record returns rc2"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: non-object record preserves manifest"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM" > "$target"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: dry-run tracked returns rc0 preview"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: dry-run tracked leaves manifest byte-identical"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: dry-run tracked does not add owner"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: dry-run tracked creates no backup"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/other.conf" "graphics"
+    ')"
+    assert_eq "1" "$rc" "#111: dry-run untracked returns rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: dry-run untracked leaves manifest byte-identical"
+
+    as_root python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"][0]["components"] = "graphics"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "2" "$rc" "#111: dry-run corrupt-for-target returns rc2"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: dry-run corrupt-for-target leaves manifest byte-identical"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: dry-run corrupt-for-target creates no backup"
+}
+
+# ---------------------------------------------------------------------------
+# 112. manifest_has_service presence query: matching name+component rc0,
+#      absent/no match/other component rc1, corrupt/unreadable/non-list
+#      services/non-object records rc2, non-dict service siblings skipped
+#      and tolerated, read-only byte-preserving, dry-run warns downgraded
+# ---------------------------------------------------------------------------
+test_manifest_has_service_presence() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: absent manifest has no service record (rc1)"
+
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: untracked service is absent (rc1)"
+
+    printf '{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}],"groups":[]}' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "#112: matching name+component found (rc0)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#112: query leaves manifest byte-identical"
+
+    printf '{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"graphics","was_enabled":false,"was_active":false}],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: same name with different component is absent (rc1)"
+
+    printf '{"version":"2.0","records":[],"services":["legacy",{"name":"demo.service","component":"demo"}],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "#112: non-dict service sibling skipped, matching dict found (rc0)"
+
+    printf '{"version":"2.0","records":[],"services":["legacy"],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: non-dict service entries alone tolerated as absent (rc1)"
+
+    printf '{"version":"2.0","records":["junk"],"services":[{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}],"groups":[]}' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: non-object record globally corrupts presence query (rc2)"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "#112: non-object record reported by manifest_has_service"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#112: corrupt query leaves manifest unchanged"
+
+    printf '{invalid json\n' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: corrupt JSON is distinct from absent (rc2)"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#112: corrupt JSON reported on stderr"
+
+    printf '{"version":"2.0","records":[],"services":{},"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: non-list services is corrupt (rc2)"
+
+    printf '[]\n' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: non-object top level is corrupt (rc2)"
+
+    printf '#!/usr/bin/env bash\nexit 3\n' > "$sandbox/stub/python3"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/python3" "$sandbox/stub/sudo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: python rc3 unreadable maps to rc2"
+    assert_contains "Unreadable install manifest" "$(cat "$sandbox/out.txt")" "#112: unreadable manifest reported as permission problem"
+
+    printf '{invalid json\n' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: dry-run corrupt manifest still returns rc2"
+    assert_contains "dry-run preview only" "$(cat "$sandbox/out.txt")" "#112: dry-run corrupt warning is downgraded"
+}
+
+# ---------------------------------------------------------------------------
+# 113. service/group writers globally validate record components shape:
+#      malformed components anywhere (or non-object records) abort both
+#      writers rc1 byte-preserving; a valid manifest with an unrelated
+#      malformed dict lacking components still records service and group
+# ---------------------------------------------------------------------------
+test_service_group_global_components_validation() {
+    local sandbox manifest rc bad
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+
+    for bad in '"power"' '[""]'; do
+        printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"audio","components":%s,"was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox" "$bad" > "$manifest"
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_add_service "demo.service" "demo"
+        ')"
+        assert_eq "1" "$rc" "#113: manifest_add_service aborts on malformed components $bad"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: service writer reports malformed components $bad"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: service writer preserves manifest on malformed components $bad"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_add_group "plugdev" "testuser" "demo" "0"
+        ')"
+        assert_eq "1" "$rc" "#113: manifest_add_group aborts on malformed components $bad"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: group writer reports malformed components $bad"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: group writer preserves manifest on malformed components $bad"
+    done
+
+    printf '{"version":"2.0","records":["bogus"],"services":[],"groups":[]}' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#113: manifest_add_service aborts on non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: service writer preserves manifest on non-object record"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "#113: manifest_add_group aborts on non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: group writer preserves manifest on non-object record"
+
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/demo.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True, "backup_path": ""},
+    {"target": 123, "component": "other", "was_existing": True},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []},
+          open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "#113: valid manifest still records the service"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$manifest")" "#113: service record written"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "0" "$rc" "#113: valid manifest still records the group"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "#113: group record written"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/demo.conf")" "#113: valid components-bearing record preserved"
+    assert_eq "123" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][1]["target"])' "$manifest")" "#113: unrelated malformed dict preserved by service/group writers"
+    assert_eq "False False" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$manifest")" "#113: service writer recorded captured boolean state"
+}
+
+# ---------------------------------------------------------------------------
+# 114. scoped components validation for the file writer: an unrelated
+#      malformed record (including no-target/123-target dicts) is tolerated
+#      by readers and preserved verbatim by innocent writes; a matching
+#      malformed target or duplicate good+malformed target pair refuses
+#      byte-identically while innocent writes in the same manifest succeed
+# ---------------------------------------------------------------------------
+test_writer_scoped_validation_preservation() {
+    local sandbox manifest target rc order preserved expected
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL-A" > "$sandbox/etc/shared.conf"
+    echo "ORIGINAL-F" > "$sandbox/etc/fresh.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/unrelated.conf", "component": "audio",
+     "components": "power", "was_existing": True, "backup_path": ""},
+    {"target": f"{sb}/etc/shared.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True, "backup_path": ""},
+    {"target": 123, "component": "other", "was_existing": True},
+    {"component": "audio", "components": "power",
+     "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records,
+           "services": ["bogus"], "groups": [123]}, open(mp, "w"), indent=2)
+EOF
+    expected="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_target "$2/etc/innocent.conf"
+    ')"
+    assert_eq "1" "$rc" "#114: innocent untracked target is absent despite unrelated malformed components"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_target "$2/etc/shared.conf"
+    ')"
+    assert_eq "0" "$rc" "#114: tracked innocent target found despite unrelated malformed components"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/added.conf" "demo" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#114: file writer adds innocent target despite unrelated malformed components"
+    assert_eq '["demo"]|demo|False' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/added.conf")" "#114: innocent untracked target recorded"
+    assert_eq "5" "$(manifest_record_count "$sandbox")" "#114: record count after innocent add"
+    preserved="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+    assert_eq "$expected" "$preserved" "#114: unrelated malformed records/services/groups preserved after innocent add"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    ')"
+    assert_eq "0" "$rc" "#114: aware install on innocent tracked target succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "#114: matching target gets co-owner appended"
+    assert_eq "5" "$(manifest_record_count "$sandbox")" "#114: record count unchanged after co-owner install"
+    preserved="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+    assert_eq "$expected" "$preserved" "#114: unrelated malformed preserved after innocent co-owner write"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/fresh.conf" "demo"
+    ')"
+    assert_eq "0" "$rc" "#114: aware install for innocent untracked target succeeds"
+    assert_eq '["demo"]|demo|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/fresh.conf")" "#114: innocent untracked target recorded by aware install"
+    assert_eq "6" "$(manifest_record_count "$sandbox")" "#114: record count after aware untracked install"
+    preserved="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+    assert_eq "$expected" "$preserved" "#114: unrelated malformed preserved after aware untracked install"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$sandbox/etc/shared.conf"
+    printf '{"version":"2.0","records":[{"target":"%s/etc/shared.conf","component":"audio","components":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox" > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0"
+    ')"
+    assert_eq "1" "$rc" "#114: matching malformed components writer refuses rc1"
+    assert_contains "is malformed; refusing to overwrite" "$(cat "$sandbox/out.txt")" "#114: matching malformed refusal reports malformed match"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: matching malformed refusal preserves manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#114: aware install aborts on matching malformed components (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: aware abort preserves manifest"
+    assert_eq "0" "$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)" "#114: aware abort creates no backup"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "power"
+    ')"
+    assert_eq "2" "$rc" "#114: helper returns rc2 on matching malformed components"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: helper refusal preserves manifest"
+
+    for order in good-first malformed-first; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOMIZED" > "$target"
+        python3 - "$manifest" "$target" "$order" << 'EOF'
+import json, sys
+mp, shared, order = sys.argv[1:4]
+good = {"target": shared, "component": "audio", "components": ["audio"],
+        "was_existing": True, "backup_path": ""}
+bad = {"target": shared, "component": "audio", "components": "power",
+       "was_existing": True, "backup_path": ""}
+records = [good, bad] if order == "good-first" else [bad, good]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_has_target "$2/etc/shared.conf"
+        ')"
+        assert_eq "2" "$rc" "#114: duplicate good+malformed ($order) manifest_has_target is corrupt"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0"
+        ')"
+        assert_eq "1" "$rc" "#114: duplicate good+malformed ($order) writer refuses"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: duplicate good+malformed ($order) writer preserves manifest"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            register_dependency_if_tracked "$2/etc/shared.conf" "power"
+        ')"
+        assert_eq "2" "$rc" "#114: duplicate good+malformed ($order) helper returns rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: duplicate good+malformed ($order) helper preserves manifest"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/innocent.conf" "demo" "0" "" "0"
+        ')"
+        assert_eq "0" "$rc" "#114: duplicate good+malformed ($order) innocent writer succeeds"
+        assert_eq "3" "$(manifest_record_count "$sandbox")" "#114: duplicate good+malformed ($order) record count after innocent add"
+        local state
+        state="$(
+            python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, shared = sys.argv[1:3]
+d = json.load(open(mp))
+recs = [r for r in d["records"] if isinstance(r, dict) and r.get("target") == shared]
+print(len(d["records"]), len(recs), json.dumps([r.get("components") for r in recs]))
+EOF
+        )"
+        if [ "$order" = "good-first" ]; then
+            assert_eq '3 2 [["audio"], "power"]' "$state" "#114: good-first duplicate records preserved verbatim after innocent add"
+        else
+            assert_eq '3 2 ["power", ["audio"]]' "$state" "#114: malformed-first duplicate records preserved verbatim after innocent add"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 115. legacy writer shapes: duplicate owner lists normalize on merge,
+#      empty-caller explicit merge retains legacy byte-identically, new
+#      owner materializes explicit components preserving baseline, [] shape
+#      normalizes to absent, canonical alias merge pins target/_canonical_key
+# ---------------------------------------------------------------------------
+test_writer_legacy_shapes_dedup_and_alias() {
+    local sandbox manifest rc target
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    ln -s "$sandbox/etc" "$sandbox/alias"
+    echo "CUSTOM" > "$sandbox/etc/shared.conf"
+    local dup_target="$sandbox/etc/dup.conf"
+    local legacy_target="$sandbox/etc/legacy.conf"
+    local empty_target="$sandbox/etc/empty.conf"
+    local alias_target="$sandbox/alias/shared.conf"
+    local real_target="$sandbox/etc/shared.conf"
+    local legacy2_target="$sandbox/etc/legacy2.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/dup.conf", "component": "audio",
+     "components": ["audio", "audio", "power", "audio"],
+     "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": f"{sb}/etc/legacy.conf", "component": "audio",
+     "was_existing": False, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": f"{sb}/etc/empty.conf", "component": "audio", "components": [],
+     "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": f"{sb}/alias/shared.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": "/old/backup"},
+    {"target": f"{sb}/etc/legacy2.conf", "component": "audio",
+     "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": "/old/backup2"},
+]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/dup.conf" "audio" "1" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: duplicate-owner merge succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$dup_target")" "#115: duplicate owners normalized on rewrite"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$dup_target" "installed_at")" "#115: dedup rewrite preserves baseline installed_at"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    local inode_before inode_after
+    inode_before="$(stat -c '%i' "$manifest")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/legacy.conf" "" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: empty-caller explicit merge succeeds"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$legacy_target")" "#115: empty-caller merge retains legacy representation"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#115: empty-caller merge skip leaves manifest byte-identical"
+    inode_after="$(stat -c '%i' "$manifest")"
+    assert_eq "$inode_before" "$inode_after" "#115: empty-caller merge skip does not replace manifest"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/legacy.conf" "power" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: legacy record accepts new co-owner"
+    assert_eq '["audio", "power"]|audio|False' "$(manifest_shared_summary "$sandbox" "$legacy_target")" "#115: legacy co-owner materializes explicit list"
+    assert_eq "$legacy_target" "$(manifest_record_field "$sandbox" "$legacy_target" "_canonical_key")" "#115: legacy co-owner append pins canonical key"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$legacy_target" "installed_at")" "#115: legacy co-owner append preserves installed_at"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$legacy_target" "backup_path")" "#115: legacy co-owner append preserves backup_path"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/empty.conf" "audio" "1" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: empty components explicit merge succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$empty_target")" "#115: components=[] normalizes to absent on merge"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$empty_target" "components")" "#115: components key absent after [] normalization"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$empty_target" "_canonical_key")" "#115: ownership-neutral [] normalization does not mint baseline"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "1" "/new/backup" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: canonical alias merge succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$real_target")" "#115: alias merge appends owner on matched record"
+    assert_eq "$real_target" "$(manifest_record_field "$sandbox" "$real_target" "_canonical_key")" "#115: alias merge pins live canonical key"
+    assert_eq "/old/backup" "$(manifest_record_field "$sandbox" "$real_target" "backup_path")" "#115: alias merge preserves baseline backup_path"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$real_target" "installed_at")" "#115: alias merge preserves baseline installed_at"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d.get("records",[]) if isinstance(r,dict) and r.get("target")==sys.argv[2]))' "$manifest" "$alias_target")" "#115: alias spelling replaced by pinned target"
+    assert_eq "5" "$(manifest_record_count "$sandbox")" "#115: alias merge keeps record count"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/legacy2.conf" "audio" "0" ""
+    ')"
+    assert_eq "0" "$rc" "#115: omitted-mode 4-arg rewrite of legacy record succeeds"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$legacy2_target")" "#115: omitted-mode rewrite retains legacy components absent"
+    assert_eq "$legacy2_target" "$(manifest_record_field "$sandbox" "$legacy2_target" "_canonical_key")" "#115: omitted-mode rewrite mints canonical key"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$legacy2_target" "backup_path")" "#115: omitted-mode rewrite updates backup_path"
+}
+
+# ---------------------------------------------------------------------------
+# 116. duplicate valid records for one target (same spelling or alias pair)
+#      are corrupt state: readers rc2, writer modes refuse rc1
+#      byte-identically without dedup/collapse, helper rc2, validate rc2;
+#      an unrelated innocent write still succeeds and preserves both
+# ---------------------------------------------------------------------------
+test_duplicate_valid_records_refusal() {
+    local sandbox manifest target rc variant
+    for variant in same alias; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        if [ "$variant" = "alias" ]; then
+            ln -s "$sandbox/etc" "$sandbox/alias"
+        fi
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+first = {"target": f"{sb}/etc/shared.conf", "component": "audio",
+         "components": ["audio"], "was_existing": True,
+         "backup_path": f"{sb}/backups/first/shared.conf"}
+second_target = (f"{sb}/alias/shared.conf" if variant == "alias"
+                 else f"{sb}/etc/shared.conf")
+second = {"target": second_target, "component": "power",
+          "components": ["power"], "was_existing": True,
+          "backup_path": f"{sb}/backups/second/shared.conf"}
+json.dump({"version": "2.0", "records": [first, second], "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_has_target "$2/etc/shared.conf"
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) manifest_has_target rc2"
+        assert_contains "duplicate valid records" "$(cat "$sandbox/out.txt")" "#116: duplicate valid records ($variant) reader reports duplicate"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_recorded_backup "$2/etc/shared.conf"
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) manifest_recorded_backup rc2"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "graphics" "1" "" "0"
+        ')"
+        assert_eq "1" "$rc" "#116: duplicate valid records ($variant) merge writer refuses rc1"
+        assert_contains "duplicate valid records" "$(cat "$sandbox/out.txt")" "#116: duplicate valid records ($variant) writer reports duplicate"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) merge refusal byte-identical"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "graphics" "1" "" "1"
+        ')"
+        assert_eq "1" "$rc" "#116: duplicate valid records ($variant) refresh writer refuses rc1"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) refresh refusal byte-identical"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "graphics" "1" ""
+        ')"
+        assert_eq "1" "$rc" "#116: duplicate valid records ($variant) legacy 4-arg writer refuses rc1"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) legacy refusal byte-identical"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) helper returns rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) helper preserves manifest"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) validate rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) validate leaves manifest unchanged"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#116: duplicate valid records ($variant) not deduplicated by refusals"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/innocent.conf" "demo" "0" "" "0"
+        ')"
+        assert_eq "0" "$rc" "#116: duplicate valid records ($variant) unrelated writer succeeds"
+        assert_eq "3" "$(manifest_record_count "$sandbox")" "#116: duplicate valid records ($variant) unrelated add keeps both duplicates"
+        local state
+        state="$(
+            python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+recs = [r for r in d["records"] if isinstance(r, dict)
+        and r.get("target") in (target, mp.split("/manifest/")[0] + "/alias/shared.conf")]
+print(len(recs), json.dumps([r.get("component") for r in recs]),
+      json.dumps([r.get("components") for r in recs]),
+      json.dumps([r.get("backup_path") for r in recs]))
+EOF
+        )"
+        if [ "$variant" = "same" ]; then
+            assert_eq "2 [\"audio\", \"power\"] [[\"audio\"], [\"power\"]] [\"$sandbox/backups/first/shared.conf\", \"$sandbox/backups/second/shared.conf\"]" "$state" "#116: same-spelling duplicate records preserved verbatim"
+        else
+            assert_eq "2 [\"audio\", \"power\"] [[\"audio\"], [\"power\"]] [\"$sandbox/backups/first/shared.conf\", \"$sandbox/backups/second/shared.conf\"]" "$state" "#116: alias duplicate records preserved verbatim"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 117. Service/group writer global ownership preflight: a manifest with a
+#      valid matching record AND an unrelated malformed components record
+#      must abort rc1 byte-preserving BEFORE the first-wins probe returns 0
+#      and before any live systemctl/id query runs.
+# ---------------------------------------------------------------------------
+test_service_group_global_preflight_before_queries() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({
+    "version": "2.0",
+    "records": [{"target": f"{sb}/etc/unrelated.conf", "component": "audio",
+                 "components": "power", "was_existing": True, "backup_path": ""}],
+    "services": [{"name": "demo.service", "component": "demo",
+                  "was_enabled": False, "was_active": False}],
+    "groups": [{"group": "plugdev", "user": "testuser",
+                "component": "demo", "was_member": False}],
+}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    : > "$sandbox/stub/calls.log"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SYSTEMCTL_LOG="$2/stub/calls.log"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#117: add_service refuses rc1 even with a valid matching service record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_service preserves the manifest"
+    if ! grep -qE '^(is-enabled|is-active|cat)( |$)' "$sandbox/stub/calls.log" 2> /dev/null; then ok; else fail "#117: add_service performs no live systemctl query before the preflight abort"; fi
+
+    : > "$sandbox/stub/calls.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "#117: add_group refuses rc1 even with a valid matching group record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_group preserves the manifest"
+    if [ ! -s "$sandbox/stub/calls.log" ]; then ok; else fail "#117: add_group performs no live queries before the preflight abort"; fi
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -11049,6 +12475,17 @@ run_test test_shared_target_constants
 run_test test_components_schema_validation
 run_test test_non_object_record_global_rejection
 run_test test_manifest_unique_temp_and_mode
+run_test test_writer_modes_and_legacy_compat
+run_test test_writer_merge_retain_noop
+run_test test_writer_require_existing
+run_test test_writer_force_refresh_preserves_owners
+run_test test_register_dependency_if_tracked_matrix
+run_test test_manifest_has_service_presence
+run_test test_service_group_global_components_validation
+run_test test_writer_scoped_validation_preservation
+run_test test_writer_legacy_shapes_dedup_and_alias
+run_test test_duplicate_valid_records_refusal
+run_test test_service_group_global_preflight_before_queries
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
