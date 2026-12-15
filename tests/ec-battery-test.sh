@@ -50,6 +50,7 @@ export FAKE_SYSTEMCTL_ROOT="$SANDBOX/fakeroot"
 export FAKE_BACKUP_MODE_LOG="$SANDBOX/backup-parent-modes.log"
 : > "$FAKE_BACKUP_MODE_LOG"
 export FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
+export FAKE_GPASSWD_FAIL=0
 export FAKE_SYSTEMCTL_FAIL=""
 export FAKE_SYSTEMCTL_SHOW_FAIL=0
 export FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON=""
@@ -298,6 +299,11 @@ if [ "${FAKE_SYSTEMCTL_SHOW_FAIL:-0}" = "1" ] && [ "$cmd" = "show" ]; then
     echo "fake systemctl show failure" >&2
     exit 42
 fi
+# Unit-blindness guard: the kbd user-service cleanup must not mutate
+# battery-limit state (a real --user disable targets a different unit).
+case "$unit" in
+    *kbd-backlight-follow-idle*) exit 0 ;;
+esac
 case "$cmd" in
     daemon-reload)
         reload_count=$(cat "$state/daemon-reload-count" 2> /dev/null || echo 0)
@@ -572,7 +578,13 @@ case "$cmd" in
         fi
         exit 0
         ;;
-    groupadd | usermod | gpasswd | udevadm)
+    groupadd | usermod | udevadm)
+        exit 0
+        ;;
+    gpasswd)
+        if [ "${FAKE_GPASSWD_FAIL:-0}" = "1" ]; then
+            exit 1
+        fi
         exit 0
         ;;
     tee)
@@ -1086,6 +1098,7 @@ reset_systemctl() {
     seeded_pct=$(grep '^BATTERY_LIMIT=' "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" 2> /dev/null | tail -n 1 | cut -d= -f2- || true)
     printf '%s\n' "${seeded_pct:-90}" > "$FAKE_SYSTEMCTL_STATE_DIR/pct"
     : > "$FAKE_SYSTEMCTL_LOG"
+    FAKE_GPASSWD_FAIL=0
     FAKE_SYSTEMCTL_FAIL=""
     FAKE_SYSTEMCTL_SHOW_FAIL=0
     FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON=""
@@ -3711,9 +3724,47 @@ exit 0
 EOF
 chmod +x "$UNINSTALL_SHADOW/c640-ec-control"
 export UNINSTALL_CONTROL_LOG="$SANDBOX/uninstall-control.log"
+mkdir -p "$SANDBOX/udev-rules"
 run_uninstaller() {
     RUN_RC=0
-    RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl" PATH="$UNINSTALL_BIN:$UNINSTALL_SHADOW:/usr/bin:/bin" USER="${USER:-$(id -un)}" SUDO_USER=c640-sandbox-user bash "$UNINSTALL_PATH" --uninstall 2>&1)" || RUN_RC=$?
+    RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" CROS_ENABLEMENT_UDEV_RULES_DIR="$SANDBOX/udev-rules" FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl" PATH="$UNINSTALL_BIN:$UNINSTALL_SHADOW:/usr/bin:/bin" USER="${USER:-$(id -un)}" SUDO_USER=c640-sandbox-user bash "$UNINSTALL_PATH" --uninstall 2>&1)" || RUN_RC=$?
+}
+
+run_uninstaller_dryrun() {
+    RUN_RC=0
+    RUN_OUT="$(C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX" C640_ECTOOL_BIN="$STUB_BIN/ectool" C640_ALLOW_SEAMS=1 CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest" CROS_ENABLEMENT_UDEV_RULES_DIR="$SANDBOX/udev-rules" FAKE_SYSTEMCTL_BIN="$STUB_BIN/systemctl" PATH="$UNINSTALL_BIN:$UNINSTALL_SHADOW:/usr/bin:/bin" USER="${USER:-$(id -un)}" SUDO_USER=c640-sandbox-user bash "$UNINSTALL_PATH" --uninstall --dry-run 2>&1)" || RUN_RC=$?
+}
+
+seed_owned_ec_manifest() {
+    # Represent a completed install for owned-uninstall cases: an ec
+    # utility file record (pre-existing stub restored from its backup
+    # on rollback, so the stub survives for later cases) plus a
+    # disabled+inactive ec service record (proves service ownership
+    # without deferred-restore side effects). Cases seeding their own
+    # manifest (or none) do not call this.
+    local backup_dir="$CROS_ENABLEMENT_BACKUP_DIR/owned-utility"
+    mkdir -p "$backup_dir" "$CROS_ENABLEMENT_MANIFEST_DIR"
+    cp -p "$UNINSTALL_TARGET" "$backup_dir/original"
+    python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$UNINSTALL_TARGET" "$backup_dir/original" << 'PY'
+import json, sys
+mp, target, backup = sys.argv[1:]
+data = {
+    "version": "2.0",
+    "records": [{
+        "target": target, "component": "ec", "was_existing": True,
+        "backup_path": backup,
+    }],
+    "services": [{
+        "name": "c640-battery-limit.service", "component": "ec",
+        "was_enabled": False, "was_active": False,
+        "unit_file_state": "disabled",
+    }],
+    "groups": [],
+}
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+    export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/ $SANDBOX/installed/"
 }
 
 # Capture systemd's non-quiet `is-enabled` output through the real
@@ -3758,6 +3809,7 @@ fi
 # daemon-reload; both failures are reported honestly.
 reset_installer_bat_ok
 reset_systemctl 1
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_FAIL=disable
 : > "$UNINSTALL_CONTROL_LOG"
 run_uninstaller
@@ -3772,6 +3824,7 @@ assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-
 # set -e exit): the honest partial-removal guidance still prints.
 reset_installer_bat_ok
 reset_systemctl 1
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_FAIL=daemon-reload
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
@@ -3793,6 +3846,7 @@ assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall rollback-fail:
 # Successful uninstall keeps the clean success claim.
 reset_installer_bat_ok
 reset_systemctl 1
+seed_owned_ec_manifest
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall success: rc"
 assert_contains "EC utilities removed." "$RUN_OUT" "uninstall success: clean removed claim preserved"
@@ -3806,6 +3860,7 @@ fi
 # is the sole case that skips disable; daemon-reload still runs each time.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
+seed_owned_ec_manifest
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall T1 missing utility: rc"
 assert_contains "unit is absent and inactive; skipping disable" "$RUN_OUT" "uninstall T1 missing utility: informational skip"
@@ -3818,6 +3873,7 @@ assert_not_contains "systemctl disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "un
 # T3: a present but disabled unit is still actively disabled (and succeeds).
 reset_installer_bat_ok
 reset_systemctl 0 0 1
+seed_owned_ec_manifest
 rm -f "$FAKE_SYSTEMCTL_STATE_DIR/enabled"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall T3 present-disabled: rc"
@@ -3827,6 +3883,7 @@ assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FA
 # operation, preserve its failure and still reload.
 reset_installer_bat_ok
 reset_systemctl 0 1 0
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
@@ -3838,6 +3895,7 @@ assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninst
 # enabled unit-file state.
 reset_installer_bat_ok
 reset_systemctl 1 0 0
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
@@ -3848,6 +3906,7 @@ assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FA
 # UnitFileState is empty. Even with not-found + inactive, attempt disable.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=1
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
@@ -3861,6 +3920,7 @@ assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FA
 # preserve a real disable failure.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_SHOW_FAIL=1
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
@@ -3872,6 +3932,7 @@ assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FA
 # T6/T7: conditional remediation reflects only failed operations.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_FAIL=daemon-reload
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
@@ -3881,6 +3942,7 @@ assert_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall T6 absent r
 
 reset_installer_bat_ok
 reset_systemctl 0 0 1
+seed_owned_ec_manifest
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
@@ -3892,6 +3954,7 @@ assert_not_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall T7 disa
 # substituted installation target must receive both restoration commands.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
+seed_owned_ec_manifest
 : > "$UNINSTALL_CONTROL_LOG"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall T8 control isolation: rc"
@@ -3909,6 +3972,7 @@ fi
 for failed_mode in battery-full fan-auto all; do
     reset_installer_bat_ok
     reset_systemctl 0 0 0
+    seed_owned_ec_manifest
     : > "$UNINSTALL_CONTROL_LOG"
     UNINSTALL_CONTROL_FAIL="$failed_mode" run_uninstaller
     assert_rc_nonzero "$RUN_RC" "uninstall restore $failed_mode failure: rc"
@@ -3935,6 +3999,7 @@ unset UNINSTALL_CONTROL_FAIL
 # CLI with an explicit missing ectool seam and fixture-only sysfs paths.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
+seed_owned_ec_manifest
 : > "$UNINSTALL_CONTROL_LOG"
 UNINSTALL_REAL_FAN_AUTO=1 run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall real fan-auto missing ectool: partial rc"
@@ -3967,6 +4032,7 @@ for stop_fail in 1 0; do
         case_label="uninstall live policy $stop_label, post-stop battery-full fail=$poststop_fail"
         reset_installer_bat_ok
         reset_systemctl 1
+        seed_owned_ec_manifest
         : > "$UNINSTALL_CONTROL_LOG"
         : > "$UNINSTALL_TIMELINE"
         FAKE_UNINSTALL_LIVE_POLICY=1 \
@@ -4011,11 +4077,14 @@ prepare_live_policy_rollback() {
     mkdir -p "$backup_dir"
     printf 'BATTERY_LIMIT=73\n' > "$backup_dir/original"
     printf 'BATTERY_LIMIT=85\n' > "$config"
+    # A completed install also records the utility file; seed it (with
+    # a restorable backup) so ownership probes see both resources owned.
+    cp -p "$UNINSTALL_TARGET" "$backup_dir/utility-original"
     cat > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << EOF
-{"version":"2.0","records":[{"target":"$config","component":"ec","was_existing":true,"backup_path":"$backup_dir/original"}],"services":[{"name":"c640-battery-limit.service","component":"ec","was_enabled":true,"was_active":true}],"groups":[]}
+{"version":"2.0","records":[{"target":"$config","component":"ec","was_existing":true,"backup_path":"$backup_dir/original"},{"target":"$UNINSTALL_TARGET","component":"ec","was_existing":true,"backup_path":"$backup_dir/utility-original"}],"services":[{"name":"c640-battery-limit.service","component":"ec","was_enabled":true,"was_active":true}],"groups":[]}
 EOF
     # Restrict rollback to the sandbox fixture; no host path is in scope.
-    export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/default/"
+    export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/default/ $SANDBOX/installed/"
 }
 
 # If rollback restores a service that was active before installation, restore
@@ -4181,6 +4250,7 @@ reset_installer_bat_ok
 reset_systemctl 0 0 0
 cp "$UNINSTALL_TARGET" "$SANDBOX/uninstall-target.stub.bak"
 chmod -x "$UNINSTALL_TARGET"
+seed_owned_ec_manifest
 run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall non-executable installed utility: rc"
 assert_contains "exists but is not executable" "$RUN_OUT" "uninstall non-executable installed utility: diagnosis"
@@ -4202,7 +4272,8 @@ assert_pending_marker_absent "uninstall pending retry via checkout script: marke
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall absent installed utility: tolerated"
 assert_contains "is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)." "$RUN_OUT" "uninstall absent installed utility: explicit skip"
-assert_contains "EC utilities removed." "$RUN_OUT" "uninstall absent utility: clean removal allowed"
+assert_contains "No installer-owned EC records remain" "$RUN_OUT" "uninstall absent utility: qualified repeated-uninstall banner"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall absent utility: no unqualified removed claim"
 run_uninstaller
 assert_rc_eq 0 "$RUN_RC" "uninstall repeated absent installed utility: tolerated"
 cp "$SANDBOX/uninstall-target.stub.bak" "$UNINSTALL_TARGET"
@@ -4395,11 +4466,13 @@ reset_installer_bat_ok
 reset_systemctl 0 0 0
 printf 'not json\n' > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
 cp "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$SANDBOX/corrupt-manifest-before.json"
+: > "$UNINSTALL_CONTROL_LOG"
 UNINSTALL_CONTROL_FAIL=all run_uninstaller
 unset UNINSTALL_CONTROL_FAIL
 assert_rc_nonzero "$RUN_RC" "uninstall corrupt manifest failing restoration: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall corrupt manifest failing restoration: partial status"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall corrupt manifest failing restoration: no clean status"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall corrupt manifest failing restoration: no restoration attempted on unproven ownership"
 if cmp -s "$SANDBOX/corrupt-manifest-before.json" "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"; then
     ok
 else
@@ -4417,6 +4490,244 @@ assert_rc_nonzero "$RUN_RC" "uninstall legacy masked service restore: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall legacy masked service restore: partial status"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall legacy masked service restore: no clean status"
 assert_service_manifest_state present "uninstall legacy masked service restore: service record retained"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# GH-P2-2: two successive uninstalls after a successful prior-policy
+# restore. The first (owned) uninstall restores the pre-existing unit,
+# utility, and EnvFile and re-establishes the service enabled+active.
+# The second run owns nothing, so it must leave the restored
+# service/utility untouched (no disable, no battery-full/fan-auto).
+reset_installer_bat_ok
+reset_systemctl 1
+PRIOR_POLICY_DIR="$CROS_ENABLEMENT_BACKUP_DIR/prior-policy"
+mkdir -p "$PRIOR_POLICY_DIR" "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
+printf 'PRIOR-UNIT\n' > "$PRIOR_POLICY_DIR/unit-original"
+printf 'PRIOR-UNIT\n' > "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+printf '#!/usr/bin/env bash\necho prior-utility\n' > "$PRIOR_POLICY_DIR/utility-original"
+chmod +x "$PRIOR_POLICY_DIR/utility-original"
+printf 'BATTERY_LIMIT=73\n' > "$PRIOR_POLICY_DIR/env-original"
+printf 'BATTERY_LIMIT=85\n' > "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" \
+    "$UNINSTALL_TARGET" "$PRIOR_POLICY_DIR/utility-original" \
+    "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service" \
+    "$PRIOR_POLICY_DIR/unit-original" \
+    "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" \
+    "$PRIOR_POLICY_DIR/env-original" << 'PY'
+import json, sys
+mp, util_t, util_b, unit_t, unit_b, env_t, env_b = sys.argv[1:]
+data = {
+    "version": "2.0",
+    "records": [
+        {"target": util_t, "component": "ec", "was_existing": True, "backup_path": util_b},
+        {"target": unit_t, "component": "ec", "was_existing": True, "backup_path": unit_b},
+        {"target": env_t, "component": "ec", "was_existing": True, "backup_path": env_b},
+    ],
+    "services": [{
+        "name": "c640-battery-limit.service", "component": "ec",
+        "was_enabled": True, "was_active": True, "unit_file_state": "enabled",
+    }],
+    "groups": [],
+}
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/ $SANDBOX/installed/"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall prior-policy first: rc"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall prior-policy first: owned unqualified banner"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall prior-policy first: restored service must be enabled+active"
+fi
+assert_rc_eq "PRIOR-UNIT" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service")" "uninstall prior-policy first: unit file restored"
+assert_contains "BATTERY_LIMIT=73" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit")" "uninstall prior-policy first: EnvFile restored"
+assert_contains "prior-utility" "$(cat "$UNINSTALL_TARGET")" "uninstall prior-policy first: utility restored"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$UNINSTALL_REPO_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall prior-policy second: rc"
+assert_contains "No installer-owned EC records remain" "$RUN_OUT" "uninstall prior-policy second: qualified banner"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall prior-policy second: no unqualified banner"
+assert_not_contains "disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall prior-policy second: no disable of restored service"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall prior-policy second: no battery-full via restored utility"
+assert_not_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall prior-policy second: no fan-auto via restored utility"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_REPO_CONTROL_LOG")" "uninstall prior-policy second: no battery-full via checkout script"
+assert_not_contains "prior-utility" "$RUN_OUT" "uninstall prior-policy second: restored utility not invoked"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall prior-policy second: restored service must stay enabled+active"
+fi
+assert_rc_eq "PRIOR-UNIT" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service")" "uninstall prior-policy second: unit file left intact"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# GH-P2-2 tools-only: owned utility record, pre-existing untracked
+# active+enabled battery service. Uninstall removes the utility but
+# must not disable the service, and skips restoration because the
+# untracked running daemon remains authoritative.
+reset_installer_bat_ok
+reset_systemctl 1
+mkdir -p "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
+printf 'UNTRACKED-UNIT\n' > "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+cp -p "$UNINSTALL_TARGET" "$SANDBOX/tools-only-stub.bak"
+python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$UNINSTALL_TARGET" << 'PY'
+import json, sys
+mp, target = sys.argv[1:]
+data = {
+    "version": "2.0",
+    "records": [{
+        "target": target, "component": "ec", "was_existing": False,
+        "backup_path": "",
+    }],
+    "services": [], "groups": [],
+}
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/installed/"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall tools-only untracked service: rc"
+assert_contains "No installer-owned EC records remain" "$RUN_OUT" "uninstall tools-only untracked service: qualified banner"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall tools-only untracked service: no unqualified banner"
+assert_not_contains "disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall tools-only untracked service: service not disabled"
+assert_contains "remains authoritative" "$RUN_OUT" "uninstall tools-only untracked service: active-daemon rationale logged"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall tools-only untracked service: restoration skipped (daemon authoritative)"
+assert_not_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall tools-only untracked service: fan restoration skipped with battery"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall tools-only untracked service: service must stay enabled+active"
+fi
+if [ ! -e "$UNINSTALL_TARGET" ]; then
+    ok
+else
+    fail "uninstall tools-only untracked service: owned utility must be removed"
+fi
+cp -p "$SANDBOX/tools-only-stub.bak" "$UNINSTALL_TARGET"
+chmod +x "$UNINSTALL_TARGET"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# GH-P2-2/m6 missing manifest with EC paths present: ownership is
+# unproven, so nothing is disabled/restored and the result is partial
+# with manual guidance.
+reset_installer_bat_ok
+reset_systemctl 1
+mkdir -p "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
+printf 'UNTRACKED-UNIT\n' > "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+rm -f "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall missing manifest with paths present: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall missing manifest with paths present: partial status"
+assert_contains "sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall missing manifest with paths present: manual guidance"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall missing manifest with paths present: no clean status"
+assert_not_contains "disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall missing manifest with paths present: no disable invoked"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall missing manifest with paths present: no restoration invoked"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall missing manifest with paths present: service must stay enabled+active"
+fi
+
+# GH-P2-2/m6 missing manifest with nothing present: qualified no-op.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+cp -p "$UNINSTALL_TARGET" "$SANDBOX/missing-noop-stub.bak"
+rm -f "$UNINSTALL_TARGET"
+rm -f "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall missing manifest nothing present: rc"
+assert_contains "No install manifest" "$RUN_OUT" "uninstall missing manifest nothing present: honest no-op log"
+assert_contains "nothing was removed by this uninstall" "$RUN_OUT" "uninstall missing manifest nothing present: nothing-removed claim only"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall missing manifest nothing present: no unqualified banner"
+cp -p "$SANDBOX/missing-noop-stub.bak" "$UNINSTALL_TARGET"
+chmod +x "$UNINSTALL_TARGET"
+
+# GH-P2-2 malformed manifest: ownership unproven; no disable/restore
+# mutation and a fail-closed partial via rollback.
+reset_installer_bat_ok
+reset_systemctl 1
+mkdir -p "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
+printf 'UNTRACKED-UNIT\n' > "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+printf 'not json\n' > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall malformed manifest: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall malformed manifest: partial status"
+assert_contains "Could not prove EC ownership" "$RUN_OUT" "uninstall malformed manifest: ownership guidance"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall malformed manifest: no clean status"
+assert_not_contains "disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall malformed manifest: no disable invoked"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall malformed manifest: no restoration invoked"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall malformed manifest: service must stay enabled+active"
+fi
+
+# m10 dry-run: dry-run-specific banner and no mutations at all.
+reset_installer_bat_ok
+reset_systemctl 1
+seed_owned_ec_manifest
+cp "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$SANDBOX/dry-run-manifest-before.json"
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller_dryrun
+assert_rc_eq 0 "$RUN_RC" "uninstall dry-run: rc"
+assert_contains "Dry run complete; nothing was removed." "$RUN_OUT" "uninstall dry-run: dry-run banner"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall dry-run: no removed claim"
+assert_not_contains "disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall dry-run: no disable"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall dry-run: no restoration"
+if cmp -s "$SANDBOX/dry-run-manifest-before.json" "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json"; then
+    ok
+else
+    fail "uninstall dry-run: manifest must be unchanged"
+fi
+if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then
+    ok
+else
+    fail "uninstall dry-run: systemctl argv log must be empty"
+fi
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ] && [ -e "$UNINSTALL_TARGET" ]; then
+    ok
+else
+    fail "uninstall dry-run: service and utility must remain"
+fi
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# m10 plugdev: a gpasswd -d failure propagates to a partial result
+# with the retained group record named for retry.
+reset_installer_bat_ok
+reset_systemctl 0 0 0
+seed_owned_ec_manifest
+python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY'
+import json, sys
+mp = sys.argv[1]
+with open(mp, encoding="utf-8") as f:
+    data = json.load(f)
+data.setdefault("groups", []).append({
+    "group": "plugdev", "user": "c640-sandbox-user",
+    "component": "ec", "was_member": False,
+})
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+FAKE_GPASSWD_FAIL=1
+run_uninstaller
+FAKE_GPASSWD_FAIL=0
+assert_rc_nonzero "$RUN_RC" "uninstall plugdev gpasswd failure: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall plugdev gpasswd failure: partial status"
+assert_contains "plugdev" "$RUN_OUT" "uninstall plugdev gpasswd failure: group remediation"
+assert_contains "gpasswd -d" "$RUN_OUT" "uninstall plugdev gpasswd failure: retry command named"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall plugdev gpasswd failure: no clean status"
+assert_contains '"group": "plugdev"' "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall plugdev gpasswd failure: group record retained"
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 
 echo ""

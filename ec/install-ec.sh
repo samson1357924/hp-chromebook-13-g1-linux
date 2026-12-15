@@ -704,6 +704,15 @@ uninstall_ec_tools() {
     local pending_read_failed=0
     local marker_write_failed=0
     local ec_remaining_rc=0
+    local group_remove_failed=0
+    local svc_owned=0
+    local util_owned=0
+    local manifest_missing=0
+    local missing_manifest_partial=0
+    local missing_manifest_noop=0
+    local ownership_unproven=0
+    local untracked_service_left=0
+    local untracked_util_left=0
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # A persisted pending marker records restorations that failed on
         # an earlier uninstall (rollback may already have consumed the
@@ -764,6 +773,41 @@ uninstall_ec_tools() {
                 log_error "Pending daemon-reload could not be completed early; it remains recorded for retry."
             fi
         fi
+        # Ownership probe (GH-P2-2): determine from the manifest BEFORE
+        # any disable/restore mutation whether this installation owns
+        # the battery service and the installed utility. A pending
+        # marker implies ownership for its modes (Phase 2). A missing
+        # or malformed manifest proves nothing, so it is treated as
+        # not-owned: never mutate on unproven ownership.
+        local ec_control="/usr/local/bin/c640-ec-control"
+        local repo_control="$ROOT_DIR/scripts/c640-ec-control.sh"
+        local ownership_out="" ownership_rc=0
+        ownership_out="$(manifest_ec_ownership 2> /dev/null)" || ownership_rc=$?
+        read -r svc_owned util_owned <<< "${ownership_out:-0 0}"
+        case "$svc_owned" in
+            0 | 1) ;;
+            *) svc_owned=0 ;;
+        esac
+        case "$util_owned" in
+            0 | 1) ;;
+            *) util_owned=0 ;;
+        esac
+        if [ "$pending_marker_present" = "1" ]; then
+            svc_owned=1
+        fi
+        if [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ]; then
+            util_owned=1
+        fi
+        if [ "$ownership_rc" = "1" ]; then
+            manifest_missing=1
+            svc_owned=0
+            util_owned=0
+        elif [ "$ownership_rc" != "0" ]; then
+            ownership_unproven=1
+            svc_owned=0
+            util_owned=0
+            log_error "Could not prove EC ownership from $MANIFEST_FILE (malformed/unreadable manifest); leaving the battery service and utility untouched until the manifest is repaired."
+        fi
         # A successful, complete systemd report is the only evidence that
         # allows skipping disable: the unit is absent and neither active nor
         # enabled. Probe errors/unknown states are treated conservatively.
@@ -778,17 +822,51 @@ uninstall_ec_tools() {
                 esac
             done <<< "$unit_state"
         fi
+        local unit_confirmed_absent=0
+        local unit_present_probe=0
+        local utility_exists=0
         if [ "$load_state" = "not-found" ] \
             && [ "$active_state" = "inactive" ] \
             && [ "$unit_file_state" = "" ]; then
+            unit_confirmed_absent=1
+        else
+            unit_present_probe=1
+        fi
+        if [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
+            utility_exists=1
+        fi
+        # Missing manifest (m6): known EC paths present means removal
+        # cannot be proven complete (rollback warns and returns 0);
+        # nothing present is an honest qualified no-op.
+        if [ "$manifest_missing" = "1" ]; then
+            if [ "$unit_present_probe" = "1" ] || [ "$utility_exists" = "1" ]; then
+                missing_manifest_partial=1
+                log_error "No install manifest at $MANIFEST_FILE but EC battery service/utility paths are present; cannot prove ownership or complete removal. Leaving them untouched; remove manually if they are installer-owned: sudo systemctl disable --now c640-battery-limit.service; sudo ./scripts/c640-ec-control.sh battery-full; sudo ./scripts/c640-ec-control.sh fan-auto; sudo rm -f $ec_control"
+            else
+                missing_manifest_noop=1
+                log_info "No install manifest at $MANIFEST_FILE and no EC battery service/utility paths found; nothing was removed by this uninstall."
+            fi
+        fi
+        # Disable only installer-owned services (a repeated uninstall
+        # must not disable a deliberately restored prior service).
+        if [ "$unit_confirmed_absent" = "1" ]; then
             log_info "Battery protection unit is absent and inactive; skipping disable."
-        elif ! sudo systemctl disable --now c640-battery-limit.service; then
-            disable_failed=1
+        elif [ "$svc_owned" = "1" ]; then
+            if ! sudo systemctl disable --now c640-battery-limit.service; then
+                disable_failed=1
+            fi
+        else
+            untracked_service_left=1
+            log_warn "c640-battery-limit.service is present but not installer-owned (no ec service/file record or pending restoration in $MANIFEST_FILE); leaving it untouched. To remove an untracked service yourself: sudo systemctl disable --now c640-battery-limit.service, then restore hardware modes with sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto."
         fi
         # Attempt both independent mode restorations before rollback, while
         # the installed utility and runtime dependencies remain available.
         # Do not retry after rollback, which may restore a prior policy.
-        # Successful commands are not a durable-state claim.
+        # Successful commands are not a durable-state claim. Manual modes
+        # are restored only through an installer-owned utility (or a
+        # pending restoration), and never while an untracked active
+        # battery daemon remains authoritative (it would immediately
+        # override battery-full).
         if [ "$disable_failed" = "1" ]; then
             log_warn "Battery service disable failed; a running service may override battery-full. Before retrying battery-full, stop the service unless you intentionally restored its prior policy."
         fi
@@ -798,56 +876,19 @@ uninstall_ec_tools() {
         # With a marker, attempt only the still-pending modes: first via
         # the installed utility when executable, else via the checkout
         # script derived from this script's real location ($ROOT_DIR).
-        local ec_control="/usr/local/bin/c640-ec-control"
-        local repo_control="$ROOT_DIR/scripts/c640-ec-control.sh"
         local attempt_battery=1
         local attempt_fan=1
         if [ "$pending_marker_present" = "1" ]; then
             attempt_battery="$pending_battery"
             attempt_fan="$pending_fan"
         fi
-        local executor=""
-        if [ -x "$ec_control" ]; then
-            executor="$ec_control"
-        elif [ "$pending_marker_present" = "1" ] && [ -x "$repo_control" ]; then
-            executor="$repo_control"
+        local restore_skip_reason=""
+        if [ "$util_owned" != "1" ]; then
+            restore_skip_reason="not-owned"
+        elif [ "$svc_owned" != "1" ] && [ "$active_state" = "active" ]; then
+            restore_skip_reason="untracked-active"
         fi
-        if [ -n "$executor" ]; then
-            if [ "$attempt_battery" = "1" ]; then
-                if ! "$executor" battery-full; then
-                    battery_restore_failed=1
-                    pending_battery=1
-                    log_error "Failed to restore automatic battery charging with $executor battery-full."
-                else
-                    pending_battery=0
-                fi
-            fi
-            if [ "$attempt_fan" = "1" ]; then
-                if ! "$executor" fan-auto; then
-                    fan_restore_failed=1
-                    pending_fan=1
-                    log_error "Failed to restore automatic fan control with $executor fan-auto."
-                else
-                    pending_fan=0
-                fi
-            fi
-        elif [ -e "$ec_control" ] || [ -L "$ec_control" ]; then
-            if [ "$pending_marker_present" = "1" ]; then
-                if [ "$attempt_battery" = "1" ]; then
-                    battery_restore_failed=1
-                fi
-                if [ "$attempt_fan" = "1" ]; then
-                    fan_restore_failed=1
-                fi
-                log_error "No executable EC utility available ($ec_control is not executable and checkout utility $repo_control is unavailable); pending EC restoration could not be attempted and remains recorded for retry from a checkout."
-            else
-                battery_restore_failed=1
-                fan_restore_failed=1
-                pending_battery=1
-                pending_fan=1
-                log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
-            fi
-        else
+        if [ "$restore_skip_reason" = "not-owned" ]; then
             if [ "$pending_marker_present" = "1" ] && { [ "$attempt_battery" = "1" ] || [ "$attempt_fan" = "1" ]; }; then
                 if [ "$attempt_battery" = "1" ]; then
                     battery_restore_failed=1
@@ -855,9 +896,70 @@ uninstall_ec_tools() {
                 if [ "$attempt_fan" = "1" ]; then
                     fan_restore_failed=1
                 fi
-                log_error "No executable EC utility available ($ec_control is absent and checkout utility $repo_control is unavailable); pending EC restoration could not be attempted and remains recorded for retry from a checkout."
+                log_error "Pending EC restoration could not be attempted because EC ownership could not be proven from $MANIFEST_FILE; repair the manifest, then retry uninstall."
+            elif [ "$utility_exists" = "1" ]; then
+                untracked_util_left=1
+                log_info "$ec_control is not installer-owned (no ec file record or pending battery/fan restoration in $MANIFEST_FILE); leaving the utility intact and skipping battery-full/fan-auto restoration."
             else
                 log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
+            fi
+        elif [ "$restore_skip_reason" = "untracked-active" ]; then
+            untracked_service_left=1
+            log_warn "c640-battery-limit.service is not installer-owned and is active; skipping battery-full/fan-auto restoration because the untracked running daemon remains authoritative and would immediately override it. Leaving it untouched; to remove it yourself: sudo systemctl disable --now c640-battery-limit.service, then sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto."
+        else
+            local executor=""
+            if [ -x "$ec_control" ]; then
+                executor="$ec_control"
+            elif [ "$pending_marker_present" = "1" ] && [ -x "$repo_control" ]; then
+                executor="$repo_control"
+            fi
+            if [ -n "$executor" ]; then
+                if [ "$attempt_battery" = "1" ]; then
+                    if ! "$executor" battery-full; then
+                        battery_restore_failed=1
+                        pending_battery=1
+                        log_error "Failed to restore automatic battery charging with $executor battery-full."
+                    else
+                        pending_battery=0
+                    fi
+                fi
+                if [ "$attempt_fan" = "1" ]; then
+                    if ! "$executor" fan-auto; then
+                        fan_restore_failed=1
+                        pending_fan=1
+                        log_error "Failed to restore automatic fan control with $executor fan-auto."
+                    else
+                        pending_fan=0
+                    fi
+                fi
+            elif [ "$utility_exists" = "1" ]; then
+                if [ "$pending_marker_present" = "1" ]; then
+                    if [ "$attempt_battery" = "1" ]; then
+                        battery_restore_failed=1
+                    fi
+                    if [ "$attempt_fan" = "1" ]; then
+                        fan_restore_failed=1
+                    fi
+                    log_error "No executable EC utility available ($ec_control is not executable and checkout utility $repo_control is unavailable); pending EC restoration could not be attempted and remains recorded for retry from a checkout."
+                else
+                    battery_restore_failed=1
+                    fan_restore_failed=1
+                    pending_battery=1
+                    pending_fan=1
+                    log_error "$ec_control exists but is not executable; battery-full and fan-auto restoration could not run."
+                fi
+            else
+                if [ "$pending_marker_present" = "1" ] && { [ "$attempt_battery" = "1" ] || [ "$attempt_fan" = "1" ]; }; then
+                    if [ "$attempt_battery" = "1" ]; then
+                        battery_restore_failed=1
+                    fi
+                    if [ "$attempt_fan" = "1" ]; then
+                        fan_restore_failed=1
+                    fi
+                    log_error "No executable EC utility available ($ec_control is absent and checkout utility $repo_control is unavailable); pending EC restoration could not be attempted and remains recorded for retry from a checkout."
+                else
+                    log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
+                fi
             fi
         fi
         # Optional kbd follow idle cleanup (user service, not tracked in manifest)
@@ -893,7 +995,7 @@ uninstall_ec_tools() {
     # context also suppresses set -e inside rollback_component, so its
     # cleanup steps still run after an internal failure.
     rollback_component "ec" "c640-battery-limit.service" || rollback_failed=1
-    remove_group_membership "plugdev" "$(get_real_user)" "ec"
+    remove_group_membership "plugdev" "$(get_real_user)" "ec" 1 || group_remove_failed=1
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         local daemon_was_pending="$pending_daemon_reload"
@@ -919,7 +1021,7 @@ uninstall_ec_tools() {
         # Reload user daemon if kbd follow was enabled
         sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
     fi
-    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$battery_restore_failed" = "1" ] || [ "$fan_restore_failed" = "1" ] || [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ] || [ "$pending_daemon_reload" = "1" ] || [ "$pending_read_failed" = "1" ] || [ "$marker_write_failed" = "1" ]; then
+    if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$battery_restore_failed" = "1" ] || [ "$fan_restore_failed" = "1" ] || [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ] || [ "$pending_daemon_reload" = "1" ] || [ "$pending_read_failed" = "1" ] || [ "$marker_write_failed" = "1" ] || [ "$group_remove_failed" = "1" ] || [ "$missing_manifest_partial" = "1" ] || [ "$ownership_unproven" = "1" ]; then
         local remediation=""
         if [ "$battery_restore_failed" = "1" ] || [ "$pending_battery" = "1" ]; then
             remediation="${remediation} if rollback restored an intentional battery policy, do not retry battery-full; otherwise stop c640-battery-limit.service before retrying battery restoration: sudo ./scripts/c640-ec-control.sh battery-full;"
@@ -941,10 +1043,50 @@ uninstall_ec_tools() {
         elif [ "$marker_write_failed" = "1" ]; then
             remediation="${remediation} fix write access to $MANIFEST_FILE so pending EC restoration can be recorded, then retry uninstall;"
         fi
+        if [ "$group_remove_failed" = "1" ]; then
+            remediation="${remediation} retained plugdev membership for $(get_real_user) could not be removed (manifest group record kept for retry); retry uninstall or verify manually: sudo gpasswd -d $(get_real_user) plugdev;"
+        fi
+        if [ "$missing_manifest_partial" = "1" ]; then
+            remediation="${remediation} no install manifest at $MANIFEST_FILE but EC paths are present (ownership unproven); remove manually if installer-owned: sudo systemctl disable --now c640-battery-limit.service; sudo ./scripts/c640-ec-control.sh battery-full; sudo ./scripts/c640-ec-control.sh fan-auto; sudo rm -f /usr/local/bin/c640-ec-control;"
+        fi
+        if [ "$ownership_unproven" = "1" ]; then
+            remediation="${remediation} EC ownership could not be proven from the malformed/unreadable manifest $MANIFEST_FILE; repair the manifest, then retry uninstall;"
+        fi
         log_error "EC utilities partially removed (restoration/disable/rollback/daemon-reload may have failed):${remediation}"
         return 1
     fi
-    log_success "EC utilities removed."
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_success "Dry run complete; nothing was removed."
+        return 0
+    fi
+    local qualified_banner=0
+    if [ "$untracked_service_left" = "1" ] || [ "$untracked_util_left" = "1" ]; then
+        qualified_banner=1
+    fi
+    if [ "$svc_owned" != "1" ] && [ "$util_owned" != "1" ]; then
+        qualified_banner=1
+    fi
+    if [ "$missing_manifest_noop" = "1" ]; then
+        log_success "No install manifest found and no EC paths found; nothing was removed by this uninstall."
+    elif [ "$qualified_banner" = "1" ]; then
+        local qualified_parts=""
+        if [ "$untracked_service_left" = "1" ]; then
+            qualified_parts="the untracked c640-battery-limit service was left intact"
+        fi
+        if [ "$untracked_util_left" = "1" ]; then
+            if [ -n "$qualified_parts" ]; then
+                qualified_parts="${qualified_parts} and "
+            fi
+            qualified_parts="${qualified_parts}the untracked c640-ec-control utility was left intact"
+        fi
+        if [ -n "$qualified_parts" ]; then
+            log_success "No installer-owned EC records remain; ${qualified_parts}."
+        else
+            log_success "No installer-owned EC records remain; nothing else was removed."
+        fi
+    else
+        log_success "EC utilities removed."
+    fi
 }
 
 ACTION="install"

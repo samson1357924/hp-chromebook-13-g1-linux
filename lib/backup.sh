@@ -178,8 +178,10 @@ os.replace(tmp, mp)
 }
 
 remove_group_membership() {
-    # $1=group $2=user $3=component — call AFTER rollback_component (so udev
-    # rules are gone and the reference check is accurate).
+    # $1=group $2=user $3=component [$4=strict: 1 propagates a gpasswd -d
+    # failure as rc 1; default 0 keeps the historical rc 0 for other
+    # callers] — call AFTER rollback_component (so udev rules are gone
+    # and the reference check is accurate).
     [ -z "$2" ] || [ "$2" = "root" ] && return 0
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would evaluate group membership removal: $2@$1"
@@ -206,7 +208,8 @@ sys.exit(1)
     fi
     # Keep membership if another udev rule (e.g. from another component
     # still installed) references the group.
-    if grep -rl "GROUP=\"$1\"" /etc/udev/rules.d/ 2> /dev/null | grep -q .; then
+    local udev_rules_dir="${CROS_ENABLEMENT_UDEV_RULES_DIR:-/etc/udev/rules.d}"
+    if grep -rl "GROUP=\"$1\"" "$udev_rules_dir/" 2> /dev/null | grep -q .; then
         log_info "udev rules still reference group '$1'; keeping '$2' in it."
         return 0
     fi
@@ -214,6 +217,9 @@ sys.exit(1)
         log_info "Removed '$2' from group '$1'."
     else
         log_warn "Could not remove '$2' from group '$1'; keeping manifest record for retry."
+        if [ "${4:-0}" = "1" ]; then
+            return 1
+        fi
         return 0
     fi
     sudo python3 -c '
@@ -311,6 +317,63 @@ if not isinstance(records, list) or not isinstance(services, list):
 found = any(isinstance(r, dict) and r.get("component") == "ec" for r in records)
 found = found or any(isinstance(s, dict) and s.get("component") == "ec" for s in services)
 sys.exit(0 if found else 1)
+' "$MANIFEST_FILE"
+}
+
+manifest_ec_ownership() {
+    # Print "<svc_owned> <util_owned>" (each 0/1) for the EC battery
+    # service and the installed c640-ec-control utility, determined
+    # from the manifest BEFORE any mutation:
+    #   svc_owned: an ec service record for c640-battery-limit.service,
+    #     an ec file record whose target ends with
+    #     /c640-battery-limit.service (suffix match so
+    #     sandbox-substituted targets count), or any pending
+    #     EC restoration mode.
+    #   util_owned: an ec file record whose target ends with
+    #     /c640-ec-control, or a pending battery/fan mode.
+    # Return codes: 0 = manifest readable (ownership flags may still
+    # be 0 0 for a readable not-owned manifest), 1 = manifest missing,
+    # 2 = manifest malformed/unreadable. On rc 1/2 both flags print 0:
+    # ownership is unproven and callers must not mutate on it.
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        printf '0 0\n'
+        return 1
+    fi
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print("0 0")
+    sys.exit(2)
+if not isinstance(data, dict):
+    print("0 0")
+    sys.exit(2)
+records = data.get("records", [])
+services = data.get("services", [])
+if not isinstance(records, list) or not isinstance(services, list):
+    print("0 0")
+    sys.exit(2)
+pending = data.get("pending_ec_restoration")
+pending_any = False
+pending_battery_fan = False
+if pending is not None:
+    if not isinstance(pending, dict):
+        print("0 0")
+        sys.exit(2)
+    pending_any = any(pending.get(m) for m in ("battery", "fan", "daemon_reload"))
+    pending_battery_fan = any(pending.get(m) for m in ("battery", "fan"))
+def ec_target_endswith(suffix):
+    return any(isinstance(r, dict) and r.get("component") == "ec"
+               and isinstance(r.get("target"), str)
+               and r["target"].endswith(suffix) for r in records)
+svc_owned = pending_any or ec_target_endswith("/c640-battery-limit.service") or any(
+    isinstance(s, dict) and s.get("component") == "ec"
+    and s.get("name") == "c640-battery-limit.service" for s in services)
+util_owned = pending_battery_fan or ec_target_endswith("/c640-ec-control")
+print("%d %d" % (1 if svc_owned else 0, 1 if util_owned else 0))
+sys.exit(0)
 ' "$MANIFEST_FILE"
 }
 
