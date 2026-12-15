@@ -1147,6 +1147,177 @@ test_list_bom_manifest() {
 }
 
 # ---------------------------------------------------------------------------
+# 33. Corrupt-manifest writers fail closed (M1): manifest_has_target,
+#     manifest_add_entry, manifest_add_service and manifest_add_group
+#     preserve the original bytes, write a diagnostic copy when
+#     writable, report on stderr, and return nonzero instead of
+#     resetting the manifest to empty. A missing manifest keeps its
+#     previous not-yet-created behavior.
+# ---------------------------------------------------------------------------
+test_corrupt_manifest_writers_fail_closed() {
+    local sandbox="/tmp/rollback-test-corrupt-writers"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc" "$sandbox/stub"
+    printf '{ not json\n' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  *) exit 1 ;;\nesac\n' > "$sandbox/stub/systemctl"
+    chmod +x "$sandbox/stub/systemctl"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err"; echo $? > "$2/has.rc"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" "" 2> "$2/entry.err"; echo $? > "$2/entry.rc"
+        manifest_add_service "demo.service" "demo" 2> "$2/service.err"; echo $? > "$2/service.rc"
+        manifest_add_group "plugdev" "testuser" "demo" 2> "$2/group.err"; echo $? > "$2/group.rc"
+        backup_file_manifest_aware "$2/etc/demo.conf" "demo" 2> "$2/aware.err"; echo $? > "$2/aware.rc"
+        exit 0
+    '
+
+    assert_eq "2" "$(cat "$sandbox/has.rc")" "corrupt manifest: manifest_has_target returns 2 (distinct from absent=1)"
+    assert_contains "corrupt/unreadable" "$(cat "$sandbox/has.err")" "corrupt manifest: manifest_has_target reports on stderr"
+    assert_contains "refusing to rely on it" "$(cat "$sandbox/has.err")" "corrupt manifest: manifest_has_target preserves original bytes wording"
+    local rc_name rc_val
+    for rc_name in entry service group aware; do
+        rc_val="$(cat "$sandbox/$rc_name.rc")"
+        if [ "$rc_val" != "0" ]; then
+            ok
+        else
+            fail "corrupt manifest: $rc_name writer must return nonzero (got 0)"
+        fi
+        assert_contains "corrupt/unreadable" "$(cat "$sandbox/$rc_name.err")" "corrupt manifest: $rc_name reports on stderr"
+    done
+    if cmp -s "$sandbox/before.json" "$sandbox/manifest/install-manifest.json"; then
+        ok
+    else
+        fail "corrupt manifest: writers must leave the original bytes untouched"
+    fi
+    local diag_count
+    diag_count="$(find "$sandbox/manifest" -maxdepth 1 -name 'install-manifest.json.corrupt.*' -print 2> /dev/null | wc -l)"
+    if [ "$diag_count" -ge 1 ]; then
+        ok
+    else
+        fail "corrupt manifest: a diagnostic .corrupt.* copy must be written next to the manifest"
+    fi
+    local diag_ok=0 diag_file=""
+    for diag_file in "$sandbox"/manifest/install-manifest.json.corrupt.*; do
+        if [ -f "$diag_file" ] && cmp -s "$sandbox/before.json" "$diag_file"; then
+            diag_ok=1
+        fi
+    done
+    assert_eq "1" "$diag_ok" "corrupt manifest: diagnostic copy preserves the original bytes"
+
+    # Wrong-shape fixture: valid JSON object, but "records" is an
+    # object instead of a list — equally fail-closed, bytes preserved.
+    local sandbox3="/tmp/rollback-test-wrongshape-writers"
+    rm -rf "$sandbox3"
+    mkdir -p "$sandbox3/backups" "$sandbox3/manifest" "$sandbox3/stub"
+    printf '{"version":"2.0","records":{},"services":[],"groups":[]}\n' > "$sandbox3/manifest/install-manifest.json"
+    cp "$sandbox3/manifest/install-manifest.json" "$sandbox3/before.json"
+    printf '#!/usr/bin/env bash\ncase "$1" in\n  cat) exit 0 ;;\n  *) exit 1 ;;\nesac\n' > "$sandbox3/stub/systemctl"
+    chmod +x "$sandbox3/stub/systemctl"
+    run_sandboxed "$sandbox3" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_has_target "/etc/demo.conf" 2> "$2/has.err"; echo $? > "$2/has.rc"
+        manifest_add_entry "/etc/demo.conf" "demo" "0" "" 2> "$2/entry.err"; echo $? > "$2/entry.rc"
+        manifest_add_service "demo.service" "demo" 2> "$2/service.err"; echo $? > "$2/service.rc"
+        exit 0
+    '
+    assert_eq "2" "$(cat "$sandbox3/has.rc")" "wrong-shape manifest: manifest_has_target returns 2"
+    local ws_name ws_val
+    for ws_name in entry service; do
+        ws_val="$(cat "$sandbox3/$ws_name.rc")"
+        if [ "$ws_val" != "0" ]; then
+            ok
+        else
+            fail "wrong-shape manifest: $ws_name writer must return nonzero (got 0)"
+        fi
+        assert_contains "is not a list" "$(cat "$sandbox3/$ws_name.err")" "wrong-shape manifest: $ws_name names the bad shape on stderr"
+    done
+    if cmp -s "$sandbox3/before.json" "$sandbox3/manifest/install-manifest.json"; then
+        ok
+    else
+        fail "wrong-shape manifest: writers must leave the original bytes untouched"
+    fi
+
+    # Missing manifest: unchanged not-yet-created behavior — has_target
+    # is rc 1 with no corrupt diagnostic, and add_entry creates a valid
+    # manifest recording the entry.
+    local sandbox2="/tmp/rollback-test-missing-manifest"
+    rm -rf "$sandbox2"
+    mkdir -p "$sandbox2/backups" "$sandbox2/manifest"
+    run_sandboxed "$sandbox2" '
+        source "$1/lib/backup.sh"
+        manifest_has_target "/etc/demo.conf" 2> "$2/has.err"; echo $? > "$2/has.rc"
+        manifest_add_entry "/etc/demo.conf" "demo" "0" "" 2> "$2/entry.err"; echo $? > "$2/entry.rc"
+        exit 0
+    '
+    assert_eq "1" "$(cat "$sandbox2/has.rc")" "missing manifest: manifest_has_target returns 1"
+    if [ ! -s "$sandbox2/has.err" ]; then
+        ok
+    else
+        fail "missing manifest: manifest_has_target must not print a corrupt diagnostic"
+    fi
+    assert_eq "0" "$(cat "$sandbox2/entry.rc")" "missing manifest: manifest_add_entry still creates the manifest"
+    local recorded
+    recorded="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$sandbox2/manifest/install-manifest.json")"
+    assert_eq "1" "$recorded" "missing manifest: entry recorded in the newly created manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 34. backup_file cp failure fails closed (reviewer blocker): a failing
+#     sudo cp via backup_file_manifest_aware returns nonzero, makes no
+#     "Backed up" success claim, records no manifest entry (certainly
+#     none with a bogus backup_path), and the caller flow leaves the
+#     target untouched. The stub sudo fails only `cp` and execs the
+#     real command for everything else.
+# ---------------------------------------------------------------------------
+test_backup_cp_failure_fails_closed() {
+    local sandbox="/tmp/rollback-test-backup-cp-fail"
+    rm -rf "$sandbox"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/etc" "$sandbox/stub"
+    echo "ORIGINAL" > "$sandbox/etc/demo.conf"
+    printf '#!/usr/bin/env bash\nif [ "${1:-}" = "cp" ]; then\n    echo "fake sudo cp failure" >&2\n    exit 1\nfi\nexec "$@"\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/sudo"
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        if backup_file_manifest_aware "$2/etc/demo.conf" "demo" > "$2/aware.out" 2> "$2/aware.err"; then
+            echo "CUSTOM" > "$2/etc/demo.conf"
+            echo 0 > "$2/aware.rc"
+        else
+            echo $? > "$2/aware.rc"
+        fi
+        exit 0
+    '
+
+    local rc_val
+    rc_val="$(cat "$sandbox/aware.rc")"
+    if [ "$rc_val" != "0" ]; then
+        ok
+    else
+        fail "backup cp failure: backup_file_manifest_aware must return nonzero (got 0)"
+    fi
+    : >> "$sandbox/log.txt"
+    local combined=""
+    combined="$(cat "$sandbox/aware.out" "$sandbox/aware.err" "$sandbox/log.txt" 2> /dev/null || true)"
+    assert_contains "Failed to back up" "$combined" "backup cp failure: honest failure diagnostic"
+    assert_no_match_in_files 'Backed up existing file' "backup cp failure: no Backed up success claim" "$sandbox/aware.out" "$sandbox/aware.err" "$sandbox/log.txt"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "backup cp failure: target unchanged (caller did not overwrite)"
+    local record_count="-1"
+    if [ -f "$sandbox/manifest/install-manifest.json" ]; then
+        record_count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json" 2> /dev/null || echo parse-failed)"
+    else
+        record_count="0"
+    fi
+    assert_eq "0" "$record_count" "backup cp failure: no manifest record (no bogus backup_path)"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 test_restore_existing
@@ -1181,6 +1352,8 @@ test_list_backup_ls_failure
 test_list_raw_utf8_ascii_locale
 test_list_write_failures
 test_list_bom_manifest
+test_corrupt_manifest_writers_fail_closed
+test_backup_cp_failure_fails_closed
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed"

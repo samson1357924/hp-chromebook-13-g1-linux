@@ -141,7 +141,9 @@ install_autofix_service() {
     backup_file_manifest_aware "$installed_script" "graphics"
     sudo install -Dm755 "$SCRIPT_DIR/fix-graphics.sh" "$installed_script"
     # Ensure manifest records it (backup_file_manifest_aware may have already added, but ensure idempotent)
-    if ! manifest_has_target "$installed_script" 2> /dev/null; then
+    # No stderr suppression: a corrupt manifest must surface (M1) and
+    # manifest_add_entry below then fails closed.
+    if ! manifest_has_target "$installed_script"; then
         manifest_add_entry "$installed_script" "graphics" "$existed_script"
     fi
 
@@ -164,11 +166,17 @@ WantedBy=graphical.target
 SERVICE_EOF
 
     sudo chmod 644 "$service_file"
-    if ! manifest_has_target "$service_file" 2> /dev/null; then
+    if ! manifest_has_target "$service_file"; then
         manifest_add_entry "$service_file" "graphics" "0"
     fi
-    # Record service state before enabling
-    manifest_add_service "chell-cdclk-fix.service" "graphics" 2> /dev/null || true
+    # Record service state before enabling. m9: failures are logged, not
+    # silently swallowed. Continuing (with the warning) is safe here, not
+    # an ownership shortcut: systemctl cat finds the unit file written
+    # just above even before daemon-reload, so a cat failure is
+    # exceptional, and the supported graphics uninstall does not rely on
+    # this record — it hardcodes disable/stop plus rm of the service
+    # file (see uninstall_graphics).
+    manifest_add_service "chell-cdclk-fix.service" "graphics" || log_warn "Pre-install state of chell-cdclk-fix.service was not recorded; rollback will not restore it."
     sudo systemctl daemon-reload 2> /dev/null || true
     sudo systemctl enable chell-cdclk-fix.service 2> /dev/null || true
     log_success "Enabled chell-cdclk-fix.service to automate CDCLK elevation on boot (installed to $installed_script)."

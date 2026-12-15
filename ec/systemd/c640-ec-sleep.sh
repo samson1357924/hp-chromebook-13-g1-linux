@@ -159,9 +159,24 @@ case "${1}" in
                     snapshot=/run/c640-battery-limit/limit
                     if [ ! -f "${snapshot}" ] || [ -L "${snapshot}" ] || ! printf '%s\n' "${limit}" | cmp -s - "${snapshot}"; then
                         printf '%s\n' "c640-ec-sleep: captured limit is missing, unreadable, or does not match configured limit '${limit}'; skipping resume evaluation so the active daemon remains authoritative" >&2
-                    elif ! /usr/local/bin/c640-ec-control battery-eval "${limit}"; then
-                        # Surface failures to the journal, but never fail the hook.
-                        echo "c640-ec-sleep: battery-eval failed (limit ${limit}%); charge state not confirmed on resume" >&2
+                    elif ! /usr/bin/systemctl is-active --quiet c640-battery-limit.service; then
+                        : # service stopped since the initial gate while parsing; stand down (see header)
+                    else
+                        # Bound the evaluation with timeout(1) when
+                        # available (TERM after 10s, KILL after 2s grace);
+                        # a timeout is an ordinary eval failure below.
+                        # The hook still always exits 0. The internal
+                        # flag keeps the CLI will-reapply guidance quiet.
+                        eval_rc=0
+                        if command -v timeout > /dev/null 2>&1; then
+                            C640_BATTERY_EVAL_INTERNAL=1 timeout -k 2s 10s /usr/local/bin/c640-ec-control battery-eval "${limit}" || eval_rc=$?
+                        else
+                            C640_BATTERY_EVAL_INTERNAL=1 /usr/local/bin/c640-ec-control battery-eval "${limit}" || eval_rc=$?
+                        fi
+                        if [ "${eval_rc}" -ne 0 ]; then
+                            # Surface failures to the journal, but never fail the hook.
+                            echo "c640-ec-sleep: battery-eval failed (limit ${limit}%); charge state not confirmed on resume" >&2
+                        fi
                     fi
                 fi
             fi

@@ -16,16 +16,39 @@ MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
 manifest_has_target() {
-    # $1=target; returns 0 if already tracked in the manifest, 1 otherwise
+    # $1=target; returns 0 if already tracked in the manifest, 1 if not
+    # tracked (or no manifest exists yet), 2 if the manifest exists but
+    # is corrupt/unreadable. Corrupt manifests are fail-closed (M1): the
+    # original bytes are preserved, a diagnostic copy is written next to
+    # the manifest when writable, and the failure is reported on stderr.
     [ -f "$MANIFEST_FILE" ] || return 1
+    local rc=0
     python3 -c '
-import json, sys, os
+import datetime, json, os, shutil, sys
 mp, t = sys.argv[1], sys.argv[2]
 if not os.path.exists(mp):
     sys.exit(1)
-d = json.load(open(mp))
-sys.exit(0 if any(r.get("target") == t for r in d.get("records", [])) else 1)
-' "$MANIFEST_FILE" "$1" 2> /dev/null || return 1
+def fail(err):
+    diag = ""
+    try:
+        diag = mp + ".corrupt." + datetime.datetime.now().strftime("%Y%m%d%H%M%S%f")
+        shutil.copyfile(mp, diag)
+    except Exception:
+        diag = ""
+    suffix = "; diagnostic copy written to " + diag if diag else "; no diagnostic copy could be written"
+    print("ERROR: install manifest " + mp + " is corrupt/unreadable (" + str(err) + "); refusing to rely on it and preserving its original bytes" + suffix + ".", file=sys.stderr)
+    sys.exit(2)
+try:
+    with open(mp, encoding="utf-8") as f:
+        d = json.load(f)
+except Exception as e:
+    fail(e)
+if not isinstance(d, dict) or not isinstance(d.get("records", []), list):
+    fail("manifest is not a JSON object with a records list")
+records = d.get("records", [])
+sys.exit(0 if any(isinstance(r, dict) and r.get("target") == t for r in records) else 1)
+' "$MANIFEST_FILE" "$1" || rc=$?
+    return "$rc"
 }
 
 backup_file_manifest_aware() {
@@ -41,14 +64,25 @@ backup_file_manifest_aware() {
         existed=1
     fi
 
-    if [ "$force" != "1" ] && manifest_has_target "$target"; then
-        log_info "Reinstall: keeping original backup for $target"
-        return 0
+    if [ "$force" != "1" ]; then
+        local has_rc=0
+        manifest_has_target "$target" || has_rc=$?
+        if [ "$has_rc" -eq 0 ]; then
+            log_info "Reinstall: keeping original backup for $target"
+            return 0
+        fi
+        if [ "$has_rc" -ne 1 ]; then
+            # Corrupt manifest (rc 2): fail closed instead of recording
+            # over it (M1). manifest_has_target already reported the
+            # preserved original bytes and any diagnostic copy.
+            log_error "Install manifest $MANIFEST_FILE is corrupt/unreadable; refusing to back up or record $target. Repair the manifest, then retry."
+            return 1
+        fi
     fi
 
     BACKUP_LAST_PATH=""
     backup_file "$target" || return 1
-    manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}"
+    manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}" || return 1
 }
 
 backup_meson_install_plan() {
@@ -77,7 +111,7 @@ backup_meson_install_plan() {
     skip_prefixes="${CROS_ENABLEMENT_INSTALLED_TESTS_PREFIXES:-/usr/libexec/installed-tests/ /usr/share/installed-tests/}"
     while IFS= read -r dest; do
         [ -z "$dest" ] && continue
-        backup_file_manifest_aware "$dest" "$component"
+        backup_file_manifest_aware "$dest" "$component" || return 1
     done < <(python3 -c '
 import json, sys
 plan = json.load(open(sys.argv[1]))
@@ -97,7 +131,13 @@ manifest_add_service() {
         log_dryrun "Would record service state: $1"
         return 0
     }
-    systemctl cat "$1" > /dev/null 2>&1 || return 0
+    # m9: a unit that systemctl cannot cat has no recordable pre-install
+    # state; failing loudly (here and at callers) beats silently skipping
+    # the record rollback would need.
+    if ! systemctl cat "$1" > /dev/null 2>&1; then
+        log_warn "Could not read unit '$1' with systemctl cat; not recording its pre-install service state in $MANIFEST_FILE (rollback will not restore it)."
+        return 1
+    fi
     local enabled active unit_file_state=""
     if unit_file_state="$(systemctl is-enabled "$1" 2> /dev/null)"; then
         enabled=1
@@ -107,20 +147,35 @@ manifest_add_service() {
     systemctl is-active "$1" > /dev/null 2>&1 && active=1 || active=0
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c '
-import json, sys, os
+import datetime, json, os, shutil, sys
 mp, name, comp, enabled, active, unit_file_state = sys.argv[1:7]
+def fail(err):
+    diag = ""
+    try:
+        diag = mp + ".corrupt." + datetime.datetime.now().strftime("%Y%m%d%H%M%S%f")
+        shutil.copyfile(mp, diag)
+    except Exception:
+        diag = ""
+    suffix = "; diagnostic copy written to " + diag if diag else "; no diagnostic copy could be written"
+    print("ERROR: install manifest " + mp + " is corrupt/unreadable (" + str(err) + "); refusing to modify it and preserving its original bytes" + suffix + ".", file=sys.stderr)
+    sys.exit(1)
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(mp):
     try:
-        with open(mp) as f:
+        with open(mp, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
-        pass
+    except Exception as e:
+        fail(e)
+    if not isinstance(data, dict):
+        fail("manifest is not a JSON object")
+    for key in ("records", "services", "groups"):
+        if not isinstance(data.get(key, []), list):
+            fail("manifest " + key + " is not a list")
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-if not any(s.get("name") == name and s.get("component") == comp for s in data["services"]):
+if not any(isinstance(s, dict) and s.get("name") == name and s.get("component") == comp for s in data["services"]):
     service = {
         "name": name, "component": comp,
         "was_enabled": enabled == "1", "was_active": active == "1"
@@ -129,9 +184,19 @@ if not any(s.get("name") == name and s.get("component") == comp for s in data["s
         service["unit_file_state"] = unit_file_state
     data["services"].append(service)
 tmp = mp + ".tmp"
-with open(tmp, "w") as f:
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp, mp)
+try:
+    dir_fd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except OSError:
+    pass
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" "$unit_file_state"
 }
 
@@ -152,28 +217,53 @@ manifest_add_group() {
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c '
-import json, sys, os
+import datetime, json, os, shutil, sys
 mp, group, user, comp, member = sys.argv[1:6]
+def fail(err):
+    diag = ""
+    try:
+        diag = mp + ".corrupt." + datetime.datetime.now().strftime("%Y%m%d%H%M%S%f")
+        shutil.copyfile(mp, diag)
+    except Exception:
+        diag = ""
+    suffix = "; diagnostic copy written to " + diag if diag else "; no diagnostic copy could be written"
+    print("ERROR: install manifest " + mp + " is corrupt/unreadable (" + str(err) + "); refusing to modify it and preserving its original bytes" + suffix + ".", file=sys.stderr)
+    sys.exit(1)
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(mp):
     try:
-        with open(mp) as f:
+        with open(mp, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
-        pass
+    except Exception as e:
+        fail(e)
+    if not isinstance(data, dict):
+        fail("manifest is not a JSON object")
+    for key in ("records", "services", "groups"):
+        if not isinstance(data.get(key, []), list):
+            fail("manifest " + key + " is not a list")
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-if not any(g.get("group") == group and g.get("user") == user and g.get("component") == comp for g in data["groups"]):
+if not any(isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp for g in data["groups"]):
     data["groups"].append({
         "group": group, "user": user, "component": comp,
         "was_member": member == "1"
     })
 tmp = mp + ".tmp"
-with open(tmp, "w") as f:
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp, mp)
+try:
+    dir_fd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except OSError:
+    pass
 ' "$MANIFEST_FILE" "$1" "$2" "$3" "$was_member"
 }
 
@@ -227,13 +317,24 @@ import json, sys, os
 mp, group, user, comp = sys.argv[1:5]
 if not os.path.exists(mp):
     sys.exit(0)
-d = json.load(open(mp))
+with open(mp, encoding="utf-8") as f:
+    d = json.load(f)
 d.setdefault("groups", [])
-d["groups"] = [g for g in d["groups"] if not (g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
+d["groups"] = [g for g in d["groups"] if not (isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp)]
 tmp = mp + ".tmp"
-with open(tmp, "w") as f:
+with open(tmp, "w", encoding="utf-8") as f:
     json.dump(d, f, indent=2)
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp, mp)
+try:
+    dir_fd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except OSError:
+    pass
 ' "$MANIFEST_FILE" "$1" "$2" "$3"
 }
 
@@ -274,9 +375,11 @@ if os.path.exists(mp):
     try:
         with open(mp, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
+    except Exception as e:
+        print("ERROR: install manifest " + mp + " is corrupt/unreadable (" + str(e) + "); refusing to modify it and preserving its original bytes.", file=sys.stderr)
         sys.exit(1)
 if not isinstance(data, dict):
+    print("ERROR: install manifest " + mp + " is not a JSON object; refusing to modify it and preserving its original bytes.", file=sys.stderr)
     sys.exit(1)
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
@@ -293,7 +396,17 @@ else:
 tmp = mp + ".tmp"
 with open(tmp, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp, mp)
+try:
+    dir_fd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except OSError:
+    pass
 ' "$MANIFEST_FILE" "${1:-0}" "${2:-0}" "${3:-0}"
 }
 
@@ -392,10 +505,23 @@ backup_file() {
 
     if [ -e "$target" ] || [ -L "$target" ]; then
         local timestamp
-        timestamp="$(date '+%Y%m%d_%H%M%S%N')"
+        timestamp="$(date '+%Y%m%d_%H%M%S%N')" || return 1
         local backup_path="$BACKUP_BASE_DIR/$timestamp$target"
-        sudo mkdir -p "$(dirname "$backup_path")"
-        sudo cp -a "$target" "$backup_path"
+        # Every command here is guarded: backup_file is called in tested
+        # contexts (`backup_file "$target" || return 1` in
+        # backup_file_manifest_aware), which suppresses set -e inside
+        # this body, so an unchecked mkdir/cp failure would otherwise
+        # fall through to the success log and record a nonexistent
+        # backup_path while callers overwrite the target.
+        if ! sudo mkdir -p "$(dirname "$backup_path")"; then
+            log_error "Failed to create backup directory for $target (at $backup_path); refusing to continue without a backup."
+            return 1
+        fi
+        if ! sudo cp -a "$target" "$backup_path"; then
+            sudo rm -f "$backup_path" 2> /dev/null || true
+            log_error "Failed to back up $target to $backup_path; refusing to continue without a backup (the partial copy was removed)."
+            return 1
+        fi
         log_info "Backed up existing file: $target -> $backup_path"
         BACKUP_LAST_PATH="$backup_path"
     fi
@@ -427,7 +553,7 @@ manifest_add_entry() {
         return 1
     fi
     sudo python3 -c '
-import json, sys, os
+import datetime, json, os, shutil, sys
 manifest_path = sys.argv[1]
 target = sys.argv[2]
 comp = sys.argv[3]
@@ -435,19 +561,35 @@ existing = sys.argv[4] == "1"
 ts = sys.argv[5]
 bp = sys.argv[6] if len(sys.argv) > 6 else ""
 
+def fail(err):
+    diag = ""
+    try:
+        diag = manifest_path + ".corrupt." + datetime.datetime.now().strftime("%Y%m%d%H%M%S%f")
+        shutil.copyfile(manifest_path, diag)
+    except Exception:
+        diag = ""
+    suffix = "; diagnostic copy written to " + diag if diag else "; no diagnostic copy could be written"
+    print("ERROR: install manifest " + manifest_path + " is corrupt/unreadable (" + str(err) + "); refusing to modify it and preserving its original bytes" + suffix + ".", file=sys.stderr)
+    sys.exit(1)
+
 data = {"version":"2.0","records":[],"services":[],"groups":[]}
 if os.path.exists(manifest_path):
     try:
-        with open(manifest_path, "r") as f:
+        with open(manifest_path, encoding="utf-8") as f:
             data = json.load(f)
-    except Exception:
-        data = {"version":"2.0","records":[],"services":[],"groups":[]}
+    except Exception as e:
+        fail(e)
+    if not isinstance(data, dict):
+        fail("manifest is not a JSON object")
+    for key in ("records", "services", "groups"):
+        if not isinstance(data.get(key, []), list):
+            fail("manifest " + key + " is not a list")
 
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-data["records"] = [r for r in data["records"] if r.get("target") != target]
+data["records"] = [r for r in data["records"] if not (isinstance(r, dict) and r.get("target") == target)]
 data["records"].append({
     "target": target,
     "component": comp,
@@ -457,9 +599,19 @@ data["records"].append({
 })
 
 tmp_manifest = manifest_path + ".tmp"
-with open(tmp_manifest, "w") as f:
+with open(tmp_manifest, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp_manifest, manifest_path)
+try:
+    dir_fd = os.open(os.path.dirname(manifest_path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except OSError:
+    pass
 ' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}"
 }
 
@@ -657,9 +809,19 @@ if deferred_unit:
             print(f"Could not restore {deferred_unit}: {detail}. Record retained; run sudo systemctl daemon-reload and restore the recorded service state, then retry uninstall.", file=sys.stderr)
             rollback_partial = True
     data["services"] = kept_services
-with open(tmp_manifest, "w") as f:
+with open(tmp_manifest, "w", encoding="utf-8") as f:
     json.dump(data, f, indent=2)
+    f.flush()
+    os.fsync(f.fileno())
 os.replace(tmp_manifest, manifest_path)
+try:
+    dir_fd = os.open(os.path.dirname(manifest_path) or ".", os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+except OSError:
+    pass
 if deferred_unit and rollback_partial:
     sys.exit(1)
 ' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" "$deferred_unit" || py_rc=$?

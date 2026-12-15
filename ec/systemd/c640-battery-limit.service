@@ -35,12 +35,17 @@ ExecStart=/bin/bash -c 'exec /usr/local/bin/c640-ec-control battery-daemon "${BA
 # Restore-to-auto on stop is best-effort: the `-` prefix means a
 # battery-full failure here must not fail the stop/restart
 # (battery-full errors are still journalled by the command itself).
-# On a normal stop ExecStop runs first, then the daemon's TERM trap
-# makes a final restore attempt; ExecStop also covers stops where
-# the main process has already exited. TimeoutStopSec bounds each
-# phase separately (the ExecStop run and the trap restore), not the
-# total stop time.
+# Stop-time restoration is attempted by the ExecStop trap run and by
+# the final ExecStopPost after the main process exits; both are
+# best-effort (`-`), so stop/restart success is not proof that auto
+# was confirmed, and failures are journalled. On a normal stop
+# ExecStop runs first, then the daemon's TERM trap makes another
+# restore attempt; ExecStop/ExecStopPost also cover stops where the
+# main process has already exited. TimeoutStopSec bounds each phase
+# separately (each stop command and the trap restore), not the total
+# stop time.
 ExecStop=-/usr/local/bin/c640-ec-control battery-full
+ExecStopPost=-/usr/local/bin/c640-ec-control battery-full
 TimeoutStopSec=30s
 Restart=always
 RestartSec=5

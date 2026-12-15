@@ -36,11 +36,12 @@ battery_pct_normalize() {
 }
 
 # EnvironmentFile classifier for the dedicated c640-battery-limit file
-# (F2, Option A: single-line subset only). Input is $ENVFILE_CONTENT
-# (read by the caller via sudo cat; bash command substitution strips
-# trailing newlines and cannot carry NUL bytes, so callers pre-check
-# NULs by byte count before classifying). Outputs are globals, reset
-# on entry:
+# (F2, Option A: single-line subset only). Input is $ENVFILE_CONTENT,
+# obtained by the caller from a single privileged O_NOFOLLOW snapshot
+# read (sudo python3) that rejects NUL bytes, invalid UTF-8, U+FEFF and
+# Unicode noncharacters before classifying, because bash command
+# substitution strips trailing newlines and cannot carry NUL bytes.
+# Outputs are globals, reset on entry:
 #   ENVFILE_REJECT    "" or "line N: <reason>" for the first reject
 #   ENVFILE_PRESERVED safe lines, each LF-terminated and CR-stripped,
 #                     in original order/content (BATTERY_LIMIT lines
@@ -215,7 +216,10 @@ install_ec_tools() {
     local bin_src="$ROOT_DIR/scripts/c640-ec-control.sh"
 
     log_step 1 3 "Installing c640-ec-control to $bin_dst..."
-    backup_file_manifest_aware "$bin_dst" "ec"
+    if ! backup_file_manifest_aware "$bin_dst" "ec"; then
+        log_error "Install manifest could not be updated for $bin_dst (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
+        return 1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install -D -m 0755 $bin_src -> $bin_dst"
     else
@@ -230,7 +234,10 @@ install_ec_tools() {
     local lib_files=("logger.sh" "syscheck.sh")
     for lib in "${lib_files[@]}"; do
         local lib_dst="$lib_dst_dir/$lib"
-        backup_file_manifest_aware "$lib_dst" "ec"
+        if ! backup_file_manifest_aware "$lib_dst" "ec"; then
+            log_error "Install manifest could not be updated for $lib_dst (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
+            return 1
+        fi
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Install -D -m 0644 $ROOT_DIR/lib/$lib -> $lib_dst"
         else
@@ -242,7 +249,10 @@ install_ec_tools() {
     # Deploy bundled ectool if the user placed one in ec/bin/ (optional)
     if [ -f "$ROOT_DIR/ec/bin/ectool" ]; then
         local ectool_dst="/usr/local/bin/ectool"
-        backup_file_manifest_aware "$ectool_dst" "ec"
+        if ! backup_file_manifest_aware "$ectool_dst" "ec"; then
+            log_error "Install manifest could not be updated for $ectool_dst (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
+            return 1
+        fi
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Install -D -m 0755 $ROOT_DIR/ec/bin/ectool -> $ectool_dst"
         else
@@ -255,8 +265,14 @@ install_ec_tools() {
     local udev_dst="/etc/udev/rules.d/60-cros-ec.rules"
     local udev_kbd_dst="/etc/udev/rules.d/61-chromeos-kbd-backlight.rules"
     local udev_kbd_src="$SCRIPT_DIR/61-chromeos-kbd-backlight.rules"
-    backup_file_manifest_aware "$udev_dst" "ec"
-    backup_file_manifest_aware "$udev_kbd_dst" "ec"
+    if ! backup_file_manifest_aware "$udev_dst" "ec"; then
+        log_error "Install manifest could not be updated for $udev_dst (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
+        return 1
+    fi
+    if ! backup_file_manifest_aware "$udev_kbd_dst" "ec"; then
+        log_error "Install manifest could not be updated for $udev_kbd_dst (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
+        return 1
+    fi
     log_step 3 3 "Installing udev rules for /dev/cros_ec and kbd_backlight..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install 60-cros-ec.rules and 61-chromeos-kbd-backlight.rules"
@@ -283,7 +299,10 @@ install_ec_tools() {
                 local was_member=0
                 id -nG "$real_user" 2> /dev/null | tr ' ' '\n' | grep -qx "plugdev" && was_member=1
                 sudo usermod -aG plugdev "$real_user" || true
-                manifest_add_group "plugdev" "$real_user" "ec" "$was_member"
+                if ! manifest_add_group "plugdev" "$real_user" "ec" "$was_member"; then
+                    log_error "Install manifest could not record plugdev membership for $real_user (corrupt/unreadable manifest?); aborting install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh."
+                    return 1
+                fi
             else
                 log_warn "User '$real_user' does not exist; skipping plugdev membership."
             fi
@@ -320,7 +339,7 @@ enable_battery_service() {
     local pct=""
     if ! pct="$(battery_pct_normalize "$pct_raw")"; then
         log_error "Battery limit must be 20-95 (got: $pct_raw)."
-        exit 1
+        return 1
     fi
     log_section "Enabling ${pct}% Battery Protection Service & Sleep Hook"
     local srv_dst="/etc/systemd/system/c640-battery-limit.service"
@@ -336,6 +355,8 @@ enable_battery_service() {
     local envfile_new_content=""
     local envfile_readback_norm=""
     local envfile_snapshot=""
+    local envfile_token=""
+    local saved_envfile_traps=""
     local envfile_existed=0
     local envfile_restore_path=""
     local verify_ok=1
@@ -393,10 +414,43 @@ enable_battery_service() {
     }
 
     cleanup_envfile_backup() {
+        # Remove the private recovery copy after a successful rewrite or
+        # restore. Failures are warned about with the retained path
+        # (m5) instead of being silently swallowed; cleanup itself never
+        # fails the step.
         local backup_dir="$1"
         [ -n "$backup_dir" ] || return 0
-        sudo rm -f "$backup_dir/original" 2> /dev/null || true
-        sudo rmdir "$backup_dir" 2> /dev/null || true
+        if ! sudo rm -f "$backup_dir/original" 2> /dev/null; then
+            log_warn "Could not remove temporary EnvFile backup $backup_dir/original; the recovery copy is retained — remove it manually: sudo rm -f $backup_dir/original && sudo rmdir $backup_dir"
+            return 0
+        fi
+        if ! sudo rmdir "$backup_dir" 2> /dev/null; then
+            log_warn "Could not remove temporary EnvFile backup directory $backup_dir; retained (it may be non-empty) — remove it manually if empty: sudo rmdir $backup_dir"
+        fi
+        return 0
+    }
+
+    envfile_rewrite_trap_handler() {
+        # Interrupt cleanup for the EnvFile rewrite window (m5): remove
+        # the temp file, report any retained recovery copy, and exit
+        # with the interrupting signal's status (or the status the
+        # script was already exiting with, for the EXIT trap).
+        local trap_code="${1:-$?}"
+        trap - EXIT INT TERM
+        if [ -n "${envfile_tmp:-}" ]; then
+            sudo rm -f "$envfile_tmp" 2> /dev/null || true
+        fi
+        if [ -n "${envfile_backup_dir:-}" ] && sudo test -f "$envfile_backup_dir/original" 2> /dev/null; then
+            log_error "Interrupted during $default_file rewrite; recovery copy retained at $envfile_backup_dir/original (private directory $envfile_backup_dir); restore it manually if $default_file is missing or wrong."
+        fi
+        exit "$trap_code"
+    }
+
+    restore_envfile_traps() {
+        trap - EXIT INT TERM
+        if [ -n "$saved_envfile_traps" ]; then
+            eval "$saved_envfile_traps"
+        fi
     }
 
     # Preflight BEFORE any backup/mutation: both sources must exist,
@@ -426,18 +480,22 @@ enable_battery_service() {
     # validates bytes/UTF-8. A final sentinel preserves trailing blank
     # lines through command substitution.
     if ! envfile_snapshot="$(sudo python3 -c '
-import os, stat, sys
+import hashlib, os, stat, sys
 p = sys.argv[1]
 try:
     st = os.lstat(p)
 except FileNotFoundError:
     print("ABSENT")
     raise SystemExit(0)
+except OSError as e:
+    print("ERROR:probe failed: " + str(e))
+    raise SystemExit(4)
 if not stat.S_ISREG(st.st_mode):
     print("ERROR:target is not a regular file")
     raise SystemExit(3)
 try:
     fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fst = os.fstat(fd)
     with os.fdopen(fd, "rb") as f:
         data = f.read()
 except OSError as e:
@@ -447,20 +505,34 @@ if b"\0" in data:
     print("ERROR:NUL byte present")
     raise SystemExit(5)
 try:
-    data.decode("utf-8", errors="strict")
+    text = data.decode("utf-8", errors="strict")
 except UnicodeDecodeError as e:
     print("ERROR:invalid UTF-8: " + str(e))
     raise SystemExit(6)
-sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
+for ch in text:
+    cp = ord(ch)
+    if cp == 0xFEFF or 0xFDD0 <= cp <= 0xFDEF or (cp & 0xFFFE) == 0xFFFE:
+        print("ERROR:unsupported Unicode character U+%04X present" % cp)
+        raise SystemExit(7)
+token = "%d %d %d %d %s" % (fst.st_dev, fst.st_ino, len(data), fst.st_mtime_ns, hashlib.sha256(data).hexdigest())
+sys.stdout.buffer.write(("TOKEN " + token + "\n").encode() + b"PRESENT:" + data + b"\x01")
 ' "$default_file")"; then
         ENVFILE_REJECT="privileged probe/read failed: ${envfile_snapshot:-no diagnostic}"
     elif [ "$envfile_snapshot" = "ABSENT" ]; then
         envfile_existed=0
-    elif [[ "$envfile_snapshot" == PRESENT:*$'\001' ]]; then
+        envfile_token="absent"
+    elif [[ "$envfile_snapshot" == TOKEN\ *$'\n'PRESENT:* ]]; then
         envfile_existed=1
-        ENVFILE_CONTENT="${envfile_snapshot#PRESENT:}"
-        ENVFILE_CONTENT="${ENVFILE_CONTENT%$'\001'}"
-        envfile_classify
+        envfile_token="${envfile_snapshot%%$'\n'*}"
+        envfile_token="${envfile_token#TOKEN }"
+        envfile_snapshot="${envfile_snapshot#*$'\n'}"
+        if [[ "$envfile_snapshot" == PRESENT:*$'\001' ]]; then
+            ENVFILE_CONTENT="${envfile_snapshot#PRESENT:}"
+            ENVFILE_CONTENT="${ENVFILE_CONTENT%$'\001'}"
+            envfile_classify
+        else
+            ENVFILE_REJECT="privileged probe returned invalid result"
+        fi
     else
         ENVFILE_REJECT="privileged probe returned invalid result"
     fi
@@ -470,7 +542,10 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
     fi
 
     # Deploy system-sleep hook for instant resume protection
-    backup_file_manifest_aware "$sleep_dst" "ec"
+    if ! backup_file_manifest_aware "$sleep_dst" "ec"; then
+        log_error "Install manifest could not be updated for $sleep_dst (corrupt/unreadable manifest?); aborting battery-service install before deploying the resume hook. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-battery-limit $pct."
+        return 1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Install -D -m 0755 $sleep_src -> $sleep_dst"
     else
@@ -481,8 +556,14 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         log_success "Installed $sleep_dst (resume hook)"
     fi
 
-    backup_file_manifest_aware "$srv_dst" "ec"
-    backup_file_manifest_aware "$default_file" "ec"
+    if ! backup_file_manifest_aware "$srv_dst" "ec"; then
+        log_error "Install manifest could not be updated for $srv_dst (corrupt/unreadable manifest?); aborting battery-service install before deploying the service unit. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-battery-limit $pct."
+        return 1
+    fi
+    if ! backup_file_manifest_aware "$default_file" "ec"; then
+        log_error "Install manifest could not be updated for $default_file (corrupt/unreadable manifest?); aborting battery-service install before rewriting the EnvFile. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-battery-limit $pct."
+        return 1
+    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Deploy and enable $srv_dst with BATTERY_LIMIT=$pct"
         log_dryrun "Write BATTERY_LIMIT=$pct to $default_file via atomic replace (privileged temp mode 0600), preserving safe lines and dropping existing BATTERY_LIMIT lines"
@@ -494,18 +575,27 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # Atomic same-directory replace (F2): the new content is the
         # validated preserved safe lines plus exactly one canonical
         # BATTERY_LIMIT line, written to a temp file in the same
-        # directory, chmodded to root-only 0600, then mv'd over the target.
-        # This also tightens pre-existing configs to 0600. No in-place
-        # sed/append ever touches exotic content, and a failure before
-        # the mv leaves the original file untouched.
+        # directory (chmodded to root-only 0600 before writing, fsynced),
+        # token-rechecked against the validated snapshot (m4), then
+        # mv'd over the target. This also tightens pre-existing configs
+        # to 0600. No in-place sed/append ever touches exotic content,
+        # and a failure before the mv leaves the original file untouched.
         envfile_new_content="${ENVFILE_PRESERVED}BATTERY_LIMIT=${pct}"$'\n'
         if ! envfile_tmp="$(sudo mktemp "${default_file}.c640-tmp.XXXXXX")"; then
             log_error "BATTERY_LIMIT=$pct not written to $default_file: could not create a secure same-directory temporary file; original file was not modified."
             return 1
         fi
+        # Rewrite window (m5): on interrupt/exit, clean the temp file and
+        # report any retained recovery copy. Prior traps are restored on
+        # every normal exit from this window below.
+        saved_envfile_traps="$(trap -p EXIT INT TERM 2> /dev/null || true)"
+        trap 'envfile_rewrite_trap_handler 130' INT
+        trap 'envfile_rewrite_trap_handler 143' TERM
+        trap 'envfile_rewrite_trap_handler' EXIT
         if [ "$envfile_existed" = "1" ]; then
             if ! envfile_backup_dir="$(sudo mktemp -d "${default_file}.c640-backup.XXXXXX")"; then
                 [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+                restore_envfile_traps
                 log_error "BATTERY_LIMIT=$pct not written to $default_file: could not create a private backup directory; original was not modified."
                 return 1
             fi
@@ -513,27 +603,104 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
             if ! sudo cp -p "$default_file" "$envfile_backup"; then
                 [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
                 cleanup_envfile_backup "$envfile_backup_dir"
+                restore_envfile_traps
                 log_error "BATTERY_LIMIT=$pct not written to $default_file: could not preserve the original file and mode; original was not modified."
                 return 1
             fi
         fi
-        if ! printf '%s' "$envfile_new_content" | sudo tee "$envfile_tmp" > /dev/null; then
-            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
-            cleanup_envfile_backup "$envfile_backup_dir"
-            log_error "BATTERY_LIMIT=$pct not written to $default_file: the atomic temporary file could not be written; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
-            return 1
-        fi
+        # n12: restrict the temp file to 0600 BEFORE writing any content
+        # into it (mktemp already creates it 0600; this also pins the mode
+        # if mktemp defaults ever change).
         if ! sudo chmod 0600 "$envfile_tmp"; then
             [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
             cleanup_envfile_backup "$envfile_backup_dir"
+            restore_envfile_traps
             log_error "BATTERY_LIMIT=$pct not written to $default_file: temporary-file mode could not be set to root-only 0600; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
+            return 1
+        fi
+        if ! printf '%s' "$envfile_new_content" | sudo tee "$envfile_tmp" > /dev/null; then
+            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            cleanup_envfile_backup "$envfile_backup_dir"
+            restore_envfile_traps
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: the atomic temporary file could not be written; the original file was not modified. Fix the permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
+            return 1
+        fi
+        # n11: fsync the temp file before the rename-replace.
+        if ! sudo python3 -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDWR)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+' "$envfile_tmp"; then
+            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            cleanup_envfile_backup "$envfile_backup_dir"
+            restore_envfile_traps
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: the atomic temporary file could not be synced to disk; the original file was not modified. Fix the reported permission/storage problem and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
+            return 1
+        fi
+        # m4 TOCTOU: recheck the snapshot token (device/inode/size/
+        # mtime_ns/sha256 of the opened O_NOFOLLOW bytes, or absence)
+        # immediately before the rename-replace. A mismatch means the
+        # target changed since validation; abort without overwriting.
+        local envfile_token_check=""
+        if ! envfile_token_check="$(sudo python3 -c '
+import errno, hashlib, os, stat, sys
+p, expected = sys.argv[1], sys.argv[2]
+try:
+    st = os.lstat(p)
+except OSError as e:
+    if e.errno == errno.ENOENT and expected == "absent":
+        raise SystemExit(0)
+    if e.errno == errno.ENOENT:
+        print("TOKEN-MISMATCH: file existed at snapshot but is now absent")
+        raise SystemExit(3)
+    print("ERROR:token recheck failed: " + str(e))
+    raise SystemExit(4)
+if expected == "absent":
+    print("TOKEN-MISMATCH: file was absent at snapshot but now exists")
+    raise SystemExit(3)
+if not stat.S_ISREG(st.st_mode):
+    print("TOKEN-MISMATCH: target is no longer a regular file")
+    raise SystemExit(3)
+try:
+    fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    fst = os.fstat(fd)
+    with os.fdopen(fd, "rb") as f:
+        data = f.read()
+except OSError as e:
+    print("ERROR:token recheck failed: " + str(e))
+    raise SystemExit(4)
+actual = "%d %d %d %d %s" % (fst.st_dev, fst.st_ino, len(data), fst.st_mtime_ns, hashlib.sha256(data).hexdigest())
+if actual != expected:
+    print("TOKEN-MISMATCH: target changed since the validated snapshot")
+    raise SystemExit(3)
+' "$default_file" "$envfile_token")"; then
+            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            cleanup_envfile_backup "$envfile_backup_dir"
+            restore_envfile_traps
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: the file changed since it was validated (${envfile_token_check:-token recheck failed}); refusing to overwrite the changed file, which this installer did not modify. Re-run ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
         if ! sudo mv "$envfile_tmp" "$default_file"; then
             [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
             cleanup_envfile_backup "$envfile_backup_dir"
+            restore_envfile_traps
             log_error "BATTERY_LIMIT=$pct not written to $default_file: atomic replacement failed; the original file was not modified. Resolve the filesystem error and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
+        fi
+        envfile_tmp=""
+        # n11: fsync the containing directory after the rename.
+        if ! sudo python3 -c '
+import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+' "$(dirname "$default_file")"; then
+            log_warn "Could not fsync directory $(dirname "$default_file") after replacing $default_file; the replacement is in place but its durability is unconfirmed."
         fi
         # Readback: strict re-classification of the replaced file (no
         # reject, exactly one BATTERY_LIMIT, normalized value == pct)
@@ -594,15 +761,21 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
                 fi
             fi
             [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
+            restore_envfile_traps
             log_error "BATTERY_LIMIT=$pct written to $default_file but readback verification failed (reject='${ENVFILE_REJECT:-}' count=${ENVFILE_COUNT:-} normalized='${envfile_readback_norm:-}' canonical=$canonical_count total=$total_count); battery protection was not enabled; $envfile_restore_path. Check and repair the file, then rerun ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
         cleanup_envfile_backup "$envfile_backup_dir"
+        envfile_backup_dir=""
+        restore_envfile_traps
         # Record pre-install service state BEFORE enabling: the
         # manifest is first-record-wins, so was_enabled/was_active
         # must snapshot the state before this install enables the
         # unit, or rollback would restore the wrong state.
-        manifest_add_service "c640-battery-limit.service" "ec"
+        if ! manifest_add_service "c640-battery-limit.service" "ec"; then
+            log_error "Could not record the pre-install state of c640-battery-limit.service in install manifest $MANIFEST_FILE (unreadable unit or corrupt/unreadable manifest?); refusing to enable the service because rollback could not restore its prior state. Repair the manifest/unit, then re-run ./ec/install-ec.sh --enable-battery-limit $pct."
+            return 1
+        fi
         if ! sudo systemctl daemon-reload; then
             log_error "BATTERY_LIMIT=$pct written to $default_file but daemon-reload failed; partial install — re-run installer or manually: sudo systemctl daemon-reload"
             return 1
@@ -673,7 +846,7 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # charge state right now. The daemon keeps retrying even
         # if this fails, so it warns (with a success-banner suffix)
         # but must not fail the install.
-        if ! sudo /usr/local/bin/c640-ec-control battery-eval "$pct"; then
+        if ! sudo env C640_BATTERY_EVAL_INTERNAL=1 /usr/local/bin/c640-ec-control battery-eval "$pct"; then
             advisory_ok=0
         fi
         if ! verify_battery_generation "$current_invocation"; then
@@ -1204,7 +1377,10 @@ enable_kbd_follow_idle() {
     fi
     sudo -u "$real_user" mkdir -p "$user_systemd_dir" 2> /dev/null || mkdir -p "$user_systemd_dir" 2> /dev/null || true
     # Install script to /usr/local/bin (track backup/manifest)
-    backup_file_manifest_aware "/usr/local/bin/kbd-follow-idle.sh" "ec"
+    if ! backup_file_manifest_aware "/usr/local/bin/kbd-follow-idle.sh" "ec"; then
+        log_error "Install manifest could not be updated for /usr/local/bin/kbd-follow-idle.sh (corrupt/unreadable manifest?); aborting keyboard follow-idle install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-kbd-follow-idle."
+        return 1
+    fi
     sudo install -D -m 0755 "$script_src" /usr/local/bin/kbd-follow-idle.sh
     # Install user service if present
     if [ -f "$src_dir/kbd-backlight-follow-idle.service" ]; then

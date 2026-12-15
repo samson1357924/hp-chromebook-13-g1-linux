@@ -188,8 +188,15 @@ install_power() {
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # Record pre-install service state so uninstall can restore it.
-        manifest_add_service "thermald" "power"
-        manifest_add_service "tlp" "power"
+        # m9: manifest_add_service now logs and fails when the unit cannot
+        # be read. Continuing (with the warning) is safe here, not an
+        # ownership shortcut: a cat failure means the unit is absent, so
+        # the enable --now below fails too and there is no service state
+        # to record; a corrupt manifest is unreachable at this point
+        # because the bare backup_file_manifest_aware calls above would
+        # already have aborted the install under set -e.
+        manifest_add_service "thermald" "power" || log_warn "Pre-install state of thermald service was not recorded; rollback will not restore it."
+        manifest_add_service "tlp" "power" || log_warn "Pre-install state of tlp service was not recorded; rollback will not restore it."
         sudo systemctl enable --now thermald 2> /dev/null || true
         sudo systemctl enable --now tlp 2> /dev/null || true
     fi

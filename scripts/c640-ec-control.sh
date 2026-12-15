@@ -59,6 +59,25 @@ BATTERY_EVAL_FAIL_REASON=""
 BATTERY_EVAL_DEGRADED_REASON=""
 AC_STATE="unknown"
 
+# Bound every ectool invocation with timeout(1) when available (m5): a
+# hung ectool (blocked on /dev/cros_ec) must fail the chargecontrol call
+# instead of hanging the daemon, the sleep hook, or an interactive
+# command. The production bound is generous; tests may shorten it via
+# the C640_ECTOOL_TIMEOUT_S seam (honored only when seams are allowed,
+# like the other C640_* seams).
+ECTOOL_TIMEOUT_S=10
+if [ "$_C640_SEAMS_ALLOWED" -eq 1 ] && [[ "${C640_ECTOOL_TIMEOUT_S:-}" =~ ^[0-9]{1,3}$ ]]; then
+    _ectool_timeout_candidate=$((10#${C640_ECTOOL_TIMEOUT_S}))
+    if [ "$_ectool_timeout_candidate" -ge 1 ] && [ "$_ectool_timeout_candidate" -le 600 ]; then
+        ECTOOL_TIMEOUT_S="$_ectool_timeout_candidate"
+    fi
+    unset _ectool_timeout_candidate
+fi
+_HAVE_TIMEOUT=0
+if command -v timeout > /dev/null 2>&1; then
+    _HAVE_TIMEOUT=1
+fi
+
 show_help() {
     echo "HP Chromebook 13 G1 ChromeOS Embedded Controller (EC) Control Utility"
     echo ""
@@ -122,9 +141,23 @@ check_ectool() {
     return 1
 }
 
-# Run ectool without sudo if /dev/cros_ec is writable via uaccess/plugdev
+# Run ectool without sudo if /dev/cros_ec is writable via uaccess/plugdev.
+# Bounded by timeout(1) (TERM at ECTOOL_TIMEOUT_S, KILL after a 2s grace)
+# when available (m5); timeout expiry is an ordinary ectool failure for
+# callers. Without timeout(1) the call is unbounded, as before.
+# Sysfs charge_behaviour writes (set_sysfs_charge_behaviour) are NOT
+# timeout-wrapped: they are synchronous kernel/driver writes through
+# echo/sudo tee, and killing sudo tee mid-write (or a password prompt)
+# could leave partial state; a hung driver write is a kernel problem
+# no userspace timeout can safely recover from.
 run_ec() {
-    if [ -w "/dev/cros_ec" ]; then
+    if [ "$_HAVE_TIMEOUT" -eq 1 ]; then
+        if [ -w "/dev/cros_ec" ]; then
+            timeout -k 2s "${ECTOOL_TIMEOUT_S}s" "$ECTOOL_BIN" "$@"
+        else
+            sudo timeout -k 2s "${ECTOOL_TIMEOUT_S}s" "$ECTOOL_BIN" "$@"
+        fi
+    elif [ -w "/dev/cros_ec" ]; then
         "$ECTOOL_BIN" "$@"
     else
         sudo "$ECTOOL_BIN" "$@"
@@ -132,9 +165,11 @@ run_ec() {
 }
 
 # Run `ectool chargecontrol <state>` as a confirmation probe.
-# Returns 0 on ectool rc 0, 1 when ectool is missing, 2 on ectool failure.
+# Returns 0 on ectool rc 0, 1 when ectool is missing, 2 on ectool failure
+# (including timeout expiry via run_ec's bound).
 # No chargecontrol readback is used anywhere in this repo's docs/code, so
-# per D5 an rc 0 counts as confirmation by the ectool backend.
+# per D5 an rc 0 counts as confirmation by the ectool backend — labelled
+# "ectool(rc0, no readback)" in user-facing messages (m2).
 run_ec_chargecontrol() {
     local state="$1"
     if ! check_ectool; then
@@ -285,13 +320,16 @@ _apply_charge_state() {
     run_ec_chargecontrol "$CHARGE_ECTOOL_STATE" || CHARGE_ECTOOL_RC=$?
     CHARGE_CONFIRMED_BY=""
     BATTERY_EVAL_DEGRADED_REASON=""
+    # Confirmation labels differentiate what each backend proved (m2):
+    # sysfs confirms only via write+readback, ectool via rc 0 with no
+    # readback available.
     if [ "$CHARGE_SYSFS_RC" -eq 0 ] && [ "$CHARGE_ECTOOL_RC" -eq 0 ]; then
-        CHARGE_CONFIRMED_BY="sysfs+ectool"
+        CHARGE_CONFIRMED_BY="sysfs(write+readback)+ectool(rc0, no readback)"
     elif [ "$CHARGE_SYSFS_RC" -eq 0 ]; then
-        CHARGE_CONFIRMED_BY="sysfs"
+        CHARGE_CONFIRMED_BY="sysfs(write+readback)"
         BATTERY_EVAL_DEGRADED_REASON="$(_charge_failure_reason)"
     elif [ "$CHARGE_ECTOOL_RC" -eq 0 ]; then
-        CHARGE_CONFIRMED_BY="ectool"
+        CHARGE_CONFIRMED_BY="ectool(rc0, no readback)"
         BATTERY_EVAL_DEGRADED_REASON="$(_charge_failure_reason)"
     fi
     if [ -n "$CHARGE_CONFIRMED_BY" ]; then
@@ -303,7 +341,7 @@ _apply_charge_state() {
 _charge_failure_reason() {
     local sysfs_reason ectool_reason
     case "$CHARGE_SYSFS_RC" in
-        0) sysfs_reason="sysfs confirmed" ;;
+        0) sysfs_reason="sysfs confirmed (write+readback)" ;;
         1)
             case "$CHARGE_SYSFS_REASON" in
                 absent) sysfs_reason="sysfs absent (charge_behaviour absent)" ;;
@@ -322,7 +360,7 @@ _charge_failure_reason() {
             ;;
     esac
     case "$CHARGE_ECTOOL_RC" in
-        0) ectool_reason="ectool confirmed" ;;
+        0) ectool_reason="ectool confirmed (rc0, no readback)" ;;
         1) ectool_reason="ectool missing" ;;
         *) ectool_reason="ectool chargecontrol $CHARGE_ECTOOL_STATE failed" ;;
     esac
@@ -381,11 +419,59 @@ _warn_charge_degraded() {
     fi
 }
 
+_resolve_systemctl() {
+    # N5: prefer a fixed absolute systemctl so a PATH-injected binary
+    # cannot answer the will-reapply probes for root invocations.
+    # C640_SYSTEMCTL_BIN is a test seam (honored only when seams are
+    # allowed, like the other C640_* seams); otherwise
+    # /usr/bin/systemctl when executable, else PATH lookup.
+    if [ "$_C640_SEAMS_ALLOWED" -eq 1 ] && [ -n "${C640_SYSTEMCTL_BIN:-}" ]; then
+        printf '%s' "$C640_SYSTEMCTL_BIN"
+    elif [ -x "/usr/bin/systemctl" ]; then
+        printf '%s' "/usr/bin/systemctl"
+    else
+        printf '%s' "systemctl"
+    fi
+}
+
+_daemon_will_reapply() {
+    # True when a battery daemon is active OR activating (it is about
+    # to enforce its startup-captured limit, undoing a one-shot
+    # change). Deactivating does not count: the daemon is going away.
+    local systemctl_bin show_out active_state=""
+    systemctl_bin="$(_resolve_systemctl)"
+    if "$systemctl_bin" is-active --quiet c640-battery-limit.service > /dev/null 2>&1; then
+        return 0
+    fi
+    show_out="$("$systemctl_bin" show -p ActiveState --value c640-battery-limit.service 2> /dev/null || true)"
+    if printf '%s\n' "$show_out" | grep -q '^ActiveState='; then
+        active_state="$(printf '%s\n' "$show_out" | sed -n 's/^ActiveState=//p' | head -n 1)"
+    else
+        active_state="$(printf '%s\n' "$show_out" | tr -d '[:space:]')"
+    fi
+    [ "$active_state" = "activating" ]
+}
+
 _warn_daemon_will_reapply() {
     # One-shot full/idle changes are undone by a running daemon, which
     # re-applies its startup-captured limit within one interval.
-    if command -v systemctl > /dev/null 2>&1 && systemctl is-active --quiet c640-battery-limit.service; then
-        log_warn "c640-battery-limit service is active and will re-apply its captured limit within one interval, undoing this one-shot change; stop the service FIRST (sudo systemctl stop c640-battery-limit), then re-run this command for it to persist. Stopping attempts best-effort auto restoration via ExecStop and the daemon TERM trap; successful stop does not confirm auto and may undo battery-idle. Stop first, then re-run this command and check its result."
+    if _daemon_will_reapply; then
+        log_warn "c640-battery-limit service is active and will re-apply its captured limit within one interval, undoing this one-shot change; stop the service FIRST (sudo systemctl stop c640-battery-limit), then re-run this command for it to persist. Stopping attempts best-effort auto restoration via ExecStop and ExecStopPost and the daemon TERM trap; successful stop does not confirm auto and may undo battery-idle. Stop first, then re-run this command and check its result."
+    fi
+}
+
+_warn_eval_daemon_will_reapply() {
+    # Direct-CLI battery-eval guidance (N4), mirroring battery-limit:
+    # the evaluation is one-shot and a running daemon keeps enforcing
+    # its startup-captured limit until restarted with a persisted
+    # config. Internal callers (sleep hook, installer advisory) pass
+    # C640_BATTERY_EVAL_INTERNAL=1 and stay quiet.
+    local pct="$1"
+    if [ "${C640_BATTERY_EVAL_INTERNAL:-}" = "1" ]; then
+        return 0
+    fi
+    if _daemon_will_reapply; then
+        log_warn "c640-battery-limit service is active and still enforces the startup-captured limit; this one-shot evaluation was not persisted. To persist limit $pct%, run ./ec/install-ec.sh --enable-battery-limit $pct or set BATTERY_LIMIT=$pct in /etc/default/c640-battery-limit and run: sudo systemctl restart c640-battery-limit"
     fi
 }
 
@@ -393,10 +479,15 @@ eval_battery_limit() {
     # $1 = pct, $2 = optional mode ("daemon" suppresses per-iteration
     # error/degraded logging; the daemon logs failures/degraded
     # transitions itself and reads BATTERY_EVAL_FAIL_REASON /
-    # BATTERY_EVAL_DEGRADED_REASON). Returns 0 iff at least one
-    # backend confirmed the requested state, else 1.
-    local pct="${1:-90}"
+    # BATTERY_EVAL_DEGRADED_REASON), $3 = optional guidance flag "1"
+    # (direct CLI battery-eval: emit will-reapply/one-shot guidance on
+    # success when a daemon is active, unless
+    # C640_BATTERY_EVAL_INTERNAL=1).
+    # Returns 0 iff at least one backend confirmed the requested
+    # state, else 1.
+    local pct="${1-90}"
     local mode="${2:-}"
+    local guidance="${3:-}"
     # Strict percent parsing: the length-bounded regex runs BEFORE any
     # arithmetic test, so huge digit strings cannot overflow `[ -lt ]`;
     # 10# normalization then makes leading zeros decimal (085 == 85).
@@ -473,18 +564,21 @@ eval_battery_limit() {
                 log_warn "Battery charge state '$want' confirmed by $CHARGE_CONFIRMED_BY (degraded): $BATTERY_EVAL_DEGRADED_REASON"
             fi
         fi
+        if [ "$guidance" = "1" ]; then
+            _warn_eval_daemon_will_reapply "$pct"
+        fi
         return 0
     fi
     BATTERY_EVAL_FAIL_REASON="$(_charge_failure_reason)"
     BATTERY_EVAL_DEGRADED_REASON=""
     if [ "$mode" != "daemon" ]; then
-        log_error "Failed to apply battery charge state '$want' for limit $pct% (cap=${cap:-unknown}, online=$online): no backend confirmed — $BATTERY_EVAL_FAIL_REASON"
+        log_error "Failed to apply battery charge state '$want' for limit $pct% (cap=${cap:-unknown}, ac=$AC_STATE): no backend confirmed — $BATTERY_EVAL_FAIL_REASON"
     fi
     return 1
 }
 
 daemon_battery_limit() {
-    local pct="${1:-90}"
+    local pct="${1-90}"
     if ! [[ "$pct" =~ ^[0-9]{1,3}$ ]]; then
         log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
         return 1
@@ -519,6 +613,12 @@ daemon_battery_limit() {
         if [ -n "$cleanup_sleep_pid" ]; then
             kill "$cleanup_sleep_pid" 2> /dev/null || true
         fi
+        # N2 fallback: a sleep just launched when the signal landed may
+        # not be in _DAEMON_SLEEP_PID yet; kill any remaining jobs.
+        local cleanup_job_pid
+        for cleanup_job_pid in $(jobs -p 2> /dev/null); do
+            kill "$cleanup_job_pid" 2> /dev/null || true
+        done
         # Best effort: ExecStop also runs battery-full, so a failure
         # here must not fail the stop/restart.
         set_battery_full || true
@@ -529,33 +629,51 @@ daemon_battery_limit() {
     log_info "Starting Chell battery protection daemon (Limit: $pct%, interval: ${interval}s)..."
     # Publish only from this service's fixed systemd runtime directory.
     # The installer verifies both files against this invocation before
-    # claiming that the requested limit is effective.
-    if [ "${RUNTIME_DIRECTORY:-}" = "/run/c640-battery-limit" ]; then
-        if ! printf '%s\n' "$pct" > /run/c640-battery-limit/limit; then
-            log_warn "Could not publish captured battery limit to /run/c640-battery-limit/limit; daemon will continue."
-        else
-            local invocation_id="${INVOCATION_ID:-}"
-            local invocation_tmp=""
-            if [[ "$invocation_id" =~ ^[0-9a-f]{32}$ ]] && [[ "$invocation_id" =~ [1-9a-f] ]]; then
-                if invocation_tmp="$(mktemp /run/c640-battery-limit/.invocation.XXXXXX 2> /dev/null)" \
-                    && printf '%s\n' "$invocation_id" > "$invocation_tmp" \
-                    && mv -fT "$invocation_tmp" /run/c640-battery-limit/invocation; then
-                    invocation_tmp=""
-                else
-                    [ -n "$invocation_tmp" ] && rm -f "$invocation_tmp" || true
-                    log_warn "Could not publish this daemon invocation to /run/c640-battery-limit/invocation; daemon will continue."
-                fi
-            else
-                log_warn "systemd INVOCATION_ID is missing or invalid; could not publish /run/c640-battery-limit/invocation; daemon will continue."
-            fi
+    # claiming that the requested limit is effective. Both files are
+    # published atomically (mktemp in the runtime directory + rename),
+    # limit first and invocation second as the commit marker, and
+    # publication is retried at the top of the daemon loop until both
+    # files succeed (m3). A mismatched RUNTIME_DIRECTORY refuses
+    # publication permanently, without error spam.
+    local runtime_published=0
+    publish_runtime_snapshot() {
+        if [ "${RUNTIME_DIRECTORY:-}" != "/run/c640-battery-limit" ]; then
+            runtime_published=1
+            return 0
         fi
-    fi
+        local limit_tmp="" invocation_tmp=""
+        if ! limit_tmp="$(mktemp /run/c640-battery-limit/.limit.XXXXXX 2> /dev/null)" \
+            || ! printf '%s\n' "$pct" > "$limit_tmp" \
+            || ! mv -fT "$limit_tmp" /run/c640-battery-limit/limit; then
+            [ -n "$limit_tmp" ] && rm -f "$limit_tmp" 2> /dev/null || true
+            log_warn "Could not publish captured battery limit to /run/c640-battery-limit/limit; daemon will continue and retry publication."
+            return 1
+        fi
+        local invocation_id="${INVOCATION_ID:-}"
+        if ! [[ "$invocation_id" =~ ^[0-9a-f]{32}$ ]] || ! [[ "$invocation_id" =~ [1-9a-f] ]]; then
+            log_warn "systemd INVOCATION_ID is missing or invalid; could not publish /run/c640-battery-limit/invocation; daemon will continue and retry publication."
+            return 1
+        fi
+        if ! invocation_tmp="$(mktemp /run/c640-battery-limit/.invocation.XXXXXX 2> /dev/null)" \
+            || ! printf '%s\n' "$invocation_id" > "$invocation_tmp" \
+            || ! mv -fT "$invocation_tmp" /run/c640-battery-limit/invocation; then
+            [ -n "$invocation_tmp" ] && rm -f "$invocation_tmp" 2> /dev/null || true
+            log_warn "Could not publish this daemon invocation to /run/c640-battery-limit/invocation; daemon will continue and retry publication."
+            return 1
+        fi
+        runtime_published=1
+        return 0
+    }
+    publish_runtime_snapshot || true
     local failing=0
     local fail_streak=0
     local degraded_reason=""
     local degraded_streak=0
     local sleep_pid=""
     while true; do
+        if [ "$runtime_published" -ne 1 ]; then
+            publish_runtime_snapshot || true
+        fi
         if eval_battery_limit "$pct" daemon; then
             if [ -n "${BATTERY_EVAL_DEGRADED_REASON:-}" ]; then
                 # Degraded success (one backend confirmed, the other
@@ -563,12 +681,16 @@ daemon_battery_limit() {
                 # at most every 10th consecutive degraded iteration.
                 # degraded_reason/streak survive failing iterations
                 # (below), so flipping degraded -> failing ->
-                # degraded with the same reason does not re-log;
-                # only a FULL success clears them. No separate
-                # "recovered" line here: the degraded line (when
-                # logged) is the signal, avoiding 3-line flip cycles.
+                # degraded with the same reason does not re-log the
+                # regular degraded line; only a FULL success clears
+                # them. Coming back from FAILING to degraded instead
+                # emits exactly one distinct transition line (m4)
+                # without resetting the streak or repeating the
+                # regular degraded line.
                 degraded_streak=$((degraded_streak + 1))
-                if [ "$BATTERY_EVAL_DEGRADED_REASON" != "$degraded_reason" ] || [ $((degraded_streak % 10)) -eq 0 ]; then
+                if [ "$failing" -eq 1 ]; then
+                    log_warn "Battery charge control recovered from failing to degraded: $BATTERY_EVAL_DEGRADED_REASON"
+                elif [ "$BATTERY_EVAL_DEGRADED_REASON" != "$degraded_reason" ] || [ $((degraded_streak % 10)) -eq 0 ]; then
                     log_warn "Battery charge control degraded: $BATTERY_EVAL_DEGRADED_REASON"
                 fi
                 degraded_reason="$BATTERY_EVAL_DEGRADED_REASON"
@@ -608,7 +730,7 @@ daemon_battery_limit() {
 }
 
 set_battery_limit() {
-    local pct="${1:-90}"
+    local pct="${1-90}"
     if ! [[ "$pct" =~ ^[0-9]{1,3}$ ]]; then
         log_error "Battery limit must be an integer between 20 and 95 (got: $pct)."
         return 1
@@ -631,7 +753,7 @@ set_battery_limit() {
     fi
     # One-shot only: a running daemon captured its limit at startup
     # and keeps enforcing it until restarted with a persisted config.
-    if command -v systemctl > /dev/null 2>&1 && systemctl is-active --quiet c640-battery-limit.service; then
+    if _daemon_will_reapply; then
         log_warn "c640-battery-limit service is active and still enforces the startup-captured limit; this one-shot evaluation was not persisted. To persist limit $pct%, run ./ec/install-ec.sh --enable-battery-limit $pct or set BATTERY_LIMIT=$pct in /etc/default/c640-battery-limit and run: sudo systemctl restart c640-battery-limit"
     fi
     return 0
@@ -643,8 +765,8 @@ set_battery_full() {
         log_error "Failed to restore full charging: no backend confirmed requested auto — $(_charge_failure_reason)"
         return 1
     fi
-    log_success "Battery charge control restored to 100% standard mode (requested auto confirmed by $CHARGE_CONFIRMED_BY)."
     _warn_charge_degraded "auto"
+    log_success "Battery charge control restored to 100% standard mode (requested auto confirmed by $CHARGE_CONFIRMED_BY)."
     _warn_daemon_will_reapply
     return 0
 }
@@ -660,12 +782,12 @@ set_battery_idle() {
         log_error "Failed to enter AC bypass: requested inhibit-charge not confirmed by any backend — $(_charge_failure_reason)"
         return 1
     fi
+    _warn_charge_degraded "inhibit-charge"
     if [ "$AC_STATE" = "unknown" ]; then
         log_success "Battery charging paused; requested inhibit-charge confirmed by $CHARGE_CONFIRMED_BY (AC presence unconfirmed: not claiming AC bypass)."
     else
         log_success "Battery charging paused; requested inhibit-charge confirmed by $CHARGE_CONFIRMED_BY (AC bypass active)."
     fi
-    _warn_charge_degraded "inhibit-charge"
     _warn_daemon_will_reapply
     return 0
 }
@@ -699,7 +821,7 @@ set_fan_auto() {
 }
 
 set_fan_speed() {
-    local rpm="${1:-3000}"
+    local rpm="${1-3000}"
     if ! [[ "$rpm" =~ ^[1-9][0-9]*$ ]]; then
         log_error "Fan speed must be a positive integer (got: $rpm)."
         return 1
@@ -718,7 +840,7 @@ set_fan_speed() {
 }
 
 set_kblight() {
-    local pct="${1:-50}"
+    local pct="${1-50}"
     if ! [[ "$pct" =~ ^[0-9]{1,3}$ ]]; then
         log_error "Keyboard backlight must be an integer between 0 and 100 (got: $pct)."
         return 1
@@ -792,7 +914,7 @@ case "${1:-status}" in
             show_help >&2
             exit 1
         fi
-        set_battery_limit "${2:-90}"
+        set_battery_limit "${2-90}"
         ;;
     battery-eval)
         if [ $# -gt 2 ]; then
@@ -800,7 +922,7 @@ case "${1:-status}" in
             show_help >&2
             exit 1
         fi
-        eval_battery_limit "${2:-90}"
+        eval_battery_limit "${2-90}" "" 1
         ;;
     battery-daemon)
         if [ $# -gt 2 ]; then
@@ -808,7 +930,7 @@ case "${1:-status}" in
             show_help >&2
             exit 1
         fi
-        daemon_battery_limit "${2:-90}"
+        daemon_battery_limit "${2-90}"
         ;;
     battery-full)
         if [ $# -gt 1 ]; then
@@ -848,7 +970,7 @@ case "${1:-status}" in
             show_help >&2
             exit 1
         fi
-        set_fan_speed "${2:-3000}"
+        set_fan_speed "${2-3000}"
         ;;
     kblight)
         if [ $# -gt 2 ]; then
@@ -856,7 +978,7 @@ case "${1:-status}" in
             show_help >&2
             exit 1
         fi
-        set_kblight "${2:-50}"
+        set_kblight "${2-50}"
         ;;
     help | --help | -h)
         if [ $# -gt 1 ]; then
