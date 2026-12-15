@@ -16,14 +16,11 @@ on:
       - '.github/workflows/pages.yml'
   pull_request:
     branches: [main, master]
-    paths:
-      - 'docs/**'
-      - 'mkdocs.yml'
-      - 'requirements-docs.txt'
-      - 'overrides/**'
-      - 'README.md'
-      - 'README.zh-TW.md'
-      - '.github/workflows/pages.yml'
+    # No paths filter: "Build MkDocs site" is a required status check on
+    # main, so it must report on every PR. A path-filtered trigger would
+    # leave PRs that touch no docs paths with the check forever in
+    # "Expected — Waiting for status to be reported". The build job is
+    # cheap (~seconds) and deploy stays gated to push/workflow_dispatch.
   workflow_dispatch:
 
 permissions:

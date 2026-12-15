@@ -188,10 +188,27 @@ install_power() {
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         # Record pre-install service state so uninstall can restore it.
-        manifest_add_service "thermald" "power"
-        manifest_add_service "tlp" "power"
-        sudo systemctl enable --now thermald 2> /dev/null || true
-        sudo systemctl enable --now tlp 2> /dev/null || true
+        # Both captures must succeed before either unit is enabled: a
+        # failed capture would leave installer-created state untracked.
+        local svc_rc=0
+        manifest_add_service "thermald" "power" || svc_rc=1
+        manifest_add_service "tlp" "power" || svc_rc=1
+        if [ "$svc_rc" -ne 0 ]; then
+            log_error "Could not record the previous service state; thermald/tlp will NOT be enabled."
+            return 1
+        fi
+        # Both enables are attempted (best-effort across the pair), but a
+        # failure must propagate: claiming success while thermald/tlp are
+        # not enabled would hide a broken install. There are no later
+        # steps after the enables except the success section, so return 1
+        # here, before it.
+        local enable_rc=0
+        sudo systemctl enable --now thermald 2> /dev/null || enable_rc=1
+        sudo systemctl enable --now tlp 2> /dev/null || enable_rc=1
+        if [ "$enable_rc" -ne 0 ]; then
+            log_error "Failed to enable thermald/tlp (systemctl enable --now); power services may not be running. Check 'systemctl status thermald tlp'."
+            return 1
+        fi
     fi
 
     log_section "Power optimizations installed successfully! ⚡"
@@ -234,14 +251,17 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-case "$ACTION" in
-    install)
-        install_power
-        ;;
-    check)
-        check_power_status
-        ;;
-    uninstall)
-        uninstall_power
-        ;;
-esac
+# Allow the hermetic tests to source the functions without running the CLI.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "$ACTION" in
+        install)
+            install_power
+            ;;
+        check)
+            check_power_status
+            ;;
+        uninstall)
+            uninstall_power
+            ;;
+    esac
+fi
