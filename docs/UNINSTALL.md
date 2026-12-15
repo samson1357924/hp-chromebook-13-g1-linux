@@ -439,28 +439,42 @@ retains the pending-uninstall marker
 (`/var/lib/cros-enablement/graphics-uninstall-pending`) so a retry leaves
 restored originals in place; only a fully successful uninstall clears it.
 
-`bash ./scripts/fix-graphics.sh` fails fast when it cannot record the
-`chell-cdclk-fix.service` state or cannot enable the unit: when
-`manifest_add_service` fails — for example when the manifest's global
-validation rejects an unrelated malformed `components` record, a systemd
-state query is unclassifiable, or the service-record write fails — it logs
+`bash ./scripts/fix-graphics.sh` refuses to enable the
+`chell-cdclk-fix.service` without a verified service-state baseline: it runs
+`systemctl daemon-reload` after writing the unit, captures the unit's prior
+state, and confirms a usable matching service-state record exists in the
+install manifest before calling `systemctl enable`. It fails fast when the
+reload fails; when `manifest_add_service` fails — for example when the
+manifest's global validation rejects an unrelated malformed `components`
+record, a matching malformed or duplicate service record exists, a systemd
+state query is unclassifiable, or the service-record write fails (it logs
 `Could not record chell-cdclk-fix.service state in the install manifest ...`;
 an unreadable manifest can abort earlier during manifest access with its own
-error. It also fails when `systemctl enable` cannot see the installed unit
-(`Failed to enable chell-cdclk-fix.service ...`). In each case the script
-exits nonzero without its success line and leaves the unit's enable/active
-state unchanged; enabling without a recorded baseline would make rollback
-unable to restore the prior state. Failures after the script/unit files have
-been written (service-state capture or enable) leave them tracked, so a plain
-rerun first is the normal recovery; preflight failures before those writes
-do not. Fix the reported manifest/unit error and rerun
-`bash ./scripts/fix-graphics.sh` (a plain rerun re-enters the service step
-when the unit file, service record, or enabled state is missing) or
-`bash ./scripts/fix-graphics.sh --install-service`. Offline/chroot builds
-cannot enable services; finish service enablement on first boot. The #42
-hardware gate still applies to graphics install paths (not to `--uninstall`
-or runtime `--cycle-dpms*` paths); overriding it requires the explicit
-`--allow-unverified` flag or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`.
+error); when the post-capture check finds the matching record missing or
+unusable; or when `systemctl enable` fails or cannot see the installed unit
+(`Failed to enable chell-cdclk-fix.service ...`). `systemctl` stderr is
+preserved for reload and enable failures. The script exits nonzero without
+its success line. This is deliberate application policy, not a systemd-wide
+transactional guarantee: the installer does not call `systemctl enable`
+without a saved baseline so rollback can restore the prior state, but a
+failed `systemctl enable` may have partially changed enablement; reruns keep
+the first saved baseline and retry safely. Failures after the script/unit
+files have been written (reload, service-state capture, record verification,
+or enable) leave them tracked, so a plain rerun first is the normal recovery;
+preflight failures before those writes do not. Fix the reported
+manifest/unit/systemd error and rerun `bash ./scripts/fix-graphics.sh` (a
+plain rerun re-enters the service step when the unit file, service-state
+record, or enabled state is missing) or
+`bash ./scripts/fix-graphics.sh --install-service`. Offline/chroot
+environments vary: state queries or `daemon-reload` may be unavailable so
+capture typically fails fast, while filesystem-based enablement may still
+succeed depending on the environment; the installer aborts rather than
+enabling without a captured baseline, so complete the service step on first
+boot with working systemd and do not manually enable the unit before the
+installer records its baseline. The #42 hardware gate still applies to
+graphics install paths (not to `--uninstall` or runtime `--cycle-dpms*`
+paths); overriding it requires the explicit `--allow-unverified` flag or
+`CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`.
 
 ## keyd Rollback (optional F1-F10 layer)
 

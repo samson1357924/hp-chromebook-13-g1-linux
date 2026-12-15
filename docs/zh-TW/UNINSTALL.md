@@ -354,23 +354,32 @@ unit；只有真正的舊版殘留（無安裝 manifest、未記錄、不在 pen
 （`/var/lib/cros-enablement/graphics-uninstall-pending`），讓重試時保留已還原的
 原始檔；只有完全成功的解除安裝才會清除它。
 
-`bash ./scripts/fix-graphics.sh` 在無法記錄 `chell-cdclk-fix.service` 狀態或無法
-啟用該 unit 時會 fail-fast：當 `manifest_add_service` 失敗——例如 manifest 全域
-驗證拒絕不相關的格式錯誤 `components` 記錄、systemctl 查詢狀態無法判定，或
-服務記錄寫入失敗——會記錄
+`bash ./scripts/fix-graphics.sh` 在沒有已驗證的服務狀態基線時拒絕啟用
+`chell-cdclk-fix.service`：它會在寫入 unit 後執行 `systemctl daemon-reload`、
+擷取 unit 先前狀態，並在呼叫 `systemctl enable` 前確認 install manifest 中
+存在可用且符合的服務狀態記錄。以下情況會 fail-fast：reload 失敗；
+`manifest_add_service` 失敗——例如 manifest 全域驗證拒絕不相關的格式錯誤
+`components` 記錄、存在符合但格式錯誤或重複的服務記錄、systemctl 查詢狀態無法
+判定，或服務記錄寫入失敗（會記錄
 `Could not record chell-cdclk-fix.service state in the install manifest ...`；
-manifest 無法讀取時則可能在更早的 manifest 存取階段以不同的錯誤中止。當
-`systemctl enable` 因 systemd 看不到已安裝的 unit 而失敗
-（`Failed to enable chell-cdclk-fix.service ...`）時也會失敗。在這些情況下，腳本
-會以非零狀態結束、不印出成功訊息，並讓該 unit 的啟用／運作狀態維持不變；沒有
-記錄基線就啟用會讓 rollback 無法還原先前的狀態。在腳本／unit 檔案寫入後才發生的
-失敗（服務狀態擷取或啟用）會使它們保持已記錄，因此先一般重跑即為正常復原方式；
-在寫入前的預檢失敗則不會。請修正上方回報的 manifest／unit 錯誤後重跑
-`bash ./scripts/fix-graphics.sh`（一般重跑會在 unit 檔案、服務記錄或啟用狀態缺少
-時重新進入服務步驟）或 `bash ./scripts/fix-graphics.sh --install-service`。
-離線／chroot 建置無法啟用服務，請於首次開機後完成服務啟用。#42 硬體閘門仍適用於
-圖形安裝路徑（不適用於 `--uninstall` 或執行期 `--cycle-dpms*` 路徑）；若要覆寫它，
-必須明確使用 `--allow-unverified` 旗標或 `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`。
+manifest 無法讀取時則可能在更早的 manifest 存取階段以不同的錯誤中止）；擷取後
+檢查發現符合的記錄缺失或不可用；或 `systemctl enable` 失敗／看不到已安裝的 unit
+（`Failed to enable chell-cdclk-fix.service ...`）。reload 與 enable 失敗時的
+`systemctl` stderr 都會保留。腳本會以非零狀態結束且不印出成功訊息。這是刻意的
+應用層政策，而非 systemd 全域的交易式保證：安裝器不會在沒有已儲存基線時呼叫
+`systemctl enable`，讓 rollback 能還原先前的狀態；但失敗的 `systemctl enable`
+可能已部分變更啟用狀態；重跑會保留首次儲存的基線並安全重試。在腳本／unit 檔案
+寫入後才發生的失敗（reload、服務狀態擷取、記錄驗證或啟用）會使它們保持已記錄，
+因此先一般重跑即為正常復原方式；在寫入前的預檢失敗則不會。請修正上方回報的
+manifest／unit／systemd 錯誤後重跑 `bash ./scripts/fix-graphics.sh`（一般重跑會
+在 unit 檔案、服務狀態記錄或啟用狀態缺少時重新進入服務步驟）或
+`bash ./scripts/fix-graphics.sh --install-service`。離線／chroot 環境情況不一：
+狀態查詢或 `daemon-reload` 可能不可用，因此擷取通常會快速失敗，但經由檔案系統的
+啟用仍可能依環境而成功；安裝器會中止，而不會在沒有已擷取基線時啟用，請於首次
+開機且 systemd 正常運作後完成服務步驟，且在安裝器記錄基線前不要手動啟用該
+unit。#42 硬體閘門仍適用於圖形安裝路徑（不適用於 `--uninstall` 或執行期
+`--cycle-dpms*` 路徑）；若要覆寫它，必須明確使用 `--allow-unverified` 旗標或
+`CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`。
 
 ---
 
