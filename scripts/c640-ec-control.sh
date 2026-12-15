@@ -107,12 +107,22 @@ check_ectool() {
     local seam_missing=0
     if [ "$_C640_SEAMS_ALLOWED" -eq 1 ] && [ -n "${C640_ECTOOL_BIN:-}" ]; then
         if [ -x "$C640_ECTOOL_BIN" ] || command -v "$C640_ECTOOL_BIN" > /dev/null 2>&1; then
-            found_bin="$C640_ECTOOL_BIN"
+            # Keep a seam-provided path as-is; canonicalize a bare
+            # command name to the absolute PATH resolution so the
+            # sudo branch of run_ec (which re-resolves under sudo's
+            # secure_path, not this PATH) executes the same binary.
+            case "$C640_ECTOOL_BIN" in
+                */*) found_bin="$C640_ECTOOL_BIN" ;;
+                *) found_bin="$(command -v "$C640_ECTOOL_BIN")" ;;
+            esac
         else
             seam_missing=1
         fi
     elif command -v ectool > /dev/null 2>&1; then
-        found_bin="ectool"
+        # Record the absolute PATH resolution, never the bare name:
+        # run_ec's sudo branch runs under sudo's secure_path, which
+        # may not contain the directory this PATH resolved from.
+        found_bin="$(command -v ectool)"
     elif [ -x "/usr/local/bin/ectool" ]; then
         found_bin="/usr/local/bin/ectool"
     elif [ "$LIB_DIR" = "$ROOT_DIR/lib" ] && [ -x "$ROOT_DIR/ec/bin/ectool" ]; then

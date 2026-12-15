@@ -665,6 +665,7 @@ jobs:
           test -e /tmp/c640-fake-systemctl-state/enabled
           test -e /tmp/c640-fake-systemctl-state/active
           : > /tmp/c640-fake-systemctl-state/execstop-utility.log
+          : > /tmp/c640-fake-systemctl-state/execstop.log
           cat > /usr/local/bin/c640-ec-control <<'STUB'
           #!/bin/bash
           if [ "$1" = battery-full ]; then

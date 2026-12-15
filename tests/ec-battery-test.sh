@@ -1955,9 +1955,9 @@ if [ "${C640_SYSTEMD_ENVFILE_CROSSCHECK:-}" = "1" ]; then
     if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$(id -u)" ]; then
         crosscheck_runtime_dir="/run/user/$(id -u)"
         export XDG_RUNTIME_DIR="$crosscheck_runtime_dir"
-        if [ -S "$XDG_RUNTIME_DIR/bus" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ]; then
-            export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
-        fi
+    fi
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
     fi
     crosscheck_unavailable=""
     if ! command -v systemd-run > /dev/null 2>&1; then
@@ -3973,6 +3973,64 @@ run_control_no_allow fan-silent
 assert_rc_eq 0 "$RUN_RC" "stage5 seam-gate fan-silent: rc0 via PATH stub (seam ignored)"
 assert_contains "Fan set to 0% duty" "$RUN_OUT" "stage5 seam-gate fan-silent: success via stub"
 assert_contains "fanduty 0" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "stage5 seam-gate fan-silent: PATH stub invoked"
+
+# sudo-branch ectool canonicalization: ectool exists ONLY in a custom
+# PATH directory, and the sudo stub re-resolves commands under a
+# secure_path (/usr/bin:/bin) lacking that directory. check_ectool must
+# record the absolute PATH resolution so run_ec's sudo branch executes
+# the custom ectool instead of failing to find a bare "ectool".
+reset_bat
+CUSTOM_ECTOOL_BIN_DIR="$SANDBOX/custom-ectool-bin"
+SECURE_SUDO_BIN_DIR="$SANDBOX/secure-sudo-bin"
+mkdir -p "$CUSTOM_ECTOOL_BIN_DIR" "$SECURE_SUDO_BIN_DIR"
+cat > "$CUSTOM_ECTOOL_BIN_DIR/ectool" << 'EOF'
+#!/usr/bin/env bash
+printf 'ectool-path=%s argv=%s\n' "$0" "$*" >> "${FAKE_ECTOOL_LOG:-/dev/null}"
+exit 0
+EOF
+chmod +x "$CUSTOM_ECTOOL_BIN_DIR/ectool"
+cat > "$SECURE_SUDO_BIN_DIR/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ "$#" -gt 0 ]; do
+    case "${1:-}" in
+        -n) shift ;;
+        -u) shift 2 ;;
+        *) break ;;
+    esac
+done
+export PATH="/usr/bin:/bin"
+exec "$@"
+EOF
+chmod +x "$SECURE_SUDO_BIN_DIR/sudo"
+: > "$FAKE_ECTOOL_LOG"
+RUN_RC=0
+RUN_OUT="$(
+    (
+        export PATH="$CUSTOM_ECTOOL_BIN_DIR:$SECURE_SUDO_BIN_DIR:/usr/bin:/bin"
+        export C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        export C640_ALLOW_SEAMS=1 C640_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
+        unset C640_ECTOOL_BIN
+        bash "$REPO_ROOT/scripts/c640-ec-control.sh" fan-auto
+    ) 2>&1
+)" || RUN_RC=$?
+assert_rc_eq 0 "$RUN_RC" "sudo-branch ectool canonicalization fan-auto: rc0 under secure_path sudo"
+assert_contains "ectool-path=$CUSTOM_ECTOOL_BIN_DIR/ectool" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "sudo-branch ectool canonicalization fan-auto: absolute custom ectool executed"
+assert_contains "argv=autofanctrl" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "sudo-branch ectool canonicalization fan-auto: autofanctrl reached ectool"
+: > "$FAKE_ECTOOL_LOG"
+RUN_RC=0
+RUN_OUT="$(
+    (
+        export PATH="$CUSTOM_ECTOOL_BIN_DIR:$SECURE_SUDO_BIN_DIR:/usr/bin:/bin"
+        export C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
+        export C640_ALLOW_SEAMS=1 C640_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
+        unset C640_ECTOOL_BIN
+        bash "$REPO_ROOT/scripts/c640-ec-control.sh" battery-full
+    ) 2>&1
+)" || RUN_RC=$?
+assert_rc_eq 0 "$RUN_RC" "sudo-branch ectool canonicalization battery-full: rc0 under secure_path sudo"
+assert_contains "ectool-path=$CUSTOM_ECTOOL_BIN_DIR/ectool" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "sudo-branch ectool canonicalization battery-full: absolute custom ectool executed"
+assert_contains "argv=chargecontrol normal" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "sudo-branch ectool canonicalization battery-full: chargecontrol reached ectool"
+C640_ECTOOL_BIN="$STUB_BIN/ectool"
 # Tier3 #17: seam dirs ignored without C640_ALLOW_SEAMS. BAT0_DIR
 # resolution is pinned directly via status (prints the resolved
 # directory); KBLIGHT_DIR is pinned by the sandbox brightness file
@@ -5710,6 +5768,85 @@ fi
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMELINE
 
+# Pending battery retry with the service record already consumed by
+# the Tier3 #9 rollback above: the restored prior service is enabled+
+# active but NOT installer-owned anymore, so a retry must not disable
+# it on the pending marker alone, must not attempt battery-full while
+# the untracked daemon is authoritative, and must keep the pending
+# mode with manual stop+rerun remediation. After a manual stop (the
+# enablement stays), the rerun completes the pending restoration via
+# the installed utility and clears the marker, leaving the restored
+# enablement untouched.
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall pending retry active restored daemon: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall pending retry active restored daemon: partial status"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall pending retry active restored daemon: no clean status"
+assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall pending retry active restored daemon: no disable on pending alone"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending retry active restored daemon: restoration not attempted while daemon active"
+assert_pending_modes "battery" "uninstall pending retry active restored daemon: pending retained"
+assert_contains "stop c640-battery-limit.service" "$RUN_OUT" "uninstall pending retry active restored daemon: remediation names manual stop"
+assert_contains "rerun uninstall" "$RUN_OUT" "uninstall pending retry active restored daemon: remediation names rerun"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall pending retry active restored daemon: restored service must stay enabled+active"
+fi
+PATH="$STUB_BIN:$PATH" systemctl stop c640-battery-limit.service
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall pending retry after manual stop: rc"
+assert_contains "No installer-owned EC records remain" "$RUN_OUT" "uninstall pending retry after manual stop: qualified banner (service not owned)"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall pending retry after manual stop: no unqualified banner"
+assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall pending retry after manual stop: still no disable"
+assert_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall pending retry after manual stop: battery restoration attempted via installed utility"
+assert_pending_modes "" "uninstall pending retry after manual stop: pending cleared"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall pending retry after manual stop: enablement untouched (still enabled), service left stopped"
+fi
+
+# Fan-only pending variant: same consumed-record shape with only the
+# fan mode pending. No disable while the restored daemon is active,
+# no fan-auto attempt, pending retained; after a manual stop the
+# rerun attempts fan-auto only and clears the marker.
+python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY'
+import json, sys
+data = {
+    "version": "2.0", "records": [], "services": [], "groups": [],
+    "pending_ec_restoration": {"fan": True},
+}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+PATH="$STUB_BIN:$PATH" systemctl start c640-battery-limit.service
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_nonzero "$RUN_RC" "uninstall fan-only pending retry active daemon: rc"
+assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry active daemon: no disable on pending alone"
+assert_not_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry active daemon: fan restoration not attempted while daemon active"
+assert_pending_modes "fan" "uninstall fan-only pending retry active daemon: pending retained"
+assert_contains "stop c640-battery-limit.service" "$RUN_OUT" "uninstall fan-only pending retry active daemon: remediation names manual stop"
+PATH="$STUB_BIN:$PATH" systemctl stop c640-battery-limit.service
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall fan-only pending retry after manual stop: rc"
+assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: still no disable"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: fan restoration attempted via installed utility"
+assert_not_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG" 2> /dev/null || true)" "uninstall fan-only pending retry after manual stop: cleared battery mode not attempted"
+assert_pending_modes "" "uninstall fan-only pending retry after manual stop: pending cleared"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall fan-only pending retry after manual stop: enablement untouched (still enabled), service left stopped"
+fi
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
 assert_pending_marker_absent() {
     # $1=label
     local label="$1" rc=0
@@ -5791,7 +5928,7 @@ run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall non-executable installed utility: rc"
 assert_contains "exists but is not executable" "$RUN_OUT" "uninstall non-executable installed utility: diagnosis"
 assert_contains "battery-full and fan-auto restoration could not run" "$RUN_OUT" "uninstall non-executable installed utility (#13): combined battery+fan failure string"
-assert_contains "do not retry battery-full; otherwise stop c640-battery-limit.service before retrying battery restoration: sudo ./scripts/c640-ec-control.sh battery-full;" "$RUN_OUT" "uninstall non-executable installed utility (#13): battery failure flag remediation"
+assert_contains "do not retry battery-full; otherwise stop c640-battery-limit.service before retrying battery restoration: sudo ./scripts/c640-ec-control.sh battery-full, then rerun uninstall" "$RUN_OUT" "uninstall non-executable installed utility (#13): battery failure flag remediation"
 assert_contains "retry fan restoration with ectool available to sudo: sudo ./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall non-executable installed utility (#13): fan failure flag remediation"
 assert_contains "./scripts/c640-ec-control.sh battery-full" "$RUN_OUT" "uninstall non-executable installed utility: battery guidance"
 assert_contains "./scripts/c640-ec-control.sh fan-auto" "$RUN_OUT" "uninstall non-executable installed utility: guidance"
@@ -5974,6 +6111,57 @@ if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR
     ok
 else
     fail "uninstall daemon-reload pending retry: restored service state must be preserved"
+fi
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# Daemon-reload-only pending plus a remaining ec group record must
+# NOT take the early clean return: the plugdev group removal is still
+# owed. The fall-through runs the strict group removal; when gpasswd
+# fails the run is partial (group record retained for retry — the
+# record itself is the retry state, and the already-completed reload
+# marker is cleared). A retry with gpasswd working completes cleanly
+# without touching the restored service.
+reset_installer_bat_ok
+reset_systemctl 1
+python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << 'PY'
+import json, sys
+data = {
+    "version": "2.0", "records": [], "services": [],
+    "groups": [{
+        "group": "plugdev", "user": "c640-sandbox-user",
+        "component": "ec", "was_member": False,
+    }],
+    "pending_ec_restoration": {"daemon_reload": True},
+}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+: > "$FAKE_SYSTEMCTL_LOG"
+: > "$UNINSTALL_CONTROL_LOG"
+FAKE_GPASSWD_FAIL=1 run_uninstaller
+FAKE_GPASSWD_FAIL=0
+assert_rc_nonzero "$RUN_RC" "uninstall daemon-only pending with group record gpasswd failure: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall daemon-only pending with group record gpasswd failure: partial status"
+assert_contains "gpasswd -d" "$RUN_OUT" "uninstall daemon-only pending with group record gpasswd failure: group remediation"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall daemon-only pending with group record gpasswd failure: no clean status"
+assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall daemon-only pending with group record gpasswd failure: service not disabled"
+assert_contains '"group": "plugdev"' "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall daemon-only pending with group record gpasswd failure: group record retained"
+assert_pending_modes "" "uninstall daemon-only pending with group record gpasswd failure: completed reload marker cleared (group record is the retry state)"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall daemon-only pending with group record gpasswd failure: service must stay enabled+active"
+fi
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall daemon-only pending with group record retry: rc"
+assert_pending_marker_absent "uninstall daemon-only pending with group record retry: marker absent"
+assert_not_contains '"plugdev"' "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall daemon-only pending with group record retry: group record consumed"
+assert_not_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)" "uninstall daemon-only pending with group record retry: service untouched"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall daemon-only pending with group record retry: service must stay enabled+active"
 fi
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 

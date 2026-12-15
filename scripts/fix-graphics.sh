@@ -170,12 +170,14 @@ SERVICE_EOF
         manifest_add_entry "$service_file" "graphics" "0"
     fi
     # Record service state before enabling. m9: failures are logged, not
-    # silently swallowed. Continuing (with the warning) is safe here, not
-    # an ownership shortcut: systemctl cat finds the unit file written
-    # just above even before daemon-reload, so a cat failure is
-    # exceptional, and the supported graphics uninstall does not rely on
-    # this record — it hardcodes disable/stop plus rm of the service
-    # file (see uninstall_graphics).
+    # silently swallowed. manifest_add_service fails when the manifest
+    # state is unknown/corrupt or the unit's enable/active state cannot
+    # be proven exactly; continuing (with the warning) is safe here
+    # because the supported graphics uninstall does not rely on this
+    # record to decide the service's fate — uninstall_graphics
+    # hardcodes disable/stop plus rm of the service file regardless
+    # (see uninstall_graphics), so a missing record can never strand
+    # the unit.
     manifest_add_service "chell-cdclk-fix.service" "graphics" || log_warn "Pre-install state of chell-cdclk-fix.service was not recorded; rollback will not restore it."
     sudo systemctl daemon-reload 2> /dev/null || true
     sudo systemctl enable chell-cdclk-fix.service 2> /dev/null || true

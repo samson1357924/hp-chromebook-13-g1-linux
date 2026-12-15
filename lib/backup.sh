@@ -67,12 +67,35 @@ def _diag_suffix(mp):
     # to the manifest when that is possible. Only a regular file is
     # copied: opening a FIFO would block and a directory cannot be read.
     # The returned suffix keeps the corrupt report honest about whether
-    # a copy exists.
+    # a copy exists. Dry-run never writes a copy (mirroring the dry-run
+    # preview paths, which mutate nothing): callers pass DRY_RUN through
+    # the environment (manifest_python and the sudo writer call sites).
+    if os.environ.get("DRY_RUN") == "1":
+        return "; no diagnostic copy written (dry-run)"
     try:
         if not stat.S_ISREG(os.stat(mp).st_mode):
             return "; no diagnostic copy could be written"
         diag = mp + ".corrupt." + datetime.datetime.now().strftime("%Y%m%d%H%M%S%f")
         shutil.copyfile(mp, diag)
+        # Best-effort durability for the copy and its directory entry:
+        # a failed fsync here must not turn an existing copy into a
+        # dishonest "no diagnostic copy" report.
+        try:
+            _fd = os.open(diag, os.O_RDONLY)
+            try:
+                os.fsync(_fd)
+            finally:
+                os.close(_fd)
+        except OSError:
+            pass
+        try:
+            _dfd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY)
+            try:
+                os.fsync(_dfd)
+            finally:
+                os.close(_dfd)
+        except OSError:
+            pass
         return "; diagnostic copy written to " + diag
     except Exception:
         return "; no diagnostic copy could be written"
@@ -123,13 +146,15 @@ def save_or_exit(mp, data):
         with open(tmp, "w") as f:
             json.dump(data, f, indent=2)
             f.flush()
+            # Mode/ownership before the fsync so the metadata is durable
+            # together with the content it describes.
+            if st is not None:
+                os.chmod(tmp, stat.S_IMODE(st.st_mode))
+                try:
+                    os.chown(tmp, st.st_uid, st.st_gid)
+                except OSError:
+                    pass
             os.fsync(f.fileno())
-        if st is not None:
-            os.chmod(tmp, stat.S_IMODE(st.st_mode))
-            try:
-                os.chown(tmp, st.st_uid, st.st_gid)
-            except OSError:
-                pass
         os.replace(tmp, mp)
         # Best-effort directory fsync (durability of the rename itself):
         # filesystems without directory fsync must not fail a completed
@@ -205,6 +230,13 @@ def valid_service(svc):
             and isinstance(svc.get("component"), str) and bool(svc["component"])
             and isinstance(svc.get("was_enabled"), bool)
             and isinstance(svc.get("was_active"), bool)):
+        return False
+    # unit_file_state (EC battery service only, when present) must be a
+    # string token: a numeric/bool/object value cannot be mapped to a
+    # systemd policy, so the record is malformed and fail-closed like
+    # every other mistyped field. Absent (legacy) and "" (legacy-equivalent
+    # in rollback) remain valid.
+    if "unit_file_state" in svc and not isinstance(svc["unit_file_state"], str):
         return False
     # Name/component strings carrying NUL or lone surrogates are unusable
     # (the _path_unusable rule, applied to names): systemctl/log output
@@ -437,12 +469,52 @@ manifest_python() {
     # look absent or corrupt just because the caller is unprivileged.
     local code="$1" rc=0
     shift
-    python3 -c "$code" "$@" || rc=$?
+    # DRY_RUN is passed explicitly (it may be an unexported shell
+    # variable): python helpers suppress diagnostic-copy writes in
+    # dry-run, and sudo would otherwise strip it from the retry below.
+    DRY_RUN="${DRY_RUN:-0}" python3 -c "$code" "$@" || rc=$?
     if [ "$rc" -eq 3 ] && sudo -n true 2> /dev/null; then
         rc=0
-        sudo -n python3 -c "$code" "$@" || rc=$?
+        sudo -n env "DRY_RUN=${DRY_RUN:-0}" python3 -c "$code" "$@" || rc=$?
     fi
     return "$rc"
+}
+
+backup_fsync_file() {
+    # $1=path — fsync a staged backup file (or directory) before it is
+    # published, via sudo python3 (mirrors the EnvFile fsync in
+    # ec/install-ec.sh). A symlink cannot be fsynced itself; its parent
+    # directory is synced after publish instead. Failure is a hard
+    # failure for the caller: an unsynced backup must not be treated as
+    # durable enough to overwrite the original with.
+    sudo python3 -c '
+import os, sys
+p = sys.argv[1]
+if os.path.islink(p):
+    raise SystemExit(0)
+fd = os.open(p, os.O_RDONLY)
+try:
+    os.fsync(fd)
+finally:
+    os.close(fd)
+' "$1"
+}
+
+backup_fsync_dir_best_effort() {
+    # $1=dir — best-effort fsync of a directory after a publish/replace
+    # so the rename itself is durable; filesystems without directory
+    # fsync must not fail a completed backup/install step.
+    sudo python3 -c '
+import os, sys
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+except OSError:
+    pass
+' "$1" 2> /dev/null || true
 }
 
 path_absent() {
@@ -1036,7 +1108,7 @@ manifest_add_service() {
         return 1
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
-    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+    sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, name, comp, enabled, active, unit_file_state = sys.argv[1:7]
 data = load_for_write_or_exit(mp)
 data.setdefault("version", "2.0")
@@ -1140,7 +1212,7 @@ manifest_add_group() {
         return 1
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
-    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+    sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp, member = sys.argv[1:6]
 data = load_for_write_or_exit(mp)
 data.setdefault("version", "2.0")
@@ -1214,7 +1286,7 @@ manifest_remove_group_record() {
         return 1
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
-    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+    sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp = sys.argv[1:5]
 data = load_for_write_or_exit(mp)
 groups = data.get("groups", [])
@@ -1413,7 +1485,7 @@ manifest_pending_set() {
         return 1
     fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
-    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+    sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
 mp = sys.argv[1]
 data = load_for_write_or_exit(mp)
 data.setdefault("version", "2.0")
@@ -1433,8 +1505,10 @@ save_or_exit(mp, data)
 }
 
 manifest_has_ec_records_or_services() {
-    # Return 0 if any ec file/service record remains, 1 if none (or no
-    # manifest), 2 if the manifest cannot be read/trusted.
+    # Return 0 if any ec file/service/group record remains, 1 if none
+    # (or no manifest), 2 if the manifest cannot be read/trusted. Group
+    # records count: a daemon-reload-only retry must not report clean
+    # success while a plugdev membership removal is still owed.
     local absent_rc=0
     manifest_path_absent || absent_rc=$?
     case "$absent_rc" in
@@ -1449,6 +1523,7 @@ manifest_has_ec_records_or_services() {
 data = load_or_exit(sys.argv[1])
 found = any(isinstance(r, dict) and r.get("component") == "ec" for r in data.get("records", []))
 found = found or any(isinstance(s, dict) and s.get("component") == "ec" for s in data.get("services", []))
+found = found or any(isinstance(g, dict) and g.get("component") == "ec" for g in data.get("groups", []))
 sys.exit(0 if found else 1)
 ' "$MANIFEST_FILE" || rc=$?
     case "$rc" in
@@ -1462,13 +1537,18 @@ manifest_ec_ownership() {
     # Print "<svc_owned> <util_owned>" (each 0/1) for the EC battery
     # service and the installed c640-ec-control utility, determined
     # from the manifest BEFORE any mutation:
-    #   svc_owned: an ec service record for c640-battery-limit.service,
-    #     an ec file record whose target ends with
+    #   svc_owned: an ec service record for c640-battery-limit.service
+    #     or an ec file record whose target ends with
     #     /c640-battery-limit.service (suffix match so
-    #     sandbox-substituted targets count), or any pending
-    #     EC restoration mode.
+    #     sandbox-substituted targets count). Pending modes NEVER imply
+    #     svc ownership: when a retry has no service record left, the
+    #     prior policy was already restored (or there never was a
+    #     service), so disabling on pending alone would undo an
+    #     intentional restored service.
     #   util_owned: an ec file record whose target ends with
-    #     /c640-ec-control, or a pending battery/fan mode.
+    #     /c640-ec-control, or a pending battery/fan mode (pending
+    #     battery/fan still implies the utility may be needed to
+    #     finish the restoration).
     # Return codes: 0 = manifest readable (ownership flags may still
     # be 0 0 for a readable not-owned manifest), 1 = manifest missing,
     # 2 = manifest malformed/unreadable. On rc 1/2 both flags print 0:
@@ -1499,18 +1579,16 @@ if kind != "ok":
 records = data.get("records", [])
 services = data.get("services", [])
 pending = data.get("pending_ec_restoration")
-pending_any = False
 pending_battery_fan = False
 if pending is not None:
     if not isinstance(pending, dict):
         sys.exit(2)
-    pending_any = any(pending.get(m) for m in ("battery", "fan", "daemon_reload"))
     pending_battery_fan = any(pending.get(m) for m in ("battery", "fan"))
 def ec_target_endswith(suffix):
     return any(isinstance(r, dict) and r.get("component") == "ec"
                and isinstance(r.get("target"), str)
                and r["target"].endswith(suffix) for r in records)
-svc_owned = pending_any or ec_target_endswith("/c640-battery-limit.service") or any(
+svc_owned = ec_target_endswith("/c640-battery-limit.service") or any(
     isinstance(s, dict) and s.get("component") == "ec"
     and s.get("name") == "c640-battery-limit.service" for s in services)
 util_owned = pending_battery_fan or ec_target_endswith("/c640-ec-control")
@@ -1586,6 +1664,15 @@ backup_file() {
             BACKUP_LAST_PATH=""
             return 1
         fi
+        # Fsync the staged copy before publishing it: a backup that
+        # only exists in page cache must not authorize overwriting the
+        # original it is supposed to protect.
+        if ! backup_fsync_file "$staging_path"; then
+            sudo rm -rf -- "$staging_root"
+            log_error "Failed to sync the staged backup of $target to disk; refusing to overwrite the original without a durable backup."
+            BACKUP_LAST_PATH=""
+            return 1
+        fi
         # Publish atomically under a fresh root: the timestamp can collide
         # (two backups of one target in the same second), and mkdir is the
         # atomic claim, so neither backup can overwrite the other.
@@ -1623,6 +1710,7 @@ backup_file() {
             return 1
         fi
         sudo rm -rf -- "$staging_root"
+        backup_fsync_dir_best_effort "$(dirname "$backup_path")"
         log_info "Backed up existing file: $target -> $backup_path"
         BACKUP_LAST_PATH="$backup_path"
     fi
@@ -1649,7 +1737,7 @@ manifest_add_entry() {
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     local timestamp
     timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
-    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+    sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
 manifest_path = sys.argv[1]
 target = sys.argv[2]
 comp = sys.argv[3]
@@ -1788,7 +1876,7 @@ sys.exit(0)
         local allowed_prefixes
         allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
         local py_rc=0
-        sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+        sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
 import copy, glob, fnmatch, shutil, tempfile, subprocess
 
 manifest_path = sys.argv[1]
@@ -1909,6 +1997,29 @@ def _restore_tree_metadata(src_root, dst_root):
     for rel in sorted(entries, key=lambda p: p.count(os.sep), reverse=True):
         _copystat_entry(*entry_paths(rel))
 
+def _fsync_path(p):
+    # Hard fsync of a staged restore (file or directory) before the
+    # swap publishes it, mirroring save_or_exit: failure raises so the
+    # record is kept and the current target stays untouched.
+    fd = os.open(p, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def _fsync_dir_best_effort(d):
+    # Best-effort directory fsync after a replace so the rename itself
+    # is durable; filesystems without directory fsync must not fail a
+    # completed restore.
+    try:
+        fd = os.open(d or ".", os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
 def restore_backup(original_backup, target):
     # Atomic restore: build the restored content at a unique temp sibling
     # in the target parent directory, then rename it into place. Any
@@ -1952,12 +2063,21 @@ def restore_backup(original_backup, target):
             # as links instead of failing or being dereferenced.
             shutil.copytree(original_backup, tmp, symlinks=True, dirs_exist_ok=True)
             _restore_tree_metadata(original_backup, tmp)
+            # Fsync every staged regular file, then the tree root,
+            # before the swap publishes any of it.
+            for _root, _dirs, _files in os.walk(tmp):
+                for _name in _files:
+                    _entry = os.path.join(_root, _name)
+                    if os.path.isfile(_entry) and not os.path.islink(_entry):
+                        _fsync_path(_entry)
+            _fsync_path(tmp)
         else:
             fd, tmp = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-")
             os.close(fd)
             shutil.copyfile(original_backup, tmp)
             _chown_entry(original_backup, tmp)
             _copystat_entry(original_backup, tmp)
+            _fsync_path(tmp)
         # Swap into place. Files/symlinks replace atomically. For a
         # directory target, rename the old dir aside first (rename
         # cannot replace a non-empty dir), swap the new dir in, then
@@ -1982,6 +2102,9 @@ def restore_backup(original_backup, target):
         else:
             os.rename(tmp, target)
             tmp = None
+        # Best-effort durability for the rename itself (tmp is None
+        # only after a successful swap above).
+        _fsync_dir_best_effort(parent_dir)
     finally:
         if tmp is not None and os.path.lexists(tmp):
             if os.path.isdir(tmp) and not os.path.islink(tmp):
@@ -2002,7 +2125,7 @@ if kind == "unreadable":
     print(f"Error: unreadable install manifest {manifest_path}: {detail}", file=sys.stderr)
     sys.exit(1)
 if kind == "corrupt":
-    print(f"Error: corrupt install manifest {manifest_path}: {detail}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {manifest_path}: {detail}" + _diag_suffix(manifest_path), file=sys.stderr)
     sys.exit(1)
 
 # Deepcopy: the baseline fill below mutates record dicts in place, and the
@@ -2570,9 +2693,37 @@ if deferred_unit:
             print(f"  [FAILED] malformed service record restoring {deferred_unit}: {svc!r}; keeping record.", file=sys.stderr)
             continue
         if not svc["was_enabled"] and not svc["was_active"]:
-            # EC uninstall already disabled/stopped it; it may no
-            # longer exist, so there is nothing to restore: drop it.
-            restored_ids.add(id(svc))
+            # Both-false record: EC uninstall normally already
+            # disabled/stopped the unit, so there may be nothing to
+            # restore — but only drop the record after VERIFYING the
+            # unit really is disabled+inactive (or not-found). An
+            # enabled/active unit, a failed show, or an incomplete
+            # report keeps the record (and fails the run) instead of
+            # silently forgetting a live service.
+            verified_gone = False
+            try:
+                show_result = systemctl("show", "--all", svc["name"], "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState")
+                if show_result.returncode == 0:
+                    shown = {}
+                    for line in (show_result.stdout or "").splitlines():
+                        if "=" in line:
+                            shown_key, shown_value = line.split("=", 1)
+                            shown[shown_key] = shown_value
+                    if all(k in shown for k in ("LoadState", "ActiveState", "UnitFileState")):
+                        if shown["LoadState"] == "not-found" and shown["ActiveState"] == "inactive" \
+                                and shown["UnitFileState"] in ("", "not-found"):
+                            verified_gone = True
+                        elif shown["LoadState"] == "loaded" and shown["ActiveState"] == "inactive" \
+                                and shown["UnitFileState"] in ("disabled", "masked", "masked-runtime", "linked", "linked-runtime", "static", "indirect"):
+                            verified_gone = True
+            except Exception:
+                verified_gone = False
+            if verified_gone:
+                restored_ids.add(id(svc))
+                continue
+            service_failures += 1
+            deferred_partial = True
+            print(f"  [FAILED] could not verify {svc['name']} is disabled+inactive or absent after the both-false record; keeping record for retry.", file=sys.stderr)
             continue
         restorables.append(svc)
     if restorables and unresolved_component_records:
@@ -2592,11 +2743,25 @@ if deferred_unit:
                 try:
                     # Prior-policy enablement: the persisted exact
                     # UnitFileState decides runtime vs persistent
-                    # enable. A falsy unit_file_state is a legacy
-                    # boolean-only record, synthesised from was_enabled.
+                    # enable for the known systemd vocabulary
+                    # {enabled, enabled-runtime, disabled, static,
+                    # linked, indirect, masked, not-found}. A falsy
+                    # unit_file_state is a legacy boolean-only record,
+                    # synthesised from was_enabled. Any OTHER string
+                    # token (alias, generated, transient,
+                    # masked-runtime, linked-runtime, bad, ...) maps
+                    # to the boolean policy instead: enable iff
+                    # was_enabled, verified with the legacy acceptance
+                    # classes below — an exotic token must never be
+                    # handed to systemctl as a policy, nor trusted as
+                    # an exact-match expectation the fake/real show
+                    # may never reproduce after a boolean restore.
                     unit_file_state = svc.get("unit_file_state")
                     legacy_unit_file_state = not unit_file_state
-                    if legacy_unit_file_state:
+                    known_unit_file_states = ("enabled", "enabled-runtime", "disabled", "static", "linked", "indirect", "masked", "not-found")
+                    exotic_unit_file_state = (not legacy_unit_file_state
+                                              and unit_file_state not in known_unit_file_states)
+                    if legacy_unit_file_state or exotic_unit_file_state:
                         policy = "enabled" if svc["was_enabled"] else "disabled"
                     else:
                         policy = unit_file_state
@@ -2629,15 +2794,36 @@ if deferred_unit:
                             state[state_key] = state_value
                     if not all(key in state for key in ("LoadState", "ActiveState", "UnitFileState")):
                         raise ValueError("incomplete systemctl show report")
-                    # Legacy boolean-only enabled records cannot
+                    # Legacy/exotic boolean-enabled restores cannot
                     # distinguish persistent from runtime enablement:
-                    # accept the whole rc-0 enabled class. Everything
-                    # else (incl. legacy disabled) must match exactly.
-                    if legacy_unit_file_state and svc["was_enabled"]:
+                    # accept the whole rc-0 enabled class (the
+                    # classify_is_enabled rc-0 tokens and the
+                    # never-enabled rc-0 static/indirect/linked
+                    # states a plain enable of such a unit leaves
+                    # behind). Exotic boolean-disabled restores
+                    # accept the disabled class (every rc-1
+                    # disabled-class token plus rc-0 static/indirect),
+                    # or a genuinely absent unit. Everything else
+                    # (incl. legacy disabled and every known token)
+                    # must match exactly, loaded.
+                    not_found_ok = (exotic_unit_file_state and not svc["was_enabled"]
+                                    and not svc["was_active"]
+                                    and state["LoadState"] == "not-found"
+                                    and state["UnitFileState"] in ("", "not-found")
+                                    and state["ActiveState"] == "inactive")
+                    if not_found_ok:
+                        load_state_ok = True
+                        unit_file_state_ok = True
+                    elif (legacy_unit_file_state or exotic_unit_file_state) and svc["was_enabled"]:
+                        load_state_ok = state["LoadState"] == "loaded"
                         unit_file_state_ok = state["UnitFileState"] in ("enabled", "enabled-runtime", "static", "linked", "indirect")
+                    elif exotic_unit_file_state and not svc["was_enabled"]:
+                        load_state_ok = state["LoadState"] == "loaded"
+                        unit_file_state_ok = state["UnitFileState"] in ("disabled", "masked", "masked-runtime", "linked", "linked-runtime", "static", "indirect")
                     else:
+                        load_state_ok = state["LoadState"] == "loaded"
                         unit_file_state_ok = state["UnitFileState"] == policy
-                    if state["LoadState"] != "loaded" \
+                    if not load_state_ok \
                             or not unit_file_state_ok \
                             or state["ActiveState"] != ("active" if svc["was_active"] else "inactive"):
                         raise ValueError("systemd state does not match the recorded state")
@@ -2662,12 +2848,14 @@ if changed:
         with open(tmp_manifest, "w") as f:
             json.dump(data, f, indent=2)
             f.flush()
+            # Mode/ownership before the fsync so the metadata is
+            # durable together with the content (mirrors save_or_exit).
+            os.chmod(tmp_manifest, stat.S_IMODE(st.st_mode))
+            try:
+                os.chown(tmp_manifest, st.st_uid, st.st_gid)
+            except OSError:
+                pass
             os.fsync(f.fileno())
-        os.chmod(tmp_manifest, stat.S_IMODE(st.st_mode))
-        try:
-            os.chown(tmp_manifest, st.st_uid, st.st_gid)
-        except OSError:
-            pass
         os.replace(tmp_manifest, manifest_path)
         try:
             dir_fd = os.open(os.path.dirname(manifest_path) or ".", os.O_RDONLY)

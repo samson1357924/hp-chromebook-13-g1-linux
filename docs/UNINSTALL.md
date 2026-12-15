@@ -392,9 +392,12 @@ by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
     `/usr/local/bin/c640-ec-control` and the fixed targets `battery-full` and
     `fan-auto`, before rolling back installed files and the prior service
     state. A repeated uninstall after a successful restore leaves the
-    restored pre-existing service in place: disable and hardware restoration
-    run only for resources recorded as installer-owned in the manifest (or
-    pending restoration from an earlier attempt). An untracked pre-existing
+    restored pre-existing service in place: the service is disabled only
+    when a service/unit record makes it installer-owned in the manifest —
+    a pending restoration alone never disables it — while hardware
+    restoration runs only for a recorded utility or a still-pending
+    battery/fan mode, and is skipped while an untracked restored daemon
+    is active. An untracked pre-existing
     service or utility is not stopped or overridden automatically; remove it
     manually with `sudo systemctl disable --now c640-battery-limit.service`
     and restore hardware modes with

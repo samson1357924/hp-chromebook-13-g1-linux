@@ -1035,9 +1035,13 @@ uninstall_ec_tools() {
         # Ownership probe (GH-P2-2): determine from the manifest BEFORE
         # any disable/restore mutation whether this installation owns
         # the battery service and the installed utility. A pending
-        # marker implies ownership for its modes (Phase 2). A missing
-        # or malformed manifest proves nothing, so it is treated as
-        # not-owned: never mutate on unproven ownership.
+        # battery/fan marker implies UTILITY ownership only (the
+        # utility may be needed to finish the restoration); it never
+        # implies service ownership — a pending retry whose service
+        # record was already consumed had its prior policy restored,
+        # and disabling it would undo that intentional state. A
+        # missing or malformed manifest proves nothing, so it is
+        # treated as not-owned: never mutate on unproven ownership.
         local ec_control="$EC_CONTROL_BIN"
         local repo_control="$ROOT_DIR/scripts/c640-ec-control.sh"
         local ownership_out="" ownership_rc=0
@@ -1051,9 +1055,6 @@ uninstall_ec_tools() {
             0 | 1) ;;
             *) util_owned=0 ;;
         esac
-        if [ "$pending_marker_present" = "1" ]; then
-            svc_owned=1
-        fi
         if [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ]; then
             util_owned=1
         fi
@@ -1116,7 +1117,7 @@ uninstall_ec_tools() {
             fi
         else
             untracked_service_left=1
-            log_warn "c640-battery-limit.service is present but not installer-owned (no ec service/file record or pending restoration in $MANIFEST_FILE); leaving it untouched. To remove an untracked service yourself: sudo systemctl disable --now c640-battery-limit.service, then restore hardware modes with sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto."
+            log_warn "c640-battery-limit.service is present but not installer-owned (no ec service/file record in $MANIFEST_FILE); leaving it untouched. To remove an untracked service yourself: sudo systemctl disable --now c640-battery-limit.service, then restore hardware modes with sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto."
         fi
         # Attempt both independent mode restorations before rollback, while
         # the installed utility and runtime dependencies remain available.
@@ -1164,7 +1165,7 @@ uninstall_ec_tools() {
             fi
         elif [ "$restore_skip_reason" = "untracked-active" ]; then
             untracked_service_left=1
-            log_warn "c640-battery-limit.service is not installer-owned and is active; skipping battery-full/fan-auto restoration because the untracked running daemon remains authoritative and would immediately override it. Leaving it untouched; to remove it yourself: sudo systemctl disable --now c640-battery-limit.service, then sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto."
+            log_warn "c640-battery-limit.service is not installer-owned and is active; skipping battery-full/fan-auto restoration because the untracked running daemon remains authoritative and would immediately override it. Leaving it untouched; to finish a pending restoration: stop it manually (sudo systemctl stop c640-battery-limit.service — stop only, do not disable a deliberately restored prior service), then sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto, then rerun uninstall. To remove an untracked service entirely instead: sudo systemctl disable --now c640-battery-limit.service, then the same battery-full/fan-auto commands."
         else
             local executor=""
             if [ -x "$ec_control" ]; then
@@ -1283,10 +1284,10 @@ uninstall_ec_tools() {
     if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$battery_restore_failed" = "1" ] || [ "$fan_restore_failed" = "1" ] || [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ] || [ "$pending_daemon_reload" = "1" ] || [ "$pending_read_failed" = "1" ] || [ "$marker_write_failed" = "1" ] || [ "$group_remove_failed" = "1" ] || [ "$missing_manifest_partial" = "1" ] || [ "$ownership_unproven" = "1" ]; then
         local remediation=""
         if [ "$battery_restore_failed" = "1" ] || [ "$pending_battery" = "1" ]; then
-            remediation="${remediation} if rollback restored an intentional battery policy, do not retry battery-full; otherwise stop c640-battery-limit.service before retrying battery restoration: sudo ./scripts/c640-ec-control.sh battery-full;"
+            remediation="${remediation} if rollback restored an intentional battery policy, do not retry battery-full; otherwise stop c640-battery-limit.service before retrying battery restoration: sudo ./scripts/c640-ec-control.sh battery-full, then rerun uninstall to clear the pending mode (a plain rerun while the service is active will not clear it, because the restored daemon would override battery-full);"
         fi
         if [ "$fan_restore_failed" = "1" ] || [ "$pending_fan" = "1" ]; then
-            remediation="${remediation} retry fan restoration with ectool available to sudo: sudo ./scripts/c640-ec-control.sh fan-auto (ectool is optional; sysfs-only installations can report partial removal even without fan overrides);"
+            remediation="${remediation} if the battery service is active, stop it first (sudo systemctl stop c640-battery-limit.service), then retry fan restoration with ectool available to sudo: sudo ./scripts/c640-ec-control.sh fan-auto, then rerun uninstall (ectool is optional; sysfs-only installations can report partial removal even without fan overrides);"
         fi
         if [ "$disable_failed" = "1" ]; then
             remediation="${remediation} unless rollback intentionally restored the prior service state, disable manually: sudo systemctl disable --now c640-battery-limit.service;"

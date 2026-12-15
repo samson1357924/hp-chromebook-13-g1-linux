@@ -1413,13 +1413,20 @@ test_dry_run_corrupt_policy() {
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
 
     local rc
+    # DRY_RUN deliberately unexported here: the python helpers must
+    # receive it through manifest_python's explicit env plumbing, not
+    # through process inheritance.
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
-        export DRY_RUN=1
+        DRY_RUN=1
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     ')"
     assert_eq "0" "$rc" "dry-run install preview must not abort on a corrupt manifest"
     assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "dry-run install preview warns about the corrupt manifest"
+    assert_contains "no diagnostic copy written (dry-run)" "$(cat "$sandbox/out.txt")" "dry-run aware: corrupt report states no diagnostic copy was written"
+    local dry_diag_count
+    dry_diag_count="$(find "$sandbox/manifest" -maxdepth 1 -name 'install-manifest.json.corrupt.*' -print 2> /dev/null | wc -l)"
+    assert_eq "0" "$dry_diag_count" "dry-run aware: zero diagnostic .corrupt.* copies created"
     assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run aware leaves the corrupt manifest untouched"
     local backup_count
     backup_count="$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)"
@@ -6305,8 +6312,19 @@ EOF
 # 63. EC enable_battery_service caller: a failed state capture aborts BEFORE
 #     daemon-reload/enable; a known state enables normally
 # ---------------------------------------------------------------------------
+cleanup_ec_battery_run_files() {
+    # The state stub publishes the battery unit's runtime files under
+    # the real /run path (the merged installer verifies that exact
+    # location); remove only the files it created.
+    as_root rm -f /run/c640-battery-limit/invocation /run/c640-battery-limit/limit 2> /dev/null || true
+}
+
 test_ec_battery_capture_gates_enable() {
     local sandbox
+    # Clean the stub's /run files even when a sub-case fails midway:
+    # a RETURN trap scoped to this test (cleared before it returns).
+    trap cleanup_ec_battery_run_files RETURN
+    cleanup_ec_battery_run_files
 
     run_ec_battery_case() {
         run_sandboxed_capture "$1" "$1/out.txt" '
@@ -6358,10 +6376,8 @@ test_ec_battery_capture_gates_enable() {
     assert_contains "restart c640-battery-limit.service" "$(cat "$sandbox/systemctl.log")" "enable runs after a successful capture"
     assert_contains "ec-control battery-eval 90" "$(cat "$sandbox/calls.log")" "injected EC binary is used"
     unset STUB_IS_ENABLED_RC STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_RC STUB_IS_ACTIVE_OUT
-    # The state stub publishes the battery unit's runtime files under
-    # the real /run path (the merged installer verifies that exact
-    # location); remove only the files it created.
-    as_root rm -f /run/c640-battery-limit/invocation /run/c640-battery-limit/limit 2> /dev/null || true
+    cleanup_ec_battery_run_files
+    trap - RETURN
 }
 
 # ---------------------------------------------------------------------------
@@ -10725,6 +10741,281 @@ test_backup_cp_failure_fails_closed() {
 }
 
 # ---------------------------------------------------------------------------
+# 105. corrupt-manifest rollback diagnostic copy: rollback_component on a
+#      corrupt manifest (non-dry) fails rc1, writes an identical
+#      diagnostic copy, names it in the report, and preserves the
+#      original bytes.
+# ---------------------------------------------------------------------------
+test_rollback_corrupt_diagnostic_copy() {
+    local sandbox rc diag_count diag_ok=0 diag_file=""
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    printf '{ not json\n' > "$sandbox/manifest/install-manifest.json"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "corrupt rollback: rc1"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "corrupt rollback: report names the corrupt manifest"
+    assert_contains "diagnostic copy written to" "$(cat "$sandbox/out.txt")" "corrupt rollback: report names the diagnostic copy"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before.json" "corrupt rollback: manifest bytes preserved"
+    diag_count="$(find "$sandbox/manifest" -maxdepth 1 -name 'install-manifest.json.corrupt.*' -print 2> /dev/null | wc -l)"
+    if [ "$diag_count" -ge 1 ]; then ok; else fail "corrupt rollback: a diagnostic .corrupt.* copy must be written"; fi
+    for diag_file in "$sandbox"/manifest/install-manifest.json.corrupt.*; do
+        if [ -f "$diag_file" ] && cmp -s "$sandbox/before.json" "$diag_file"; then
+            diag_ok=1
+        fi
+    done
+    assert_eq "1" "$diag_ok" "corrupt rollback: diagnostic copy is identical to the original bytes"
+}
+
+# ---------------------------------------------------------------------------
+# 106. fsync coverage pins: the staged backup publish, the rollback
+#      restore swap, and the diagnostic copy all fsync; save_or_exit and
+#      the rollback final write chmod/chown BEFORE their fsync so the
+#      metadata is durable with the content.
+# ---------------------------------------------------------------------------
+test_fsync_coverage_pins() {
+    local backup_sh="$REPO_ROOT/lib/backup.sh"
+    if awk '/^backup_file\(\)/,/^}/' "$backup_sh" | grep -q "fsync"; then
+        ok
+    else
+        fail "fsync pin: backup_file must fsync the staged copy before publish"
+    fi
+    if awk '/def restore_backup/,/# Full structural validation/' "$backup_sh" | grep -q "fsync"; then
+        ok
+    else
+        fail "fsync pin: restore_backup must fsync staged content before the swap"
+    fi
+    if awk '/def _diag_suffix/,/def load_or_exit/' "$backup_sh" | grep -q "os.fsync"; then
+        ok
+    else
+        fail "fsync pin: diagnostic copies must be fsynced"
+    fi
+    if python3 -c '
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+seg = text[text.index("def save_or_exit"):text.index("def valid_record")]
+sys.exit(0 if seg.index("os.chmod") < seg.index("os.fsync") else 1)
+' "$backup_sh"; then
+        ok
+    else
+        fail "fsync pin: save_or_exit must chmod/chown before the file fsync"
+    fi
+    if python3 -c '
+import sys
+text = open(sys.argv[1], encoding="utf-8").read()
+seg = text[text.index("# Persist successes even when"):]
+sys.exit(0 if seg.index("os.chmod") < seg.index("os.fsync") else 1)
+' "$backup_sh"; then
+        ok
+    else
+        fail "fsync pin: rollback final write must chmod/chown before the file fsync"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 107. Deferred both-false record verify-before-drop: a both-false EC
+#      service record is dropped only after `systemctl show` proves the
+#      unit disabled+inactive or not-found; enabled/active/failed-show
+#      keeps the record and fails the deferred rollback.
+# ---------------------------------------------------------------------------
+test_deferred_both_false_verify_before_drop() {
+    local sandbox rc
+
+    setup_both_false_sandbox() {
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+case "${1:-}" in
+    show)
+        printf 'LoadState=%s\nActiveState=%s\nUnitFileState=%s\n' \
+            "${STUB_SHOW_LOAD:-loaded}" "${STUB_SHOW_ACTIVE:-inactive}" "${STUB_SHOW_UFS-disabled}"
+        exit "${STUB_SHOW_RC:-0}"
+        ;;
+    daemon-reload | enable | start | disable | stop) exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+        chmod +x "$sandbox/stub/systemctl"
+        python3 - "$sandbox/manifest/install-manifest.json" << 'PY'
+import json, sys
+data = {
+    "version": "2.0", "records": [],
+    "services": [{
+        "name": "c640-battery-limit.service", "component": "ec",
+        "was_enabled": False, "was_active": False,
+        "unit_file_state": "disabled",
+    }],
+    "groups": [],
+}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+    }
+
+    service_count() {
+        python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json"
+    }
+
+    # show reports the unit still enabled+active: record kept, rc1.
+    setup_both_false_sandbox
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_SHOW_LOAD=loaded STUB_SHOW_ACTIVE=active STUB_SHOW_UFS=enabled
+        source "$1/lib/backup.sh"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "1" "$rc" "both-false verify: enabled+active show keeps the record (rc1)"
+    assert_eq "1" "$(service_count)" "both-false verify: enabled+active show retains the service record"
+    assert_contains "could not verify" "$(cat "$sandbox/out.txt")" "both-false verify: failure is reported"
+
+    # show reports disabled+inactive: record dropped, rc0.
+    setup_both_false_sandbox
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_SHOW_LOAD=loaded STUB_SHOW_ACTIVE=inactive STUB_SHOW_UFS=disabled
+        source "$1/lib/backup.sh"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "0" "$rc" "both-false verify: disabled+inactive show drops the record (rc0)"
+    assert_eq "0" "$(service_count)" "both-false verify: disabled+inactive drops the service record"
+
+    # show reports not-found: record dropped, rc0.
+    setup_both_false_sandbox
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_SHOW_LOAD=not-found STUB_SHOW_ACTIVE=inactive STUB_SHOW_UFS=
+        source "$1/lib/backup.sh"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "0" "$rc" "both-false verify: not-found show drops the record (rc0)"
+    assert_eq "0" "$(service_count)" "both-false verify: not-found drops the service record"
+
+    # show itself fails: unknown state keeps the record, rc1.
+    setup_both_false_sandbox
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" STUB_SHOW_RC=1
+        source "$1/lib/backup.sh"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "1" "$rc" "both-false verify: failed show keeps the record (rc1)"
+    assert_eq "1" "$(service_count)" "both-false verify: failed show retains the service record"
+}
+
+# ---------------------------------------------------------------------------
+# 108. unit_file_state validation and exotic-token mapping: a non-string
+#      unit_file_state is a malformed record (fail-closed, retained);
+#      exotic string tokens (alias, masked-runtime) restore via the
+#      boolean policy (enable iff was_enabled) with legacy-class
+#      acceptance instead of an exact token match.
+# ---------------------------------------------------------------------------
+test_deferred_exotic_unit_file_state() {
+    local sandbox rc
+
+    setup_exotic_sandbox() {
+        # $1=was_enabled(true/false) $2=was_active $3=unit_file_state literal
+        make_sandbox sandbox
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${STUB_SYSTEMCTL_LOG:-/dev/null}"
+case "${1:-}" in
+    show)
+        printf 'LoadState=%s\nActiveState=%s\nUnitFileState=%s\n' \
+            "${STUB_SHOW_LOAD:-loaded}" "${STUB_SHOW_ACTIVE:-inactive}" "${STUB_SHOW_UFS:-enabled}"
+        exit 0
+        ;;
+    daemon-reload | enable | start | disable | stop) exit 0 ;;
+    *) exit 0 ;;
+esac
+EOF
+        chmod +x "$sandbox/stub/systemctl"
+        python3 - "$sandbox/manifest/install-manifest.json" "$1" "$2" "$3" << 'PY'
+import json, sys
+mp, was_enabled, was_active, ufs = sys.argv[1:]
+data = {
+    "version": "2.0", "records": [],
+    "services": [{
+        "name": "c640-battery-limit.service", "component": "ec",
+        "was_enabled": was_enabled == "true",
+        "was_active": was_active == "true",
+        "unit_file_state": json.loads(ufs),
+    }],
+    "groups": [],
+}
+with open(mp, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+PY
+    }
+
+    exotic_service_count() {
+        python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json"
+    }
+
+    # alias token + was_enabled: boolean policy plain-enables, the
+    # enabled-class show (UnitFileState=enabled) is accepted.
+    setup_exotic_sandbox true false '"alias"'
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_SHOW_LOAD=loaded STUB_SHOW_ACTIVE=inactive STUB_SHOW_UFS=enabled
+        source "$1/lib/backup.sh"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "0" "$rc" "exotic alias token: boolean-policy restore succeeds (rc0)"
+    assert_eq "0" "$(exotic_service_count)" "exotic alias token: service record consumed"
+    assert_contains "enable c640-battery-limit.service" "$(cat "$sandbox/systemctl.log")" "exotic alias token: plain enable attempted (was_enabled)"
+    assert_not_contains_tmp=$(grep -c "enable --runtime" "$sandbox/systemctl.log" 2> /dev/null || true)
+    assert_eq "0" "$assert_not_contains_tmp" "exotic alias token: runtime enable not used"
+
+    # masked-runtime token + was_enabled=false/was_active=true: no
+    # enable attempt, start runs, and the disabled-class show
+    # (UnitFileState=masked-runtime) is accepted.
+    setup_exotic_sandbox false true '"masked-runtime"'
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_SHOW_LOAD=loaded STUB_SHOW_ACTIVE=active STUB_SHOW_UFS=masked-runtime
+        source "$1/lib/backup.sh"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "0" "$rc" "exotic masked-runtime token: boolean-policy restore succeeds (rc0)"
+    assert_eq "0" "$(exotic_service_count)" "exotic masked-runtime token: service record consumed"
+    assert_contains "start c640-battery-limit.service" "$(cat "$sandbox/systemctl.log")" "exotic masked-runtime token: start attempted (was_active)"
+    if grep -qE "^enable " "$sandbox/systemctl.log"; then
+        fail "exotic masked-runtime token: no enable attempt when was_enabled is false"
+    else
+        ok
+    fi
+
+    # Numeric unit_file_state: malformed record — manifest_validate is
+    # rc2 and the deferred restore keeps the record without enabling.
+    setup_exotic_sandbox true true '123'
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_SHOW_LOAD=loaded STUB_SHOW_ACTIVE=active STUB_SHOW_UFS=enabled
+        source "$1/lib/backup.sh"
+        vrc=0; manifest_validate 2> "$2/validate.err" || vrc=$?; echo "$vrc" > "$2/validate.rc"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "1" "$rc" "numeric unit_file_state: deferred rollback fails closed (rc1)"
+    assert_eq "2" "$(cat "$sandbox/validate.rc")" "numeric unit_file_state: manifest_validate rejects the record (rc2)"
+    assert_eq "1" "$(exotic_service_count)" "numeric unit_file_state: service record retained"
+    if grep -qE "^(enable|start) " "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "numeric unit_file_state: no enable/start attempted for a malformed record"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -10839,6 +11130,10 @@ run_test test_list_write_failures
 run_test test_list_bom_manifest
 run_test test_corrupt_manifest_writers_fail_closed
 run_test test_backup_cp_failure_fails_closed
+run_test test_rollback_corrupt_diagnostic_copy
+run_test test_fsync_coverage_pins
+run_test test_deferred_both_false_verify_before_drop
+run_test test_deferred_exotic_unit_file_state
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
