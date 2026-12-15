@@ -830,7 +830,7 @@ PYEOF
         # service record) -- with a true/* POSITIVE retained seed the
         # real lib would gate the deferred services and return
         # nonzero, so such seeds must use ROLLBACK_RC=1 to model that
-        # gate instead (sections 15a-h). STUB_ROLLBACK_CORRUPT_AFTER=1
+        # gate instead (sections 15a-i). STUB_ROLLBACK_CORRUPT_AFTER=1
         # writes garbage instead of the filtered JSON on this rc0
         # path (section 15h).
         if [ -n "${MANIFEST_FILE:-}" ] && [ -f "$MANIFEST_FILE" ]; then
@@ -4529,7 +4529,10 @@ rm -f "$MANIFEST_JSON_FILE"
 #     retention via STUB_ROLLBACK_RETAIN_TARGETS (see the stub
 #     rollback_component fidelity comment): retained seeds here are
 #     sanitized false/false with ROLLBACK_RC=0, the exact shape in
-#     which the real lib returns 0 despite the skip. Probes are rc0
+#     which the real lib returns 0 despite the skip (exceptions:
+#     15f precedence with ROLLBACK_RC=1, 15g dry-run, and 15h
+#     corrupt-after-rollback, each explained in its own label
+#     below). Probes are rc0
 #     (all three targets tracked) and the manager knows the unit
 #     (unit-exists seeded, no enabled/active flags), so quiesce
 #     stop/disable may run pre-rollback while every post-apply/regen

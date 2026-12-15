@@ -336,7 +336,8 @@ graphics_manifest_file() {
 # svc_record=0 and unit_record=0 when the manifest is absent, else
 # svc_was_enabled/svc_was_active (only when a graphics service record
 # for chell-cdclk-fix.service exists) and unit_was_existing (only
-# when a record for the unit target exists; first match wins).
+# when a record for the unit target exists; unit record: first
+# match wins; service records: duplicate/malformed -> rc4 below).
 # Exit 3 = manifest unparseable or not a regular file (a lexisting
 # FIFO/directory/dangling symlink is corrupt, never absent, and is
 # never opened), exit 4 = a matching record is malformed
@@ -1789,8 +1790,8 @@ uninstall_graphics() {
     # now -- after the marker write above (a capture abort here
     # leaves the marker in place, so pending regeneration stays
     # pending for the retry) and before quiesce/rollback consume or
-    # overwrite anything. Exit 3 (unparseable) and exit 4 (malformed
-    # non-boolean record) abort before rollback; under the merged
+    # overwrite anything. Exit 3 (unparseable) and exit 4 (malformed or
+    # duplicate service/unit record) abort before rollback; under the merged
     # #54 lib the tracked gate above returns rc > 1 for a corrupt/
     # unreadable manifest, and the uninstall/install gates abort
     # before any mutation, so this is additional safety.
@@ -2131,7 +2132,7 @@ uninstall_graphics() {
             log_error "Rollback of the graphics component failed (rc=$rollback_rc); leaving tracked worker/unit files and manifest records untouched for retry. $rollback_svc_note$rollback_stop_note Fix the manifest/backup problem and re-run --uninstall; the re-run restores the captured state."
             return "$rollback_rc"
         elif [ "$retained_rc" -eq 1 ]; then
-            log_error "Rollback of the graphics component reported success (rc=0) but retained $retained_count graphics file record(s) outside the rollback scope: $retained_list. Their resolved paths are outside the allowed rollback prefixes (CROS_ENABLEMENT_ALLOWED_PREFIXES=$allowed_prefixes), so the lib skipped those files and kept their records while still returning 0; the graphics rollback is therefore incomplete. The retained files and their manifest records were left untouched, and no daemon-reload, service post-apply, GRUB regeneration, or uninstall completion was performed. $rollback_svc_note$rollback_stop_note Remedy: replace each retained symlink with a regular file, or move its referent into an allowed prefix, or widen CROS_ENABLEMENT_ALLOWED_PREFIXES to include the resolved path, then re-run --uninstall."
+            log_error "Rollback of the graphics component reported success (rc=0) but retained $retained_count graphics file record(s) outside the rollback scope: $retained_list. Their resolved paths are outside the allowed rollback prefixes (CROS_ENABLEMENT_ALLOWED_PREFIXES=$allowed_prefixes), so the lib skipped those files and kept their records while still returning 0; the graphics rollback is therefore incomplete. The retained files and their manifest records were left untouched, and no daemon-reload, service post-apply, GRUB regeneration, or uninstall completion was performed. $rollback_svc_note$rollback_stop_note Remedy: fix the out-of-scope target (for example replace a retained symlink with a regular file, move its referent into an allowed prefix, or widen CROS_ENABLEMENT_ALLOWED_PREFIXES to include the resolved path), then re-run --uninstall."
             return 1
         else
             log_error "Rollback of the graphics component reported success (rc=0) but retained graphics file records could not be verified (detector rc=$retained_rc, manifest $svc_manifest_file); treating the rollback as incomplete fail-closed. The retained files and manifest records were left untouched, and no daemon-reload, service post-apply, GRUB regeneration, or uninstall completion was performed. $rollback_svc_note$rollback_stop_note Fix the manifest at $svc_manifest_file and re-run --uninstall."
