@@ -1872,6 +1872,8 @@ manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
 backup_base = sys.argv[3]
 allowed_prefixes = tuple(sys.argv[4].split())
+shared_wp_target = sys.argv[5] if len(sys.argv) > 5 else ""
+shared_modprobe_target = sys.argv[6] if len(sys.argv) > 6 else ""
 
 def in_scope(path):
     # Literal prefix (system defaults like /etc/) or glob pattern (tests)
@@ -2144,10 +2146,31 @@ initial_target_keys = [
     and isinstance(rec.get("target"), str) and rec["target"] else None
     for rec in data.get("records", [])]
 baseline_records = data.get("records", [])
+
+
+def _selected_for_baseline(rec, requested):
+    # Owner-aware selection for the protective baseline freeze: a valid
+    # non-empty "components" list wins, otherwise (absent, empty, or
+    # malformed) fall back to the legacy "component" field. Malformed
+    # lists still match via the legacy component so the protective
+    # baseline behavior is preserved for attributed records.
+    if not isinstance(rec, dict):
+        return False
+    comp = rec.get("component")
+    comp_ok = isinstance(comp, str) and bool(comp)
+    if requested == "all":
+        return comp_ok
+    if "components" in rec:
+        comps = rec["components"]
+        if (isinstance(comps, list)
+                and all(isinstance(c, str) and c for c in comps)
+                and comps):
+            return requested in comps
+    return comp_ok and comp == requested
+
+
 has_selected_record = any(
-    isinstance(rec, dict)
-    and isinstance(rec.get("component"), str) and rec["component"]
-    and (target_comp == "all" or rec["component"] == target_comp)
+    _selected_for_baseline(rec, target_comp)
     and initial_target_keys[i] is not None
     for i, rec in enumerate(baseline_records))
 filled_baseline = False
@@ -2190,6 +2213,82 @@ dup_services = _dup_keys(
     lambda s: (s["component"], s["name"]) if isinstance(s, dict)
     and isinstance(s.get("component"), str) and s["component"]
     and isinstance(s.get("name"), str) and s["name"] else None)
+
+# Known shared targets and their owner pairs (threaded in as argv from the
+# exported CHELL_SHARED_* constants): the WirePlumber suspend drop-in is
+# deployed by audio and power, the modprobe tuning file by power and
+# graphics. Keys are canonicalized for lookup so alias spellings of a
+# shared target match; empty/unusable constants skip the pair.
+SHARED_TARGET_PAIRS = {}
+for _shared_target, _shared_pair in (
+        (shared_wp_target, ("audio", "power")),
+        (shared_modprobe_target, ("power", "graphics"))):
+    if _shared_target:
+        _shared_key = _target_key_safe(_shared_target)
+        if _shared_key is not None:
+            SHARED_TARGET_PAIRS[_shared_key] = _shared_pair
+
+
+def entry_owners(entry):
+    # Owners of any manifest entry (record, service, or group): a
+    # non-empty valid "components" list wins; otherwise (absent, empty,
+    # or malformed "components") fall back to the legacy "component"
+    # field when it is a non-empty string. Never raises on malformed
+    # entries, so evidence attribution cannot crash rollback.
+    if not isinstance(entry, dict):
+        return []
+    comps = entry.get("components")
+    if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
+        owners = []
+        for c in comps:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
+
+# Snapshot the entry lists before the services-first pass below mutates
+# data["services"], so evidence reflects the manifest as rollback found
+# it.
+evidence_records = list(data.get("records", []))
+evidence_services = list(data.get("services", []))
+evidence_groups = list(data.get("groups", []))
+
+
+def counterpart_evidence(counterpart, exclude_rec, requesting_component):
+    # Return a short basis string if counterpart owns any manifest entry
+    # other than exclude_rec (the shared record being rolled back), else
+    # None. Records are checked first, then services, then groups.
+    # Service entries whose legacy "component" is the requesting
+    # component are skipped: services are restored/dropped by that
+    # "component" field alone in this run, so such an entry (even if a
+    # "components" list on it names the counterpart) would be removed
+    # by the service pass for the requesting component and cannot support
+    # keeping the shared file for the counterpart. Records/groups are
+    # not selected that way, so they are not skipped.
+    for entry in evidence_records:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            entry_target = entry.get("target")
+            return f"record {entry_target!r} owned by {counterpart}"
+    for entry in evidence_services:
+        if entry is exclude_rec:
+            continue
+        if isinstance(entry, dict) and entry.get("component") == requesting_component:
+            continue
+        if counterpart in entry_owners(entry):
+            service_name = entry.get("name")
+            return f"service {service_name!r} owned by {counterpart}"
+    for entry in evidence_groups:
+        if entry is exclude_rec:
+            continue
+        if counterpart in entry_owners(entry):
+            group_name = entry.get("group")
+            group_user = entry.get("user")
+            return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
+    return None
 
 # Service state is restored in two phases around the file records: teardown
 # (disable/stop) BEFORE files are touched, restore (enable/start) AFTER them
@@ -2374,7 +2473,37 @@ for rec_index, rec in enumerate(records):
         remaining_records.append(rec)
         failures += 1
         continue
-    if target_comp != "all" and comp != target_comp:
+    # Strict owner parsing from "components": a valid list of non-empty
+    # strings (deduplicated in encounter order, empty/absent falls back
+    # to the legacy "component" field). A present-but-malformed list
+    # cannot be trusted for ownership: an attributed record (legacy
+    # component or "all") is an isolated failure kept for retry, while an
+    # unattributed one is left untouched without failing the run.
+    owners = []
+    owners_malformed = False
+    if "components" in rec:
+        raw_components = rec["components"]
+        if not isinstance(raw_components, list) or any(
+                not isinstance(c, str) or not c for c in raw_components):
+            owners_malformed = True
+        elif raw_components:
+            for owner in raw_components:
+                if owner not in owners:
+                    owners.append(owner)
+        else:
+            owners = [comp]
+    else:
+        owners = [comp]
+    if owners_malformed:
+        if target_comp == "all" or comp == target_comp:
+            print(f"  [FAILED] malformed record (components is not a list of non-empty strings): {rec!r}", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+            attributable_failures += 1
+        else:
+            remaining_records.append(rec)
+        continue
+    if target_comp != "all" and target_comp not in owners:
         remaining_records.append(rec)
         continue
 
@@ -2500,7 +2629,58 @@ for rec_index, rec in enumerate(records):
             remaining_records.append(rec)
             continue
         matched += 1
-        print(f"Processing rollback for: {target} (component: {comp})")
+        # Name the requesting component, not the legacy first owner in
+        # "component": for a shared record rolled back by a non-first
+        # owner the latter misattributes the rollback. For "all" there
+        # is no single requester, so keep the per-record component.
+        display_comp = comp if target_comp == "all" else target_comp
+        print(f"Processing rollback for: {target} (component: {display_comp})")
+        # Lazy reconciliation for legacy shared records: a known shared
+        # target whose record is legacy ("components" absent or an empty
+        # list), rolled back by its sole legacy owner, would be
+        # destructively removed below. If the counterpart component has
+        # other manifest evidence of being installed, materialize it as
+        # co-owner first so the release path below keeps the file and
+        # persists the record with components=[counterpart]. New-format
+        # records, "all" rollbacks, non-owner rollbacks, and legacy
+        # records with no counterpart evidence never materialize. This
+        # only adjusts the local owners list: rec itself (and its
+        # baseline fields) is untouched until the release copy below.
+        materialized_counterpart = None
+        materialized_evidence = None
+        target_key = _target_key_safe(target)
+        if (target_comp != "all"
+                and target_key in SHARED_TARGET_PAIRS
+                and ("components" not in rec or rec.get("components") == [])
+                and target_comp == comp):
+            pair = SHARED_TARGET_PAIRS[target_key]
+            if comp in pair:
+                counterpart = pair[1] if comp == pair[0] else pair[0]
+                evidence = counterpart_evidence(counterpart, rec, target_comp)
+                if evidence is not None:
+                    materialized_counterpart = counterpart
+                    materialized_evidence = evidence
+                    owners = [comp, counterpart]
+        if target_comp == "all":
+            remaining_owners = []
+        else:
+            remaining_owners = [owner for owner in owners if owner != target_comp]
+        if remaining_owners:
+            # Shared file with other owners remaining: release only this
+            # component. The file (and its first-install baseline backup)
+            # must stay in place for the remaining owners, so no
+            # filesystem action happens here. Persist the record with
+            # the remaining owners ("component" tracks the first
+            # remaining owner for legacy readers).
+            if materialized_counterpart is not None:
+                print(f"  [MATERIALIZED CO-OWNER] {target}: legacy record listed only {target_comp}; counterpart {materialized_counterpart} has other manifest evidence ({materialized_evidence}); treating {materialized_counterpart} as co-owner and releasing {target_comp} without touching the file. Re-run the {materialized_counterpart} installer to confirm ownership; a full uninstall needs no reconciliation.")
+            released = dict(rec)
+            released["components"] = remaining_owners
+            released["component"] = remaining_owners[0]
+            remaining_records.append(released)
+            remaining_str = ", ".join(remaining_owners)
+            print(f"  [KEPT SHARED FILE] {target}: still owned by {remaining_str} after releasing {target_comp}; leaving file in place.")
+            continue
         if not os.path.lexists(target):
             if not was_existing:
                 print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
@@ -2649,7 +2829,7 @@ total_failures = failures + service_failures
 if total_failures:
     print(f"Error: rollback failed for {total_failures} record(s) ({failures} file, {service_failures} service); their manifest records were kept in the manifest.", file=sys.stderr)
     sys.exit(1)
-' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" || py_rc=$?
+' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" || py_rc=$?
         if [ "$py_rc" -ne 0 ]; then
             log_error "Rollback failed for component [$target_comp] (rc=$py_rc)."
             return "$py_rc"

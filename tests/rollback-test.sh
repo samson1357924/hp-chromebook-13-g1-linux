@@ -12359,6 +12359,1601 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# Shared-ownership rollback / legacy materialization test helpers (#118+)
+# ---------------------------------------------------------------------------
+manifest_entry_count() {
+    # $1=sandbox $2=entry list key (records|services|groups)
+    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get(sys.argv[2], [])))' \
+        "$1/manifest/install-manifest.json" "$2"
+}
+
+canonical_target_key() {
+    python3 -c 'import os,sys
+s = sys.argv[1].rstrip("/") or "/"
+base = os.path.basename(s)
+print(os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(s) or "."), base)))' "$1"
+}
+
+legacy_shared_target_path() {
+    # $1=sandbox $2=kind (wp|modprobe); prints the sandbox shared target
+    if [ "$2" = "modprobe" ]; then
+        printf '%s/etc/modprobe.d/99-hp-chell-power.conf' "$1"
+    else
+        printf '%s/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf' "$1"
+    fi
+}
+
+legacy_shared_backup_path() {
+    # $1=sandbox $2=kind (wp|modprobe); prints the manual baseline backup
+    if [ "$2" = "modprobe" ]; then
+        printf '%s/backups/manual/99-hp-chell-power.conf' "$1"
+    else
+        printf '%s/backups/manual/50-disable-suspend.conf' "$1"
+    fi
+}
+
+seed_legacy_shared_case() {
+    # $1=sandbox $2=kind (wp|modprobe) $3=legacy_owner $4=was_existing
+    # (true|false) $5=evidence_component ("" = no evidence) $6=evidence_target
+    # [$7=evidence_mode: record|service|group, default record]. Writes the
+    # current shared file, a manual ORIGINAL backup when was_existing is
+    # true, and a hand-written legacy manifest (no "components" key).
+    local sandbox="$1" kind="$2" owner="$3" was_existing="$4"
+    local evidence_comp="${5:-}" evidence_target="${6:-}" evidence_mode="${7:-record}"
+    local target backup_path backup_record
+    target="$(legacy_shared_target_path "$sandbox" "$kind")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "$kind")"
+    mkdir -p "$(dirname "$target")" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'CUSTOM-SHARED\n' > "$target"
+    backup_record=""
+    if [ "$was_existing" = "true" ]; then
+        printf 'ORIGINAL\n' > "$backup_path"
+        backup_record="$backup_path"
+    fi
+    if [ "$evidence_mode" = "record" ] && [ -n "$evidence_comp" ] && [ -n "$evidence_target" ]; then
+        mkdir -p "$(dirname "$evidence_target")"
+        printf 'CUSTOM-EVIDENCE\n' > "$evidence_target"
+    fi
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$owner" "$was_existing" "$backup_record" "$evidence_comp" "$evidence_target" "$evidence_mode" << 'EOF'
+import json, sys
+mp, target, owner, was_existing, backup_path, evidence_comp, evidence_target, evidence_mode = sys.argv[1:9]
+installed_at = "2024-01-01 00:00:00"
+records = [{
+    "target": target, "component": owner,
+    "was_existing": was_existing == "true",
+    "installed_at": installed_at, "backup_path": backup_path
+}]
+services = []
+groups = []
+if evidence_comp:
+    if evidence_mode == "service":
+        services.append({
+            "name": evidence_target or "demo-evidence.service",
+            "component": evidence_comp, "was_enabled": True, "was_active": False
+        })
+    elif evidence_mode == "group":
+        groups.append({
+            "group": evidence_target or "plugdev", "user": "testuser",
+            "component": evidence_comp, "was_member": False
+        })
+    elif evidence_target:
+        records.append({
+            "target": evidence_target, "component": evidence_comp,
+            "was_existing": False, "installed_at": installed_at, "backup_path": ""
+        })
+data = {"version": "2.0", "records": records, "services": services, "groups": groups}
+json.dump(data, open(mp, "w"), indent=2)
+EOF
+    printf '%s' "$target"
+}
+
+run_legacy_shared_rollback() {
+    # $1=sandbox $2=component $3=outfile [$4=dry-run flag 1/0]; echoes rc.
+    run_sandboxed_capture "$1" "$3" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        if [ "${4:-0}" = "1" ]; then
+            export DRY_RUN=1
+        fi
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$2" "${4:-0}"
+}
+
+# Shared-ownership scenario helper: install $2 then $3 as co-owners of the
+# same target (mode $1: "existing" restores ORIGINAL at the end, "new"
+# removes the created file), then roll back $4 then $5, asserting the file
+# content and the manifest owners list at every stage.
+run_shared_scenario() {
+    local mode="$1" first="$2" second="$3" un_first="$4" un_second="$5"
+    local slug="${mode}-${first}-${second}-${un_first}-${un_second}"
+    local sandbox target was_existing="False" remaining rc
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    if [ "$mode" = "existing" ]; then
+        echo "ORIGINAL" > "$target"
+        was_existing="True"
+    fi
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "$3"
+    ' "$first"
+    printf 'CUSTOM-%s\n' "$first" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "$3"
+    ' "$second"
+    printf 'CUSTOM-%s\n' "$second" > "$target"
+
+    assert_eq "[\"$first\", \"$second\"]|$first|$was_existing" "$(manifest_shared_summary "$sandbox" "$target")" "shared ($slug): owners after both installs"
+    local backup_count=0
+    if [ "$mode" = "existing" ]; then
+        backup_count=1
+    fi
+    assert_eq "$backup_count" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "shared ($slug): baseline backup count after both installs"
+    assert_eq "CUSTOM-$second" "$(cat "$target")" "shared ($slug): content after both installs"
+
+    remaining="$second"
+    if [ "$un_first" = "$second" ]; then
+        remaining="$first"
+    fi
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$un_first")"
+    assert_eq "0" "$rc" "shared ($slug): first uninstall succeeds"
+    assert_contains "still owned by $remaining" "$(cat "$sandbox/out.txt")" "shared ($slug): first uninstall logs the remaining owner"
+    assert_eq "CUSTOM-$second" "$(cat "$target")" "shared ($slug): file persists after first uninstall"
+    assert_eq "[\"$remaining\"]|$remaining|$was_existing" "$(manifest_shared_summary "$sandbox" "$target")" "shared ($slug): owners after first uninstall"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$un_second")"
+    assert_eq "0" "$rc" "shared ($slug): last-owner uninstall succeeds"
+    if [ "$mode" = "existing" ]; then
+        assert_eq "ORIGINAL" "$(cat "$target")" "shared ($slug): last owner restores the original"
+    else
+        if [ ! -e "$target" ]; then ok; else fail "shared ($slug): last owner removes the created file"; fi
+    fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "shared ($slug): record dropped after last owner"
+}
+
+# ---------------------------------------------------------------------------
+# 118. shared existing file: all four install-order x uninstall-order
+#      permutations keep the file until the last owner restores ORIGINAL
+# ---------------------------------------------------------------------------
+test_rollback_shared_existing_matrix() {
+    run_shared_scenario "existing" "audio" "power" "audio" "power"
+    run_shared_scenario "existing" "audio" "power" "power" "audio"
+    run_shared_scenario "existing" "power" "audio" "power" "audio"
+    run_shared_scenario "existing" "power" "audio" "audio" "power"
+}
+
+# ---------------------------------------------------------------------------
+# 119. shared newly-created file: first owner release keeps the file, last
+#      owner removes it (four order permutations)
+# ---------------------------------------------------------------------------
+test_rollback_shared_new_file_first_last() {
+    run_shared_scenario "new" "audio" "power" "power" "audio"
+    run_shared_scenario "new" "power" "audio" "audio" "power"
+    run_shared_scenario "new" "audio" "power" "audio" "power"
+    run_shared_scenario "new" "power" "audio" "power" "audio"
+}
+
+# ---------------------------------------------------------------------------
+# 120. same-component reinstall idempotency: single baseline backup, owners
+#      unchanged (solo and as one of two co-owners), rollback still works
+# ---------------------------------------------------------------------------
+test_rollback_shared_same_component_idempotent() {
+    local sandbox target i
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    for i in 1 2 3; do
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+        '
+        printf 'CUSTOM-%s\n' "$i" > "$target"
+    done
+
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#120: solo reinstall keeps owners unchanged, no duplicate"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#120: solo reinstall keeps a single baseline backup"
+    assert_eq "CUSTOM-3" "$(cat "$target")" "#120: solo reinstall leaves latest content in place"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#120: solo reinstall rollback restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#120: solo reinstall rollback drops the record"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A2" > "$target"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#120: co-owner reinstall keeps owners unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#120: co-owner reinstall keeps a single baseline backup"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-A2" "$(cat "$target")" "#120: co-owner reinstall keeps file after non-first owner rollback"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#120: co-owner reinstall records remaining owner"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#120: co-owner reinstall last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#120: co-owner reinstall drops record after last owner"
+}
+
+# ---------------------------------------------------------------------------
+# 121. force refresh preserves co-owners (by an existing owner and by a new
+#      owner), updates the baseline backup, and last-owner rollback restores
+#      the refreshed baseline rather than the first-install original
+# ---------------------------------------------------------------------------
+test_rollback_shared_force_refresh_preserves_owners() {
+    local sandbox target v2backup
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "V2" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio" 1
+    '
+    echo "CUSTOM-FINAL" > "$target"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: owner force refresh preserves co-owners"
+    v2backup="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "V2" "$(cat "$v2backup" 2> /dev/null || true)" "#121: owner force refresh baseline backup holds V2"
+    assert_eq "2" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#121: owner force refresh keeps both backups"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-FINAL" "$(cat "$target")" "#121: file persists after first owner rollback"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: remaining owner recorded after rollback"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "V2" "$(cat "$target")" "#121: last owner restores the refreshed V2 baseline"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#121: record dropped after last owner"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "V2" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power" 1
+    '
+    echo "CUSTOM-FINAL" > "$target"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: non-owner force refresh preserves existing owner and appends caller"
+    v2backup="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "V2" "$(cat "$v2backup" 2> /dev/null || true)" "#121: non-owner force refresh baseline backup holds V2"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-FINAL" "$(cat "$target")" "#121: non-owner refusal keeps file after original owner rollback"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: non-owner force refresh leaves remaining owner power"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "V2" "$(cat "$target")" "#121: last owner restores V2 after non-owner force refresh"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#121: record dropped after non-owner force refresh rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 122. legacy manifest records (no "components"): non-owner rollback no-op,
+#      owner restores/removes, a second component installing over a legacy
+#      record gains co-ownership, and components=[] falls back to legacy
+# ---------------------------------------------------------------------------
+test_rollback_shared_legacy_manifest_controls() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/legacy.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/legacy.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": True,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": backup
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#122: legacy existing non-owner rollback is a no-op"
+    assert_eq "CUSTOM" "$(cat "$target")" "#122: legacy existing non-owner keeps file"
+    assert_eq "null|audio|True" "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy existing non-owner keeps record"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#122: legacy existing owner rollback restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: legacy existing owner drops record"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy-new.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "power", "was_existing": False,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#122: legacy new non-owner rollback is a no-op"
+    assert_eq "CUSTOM" "$(cat "$target")" "#122: legacy new non-owner keeps file"
+    assert_eq "null|power|False" "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy new non-owner keeps record"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    if [ ! -e "$target" ]; then ok; else fail "#122: legacy new owner rollback removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: legacy new owner drops record"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy-co.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/legacy-co.conf"
+    echo "CUSTOM-A" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/legacy-co.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": True,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": backup
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/legacy-co.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy co-owner install materializes owners and keeps first owner"
+    assert_eq "1" "$(find "$sandbox/backups" -name legacy-co.conf 2> /dev/null | wc -l)" "#122: legacy co-owner install creates no re-backup"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-P" "$(cat "$target")" "#122: legacy co-owner first owner rollback keeps file"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy co-owner first owner rollback leaves power"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#122: legacy co-owner last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: legacy co-owner last owner drops record"
+
+    # components=[] is legacy-readable: non-owner no-op, owner restores.
+    make_sandbox sandbox
+    target="$sandbox/etc/empty-components.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/empty-components.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/empty-components.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": [],
+    "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+    "backup_path": backup
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#122: empty components non-owner rollback is a no-op"
+    assert_eq "CUSTOM" "$(cat "$target")" "#122: empty components non-owner keeps file"
+    assert_eq '[]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#122: empty components record kept as-is"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#122: empty components legacy owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: empty components legacy owner drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 123. legacy WP materialization matrix: audio-first and power-first in
+#      both new/existing modes, with record evidence; materialized release
+#      preserves baseline fields and canonical key, last owner removes or
+#      restores, and the materialization log names evidence/remedy
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_wp_dual() {
+    local sandbox target evidence_target backup_path rc out
+    local canonical
+
+    # Audio-first, created file, power record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    out="$(cat "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first new rollback succeeds with materialization"
+    assert_contains "MATERIALIZED CO-OWNER" "$out" "#123: WP audio-first new logs materialization"
+    assert_contains "$target" "$out" "#123: WP audio-first new log names shared target"
+    assert_contains "counterpart power" "$out" "#123: WP audio-first new log names counterpart power"
+    assert_contains "$evidence_target" "$out" "#123: WP audio-first new log names evidence basis"
+    assert_contains "Re-run the power installer to confirm ownership" "$out" "#123: WP audio-first new log states remedy"
+    assert_contains "full uninstall needs no reconciliation" "$out" "#123: WP audio-first new log notes full uninstall exemption"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP audio-first new keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP audio-first new persists components [power]"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#123: WP audio-first new preserves empty backup_path"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#123: WP audio-first new preserves installed_at"
+    canonical="$(canonical_target_key "$target")"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#123: WP audio-first new keeps canonical baseline on released record"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#123: WP audio-first new leaves power evidence record unchanged"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first new power rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#123: WP audio-first new no materialization on new-format record"
+    if [ ! -e "$target" ]; then ok; else fail "#123: WP audio-first new last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP audio-first new drops all records"
+
+    # Audio-first, existing file, power record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "wp")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first existing rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#123: WP audio-first existing logs materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP audio-first existing keeps file byte-identical"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP audio-first existing persists components [power]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#123: WP audio-first existing preserves backup_path"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#123: WP audio-first existing preserves installed_at"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first existing power rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#123: WP audio-first existing last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP audio-first existing drops all records"
+
+    # Power-first, existing file, audio record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "true" "audio" "$sandbox/etc/audio-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/audio-exclusive.conf"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "wp")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    out="$(cat "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first existing rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$out" "#123: WP power-first existing logs materialization"
+    assert_contains "counterpart audio" "$out" "#123: WP power-first existing log names counterpart audio"
+    assert_contains "$evidence_target" "$out" "#123: WP power-first existing log names audio evidence"
+    assert_contains "Re-run the audio installer to confirm ownership" "$out" "#123: WP power-first existing log states audio remedy"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP power-first existing keeps file byte-identical"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP power-first existing persists components [audio]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#123: WP power-first existing preserves backup_path"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first existing audio rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#123: WP power-first existing last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP power-first existing drops all records"
+
+    # Power-first, created file, audio record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "false" "audio" "$sandbox/etc/audio-exclusive.conf" "record")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first new rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#123: WP power-first new logs materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP power-first new keeps file byte-identical"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP power-first new persists components [audio]"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#123: WP power-first new preserves installed_at"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first new audio rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#123: WP power-first new last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP power-first new drops all records"
+}
+
+# ---------------------------------------------------------------------------
+# 124. legacy modprobe materialization matrix: power-first/new via graphics
+#      GRUB-style evidence and graphics-first/existing via power WP evidence
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_modprobe_dual() {
+    local sandbox target evidence_target backup_path rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "power" "false" "graphics" "$sandbox/etc/default/grub" "record")"
+    evidence_target="$sandbox/etc/default/grub"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe power-first new rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new logs materialization"
+    assert_contains "$target" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log names shared target"
+    assert_contains "counterpart graphics" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log names counterpart graphics"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log names GRUB evidence"
+    assert_contains "Re-run the graphics installer to confirm ownership" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log states graphics remedy"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#124: modprobe power-first new keeps file byte-identical"
+    assert_eq '["graphics"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$target")" "#124: modprobe power-first new persists components [graphics]"
+    assert_eq 'null|graphics|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#124: modprobe power-first new leaves graphics evidence unchanged"
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe power-first new graphics rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new no materialization on new-format record"
+    if [ ! -e "$target" ]; then ok; else fail "#124: modprobe power-first new last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#124: modprobe power-first new drops all records"
+
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "graphics" "true" "power" "$(legacy_shared_target_path "$sandbox" "wp")" "record")"
+    evidence_target="$(legacy_shared_target_path "$sandbox" "wp")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "modprobe")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe graphics-first existing rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#124: modprobe graphics-first existing logs materialization"
+    assert_contains "counterpart power" "$(cat "$sandbox/out.txt")" "#124: modprobe graphics-first existing log names counterpart power"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#124: modprobe graphics-first existing log names WP evidence"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#124: modprobe graphics-first existing keeps file byte-identical"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#124: modprobe graphics-first existing persists components [power]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#124: modprobe graphics-first existing preserves backup_path"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#124: modprobe graphics-first existing WP evidence unchanged"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe graphics-first existing power rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#124: modprobe graphics-first existing last owner restores original"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#124: modprobe graphics-first existing WP evidence dropped by its owner"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#124: modprobe graphics-first existing drops all records"
+}
+
+# ---------------------------------------------------------------------------
+# 125. genuine single owner controls for both shared pairs: no counterpart
+#      evidence means no materialization and normal restore/remove behavior
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_single_controls() {
+    local sandbox target rc
+    # WP audio-only new: removes created file
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: WP audio-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: WP audio-only no materialization without evidence"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#125: WP audio-only no shared keep without evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#125: WP audio-only removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: WP audio-only drops record"
+
+    # WP power-only existing: restores original
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "true" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: WP power-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: WP power-only no materialization without evidence"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#125: WP power-only restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: WP power-only drops record"
+
+    # Modprobe power-only new: removes created file
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "power" "false" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: modprobe power-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: modprobe power-only no materialization without evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#125: modprobe power-only removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: modprobe power-only drops record"
+
+    # Modprobe graphics-only existing: restores original
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "graphics" "true" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: modprobe graphics-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: modprobe graphics-only no materialization without evidence"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#125: modprobe graphics-only restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: modprobe graphics-only drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 126. counterpart-first legacy sequence: rolling back the non-owner
+#      evidence holder first is a no-op on the shared record; the later
+#      owner rollback treats it as genuine single once evidence is gone
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_counterpart_first() {
+    local sandbox target evidence_target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#126: counterpart-first power rollback succeeds as WP no-op"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#126: counterpart-first no materialization on non-owner rollback"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#126: counterpart-first keeps WP file untouched"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#126: counterpart-first leaves legacy WP record without components"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#126: counterpart-first drops power evidence record"
+    if [ ! -e "$evidence_target" ]; then ok; else fail "#126: counterpart-first removes power evidence file"; fi
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#126: counterpart-first leaves only legacy WP record"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#126: later audio rollback succeeds once evidence is gone"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#126: later audio rollback does not materialize without evidence"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#126: later audio rollback restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#126: later audio rollback drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 127. rollback all exempts legacy materialization: restores once and drops
+#      all records regardless of counterpart evidence
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_all_exempt() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "all" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#127: rollback all succeeds on legacy WP record"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#127: rollback all never materializes"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#127: rollback all never keeps shared file"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#127: rollback all restores original once"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#127: rollback all drops shared record"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#127: rollback all drops all records"
+}
+
+# ---------------------------------------------------------------------------
+# 128. counterpart evidence via records, services, and groups: each
+#      materializes the counterpart and preserves the evidence entry
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_evidence_modes() {
+    local sandbox target evidence_target rc
+    # Record evidence
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: record-evidence rollback succeeds"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#128: record evidence basis names record target"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#128: record evidence materializes power"
+
+    # Service evidence (power service); audio rollback must not touch it,
+    # then power rollback with a systemctl stub consumes it and removes file.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "chell-power-evidence.service" "service")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: service-evidence audio rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#128: service-evidence materialization logged"
+    assert_contains "chell-power-evidence.service" "$(cat "$sandbox/out.txt")" "#128: service-evidence log names service basis"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#128: service-evidence keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#128: service-evidence persists components [power]"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "services")" "#128: service-evidence keeps power service after audio rollback"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#128: service-evidence power rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#128: service-evidence last owner removes created file"; fi
+    assert_eq "0" "$(manifest_entry_count "$sandbox" "services")" "#128: service-evidence power rollback drops service"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#128: service-evidence drops shared record"
+
+    # Group evidence (audio group); power rollback materializes audio,
+    # then audio removes the file while the group entry stays untouched.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "false" "audio" "plugdev" "group")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: group-evidence power rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#128: group-evidence materialization logged"
+    assert_contains "plugdev" "$(cat "$sandbox/out.txt")" "#128: group-evidence log names group basis"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#128: group-evidence keeps file byte-identical"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#128: group-evidence persists components [audio]"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "groups")" "#128: group-evidence keeps audio group"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: group-evidence audio rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#128: group-evidence last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#128: group-evidence drops shared record"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "groups")" "#128: group-evidence group record survives (groups never mutated)"
+}
+
+# ---------------------------------------------------------------------------
+# 129. out-of-scope legacy shared record with evidence: owner rollback is a
+#      no-op leaving owners, record count, and file untouched, with no
+#      materialization
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_out_of_scope() {
+    local sandbox target evidence_target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#129: out-of-scope legacy rollback succeeds as no-op"
+    assert_contains "[SKIPPED OUT-OF-SCOPE TARGET]" "$(cat "$sandbox/out.txt")" "#129: out-of-scope skip is reported"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#129: out-of-scope legacy does not materialize"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#129: out-of-scope file unchanged"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#129: out-of-scope legacy record stays without components"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#129: out-of-scope evidence record unchanged"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#129: out-of-scope record count unchanged"
+    if grep -q '_rollback_quarantine' "$sandbox/manifest/install-manifest.json"; then
+        fail "#129: out-of-scope record must not be quarantined"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 130. malformed "components" on legacy shared rollback: falsy/truthy shapes
+#      are isolated failures (attributed) with no materialization; an
+#      unattributed malformed record is untouched without failure;
+#      components=[] is legacy-readable and materializes; evidence entries
+#      use valid components first, then legacy component fallback
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_malformed_components() {
+    local sandbox target evidence_target rc shape_json shape_label expected_components
+    for shape_json in 'null' '""' '0' 'false' '{}' '"power"' '[123]' '[""]'; do
+        case "$shape_json" in
+            'null')
+                shape_label="null"
+                expected_components="null"
+                ;;
+            '""')
+                shape_label="empty-string"
+                expected_components='""'
+                ;;
+            '0')
+                shape_label="zero"
+                expected_components="0"
+                ;;
+            'false')
+                shape_label="false"
+                expected_components="false"
+                ;;
+            '{}')
+                shape_label="empty-object"
+                expected_components="{}"
+                ;;
+            '"power"')
+                shape_label="string"
+                expected_components='"power"'
+                ;;
+            '[123]')
+                shape_label="non-string-element"
+                expected_components="[123]"
+                ;;
+            '[""]')
+                shape_label="empty-string-element"
+                expected_components='[""]'
+                ;;
+        esac
+        make_sandbox sandbox
+        target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+        python3 - "$sandbox/manifest/install-manifest.json" "$target" "$shape_json" << 'EOF'
+import json, sys
+mp, target, shape_json = sys.argv[1:4]
+shape_value = json.loads(shape_json)
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = shape_value
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        cp "$target" "$sandbox/shared.before"
+        assert_eq "$expected_components|audio|False" "$(manifest_shared_summary "$sandbox" "$target")" "#130: seeded malformed components=$shape_label"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#130: seeded record count with components=$shape_label"
+        rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+        assert_eq "1" "$rc" "#130: malformed components=$shape_label fails isolated on audio rollback"
+        assert_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#130: malformed components=$shape_label reported"
+        assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#130: no materialization for malformed components=$shape_label"
+        assert_file_unchanged "$target" "$sandbox/shared.before" "#130: file unchanged for malformed components=$shape_label"
+        assert_eq "$expected_components|audio|False" "$(manifest_shared_summary "$sandbox" "$target")" "#130: record unchanged for malformed components=$shape_label"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#130: record count unchanged for malformed components=$shape_label"
+    done
+
+    # Unattributed malformed record: untouched, no failure, no baseline write.
+    make_sandbox sandbox
+    target="$sandbox/etc/malformed-unattributed.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": [123],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/target.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#130: unattributed malformed components rollback succeeds"
+    assert_not_contains "components is not a list" "$(cat "$sandbox/out.txt")" "#130: unattributed malformed components not reported as failure"
+    assert_contains "no manifest records matched component power" "$(cat "$sandbox/out.txt")" "#130: unattributed malformed rollback warns no match"
+    assert_file_unchanged "$target" "$sandbox/target.before" "#130: unattributed malformed target untouched"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#130: unattributed malformed manifest byte-identical"
+    assert_eq "[123]|audio|True" "$(manifest_shared_summary "$sandbox" "$target")" "#130: unattributed malformed record kept unchanged"
+
+    # Evidence record with malformed components="power" and component="power"
+    # falls back to the legacy component for attribution.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$evidence_target" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["components"] = "power"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#130: malformed evidence fallback rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#130: malformed evidence fallback materializes"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#130: malformed evidence log names record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#130: malformed evidence keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: malformed evidence materializes power"
+    assert_eq '"power"|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#130: malformed evidence record unchanged"
+
+    # Valid non-empty components wins over legacy component in evidence
+    # attribution: evidence record component audio, components ["power"].
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$evidence_target" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["component"] = "audio"
+        r["components"] = ["power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#130: valid-components evidence rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#130: valid-components evidence materializes"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: valid-components evidence materializes power"
+    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#130: evidence record skipped by its non-owner components"
+
+    # components=[] is legacy-readable and materializes with evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = []
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#130: components=[] materialization rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#130: components=[] materialization logged"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#130: components=[] keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: components=[] persists components [power]"
+}
+
+# ---------------------------------------------------------------------------
+# 131. service-skip evidence rule: a service whose legacy component is the
+#      requesting component is not counterpart evidence even when its
+#      components list names the counterpart
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_service_skip_evidence() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "chell-power-skip-evidence.service" "service")"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+for s in d["services"]:
+    s["component"] = "audio"
+    s["components"] = ["power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "services")" "#131: seeded requesting-component service"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#131: requesting-component service skip rollback succeeds"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#131: requesting-component service is not counterpart evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#131: created WP file removed when service evidence is skipped"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#131: shared record dropped when service evidence is skipped"
+    assert_eq "0" "$(manifest_entry_count "$sandbox" "services")" "#131: requesting-component service dropped by service pass"
+}
+
+# ---------------------------------------------------------------------------
+# 132. canonical alias shared target materialization: both an alias spelling
+#      of the configured shared target constant and an alias record target
+#      canonicalize to the same shared pair key and materialize
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_canonical_alias() {
+    local sandbox target evidence_target rc alias
+    # Shared constant spelled as an alias; record target is canonical.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    cp "$target" "$sandbox/shared.before"
+    alias="$sandbox/etc/./wireplumber//wireplumber.conf.d/50-disable-suspend.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/./wireplumber//wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#132: alias shared constant rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#132: alias shared constant materializes"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#132: alias shared constant keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#132: alias shared constant persists components [power]"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#132: alias shared constant power rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#132: alias shared constant last owner removes file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#132: alias shared constant drops record"
+
+    # Record target spelled as an alias; shared constant is canonical.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    alias="$sandbox/etc/./wireplumber//wireplumber.conf.d/50-disable-suspend.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$alias" << 'EOF'
+import json, sys
+mp, target, alias = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["target"] = alias
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#132: alias record target rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#132: alias record target materializes"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#132: alias record target keeps canonical file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$alias")" "#132: alias record target persists components [power]"
+    assert_eq "$(canonical_target_key "$target")" "$(manifest_record_field "$sandbox" "$alias" "_canonical_key")" "#132: alias record target baseline canonicalized"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#132: alias record target power rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#132: alias record target last owner removes canonical file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#132: alias record target drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 133. malformed attributed components count as a file failure and gate
+#      deferred service actions; the record keeps the protective baseline
+# ---------------------------------------------------------------------------
+test_rollback_malformed_components_gates_deferred_services() {
+    local sandbox manifest target rc canonical
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/malformed.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/malformed.conf", "component": "demo",
+    "components": [123], "was_existing": True, "backup_path": ""
+}], "services": [{
+    "name": "demo.service", "component": "demo",
+    "was_enabled": True, "was_active": True
+}], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#133: malformed attributed rollback fails rc1"
+    assert_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#133: malformed attributed failure reported"
+    assert_contains "not applying deferred service actions" "$(cat "$sandbox/out.txt")" "#133: malformed failure gates deferred service actions"
+    if grep -qE "^(daemon-reload|enable|start) " "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "#133: no deferred actions after malformed attributed failure"
+    else
+        ok
+    fi
+    assert_eq "CUSTOM" "$(cat "$target")" "#133: malformed record target untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#133: malformed record kept"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "services")" "#133: service record kept when deferred gated"
+    canonical="$(canonical_target_key "$target")"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#133: attributed malformed record gets protective baseline"
+}
+
+# ---------------------------------------------------------------------------
+# 134. materialization and shared release preserve baseline fields:
+#      was_existing, backup_path, installed_at, and _canonical_key
+# ---------------------------------------------------------------------------
+test_rollback_shared_release_preserves_baseline_fields() {
+    local sandbox target backup_path rc canonical
+    # Shared components release preserves all baseline fields.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    backup_path="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup_path"
+    echo "CUSTOM" > "$target"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$backup_path" "$canonical" << 'EOF'
+import json, sys
+mp, target, backup, canonical = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "installed_at": "2023-05-06 07:08:09",
+    "backup_path": backup, "_canonical_key": canonical
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#134: shared release rollback succeeds"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#134: shared release keeps remaining owner"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#134: shared release preserves backup_path"
+    assert_eq "2023-05-06 07:08:09" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#134: shared release preserves installed_at"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#134: shared release preserves canonical baseline"
+    assert_eq "CUSTOM" "$(cat "$target")" "#134: shared release leaves file untouched"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#134: last owner rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#134: last owner restores backup"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#134: last owner drops record"
+
+    # Legacy materialization preserves baseline fields and canonical key.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$canonical" << 'EOF'
+import json, sys
+mp, target, canonical = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["installed_at"] = "2021-12-31 23:59:58"
+        r["_canonical_key"] = canonical
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#134: legacy materialization rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#134: legacy materialization logged"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#134: legacy materialization persists remaining owner"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#134: legacy materialization preserves empty backup_path"
+    assert_eq "2021-12-31 23:59:58" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#134: legacy materialization preserves installed_at"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#134: legacy materialization preserves canonical baseline"
+}
+
+# ---------------------------------------------------------------------------
+# 135. rollback all removes shared files regardless of owner count; partial
+#      release then repeat rollback is a no-op warning; all then restores
+#      or removes once
+# ---------------------------------------------------------------------------
+test_rollback_shared_all_and_partial_sequence() {
+    local sandbox target rc
+    # All on existing shared file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all existing shared succeeds"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#135: rollback all existing never keeps shared file"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#135: rollback all existing restores original once"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all existing drops record"
+
+    # All on newly-created shared file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all new shared succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#135: rollback all new removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all new drops record"
+
+    # Partial release then repeat no-op then all on existing file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-P" "$(cat "$target")" "#135: partial release keeps file"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#135: partial release leaves power"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#135: repeat rollback after release is a no-op"
+    assert_contains "no manifest records matched component audio" "$(cat "$sandbox/out.txt")" "#135: repeat rollback warns no match"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#135: repeat rollback leaves owners unchanged"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all after partial succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#135: rollback all after partial restores original once"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all after partial drops record"
+
+    # Partial release then repeat no-op then all on new file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#135: partial release leaves audio for new file"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#135: repeat new-file release is a no-op"
+    assert_contains "no manifest records matched component power" "$(cat "$sandbox/out.txt")" "#135: repeat new-file release warns no match"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all after partial new succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#135: rollback all after partial new removes file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all after partial new drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 136. duplicate records with components are quarantined, never grouped or
+#      released; legacy shared duplicates also quarantine before
+#      materialization
+# ---------------------------------------------------------------------------
+test_rollback_duplicate_shared_records_quarantined() {
+    local sandbox manifest target backup rc counts
+    # Both duplicate copies selected for the component: both quarantined.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "components": ["audio", "power"],
+     "was_existing": True, "backup_path": backup},
+    {"target": target, "component": "power", "components": ["audio", "power"],
+     "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#136: duplicate shared records rollback fails"
+    assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "#136: duplicate shared records reported"
+    assert_contains "record quarantined for manual review" "$(cat "$sandbox/out.txt")" "#136: duplicate quarantine reported"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#136: duplicates not released as shared keep"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#136: duplicates not materialized"
+    assert_eq "CUSTOM" "$(cat "$target")" "#136: duplicate shared target untouched"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+    assert_eq "2 2" "$counts" "#136: both duplicate component records kept and quarantined (not grouped)"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#136: quarantined duplicate keeps original components"
+
+    # Same target under distinct components: audio rollback quarantines its
+    # selected copy and leaves the other component's copy untouched.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "components": ["audio"],
+     "was_existing": True, "backup_path": backup},
+    {"target": target, "component": "power", "components": ["power"],
+     "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#136: cross-component duplicate audio rollback fails"
+    assert_eq "CUSTOM" "$(cat "$target")" "#136: cross-component duplicate target untouched"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x))' "$manifest")"
+    assert_eq "2 1" "$counts" "#136: cross-component duplicate quarantines only selected copy"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#136: cross-component duplicate not released"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "1" "$rc" "#136: cross-component duplicate power rollback fails"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+    assert_eq "2 2" "$counts" "#136: cross-component duplicate quarantines both copies after second rollback"
+    assert_eq "CUSTOM" "$(cat "$target")" "#136: cross-component duplicate target still untouched"
+
+    # Legacy shared duplicates quarantine before materialization.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$(legacy_shared_target_path "$sandbox" "wp")"
+    mkdir -p "$(dirname "$target")" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'CUSTOM-SHARED\n' > "$target"
+    python3 - "$manifest" "$target" "$sandbox/etc/power-exclusive.conf" << 'EOF'
+import json, sys
+mp, target, evidence = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "was_existing": False,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": ""},
+    {"target": target, "component": "audio", "was_existing": False,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": ""},
+    {"target": evidence, "component": "power", "was_existing": False,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "1" "$rc" "#136: legacy shared duplicates rollback fails"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#136: legacy shared duplicates not materialized"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#136: legacy shared duplicates not released"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#136: legacy shared duplicate file untouched"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+    assert_eq "3 2" "$counts" "#136: legacy shared duplicates both kept quarantined (not grouped)"
+}
+
+# ---------------------------------------------------------------------------
+# 137. quarantine marker and baseline drift preempt shared release and
+#      legacy materialization; records are kept for manual repair
+# ---------------------------------------------------------------------------
+test_rollback_shared_quarantine_and_drift_preempt_release() {
+    local sandbox manifest target backup rc
+    # Existing quarantine marker preempts release.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup,
+    "_rollback_quarantine": {"reason": "duplicate", "key": target}
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#137: quarantined shared record rollback fails"
+    assert_contains "quarantined record for target" "$(cat "$sandbox/out.txt")" "#137: quarantine refusal reported"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#137: quarantine preempts shared release"
+    assert_eq "CUSTOM" "$(cat "$target")" "#137: quarantined shared target untouched"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#137: quarantined record components unchanged"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#137: quarantined record kept"
+
+    # Drifted shared record preempts release and gains drift quarantine.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup, stale = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup, "_canonical_key": stale
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#137: drifted shared record rollback fails"
+    assert_contains "changed during rollback" "$(cat "$sandbox/out.txt")" "#137: drift refusal reported"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#137: drift preempts shared release"
+    assert_eq "CUSTOM" "$(cat "$target")" "#137: drifted shared target untouched"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#137: drifted record components unchanged"
+    local reason
+    reason="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"][0]; print(r.get("_rollback_quarantine", {}).get("reason"))' "$manifest")"
+    assert_eq "drift" "$reason" "#137: drifted shared record quarantined for drift"
+
+    # Drifted legacy shared record preempts materialization.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    python3 - "$manifest" "$target" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, stale = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["_canonical_key"] = stale
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "1" "$rc" "#137: drifted legacy shared rollback fails"
+    assert_contains "changed during rollback" "$(cat "$sandbox/out.txt")" "#137: drifted legacy drift refusal reported"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#137: drift preempts legacy materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#137: drifted legacy file untouched"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#137: drifted legacy components unchanged"
+    reason="$(python3 -c 'import json,sys
+for r in json.load(open(sys.argv[1]))["records"]:
+    if r.get("target") == sys.argv[2]:
+        print(r.get("_rollback_quarantine", {}).get("reason"))' "$manifest" "$target")"
+    assert_eq "drift" "$reason" "#137: drifted legacy shared record quarantined for drift"
+}
+
+# ---------------------------------------------------------------------------
+# 138. shared release persist preserves manifest mode and ownership, leaves
+#      no temp files, and cleans up on injected final replace failure
+# ---------------------------------------------------------------------------
+test_rollback_shared_release_persists_mode_owner_no_temp() {
+    local sandbox manifest target backup canonical rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$manifest" "$target" "$backup" "$canonical" << 'EOF'
+import json, sys
+mp, target, backup, canonical = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "installed_at": "2023-05-06 07:08:09",
+    "backup_path": backup, "_canonical_key": canonical
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    as_root chown 12345:12345 "$manifest"
+    as_root chmod 640 "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#138: shared release persist succeeds"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#138: shared release persisted remaining owner"
+    assert_eq "640" "$(stat -c '%a' "$manifest")" "#138: shared release keeps manifest mode"
+    assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "#138: shared release keeps manifest owner"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#138: shared release leaves no temp files"
+
+    # Injected final replace failure on release: rc1, error, no traceback,
+    # manifest untouched, temp cleaned.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$manifest" "$target" "$backup" "$canonical" << 'EOF'
+import json, sys
+mp, target, backup, canonical = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup, "_canonical_key": canonical
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#138: release persist replace failure returns rc1"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "#138: release persist replace failure reported"
+    assert_no_match_in_files 'Traceback' "#138: release persist replace failure prints no traceback" "$sandbox/out.txt"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "#138: release replace failure was injected"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#138: release persist failure preserves manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#138: release persist failure cleans up temp"
+}
+
+# ---------------------------------------------------------------------------
+# 139. owner-aware baseline selection: a non-first owner listed in valid
+#      components selects the record and freezes the protective baseline; a
+#      valid components list excluding the requested component wins over
+#      the legacy component field and performs no baseline write
+# ---------------------------------------------------------------------------
+test_rollback_owner_aware_baseline_selection() {
+    local sandbox manifest target canonical rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    canonical="$(canonical_target_key "$target")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#139: selected-by-components non-first owner rollback succeeds"
+    assert_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#139: non-first owner releases shared file"
+    assert_contains "still owned by audio" "$(cat "$sandbox/out.txt")" "#139: non-first owner logs remaining audio"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#139: non-first owner persists remaining owner"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#139: owner-aware selection freezes canonical baseline"
+    assert_eq "CUSTOM" "$(cat "$target")" "#139: non-first owner leaves file untouched"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#139: last owner rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#139: last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#139: last owner drops record"
+
+    # Valid components list wins over legacy component: audio is not an
+    # owner even though "component":"audio", so rollback is a no-op with no
+    # baseline freeze/write.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["power"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/target.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#139: valid components exclusion rollback succeeds as no-op"
+    assert_contains "no manifest records matched component audio" "$(cat "$sandbox/out.txt")" "#139: valid components exclusion warns no match"
+    assert_not_contains "Processing rollback" "$(cat "$sandbox/out.txt")" "#139: valid components exclusion does not process record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#139: valid components exclusion performs no baseline write"
+    assert_file_unchanged "$target" "$sandbox/target.before" "#139: valid components exclusion leaves file untouched"
+    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#139: valid components exclusion keeps record unchanged"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#139: valid components exclusion does not freeze baseline"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -12486,6 +14081,28 @@ run_test test_writer_scoped_validation_preservation
 run_test test_writer_legacy_shapes_dedup_and_alias
 run_test test_duplicate_valid_records_refusal
 run_test test_service_group_global_preflight_before_queries
+run_test test_rollback_shared_existing_matrix
+run_test test_rollback_shared_new_file_first_last
+run_test test_rollback_shared_same_component_idempotent
+run_test test_rollback_shared_force_refresh_preserves_owners
+run_test test_rollback_shared_legacy_manifest_controls
+run_test test_rollback_legacy_shared_wp_dual
+run_test test_rollback_legacy_shared_modprobe_dual
+run_test test_rollback_legacy_shared_single_controls
+run_test test_rollback_legacy_shared_counterpart_first
+run_test test_rollback_legacy_shared_all_exempt
+run_test test_rollback_legacy_shared_evidence_modes
+run_test test_rollback_legacy_shared_out_of_scope
+run_test test_rollback_legacy_shared_malformed_components
+run_test test_rollback_legacy_shared_service_skip_evidence
+run_test test_rollback_legacy_shared_canonical_alias
+run_test test_rollback_malformed_components_gates_deferred_services
+run_test test_rollback_shared_release_preserves_baseline_fields
+run_test test_rollback_shared_all_and_partial_sequence
+run_test test_rollback_duplicate_shared_records_quarantined
+run_test test_rollback_shared_quarantine_and_drift_preempt_release
+run_test test_rollback_shared_release_persists_mode_owner_no_temp
+run_test test_rollback_owner_aware_baseline_selection
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
