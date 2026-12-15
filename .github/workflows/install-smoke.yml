@@ -1210,6 +1210,182 @@ jobs:
           test -f /tmp/systemctl-state/active
           test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
 
+      - name: "Post-Apply Query Error Retains Journal Then Recovers (restored)"
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fix-graphics.sh
+          export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+          rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          printf '%s\n' \
+            '[Unit]' \
+            'Description=Original chell-cdclk-fix service sentinel' \
+            '[Service]' \
+            'Type=oneshot' \
+            'ExecStart=/sentinel/original-worker --orig' \
+            'RemainAfterExit=yes' \
+            '[Install]' \
+            'WantedBy=multi-user.target' \
+            > /etc/systemd/system/chell-cdclk-fix.service
+          printf 'ORIGINAL WORKER SENTINEL\n' > /usr/local/bin/chell-cdclk-fix.sh
+          chmod +x /usr/local/bin/chell-cdclk-fix.sh
+          cp /etc/systemd/system/chell-cdclk-fix.service /tmp/svc-unit.expected
+          cp /usr/local/bin/chell-cdclk-fix.sh /tmp/svc-worker.expected
+          # Seed the original enabled+active state like the neighboring
+          # post-apply scenarios: multi-user wants link, active flag,
+          # and the loaded original ExecStart.
+          mkdir -p /tmp/systemctl-state/multi-user.target.wants
+          : > /tmp/systemctl-state/multi-user.target.wants/chell-cdclk-fix.service
+          : > /tmp/systemctl-state/active
+          printf '/sentinel/original-worker --orig' > /tmp/systemctl-state/loaded-exec
+          bash scripts/fix-graphics.sh --install-service
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          svcs = [s for s in d.get("services", []) if s.get("component") == "graphics" and s.get("name") == "chell-cdclk-fix.service"]
+          good = (
+              len(svcs) == 1
+              and svcs[0].get("was_enabled") is True
+              and svcs[0].get("was_active") is True
+          )
+          if not good:
+              print(f"::error::manifest graphics service record mismatch (want exactly one chell-cdclk-fix.service true/true): {svcs}")
+              sys.exit(1)
+          '
+          # Arm unconditional query errors: the post-apply file is
+          # present, so disable/enable/start still run, but the
+          # verification queries fail (exit 1, empty stdout), which
+          # must classify as unknown, retain the journal, and fail
+          # the uninstall instead of clearing the journal.
+          : > /tmp/systemctl-state/fail-is-enabled
+          : > /tmp/systemctl-state/fail-is-active
+          if bash scripts/fix-graphics.sh --uninstall > /tmp/svc-postapply-query-fail.out 2>&1; then
+            echo "::error::graphics --uninstall must fail when post-apply verification queries fail"
+            exit 1
+          fi
+          cat /tmp/svc-postapply-query-fail.out
+          grep -qF "state='unknown'" /tmp/svc-postapply-query-fail.out
+          grep -qF "Retaining pending service-state journal" /tmp/svc-postapply-query-fail.out
+          test -e /var/lib/cros-enablement/graphics-service-state.pending.json
+          python3 -c '
+          import json, sys
+          p = "/var/lib/cros-enablement/graphics-service-state.pending.json"
+          try:
+              s = json.load(open(p))
+          except Exception as e:
+              print(f"::error::journal missing/invalid after post-apply query error: {e}")
+              sys.exit(1)
+          want = {
+              "version": 1,
+              "unit": "chell-cdclk-fix.service",
+              "desired_enabled": True,
+              "desired_active": True,
+              "source": "manifest-service-record",
+              "sanitize_delete": False,
+          }
+          if s != want:
+              print(f"::error::journal after post-apply query error mismatch: {s}")
+              sys.exit(1)
+          '
+          # Rollback already restored the sentinel files even though
+          # verification failed.
+          cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
+          cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
+          # Clear the query errors: the retry verifies enabled+active
+          # and clears the journal.
+          rm -f /tmp/systemctl-state/fail-is-enabled /tmp/systemctl-state/fail-is-active
+          rm -f /tmp/systemctl-state/exec.log
+          bash scripts/fix-graphics.sh --uninstall
+          cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
+          cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
+          test -e /tmp/systemctl-state/multi-user.target.wants/chell-cdclk-fix.service
+          test ! -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
+          test -f /tmp/systemctl-state/active
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
+          # Exactly one execution of the restored original on retry:
+          # the post-apply plain start runs it once (active was
+          # cleared by the quiesce stop, so start is not a no-op).
+          test "$(grep -c '^START ' /tmp/systemctl-state/exec.log)" = "1"
+          test "$(grep '^START ' /tmp/systemctl-state/exec.log)" = 'START /sentinel/original-worker --orig'
+
+      - name: "Post-Apply Query Error Absent Unit"
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fix-graphics.sh
+          export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+          rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          rm -f /usr/local/bin/chell-cdclk-fix.sh /etc/systemd/system/chell-cdclk-fix.service
+          test ! -e /usr/local/bin/chell-cdclk-fix.sh
+          test ! -e /etc/systemd/system/chell-cdclk-fix.service
+          # Fresh install: no unit existed, so the durable baseline is
+          # false/false with a was_existing=false unit record. On
+          # uninstall the false/false svc record + was_existing=false
+          # + no vendor unit triggers the sanitize-delete gate, so
+          # the journal below records sanitize_delete=true.
+          bash scripts/fix-graphics.sh --install-service
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          svcs = [s for s in d.get("services", []) if s.get("component") == "graphics" and s.get("name") == "chell-cdclk-fix.service"]
+          good = (
+              len(svcs) == 1
+              and svcs[0].get("was_enabled") is False
+              and svcs[0].get("was_active") is False
+          )
+          if not good:
+              print(f"::error::manifest graphics service record mismatch after fresh install (want exactly one chell-cdclk-fix.service false/false): {svcs}")
+              sys.exit(1)
+          '
+          test -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
+          # Arm unconditional query errors: rollback removes the
+          # installer unit, but the present/absent selection queries
+          # then classify as unknown, so the uninstall must fail,
+          # retain the journal, and remove nothing further.
+          : > /tmp/systemctl-state/fail-is-enabled
+          : > /tmp/systemctl-state/fail-is-active
+          if bash scripts/fix-graphics.sh --uninstall > /tmp/svc-absent-query-fail.out 2>&1; then
+            echo "::error::graphics --uninstall must fail when absent-unit selection queries fail"
+            exit 1
+          fi
+          cat /tmp/svc-absent-query-fail.out
+          grep -qF "state='unknown'" /tmp/svc-absent-query-fail.out
+          grep -qF "Retaining pending service-state journal" /tmp/svc-absent-query-fail.out
+          test -e /var/lib/cros-enablement/graphics-service-state.pending.json
+          python3 -c '
+          import json, sys
+          p = "/var/lib/cros-enablement/graphics-service-state.pending.json"
+          try:
+              s = json.load(open(p))
+          except Exception as e:
+              print(f"::error::journal missing/invalid after absent-unit query error: {e}")
+              sys.exit(1)
+          want = {
+              "version": 1,
+              "unit": "chell-cdclk-fix.service",
+              "desired_enabled": False,
+              "desired_active": False,
+              "source": "fresh-install-default",
+              "sanitize_delete": True,
+          }
+          if s != want:
+              print(f"::error::journal after absent-unit query error mismatch: {s}")
+              sys.exit(1)
+          '
+          test ! -e /etc/systemd/system/chell-cdclk-fix.service
+          test ! -e /usr/local/bin/chell-cdclk-fix.sh
+          # Clear the query errors: the retry confirms the absent
+          # pair (is-enabled absent, is-active absent) and clears
+          # the journal with the unit still absent.
+          rm -f /tmp/systemctl-state/fail-is-enabled /tmp/systemctl-state/fail-is-active
+          bash scripts/fix-graphics.sh --uninstall
+          test ! -e /etc/systemd/system/chell-cdclk-fix.service
+          test ! -e /usr/local/bin/chell-cdclk-fix.sh
+          test -z "$(find /tmp/systemctl-state -name 'chell-cdclk-fix.service' -path '*.wants/*' -print -quit)"
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
+
       - name: "Service Post-Apply Failure Reinsertion And Retry"
         run: |
           set -euo pipefail

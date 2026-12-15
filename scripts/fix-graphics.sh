@@ -1797,33 +1797,38 @@ uninstall_graphics() {
     # files, then daemon-reload and deferred enable/start after
     # files. The sanitize step between quiesce and rollback below
     # (was_active=false) leaves nothing to start in the record, so
-    # no transient wrong-unit start is possible; this matters for
-    # older one-phase libs that restored state before files. The
-    # authoritative post-apply after rollback reconciles exact
-    # enablement by re-applying the captured ORIGINAL state onto
-    # the RESTORED unit with checked failures. No lib-ordering
-    # root fix is pending in this stack: two-phase is already in
-    # the merged lib. See the start note in the post-apply block
-    # below for the same two-phase reasoning.
+    # no transient wrong-unit start is possible from the rollback
+    # record. The authoritative post-apply after rollback
+    # reconciles exact enablement by re-applying the captured
+    # ORIGINAL state onto the RESTORED unit with checked failures.
+    # See the start note in the post-apply block below for the same
+    # two-phase reasoning.
     local quiesce_stop_done=0
     if [ "$svc_owned" = "1" ]; then
         local quiesce_unit_absent_proven=0
-        if [ ! -e "$service_file" ] && ! systemctl cat chell-cdclk-fix.service > /dev/null 2>&1; then
-            quiesce_unit_absent_proven=1
+        local quiesce_en_state=""
+        local quiesce_ac_state=""
+        if [ ! -e "$service_file" ] && [ ! -L "$service_file" ]; then
+            quiesce_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
+            quiesce_ac_state="$(systemctl_query_state is-active chell-cdclk-fix.service)"
+            if [ "$quiesce_en_state" = "absent" ] && { [ "$quiesce_ac_state" = "absent" ] || [ "$quiesce_ac_state" = "inactive" ]; }; then
+                quiesce_unit_absent_proven=1
+            fi
         fi
         # Disable iff the desired end-state is disabled
         # (desired_enabled=0). Stop always runs for an owned unit:
         # it is checked, with the absent-proven case (no unit file
-        # and 'systemctl cat' fails) tolerated and the static-unit
-        # probe preserved on disable failure. quiesce_stop_done is
-        # set ONLY on a successful (rc 0) stop -- an absent-tolerated
-        # stop does not count as "was stopped" for later wording.
-        local quiesce_disable_probe=""
+        # and the manager reports the unit absent) tolerated and
+        # the disabled-state probe preserved on disable failure.
+        # quiesce_stop_done is set ONLY on a successful (rc 0) stop
+        # -- an absent-tolerated stop does not count as "was
+        # stopped" for later wording.
+        local quiesce_disable_state=""
         log_info "Quiescing chell-cdclk-fix.service before graphics rollback (svc_owned=$svc_owned source: $desired_source, desired_enabled=$desired_enabled)."
         if sudo systemctl stop chell-cdclk-fix.service; then
             quiesce_stop_done=1
         elif [ "$quiesce_unit_absent_proven" = "1" ]; then
-            log_info "chell-cdclk-fix.service is absent (no unit file and 'systemctl cat' fails); skipping stop."
+            log_info "chell-cdclk-fix.service is absent (no unit file and manager reports it absent); skipping stop."
         else
             log_error "Failed to stop chell-cdclk-fix.service before rollback: service could not be stopped; records untouched, fix the error and re-run --uninstall."
             return 1
@@ -1831,11 +1836,11 @@ uninstall_graphics() {
         if [ "$desired_enabled" = "0" ]; then
             log_info "Disabling chell-cdclk-fix.service before rollback (desired end-state disabled, source: $desired_source)."
             if ! sudo systemctl disable chell-cdclk-fix.service; then
-                quiesce_disable_probe="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null || true)"
-                if [ "$quiesce_disable_probe" = "static" ]; then
-                    log_warn "chell-cdclk-fix.service is static and cannot be disabled; continuing (static unit)."
+                quiesce_disable_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
+                if [ "$quiesce_disable_state" = "disabled" ]; then
+                    log_warn "chell-cdclk-fix.service cannot be disabled or is already disabled (static/indirect/masked/linked state); continuing."
                 elif [ "$quiesce_unit_absent_proven" = "1" ]; then
-                    log_info "chell-cdclk-fix.service is absent (no unit file and 'systemctl cat' fails); skipping disable."
+                    log_info "chell-cdclk-fix.service is absent (no unit file and manager reports it absent); skipping disable."
                 else
                     log_error "Failed to disable chell-cdclk-fix.service before rollback; records untouched, fix the error and re-run --uninstall."
                     return 1
@@ -1851,9 +1856,9 @@ uninstall_graphics() {
     # Sanitize the captured service record before rollback: when a
     # service record says the original was active, rewrite its
     # was_active to false in the manifest so rollback_component
-    # never starts a unit from it -- not the installer unit under
-    # older one-phase libs, nor any other unit; the merged two-phase
-    # lib finds nothing to start here either. The true active state
+    # never starts a unit from it -- not the installer unit nor any
+    # other unit; the merged two-phase lib finds nothing to start
+    # here. The true active state
     # is preserved in
     # $svc_was_active above and re-applied onto the RESTORED unit
     # by the post-apply plain start below (and restored in the
@@ -1965,20 +1970,38 @@ uninstall_graphics() {
 
     if [ "$svc_owned" = "1" ]; then
         local svc_file_present_for_apply=0
+        local svc_selection_unknown=0
         local svc_apply_fail=0
         local svc_enable_call_ok=0
         local svc_active_call_ok=0
         local svc_active_attempted=0
-        local svc_disable_probe=""
-        local svc_verify_output=""
-        local svc_verify_rc=0
-        # The unit is present for apply purposes when its file is on
-        # disk or systemd still knows it (systemctl cat succeeds);
-        # absent-verified is neither.
-        if [ -e "$service_file" ]; then
+        local svc_disable_state=""
+        local svc_en_state=""
+        local svc_ac_state=""
+        # Present/absent selection (bounded queries only): the
+        # unit is present for apply purposes when its file is on
+        # disk (regular file or symlink), or -- with no file --
+        # when the manager still knows it via a known non-absent
+        # state (is-enabled enabled/disabled, or is-active
+        # active; e.g. a generated/vendor unit). Absent requires
+        # is-enabled absent plus is-active absent/inactive. Any
+        # other combination (unknown involved) cannot establish
+        # present vs absent: fail closed below, retain the
+        # journal and skip the apply/verify actions entirely.
+        if [ -e "$service_file" ] || [ -L "$service_file" ]; then
             svc_file_present_for_apply=1
-        elif systemctl cat chell-cdclk-fix.service > /dev/null 2>&1; then
-            svc_file_present_for_apply=1
+        else
+            svc_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
+            svc_ac_state="$(systemctl_query_state is-active chell-cdclk-fix.service)"
+            if [ "$svc_en_state" = "enabled" ] || [ "$svc_en_state" = "disabled" ] || [ "$svc_ac_state" = "active" ]; then
+                svc_file_present_for_apply=1
+            elif [ "$svc_en_state" = "absent" ] && { [ "$svc_ac_state" = "absent" ] || [ "$svc_ac_state" = "inactive" ]; }; then
+                svc_file_present_for_apply=0
+            else
+                svc_selection_unknown=1
+                svc_apply_fail=1
+                log_error "Cannot establish whether chell-cdclk-fix.service is present or absent after rollback (is-enabled state='$svc_en_state', is-active state='$svc_ac_state', desired_enabled=$desired_enabled desired_active=$desired_active source: $desired_source); skipping service apply/verification and retaining the pending journal for retry. Fix the systemctl query failure and re-run --uninstall."
+            fi
         fi
         if [ "$svc_file_present_for_apply" = "1" ]; then
             if [ "$desired_enabled" = "1" ]; then
@@ -1991,9 +2014,9 @@ uninstall_graphics() {
                 # enablement set would not be exactly restored.
                 log_info "Applying original chell-cdclk-fix.service state to the restored unit: disable then enable (source: $desired_source)."
                 if ! sudo systemctl disable chell-cdclk-fix.service; then
-                    svc_disable_probe="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null || true)"
-                    if [ "$svc_disable_probe" = "static" ]; then
-                        log_warn "chell-cdclk-fix.service is static and cannot be disabled; continuing to enable it to restore its original state."
+                    svc_disable_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
+                    if [ "$svc_disable_state" = "disabled" ]; then
+                        log_warn "chell-cdclk-fix.service cannot be disabled or is already disabled (static/indirect/masked/linked state); continuing to enable it to restore its original state."
                     else
                         svc_apply_fail=1
                         log_error "Failed to disable chell-cdclk-fix.service before re-enabling it to restore its original state (desired enabled=1 source: $desired_source)."
@@ -2012,9 +2035,9 @@ uninstall_graphics() {
                 if sudo systemctl disable chell-cdclk-fix.service; then
                     svc_enable_call_ok=1
                 else
-                    svc_disable_probe="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null || true)"
-                    if [ "$svc_disable_probe" = "static" ]; then
-                        log_warn "chell-cdclk-fix.service is static and cannot be disabled; treating desired disabled state as satisfied for a static unit."
+                    svc_disable_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
+                    if [ "$svc_disable_state" = "disabled" ]; then
+                        log_warn "chell-cdclk-fix.service cannot be disabled or is already disabled (static/indirect/masked/linked state); treating desired disabled state as satisfied pending verification."
                         svc_enable_call_ok=1
                     else
                         svc_apply_fail=1
@@ -2028,9 +2051,12 @@ uninstall_graphics() {
             elif [ "$desired_active" = "1" ]; then
                 # Plain start, never restart: restart would
                 # double-execute under the #54 two-phase lib, and
-                # the sanitize above guarantees this start executes
-                # the restored unit definition exactly once (the
+                # the sanitize above means this start executes the
+                # restored unit definition once in this run (the
                 # unit is inactive here, so start is not a no-op).
+                # Journal semantics are at-least-once: a kill after
+                # this start and before the journal clear re-runs
+                # quiesce + post-apply on the retry.
                 svc_active_attempted=1
                 log_info "Applying original chell-cdclk-fix.service state to the restored unit: start (source: $desired_source)."
                 if sudo systemctl start chell-cdclk-fix.service; then
@@ -2050,50 +2076,43 @@ uninstall_graphics() {
                 fi
             fi
             if [ "$svc_enable_call_ok" = "1" ]; then
-                svc_verify_output=""
-                svc_verify_rc=0
-                svc_verify_output="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null)" || svc_verify_rc=$?
+                svc_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
                 if [ "$desired_enabled" = "1" ]; then
-                    if [ "$svc_verify_rc" -ne 0 ]; then
+                    if [ "$svc_en_state" != "enabled" ]; then
                         svc_apply_fail=1
-                        log_error "Verification of restored chell-cdclk-fix.service enablement failed: expected enabled but 'systemctl is-enabled' rc=$svc_verify_rc output='$svc_verify_output'."
+                        log_error "Verification of restored chell-cdclk-fix.service enablement failed: expected state='enabled' but 'systemctl is-enabled' classification state='$svc_en_state' (desired_enabled=$desired_enabled desired_active=$desired_active source: $desired_source)."
                     fi
-                elif [ "$svc_verify_output" = "static" ]; then
-                    log_warn "chell-cdclk-fix.service is static (is-enabled: static) and cannot be disabled; treating desired disabled state as satisfied for a static unit."
-                elif [ "$svc_verify_rc" -eq 0 ]; then
+                elif [ "$svc_en_state" != "disabled" ]; then
                     svc_apply_fail=1
-                    log_error "Verification of restored chell-cdclk-fix.service enablement failed: expected disabled but 'systemctl is-enabled' rc=$svc_verify_rc output='$svc_verify_output'."
+                    log_error "Verification of restored chell-cdclk-fix.service enablement failed: expected state='disabled' but 'systemctl is-enabled' classification state='$svc_en_state' (desired_enabled=$desired_enabled desired_active=$desired_active source: $desired_source)."
                 fi
             fi
             if [ "$svc_active_attempted" = "1" ] && [ "$svc_active_call_ok" = "1" ]; then
-                svc_verify_output=""
-                svc_verify_rc=0
-                svc_verify_output="$(systemctl is-active chell-cdclk-fix.service 2> /dev/null)" || svc_verify_rc=$?
+                svc_ac_state="$(systemctl_query_state is-active chell-cdclk-fix.service)"
                 if [ "$desired_active" = "1" ]; then
-                    if [ "$svc_verify_rc" -ne 0 ]; then
+                    if [ "$svc_ac_state" != "active" ]; then
                         svc_apply_fail=1
-                        log_error "Verification of restored chell-cdclk-fix.service active state failed: expected active but 'systemctl is-active' rc=$svc_verify_rc output='$svc_verify_output'."
+                        log_error "Verification of restored chell-cdclk-fix.service active state failed: expected state='active' but 'systemctl is-active' classification state='$svc_ac_state' (desired_enabled=$desired_enabled desired_active=$desired_active source: $desired_source)."
                     fi
-                elif [ "$svc_verify_rc" -eq 0 ]; then
+                elif [ "$svc_ac_state" != "inactive" ]; then
                     svc_apply_fail=1
-                    log_error "Verification of restored chell-cdclk-fix.service active state failed: expected inactive but 'systemctl is-active' rc=$svc_verify_rc output='$svc_verify_output'."
+                    log_error "Verification of restored chell-cdclk-fix.service active state failed: expected state='inactive' but 'systemctl is-active' classification state='$svc_ac_state' (desired_enabled=$desired_enabled desired_active=$desired_active source: $desired_source)."
                 fi
             fi
+        elif [ "$svc_selection_unknown" = "1" ]; then
+            # Already logged and failed at selection time above;
+            # fall through to the shared upsert/retain handling.
+            :
         else
-            log_info "chell-cdclk-fix.service unit is absent after rollback (no unit file and 'systemctl cat' fails); verifying no dangling enablement remains (source: $desired_source)."
-            svc_verify_output=""
-            svc_verify_rc=0
-            svc_verify_output="$(systemctl is-enabled chell-cdclk-fix.service 2> /dev/null)" || svc_verify_rc=$?
-            if [ "$svc_verify_rc" -eq 0 ]; then
+            log_info "chell-cdclk-fix.service unit is absent after rollback (no unit file and manager reports it absent); verifying no dangling enablement remains (source: $desired_source)."
+            svc_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
+            svc_ac_state="$(systemctl_query_state is-active chell-cdclk-fix.service)"
+            if [ "$desired_enabled" = "1" ] || [ "$desired_active" = "1" ]; then
                 svc_apply_fail=1
-                log_error "Dangling enablement for chell-cdclk-fix.service after rollback: unit absent but 'systemctl is-enabled' succeeded (rc=0 output='$svc_verify_output'); remove the stale enablement manually."
-            fi
-            svc_verify_output=""
-            svc_verify_rc=0
-            svc_verify_output="$(systemctl is-active chell-cdclk-fix.service 2> /dev/null)" || svc_verify_rc=$?
-            if [ "$svc_verify_rc" -eq 0 ]; then
+                log_error "Verification of absent chell-cdclk-fix.service failed: positive desired state cannot be satisfied by an absent unit (desired_enabled=$desired_enabled desired_active=$desired_active source: $desired_source; confirmed is-enabled state='$svc_en_state', is-active state='$svc_ac_state')."
+            elif [ "$svc_en_state" != "absent" ] || { [ "$svc_ac_state" != "absent" ] && [ "$svc_ac_state" != "inactive" ]; }; then
                 svc_apply_fail=1
-                log_error "chell-cdclk-fix.service still reports active after rollback although its unit is absent ('systemctl is-active' rc=0 output='$svc_verify_output')."
+                log_error "Verification of absent chell-cdclk-fix.service failed: expected is-enabled state='absent' and is-active state='absent' or 'inactive', but got is-enabled state='$svc_en_state', is-active state='$svc_ac_state' (desired_enabled=$desired_enabled desired_active=$desired_active source: $desired_source); remove any stale enablement manually."
             fi
         fi
         if [ "$svc_apply_fail" -ne 0 ]; then

@@ -153,7 +153,14 @@ cat > "$SANDBOX/stubbin/systemctl" << 'EOF'
 # token-is-active file (line 1 = token, line 2 = rc, for
 # wrong-token pairings), and query-error-is-enabled /
 # query-error-is-active (rc1, empty stdout, bus diagnostic on
-# stderr; cat unaffected).
+# stderr; cat unaffected). Successful enable/disable/start/stop
+# actions touch $STATE_DIR/action-seen; the section 14f-i modes
+# query-error-after-action-is-enabled /
+# query-error-after-action-is-active (same rc1/empty shape) and
+# query-sleep-after-action-is-enabled (/usr/bin/sleep 5 via exec,
+# never the stubbed bare sleep) only fire once action-seen
+# exists, modelling a query that breaks after the mutation
+# calls succeeded.
 # 'sudo systemctl' reaches this stub through the sudo stub's delegation;
 # STUB_SUDO_FAIL_PATTERN daemon-reload failures still preempt it.
 STATE_DIR="${STUB_SYSTEMCTL_STATE:-/nonexistent-disabled}"
@@ -170,6 +177,13 @@ case "$verb" in
         exit 1
         ;;
     is-enabled)
+        if [ -f "$STATE_DIR/query-error-after-action-is-enabled" ] && [ -f "$STATE_DIR/action-seen" ]; then
+            printf '%s\n' "Failed to get unit file state for $unit: transport error" >&2
+            exit 1
+        fi
+        if [ -f "$STATE_DIR/query-sleep-after-action-is-enabled" ] && [ -f "$STATE_DIR/action-seen" ]; then
+            exec /usr/bin/sleep 5
+        fi
         if [ -f "$STATE_DIR/query-error-is-enabled" ]; then
             printf '%s\n' "Failed to get unit file state for $unit: transport error" >&2
             exit 1
@@ -208,6 +222,10 @@ case "$verb" in
         exit 4
         ;;
     is-active)
+        if [ -f "$STATE_DIR/query-error-after-action-is-active" ] && [ -f "$STATE_DIR/action-seen" ]; then
+            printf '%s\n' "Failed to access unit $unit: transport error" >&2
+            exit 1
+        fi
         if [ -f "$STATE_DIR/query-error-is-active" ]; then
             printf '%s\n' "Failed to access unit $unit: transport error" >&2
             exit 1
@@ -247,6 +265,7 @@ case "$verb" in
             exit 1
         fi
         : > "$STATE_DIR/enabled"
+        : > "$STATE_DIR/action-seen"
         exit 0
         ;;
     disable)
@@ -261,6 +280,7 @@ case "$verb" in
             exit 1
         fi
         rm -f "$STATE_DIR/enabled"
+        : > "$STATE_DIR/action-seen"
         exit 0
         ;;
     start)
@@ -289,6 +309,7 @@ case "$verb" in
         # is a no-op success (RemainAfterExit oneshots included),
         # evaluated BEFORE the fail-start injection.
         if [ -f "$STATE_DIR/active" ]; then
+            : > "$STATE_DIR/action-seen"
             exit 0
         fi
         if [ -f "$STATE_DIR/fail-start" ]; then
@@ -298,6 +319,7 @@ case "$verb" in
             exit 1
         fi
         : > "$STATE_DIR/active"
+        : > "$STATE_DIR/action-seen"
         exit 0
         ;;
     restart)
@@ -318,6 +340,7 @@ case "$verb" in
             exit 1
         fi
         rm -f "$STATE_DIR/active"
+        : > "$STATE_DIR/action-seen"
         exit 0
         ;;
     daemon-reload)
@@ -1889,10 +1912,11 @@ JSON
 RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "9e static-unit uninstall succeeds"
-assert_run_contains "static and cannot be disabled" "9e static disable tolerated wording"
+assert_run_contains "cannot be disabled or is already disabled (static/indirect/masked/linked state)" "9e static disable tolerated wording"
 assert_run_contains "Graphics fix uninstalled" "9e static-unit uninstall"
 assert_stub_contains "systemctl disable chell-cdclk-fix.service" "9e disable attempted against static unit"
 assert_manifest_svc_absent "9e consumed service record not reinserted on success"
+assert_journal_absent "9e journal cleared after successful static-unit uninstall"
 
 # 9f Fresh-install default (extra): no service record, but the unit
 #    record was_existing=false, so the desired end-state is
@@ -3424,6 +3448,190 @@ RUN_RC=$?
 assert_run_nonzero "14e wrong rc+token pair aborts"
 assert_manifest_svc_absent "14e no service record persisted on wrong-token pair"
 assert_stub_not_contains "install -Dm755" "14e worker NOT installed on wrong-token pair"
+
+# ---------------------------------------------------------------------------
+# 14f-i. Strict post-apply verification (round 5 finding 2): after
+#     the mutation calls succeed, verification re-queries via the
+#     bounded rc+token classification (systemctl_query_state in
+#     the stub lib). An unknown/wrong-token/timed-out classification
+#     must fail the uninstall, retain the pending journal with the
+#     desired values, and never claim success; clearing the
+#     injection lets the retry converge and clear the journal.
+#     Every case is flag-seeded like sections 9/14a-e
+#     (seed_manifest_graphics_active / was_existing=true records,
+#     so derivation is svc-record precedence on any host). The
+#     script's present/absent selection probes the real /etc unit
+#     path first, so on a host with that file present the
+#     injected errors surface at post-apply verification, while on
+#     a clean host they surface at the selection pre-query (the
+#     quiesce stop already touched action-seen): both paths fail
+#     closed with journal retained, and the assertions below only
+#     pin that common contract.
+# ---------------------------------------------------------------------------
+
+# 14f Post-apply query error, desired true/true: enable/start
+#     succeed, then both verification queries error (rc1, empty).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+seed_systemctl_state query-error-after-action-is-enabled query-error-after-action-is-active
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14f postapply-query-error-present uninstall fails"
+assert_run_contains "state='unknown'" "14f unknown classification logged"
+assert_run_not_contains "Graphics fix uninstalled" "14f no success claim on unknown verification"
+assert_journal_exists "14f journal retained on unknown post-apply verification"
+assert_journal_values true true manifest-service-record false "14f journal retained with true/true"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "14f enabled flag must still be present (enable succeeded / never disabled)"
+fi
+rm -f "$STUB_SYSTEMCTL_STATE/query-error-after-action-is-enabled" "$STUB_SYSTEMCTL_STATE/query-error-after-action-is-active"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14f recovered retry uninstall"
+assert_journal_absent "14f journal cleared after recovered retry"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14f retry must end enabled+active"
+fi
+assert_manifest_svc_absent "14f svc record consumed and not reinserted after retry"
+
+# 14g Post-apply query error, desired false/false: disable/stop
+#     succeed, then both verification queries error. The old
+#     rc-only predicates accepted any nonzero result as the
+#     desired disabled/inactive state; the strict classification
+#     must instead retain the journal.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+seed_systemctl_state query-error-after-action-is-enabled query-error-after-action-is-active
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14g postapply-query-error-desired00 uninstall fails"
+assert_run_contains "state='unknown'" "14g unknown classification logged"
+assert_run_not_contains "Graphics fix uninstalled" "14g no success claim on unknown verification"
+assert_journal_exists "14g journal retained on unknown post-apply verification"
+assert_journal_values false false manifest-service-record false "14g journal retained with false/false"
+if [ ! -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ ! -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14g enabled/active flags must stay absent (desired disabled/inactive)"
+fi
+rm -f "$STUB_SYSTEMCTL_STATE/query-error-after-action-is-enabled" "$STUB_SYSTEMCTL_STATE/query-error-after-action-is-active"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14g recovered retry uninstall"
+assert_journal_absent "14g journal cleared after recovered retry"
+if [ ! -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ ! -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14g retry must end disabled+inactive (flags absent)"
+fi
+assert_manifest_svc_absent "14g svc record consumed and not reinserted after retry"
+
+# 14h Post-apply wrong-token rc0: is-enabled answers "disabled"
+#     with rc0, which is not a documented rc+token pair, so the
+#     classification is unknown (never enabled) and the positive
+#     desired branch must fail and retain the journal. The old
+#     rc-only check accepted rc0 as enabled.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+printf 'disabled\n0\n' > "$STUB_SYSTEMCTL_STATE/token-is-enabled"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14h postapply-wrong-token-rc0 uninstall fails"
+assert_run_contains "state='unknown'" "14h unknown classification logged for wrong rc+token pair"
+assert_run_not_contains "Graphics fix uninstalled" "14h no success claim on wrong-token verification"
+assert_journal_exists "14h journal retained on wrong-token verification"
+assert_journal_values true true manifest-service-record false "14h journal retained with true/true"
+rm -f "$STUB_SYSTEMCTL_STATE/token-is-enabled"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14h recovered retry uninstall"
+assert_journal_absent "14h journal cleared after recovered retry"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14h retry must end enabled+active"
+fi
+
+# 14i Post-apply query timeout is bounded: is-enabled sleeps 5s
+#     after the actions; with CROS_SYSTEMCTL_QUERY_TIMEOUT=1 the
+#     bounded query classification is unknown, the uninstall
+#     fails with the journal retained, and a retry without the
+#     env var (sleep flag cleared) converges. Boundedness is
+#     pinned by timing a direct bounded query below, NOT by
+#     timing the whole uninstall run: whole-run wall-clock
+#     includes unrelated harness overhead (seconds on some
+#     hosts) and flakes at any tight integer-second bound.
+#     Discrimination: the old rc-only script fails this case
+#     via the rc/journal/no-success-claim asserts anyway
+#     (sleep-then-exit0-empty passes its rc0 check, claims
+#     success and clears the journal); the direct-query timing
+#     pins boundedness itself.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+seed_systemctl_state query-sleep-after-action-is-enabled
+RUN_OUT="$(CROS_SYSTEMCTL_QUERY_TIMEOUT=1 MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "14i postapply-query-timeout uninstall fails"
+assert_run_contains "state='unknown'" "14i unknown classification logged for timed-out query"
+assert_run_not_contains "Graphics fix uninstalled" "14i no success claim on timed-out verification"
+assert_journal_exists "14i journal retained on timed-out verification"
+assert_journal_values true true manifest-service-record false "14i journal retained with true/true"
+# Direct bounded-query timing, isolated from whole-run overhead:
+# run the stub lib's systemctl_query_state copy -- the same code
+# RC2_BIN uses -- against the sleep-after-action stub state.
+# action-seen already exists from run1's stub actions; seed it
+# explicitly so the timed query does not depend on which
+# post-action path run1 took. The stubbin systemctl stub must
+# resolve first in PATH.
+seed_systemctl_state action-seen
+svc_query_start_ns="$(date +%s%N)"
+svc_query_state="$(CROS_SYSTEMCTL_QUERY_TIMEOUT=1 PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash -c 'source "$1"; systemctl_query_state is-enabled chell-cdclk-fix.service' _ "$RC2_ROOT/lib/backup.sh")"
+svc_query_end_ns="$(date +%s%N)"
+svc_query_elapsed_s="$(python3 -c 'import sys; print((int(sys.argv[2]) - int(sys.argv[1])) / 1000000000)' "$svc_query_start_ns" "$svc_query_end_ns")"
+if [ "$svc_query_state" = "unknown" ] && python3 -c 'import sys; sys.exit(0 if float(sys.argv[1]) < 3 else 1)' "$svc_query_elapsed_s"; then
+    ok
+else
+    fail "14i bounded direct query (timeout=1) must classify unknown in <3s, got state='$svc_query_state' elapsed=${svc_query_elapsed_s}s"
+fi
+rm -f "$STUB_SYSTEMCTL_STATE/query-sleep-after-action-is-enabled"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14i recovered retry uninstall"
+assert_journal_absent "14i journal cleared after recovered retry"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14i retry must end enabled+active"
+fi
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
