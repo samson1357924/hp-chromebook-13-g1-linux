@@ -2723,7 +2723,7 @@ if deferred_unit:
                 continue
             service_failures += 1
             deferred_partial = True
-            print(f"  [FAILED] could not verify {svc['name']} is disabled+inactive or absent after the both-false record; keeping record for retry.", file=sys.stderr)
+            print("  [FAILED] could not verify " + svc["name"] + " is disabled+inactive or absent after the both-false record; keeping record for retry.", file=sys.stderr)
             continue
         restorables.append(svc)
     if restorables and unresolved_component_records:

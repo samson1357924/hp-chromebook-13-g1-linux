@@ -7,6 +7,9 @@
 #
 #   sudo bash tests/rollback-test.sh
 #
+# All tests are sandbox-hermetic (including the EC battery runtime
+# publication in #63, remapped into per-sandbox dirs): no test writes
+# or deletes host runtime/default/service paths.
 # Note: alternate python3.10/3.11/3.12 interpreters are optional for
 # ordinary runs (a SKIP line is printed if no pre-3.12 interpreter is
 # exercised); set ROLLBACK_TEST_REQUIRE_PRE312_PYTHON=1 only where a
@@ -262,9 +265,14 @@ fi
 # C640 battery-unit publication (for the merged EC installer's
 # generation verify in #63): restart/start/enable --now on the battery
 # unit bump a generation counter beside STUB_SYSTEMCTL_LOG and publish
-# the runtime invocation/limit files under /run/c640-battery-limit that
-# the installer verifies; `show -p InvocationID` reports the current
-# generation. Other units keep the plain STUB_* behavior below.
+# the runtime invocation/limit files into the per-sandbox runtime dir
+# (${STUB_C640_RUNTIME_DIR}, defaulting to a c640-battery-limit dir
+# beside STUB_SYSTEMCTL_LOG) that the installer verifies; `show -p
+# InvocationID` reports the current generation. Publication NEVER
+# touches the host runtime dir, and the limit is read only from
+# ${CROS_EC_BATTERY_DEFAULT} when set (never a host default file), so
+# concurrent sandboxes cannot share or clobber publication state.
+# Other units keep the plain STUB_* behavior below.
 c640_genfile=""
 if [ -n "${STUB_SYSTEMCTL_LOG:-}" ]; then
     c640_genfile="$(dirname "$STUB_SYSTEMCTL_LOG")/.c640-invocation-gen"
@@ -272,7 +280,7 @@ fi
 c640_publish() {
     # Default 1 matches the show default below (a unit already running
     # at first capture), so the first restart publishes generation 2.
-    local gen=1 limit=""
+    local gen=1 limit="" runtime_dir=""
     [ -n "$c640_genfile" ] || return 0
     if [ -f "$c640_genfile" ]; then
         gen="$(cat "$c640_genfile")"
@@ -282,10 +290,16 @@ c640_publish() {
     esac
     gen=$((gen + 1))
     printf '%s\n' "$gen" > "$c640_genfile"
-    mkdir -p /run/c640-battery-limit 2> /dev/null || return 0
-    printf '%032x\n' "$gen" > /run/c640-battery-limit/invocation 2> /dev/null || return 0
-    limit="$(sed -n 's/^BATTERY_LIMIT=//p' "${CROS_EC_BATTERY_DEFAULT:-/etc/default/c640-battery-limit}" 2> /dev/null | tail -n 1)"
-    printf '%s\n' "${limit:-90}" > /run/c640-battery-limit/limit 2> /dev/null || true
+    runtime_dir="${STUB_C640_RUNTIME_DIR:-}"
+    if [ -z "$runtime_dir" ]; then
+        runtime_dir="$(dirname "$c640_genfile")/c640-battery-limit"
+    fi
+    mkdir -p "$runtime_dir" 2> /dev/null || return 0
+    printf '%032x\n' "$gen" > "$runtime_dir/invocation" 2> /dev/null || return 0
+    if [ -n "${CROS_EC_BATTERY_DEFAULT:-}" ]; then
+        limit="$(sed -n 's/^BATTERY_LIMIT=//p' "$CROS_EC_BATTERY_DEFAULT" 2> /dev/null | tail -n 1)"
+    fi
+    printf '%s\n' "${limit:-90}" > "$runtime_dir/limit" 2> /dev/null || true
 }
 c640_unit=0
 for a in "$@"; do
@@ -6310,21 +6324,16 @@ EOF
 
 # ---------------------------------------------------------------------------
 # 63. EC enable_battery_service caller: a failed state capture aborts BEFORE
-#     daemon-reload/enable; a known state enables normally
+#     daemon-reload/enable; a known state enables normally. Hermetic by
+#     construction: the installer copy sourced below is sed-remapped from
+#     the host runtime/default paths into this sandbox (mirroring the
+#     path-substituted copies in tests/ec-battery-test.sh), and the
+#     systemctl stub publishes only into the sandbox runtime dir via
+#     STUB_C640_RUNTIME_DIR. No host runtime/default file is ever read,
+#     written, or deleted; sandbox removal happens via the suite EXIT trap.
 # ---------------------------------------------------------------------------
-cleanup_ec_battery_run_files() {
-    # The state stub publishes the battery unit's runtime files under
-    # the real /run path (the merged installer verifies that exact
-    # location); remove only the files it created.
-    as_root rm -f /run/c640-battery-limit/invocation /run/c640-battery-limit/limit 2> /dev/null || true
-}
-
 test_ec_battery_capture_gates_enable() {
-    local sandbox
-    # Clean the stub's /run files even when a sub-case fails midway:
-    # a RETURN trap scoped to this test (cleared before it returns).
-    trap cleanup_ec_battery_run_files RETURN
-    cleanup_ec_battery_run_files
+    local sandbox first_sandbox second_sandbox
 
     run_ec_battery_case() {
         run_sandboxed_capture "$1" "$1/out.txt" '
@@ -6335,11 +6344,11 @@ test_ec_battery_capture_gates_enable() {
                 CROS_EC_UDEV_KBD_RULE="$2/udev/61-chromeos-kbd-backlight.rules" \
                 CROS_EC_BATTERY_SERVICE="$2/etc/c640-battery-limit.service" \
                 CROS_EC_SLEEP_HOOK="$2/sleep/c640-ec-sleep.sh" \
-                CROS_EC_BATTERY_DEFAULT="$2/default/c640-battery-limit"
-            repo="$1"
+                CROS_EC_BATTERY_DEFAULT="$2/default/c640-battery-limit" \
+                STUB_C640_RUNTIME_DIR="$2/run-c640-battery-limit"
             sb="$2"
             set --
-            source "$repo/ec/install-ec.sh"
+            source "$sb/fake-repo/ec/install-ec.sh"
             rc=0
             enable_battery_service 90 || rc=$?
             echo "$rc" > "$sb/rc"
@@ -6348,11 +6357,27 @@ test_ec_battery_capture_gates_enable() {
 
     setup_ec_battery_sandbox() {
         make_sandbox sandbox
-        mkdir -p "$sandbox/stub" "$sandbox/etc" "$sandbox/sleep" "$sandbox/default" "$sandbox/manifest"
+        mkdir -p "$sandbox/stub" "$sandbox/etc" "$sandbox/sleep" "$sandbox/default" "$sandbox/manifest" \
+            "$sandbox/fake-repo/ec" "$sandbox/run-c640-battery-limit"
         install_sudo_shim "$sandbox"
         install_systemctl_state_stub "$sandbox"
         printf '#!/usr/bin/env bash\nprintf "ec-control %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\n' > "$sandbox/ec-control"
         chmod +x "$sandbox/ec-control"
+        # Path-substituted installer copy: SCRIPT_DIR/ROOT_DIR of the copy
+        # resolve inside the sandbox, with lib/ and ec/systemd/ symlinked
+        # to the real tree, so only the host runtime/default paths are
+        # remapped and every other line runs verbatim.
+        ln -s "$REPO_ROOT/lib" "$sandbox/fake-repo/lib"
+        ln -s "$REPO_ROOT/ec/systemd" "$sandbox/fake-repo/ec/systemd"
+        sed \
+            -e "s|/run/c640-battery-limit|$sandbox/run-c640-battery-limit|g" \
+            -e "s|/etc/default/c640-battery-limit|$sandbox/default/c640-battery-limit|g" \
+            "$REPO_ROOT/ec/install-ec.sh" > "$sandbox/fake-repo/ec/install-ec.sh"
+        if grep -qE '/run/c640-battery-limit|/etc/default/c640-battery-limit' "$sandbox/fake-repo/ec/install-ec.sh"; then
+            fail "ec installer copy: no host runtime/default path remains"
+        else
+            ok
+        fi
     }
 
     # bus-down: capture unknown -> abort before enable
@@ -6376,8 +6401,33 @@ test_ec_battery_capture_gates_enable() {
     assert_contains "restart c640-battery-limit.service" "$(cat "$sandbox/systemctl.log")" "enable runs after a successful capture"
     assert_contains "ec-control battery-eval 90" "$(cat "$sandbox/calls.log")" "injected EC binary is used"
     unset STUB_IS_ENABLED_RC STUB_IS_ENABLED_OUT STUB_IS_ACTIVE_RC STUB_IS_ACTIVE_OUT
-    cleanup_ec_battery_run_files
-    trap - RETURN
+
+    # Hermeticity pin: two sandboxes publish distinct invocation/limit
+    # state into their own runtime dirs and cannot share or clobber each
+    # other's publication (a host-shared publication would overwrite the
+    # first sandbox and leave the second sandbox's files absent/wrong).
+    setup_ec_battery_sandbox
+    first_sandbox="$sandbox"
+    printf 'BATTERY_LIMIT=80\n' > "$first_sandbox/default/c640-battery-limit"
+    STUB_SYSTEMCTL_LOG="$first_sandbox/systemctl.log" \
+        STUB_C640_RUNTIME_DIR="$first_sandbox/run-c640-battery-limit" \
+        CROS_EC_BATTERY_DEFAULT="$first_sandbox/default/c640-battery-limit" \
+        "$first_sandbox/stub/systemctl" restart c640-battery-limit.service
+    setup_ec_battery_sandbox
+    second_sandbox="$sandbox"
+    printf 'BATTERY_LIMIT=70\n' > "$second_sandbox/default/c640-battery-limit"
+    STUB_SYSTEMCTL_LOG="$second_sandbox/systemctl.log" \
+        STUB_C640_RUNTIME_DIR="$second_sandbox/run-c640-battery-limit" \
+        CROS_EC_BATTERY_DEFAULT="$second_sandbox/default/c640-battery-limit" \
+        "$second_sandbox/stub/systemctl" restart c640-battery-limit.service
+    STUB_SYSTEMCTL_LOG="$second_sandbox/systemctl.log" \
+        STUB_C640_RUNTIME_DIR="$second_sandbox/run-c640-battery-limit" \
+        CROS_EC_BATTERY_DEFAULT="$second_sandbox/default/c640-battery-limit" \
+        "$second_sandbox/stub/systemctl" restart c640-battery-limit.service
+    assert_eq "80" "$(cat "$first_sandbox/run-c640-battery-limit/limit")" "hermetic publication: first sandbox keeps its own limit"
+    assert_eq "70" "$(cat "$second_sandbox/run-c640-battery-limit/limit")" "hermetic publication: second sandbox keeps its own limit"
+    assert_eq "00000000000000000000000000000002" "$(cat "$first_sandbox/run-c640-battery-limit/invocation")" "hermetic publication: first sandbox invocation isolated"
+    assert_eq "00000000000000000000000000000003" "$(cat "$second_sandbox/run-c640-battery-limit/invocation")" "hermetic publication: second sandbox invocation isolated"
 }
 
 # ---------------------------------------------------------------------------
@@ -10865,6 +10915,10 @@ PY
         python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json"
     }
 
+    record_count() {
+        python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json"
+    }
+
     # show reports the unit still enabled+active: record kept, rc1.
     setup_both_false_sandbox
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
@@ -10876,6 +10930,36 @@ PY
     assert_eq "1" "$rc" "both-false verify: enabled+active show keeps the record (rc1)"
     assert_eq "1" "$(service_count)" "both-false verify: enabled+active show retains the service record"
     assert_contains "could not verify" "$(cat "$sandbox/out.txt")" "both-false verify: failure is reported"
+
+    # Verify-fail with a successful sibling file rollback in the same
+    # run: the manifest write after the deferred phase must persist the
+    # sibling's drop AND retain the both-false service record, with no
+    # traceback. (The pre-fix NameError on the verify-fail message killed
+    # the process before that write, losing the sibling persistence even
+    # though its file had been rolled back; the message assert above
+    # alone cannot catch that, since a traceback prints the source line.)
+    setup_both_false_sandbox
+    mkdir -p "$sandbox/etc"
+    printf 'CUSTOM\n' > "$sandbox/etc/sibling.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/sibling.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+d["records"].append({"target": target, "component": "ec", "was_existing": False, "backup_path": ""})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log" \
+            STUB_SHOW_LOAD=loaded STUB_SHOW_ACTIVE=active STUB_SHOW_UFS=enabled
+        source "$1/lib/backup.sh"
+        rollback_component "ec" "c640-battery-limit.service"
+    ')"
+    assert_eq "1" "$rc" "both-false verify+sibling: verify failure still fails the run (rc1)"
+    assert_contains "could not verify" "$(cat "$sandbox/out.txt")" "both-false verify+sibling: failure is reported"
+    if grep -q "Traceback" "$sandbox/out.txt"; then fail "both-false verify+sibling: verify failure must not raise a traceback"; else ok; fi
+    assert_eq "0" "$(record_count)" "both-false verify+sibling: successful sibling file record persisted (dropped from manifest)"
+    assert_eq "1" "$(service_count)" "both-false verify+sibling: both-false service record retained in written manifest"
+    if [ ! -e "$sandbox/etc/sibling.conf" ]; then ok; else fail "both-false verify+sibling: sibling file rollback applied"; fi
 
     # show reports disabled+inactive: record dropped, rc0.
     setup_both_false_sandbox
