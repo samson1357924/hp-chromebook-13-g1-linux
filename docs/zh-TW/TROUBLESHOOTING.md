@@ -247,8 +247,8 @@ fi
   ./ec/install-ec.sh --enable-battery-limit   # 預設 90%；想要 85% 請改為 --enable-battery-limit 85
   ```
 
-  2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`c640-ec-control battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作。`c640-ec-sleep.sh` 經由 system-sleep post 鉤子在喚醒時重新評估一次，並即時讀取 `/etc/default/c640-battery-limit` 的最新百分比；這能結束喚醒後的超充，但無法復原睡眠期間已跨過上限的充電。它會嘗試在不依賴 EC Sustainer 的情況下下達 AC 旁路 (`idle` / `inhibit-charge`)（盡力而為，見下方驗證說明）。
-  3. **之後更改門檻**：若服務已在執行，重跑 `--enable-battery-limit <pct>` 只會更新 `/etc/default/c640-battery-limit` 並執行一次 one-shot `battery-eval`，`enable --now` **不會**重啟執行中的守護程式。守護程式會繼續使用啟動時讀到的舊百分比（迴圈為 30 秒），可能在 30 秒內重新啟用充電，而喚醒鉤子讀的是新檔案——兩者因此不一致。更改門檻後**必須**重啟：
+  2. 該服務（`WantedBy=multi-user.target`）隨開機啟用，於 `multi-user.target` 啟動——開機時守護程式啟動前有短暫空窗；以守護程式 (`c640-ec-control battery-daemon`，上限於啟動時讀自 `/etc/default/c640-battery-limit`) 運作。`c640-ec-sleep.sh` 經由 system-sleep post 鉤子在喚醒時重新評估一次，並僅在服務處於運作中、設定檔語法受支援且有效、且 daemon 已發布的快照仍與設定一致時，才即時讀取 `/etc/default/c640-battery-limit` 的最新百分比。若服務未運作或狀態無法確認，鉤子會略過重新評估，因此手動設定的 `battery-full`／`battery-idle` 會跨喚醒持續。若服務處於運作中但設定檔語法不受支援或無效、或快照與設定不一致，則略過評估，由執行中的 daemon 保持權威。執行評估時，這能結束喚醒後的超充，但無法復原睡眠期間已跨過上限的充電。它會嘗試在不依賴 EC Sustainer 的情況下下達 AC 旁路 (`idle` / `inhibit-charge`)（盡力而為，見下方驗證說明）。
+  3. **之後更改門檻**：重跑 `--enable-battery-limit <pct>` 會更新 `/etc/default/c640-battery-limit`；若服務已在執行，安裝程式本身會重啟該服務，並在宣稱新值生效前驗證新的 invocation 與已發布的上限——此路徑不需額外重啟。手動重啟僅作為後備：手動編輯（例如以 `sudoedit` 修改 `/etc/default/c640-battery-limit`）後、或安裝程式回報失敗時才需要；單獨執行 `systemctl enable --now` **不會**重啟執行中的守護程式，守護程式會繼續使用啟動時讀到的舊百分比（迴圈為 30 秒），可能在 30 秒內重新啟用充電，而喚醒鉤子僅在服務運作中且快照與新檔案一致時才重新評估——兩者因此不一致。下列手動重啟在此情況下**必須**執行：
 
   ```bash
   sudo systemctl restart c640-battery-limit.service

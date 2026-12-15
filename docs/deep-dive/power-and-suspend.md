@@ -12,7 +12,10 @@ Chell exposes `[s2idle] deep` (s2idle default, deep available; no hardware S0ix 
   root-only config with `sudoedit /etc/default/c640-battery-limit`)
   — `Restart=always` covers crashes, not explicit `systemctl stop`
   (stop is intentional maintenance). Keep the config to single-line
-  assignments; unsupported syntax warns and skips resume evaluation.
+  assignments; unsupported syntax warns and skips resume evaluation. The
+  installer, by contrast, refuses unsupported EnvironmentFile syntax and
+  leaves the file unmodified — distinct from resume deferral, which leaves
+  the active daemon authoritative.
   At startup the daemon snapshots its normalized limit in
   `/run/c640-battery-limit/limit`; resume evaluation requires this snapshot
   to match the config, so config edits or deletion take effect after restart.
@@ -26,7 +29,9 @@ Chell exposes `[s2idle] deep` (s2idle default, deep available; no hardware S0ix 
   For a manual battery-full/idle mode, stop the service first, then run the
   chosen command and check its result. Stopping attempts to restore automatic
   charging on a best-effort basis; successful `systemctl stop` alone does not
-  confirm that restoration.
+  confirm that restoration. While the service is inactive (or its state
+  cannot be confirmed), the sleep hook stands down instead of re-evaluating,
+  so a manually set `battery-full`/`idle` persists across resume.
 - Keyboard backlight follow idle (opt-in): `power/kbd-follow-idle.sh` +
   `power/systemd/user/kbd-backlight-follow-idle.service`
   — enabled via `./ec/install-ec.sh --enable-kbd-follow-idle`

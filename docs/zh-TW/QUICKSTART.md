@@ -30,7 +30,7 @@ bash setup.sh --all
 | **僅安裝鍵盤頂排映射** | `bash setup.sh --keyboard` 或 `bash ./keyboard/install-keyboard.sh` |
 | **僅安裝電源管理調校** | `bash setup.sh --power` |
 | **僅安裝 EC 工具** | `bash setup.sh --ec` |
-| **啟用電池保護服務（預設 90%；範例 85%；若服務已在執行須 restart）** | `./ec/install-ec.sh --enable-battery-limit 85` |
+| **啟用電池保護服務（預設 90%；範例 85%；若服務已在執行，安裝程式會自動重啟）** | `./ec/install-ec.sh --enable-battery-limit 85` |
 | **圖形修正（移除 nomodeset；腳本僅處理 Debian/Arch GRUB 與 Debian initramfs——其他發行版見下方第 1 步與疑難排解第 9 節）** | `bash setup.sh --graphics` 或 `bash ./scripts/fix-graphics.sh` |
 | **系統硬體綜合診斷** | `bash setup.sh --check` 或 `bash ./scripts/detect-hardware.sh` |
 | **診斷封包** | `bash setup.sh --sysreport` |
@@ -79,11 +79,14 @@ fi
    僅在 ectool 存在時顯示（EC 安裝程式不會提供 ectool，除非您已將 ectool 放在
    `ec/bin/ectool`）。`c640-ec-control battery-limit 85` 僅一次性評估：它檢查當下
    的 AC 狀態與電量，僅在接上 AC 且 capacity>=85% 時抑制充電（否則為
-   auto/normal，包括未接電源時）；它不會監控後續變化，且執行中守護程式會覆寫它
+   auto/normal，包括未接電源時）；它不會監控後續變化，不會寫入
+   `/etc/default/c640-battery-limit`，且執行中守護程式會覆寫它
    （每 30 秒重新評估）。若要跨重新開機／喚醒的持久保護，請改為啟用服務：
    `./ec/install-ec.sh --enable-battery-limit 85`（不帶參數預設 90；有效範圍
-   20-95）。若服務已在執行，新值必須 restart 才會生效：
-   `sudo systemctl restart c640-battery-limit.service`；請以
+   20-95）。若服務已在執行，安裝程式本身會重啟該服務，並驗證新的 invocation
+   與已發布的上限；僅在手動編輯 `/etc/default/c640-battery-limit` 後，或安裝
+   程式回報失敗時，才需手動執行 `sudo systemctl restart c640-battery-limit.service`
+   作為後備。請以
    `journalctl -u c640-battery-limit -n 20` 與
    `cat /sys/class/power_supply/BAT0/charge_behaviour`（達上限且接上 AC 時應為
    `[inhibit-charge]`，否則為 auto/normal）驗證新上限。輪詢僅在清醒時執行（每 30 秒一次，喚醒時另執行一次），因此在 AC 且低於上限時進入睡眠，可能讓 auto/normal 充電在睡眠期間持續超過上限，直到喚醒鉤子抑制充電為止。執行採盡力而為，經由 sysfs `charge_behaviour` 及／或 ectool；若 `charge_behaviour` 缺失，或在 AC 且達上限時未顯示 `[inhibit-charge]`，請勿假定已強制執行（詳見疑難排解第 8 節）。選用且具暫時性，

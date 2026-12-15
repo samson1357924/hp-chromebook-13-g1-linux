@@ -26,7 +26,7 @@ bash setup.sh --all
 | **Keyboard top-row mapping** | `bash setup.sh --keyboard` or `bash ./keyboard/install-keyboard.sh` |
 | **Power tuning** | `bash setup.sh --power` |
 | **EC utility only** | `bash setup.sh --ec` |
-| **Battery-limit service (default 90%; e.g. 85%; restart service if already running)** | `./ec/install-ec.sh --enable-battery-limit 85` |
+| **Battery-limit service (default 90%; e.g. 85%; installer restarts it if already running)** | `./ec/install-ec.sh --enable-battery-limit 85` |
 | **Graphics fix (remove nomodeset; script: Debian/Arch GRUB + Debian initramfs only — other distros: see step 1 below and Troubleshooting §9)** | `bash setup.sh --graphics` or `bash ./scripts/fix-graphics.sh` |
 | **Hardware diagnostics** | `bash setup.sh --check` or `bash ./scripts/detect-hardware.sh` |
 | **Diagnostic bundle** | `bash setup.sh --sysreport` |
@@ -99,12 +99,16 @@ a kernel, and never overwrites it.
    `c640-ec-control battery-limit 85` is one-shot only: it checks the current AC
    state and capacity and inhibits charging only if on AC and capacity>=85%
    (otherwise auto/normal, including when unplugged); it does not monitor future
-   changes, and an active daemon overrides it (re-evaluates every 30s). For
+   changes, does not write `/etc/default/c640-battery-limit`, and an active
+   daemon overrides it (re-evaluates every 30s). For
    persistent protection across reboot/resume, enable the service instead:
    `./ec/install-ec.sh --enable-battery-limit 85` (default 90 without an argument;
-   valid 20-95). If the service is already running, the new value does not take
-   effect until `sudo systemctl restart c640-battery-limit.service`; verify the
-   new limit in `journalctl -u c640-battery-limit -n 20` and
+   valid 20-95). If the service is already running, the installer itself
+   restarts it and verifies the fresh invocation and the published limit; a
+   manual `sudo systemctl restart c640-battery-limit.service` is the fallback
+   only after a hand-edit to `/etc/default/c640-battery-limit` or if the
+   installer reports a failure. Verify the new limit in
+   `journalctl -u c640-battery-limit -n 20` and
    `cat /sys/class/power_supply/BAT0/charge_behaviour` (expect
    `[inhibit-charge]` only on AC at/above the limit; otherwise auto/normal).
    Polling runs only while awake (every 30 s, plus once on resume), so
