@@ -174,6 +174,14 @@ SERVICE_EOF
     if ! manifest_has_target "$service_file" 2> /dev/null; then
         manifest_add_entry "$service_file" "graphics" "0"
     fi
+    # Make the newly written unit visible to systemd before capturing its
+    # prior state. A failed reload means the manager/reload contract cannot
+    # be established, so fail before querying or enabling the unit. stderr
+    # is deliberately not suppressed so the reload error is visible.
+    if ! sudo systemctl daemon-reload; then
+        log_error "Failed to reload systemd after installing chell-cdclk-fix.service; refusing to capture its state or enable it. Fix the systemd error above and rerun: $0 --install-service"
+        return 1
+    fi
     # Record service state before enabling. A failed capture (e.g. the
     # manifest's global validation rejecting an unrelated malformed
     # components record) must abort here: enabling without a record would
@@ -185,11 +193,22 @@ SERVICE_EOF
         log_error "Could not record chell-cdclk-fix.service state in the install manifest (rc=$svc_record_rc); refusing to enable it without rollback coverage. Fix the error above (manifest contents/permissions), then rerun: $0 --install-service"
         return 1
     fi
-    sudo systemctl daemon-reload 2> /dev/null || true
+    # Caller-side required-record postcondition: capture returning 0 must
+    # mean a usable, persisted service-state record exists (first-record-wins
+    # returns 0; no matching record returns 1; malformed/duplicate/unreadable
+    # returns 2). Never enable the unit on a writer/helper rc=0 that left no
+    # rollback baseline behind.
+    local svc_verify_rc=0
+    manifest_service_record_state "chell-cdclk-fix.service" "graphics" || svc_verify_rc=$?
+    if [ "$svc_verify_rc" -ne 0 ]; then
+        log_error "chell-cdclk-fix.service service-state record is missing or unusable after capture (rc=$svc_verify_rc); refusing to enable it without rollback coverage. Fix the install manifest (contents/permissions) and rerun: $0 --install-service"
+        return 1
+    fi
     # Checked enable: a unit systemd cannot see (failed install or wrong
     # unit path) makes systemctl enable fail, and swallowing that would
-    # report a service enabled when it is not.
-    if ! sudo systemctl enable chell-cdclk-fix.service 2> /dev/null; then
+    # report a service enabled when it is not. stderr is preserved so the
+    # systemctl failure is visible for diagnosis.
+    if ! sudo systemctl enable chell-cdclk-fix.service; then
         log_error "Failed to enable chell-cdclk-fix.service after installing its unit; the unit may be unavailable to systemd. Fix the service installation and rerun: $0 --install-service"
         return 1
     fi
