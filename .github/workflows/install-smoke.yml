@@ -457,15 +457,25 @@ jobs:
                       echo disabled
                       exit 1
                   else
-                      echo "Failed to get unit file state for $unit" >&2
-                      exit 1
+                      echo not-found
+                      exit 4
                   fi
                   ;;
               is-active)
                   if [ -f "$STATE/active" ]; then
+                      echo active
                       exit 0
                   fi
-                  exit 3
+                  if [ -L "$DISK" ] && [ "$(readlink "$DISK")" = "/dev/null" ]; then
+                      echo inactive
+                      exit 3
+                  fi
+                  if [ -f "$DISK" ] || [ -L "$DISK" ]; then
+                      echo inactive
+                      exit 3
+                  fi
+                  echo inactive
+                  exit 4
                   ;;
               is-system-running|is-failed)
                   exit 1
@@ -1120,6 +1130,85 @@ jobs:
           test ! -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
           test ! -f /tmp/systemctl-state/active
           test ! -s /tmp/systemctl-state/exec.log
+
+      - name: "Service Baseline Query Error Aborts Then Recovers"
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fix-graphics.sh
+          export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+          rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          printf '%s\n' \
+            '[Unit]' \
+            'Description=Original chell-cdclk-fix service sentinel' \
+            '[Service]' \
+            'Type=oneshot' \
+            'ExecStart=/sentinel/original-worker --orig' \
+            'RemainAfterExit=yes' \
+            '[Install]' \
+            'WantedBy=multi-user.target' \
+            > /etc/systemd/system/chell-cdclk-fix.service
+          printf 'ORIGINAL WORKER SENTINEL\n' > /usr/local/bin/chell-cdclk-fix.sh
+          chmod +x /usr/local/bin/chell-cdclk-fix.sh
+          cp /etc/systemd/system/chell-cdclk-fix.service /tmp/svc-unit.expected
+          cp /usr/local/bin/chell-cdclk-fix.sh /tmp/svc-worker.expected
+          # Seed the original enabled+active state, then inject a
+          # query (bus) error on both state verbs: the strict
+          # baseline capture must abort before writing the worker
+          # or the unit and must not persist a guessed baseline.
+          mkdir -p /tmp/systemctl-state/multi-user.target.wants
+          : > /tmp/systemctl-state/multi-user.target.wants/chell-cdclk-fix.service
+          : > /tmp/systemctl-state/active
+          printf '/sentinel/original-worker --orig' > /tmp/systemctl-state/loaded-exec
+          : > /tmp/systemctl-state/fail-is-enabled
+          : > /tmp/systemctl-state/fail-is-active
+          if bash scripts/fix-graphics.sh --install-service > /tmp/svc-baseline-fail.out 2>&1; then
+            echo "::error::graphics --install-service must fail when baseline state queries fail"
+            exit 1
+          fi
+          cat /tmp/svc-baseline-fail.out
+          grep -qF "no guessed baseline persisted" /tmp/svc-baseline-fail.out
+          python3 -c '
+          import json, os, sys
+          p = "/var/lib/cros-enablement/install-manifest.json"
+          svcs = []
+          if os.path.exists(p):
+              d = json.load(open(p))
+              svcs = [s for s in d.get("services", []) if s.get("component") == "graphics" and s.get("name") == "chell-cdclk-fix.service"]
+          if len(svcs) != 0:
+              print(f"::error::no graphics service record may be persisted on baseline query error: {svcs}")
+              sys.exit(1)
+          '
+          cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
+          cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
+          test ! -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
+          # Clear the query errors: the retry must record the true
+          # enabled+active baseline and install normally.
+          rm -f /tmp/systemctl-state/fail-is-enabled /tmp/systemctl-state/fail-is-active
+          bash scripts/fix-graphics.sh --install-service
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          svcs = [s for s in d.get("services", []) if s.get("component") == "graphics" and s.get("name") == "chell-cdclk-fix.service"]
+          good = (
+              len(svcs) == 1
+              and svcs[0].get("was_enabled") is True
+              and svcs[0].get("was_active") is True
+          )
+          if not good:
+              print(f"::error::manifest graphics service record mismatch after recovered install (want exactly one chell-cdclk-fix.service true/true): {svcs}")
+              sys.exit(1)
+          '
+          # Uninstall restores the sentinel files and the exact
+          # original enabled+active state.
+          bash scripts/fix-graphics.sh --uninstall
+          cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
+          cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
+          test -e /tmp/systemctl-state/multi-user.target.wants/chell-cdclk-fix.service
+          test ! -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
+          test -f /tmp/systemctl-state/active
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
 
       - name: "Service Post-Apply Failure Reinsertion And Retry"
         run: |

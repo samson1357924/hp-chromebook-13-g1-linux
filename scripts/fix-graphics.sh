@@ -98,7 +98,7 @@ graphics_require_backup_libs() {
     local context="${1:-mutate the system}"
     local missing=""
     local fn
-    for fn in backup_file_manifest_aware manifest_has_target manifest_add_entry manifest_add_service rollback_component; do
+    for fn in backup_file_manifest_aware manifest_has_target manifest_add_entry manifest_add_service systemctl_query_state rollback_component; do
         if [ "$(type -t "$fn" 2> /dev/null)" != "function" ]; then
             missing="$missing $fn"
         fi
@@ -1184,8 +1184,10 @@ install_autofix_service() {
     # (Pre-#40 libs folded corrupt JSON to rc 1 and could RESET a
     # NOT-JSON manifest to empty while the install proceeded;
     # out of scope here.) Captured values
-    # are discarded: the baseline block below re-captures after the
-    # unit backup, which adds the unit record.
+    # are discarded: the baseline block below re-captures after
+    # these preflights and the non-regular refusals, but BEFORE
+    # this run's worker/unit backups, so a unit_record=1 there
+    # means a pre-existing record, not one this run just added.
     local preflight_manifest_file=""
     preflight_manifest_file="$(graphics_manifest_file)"
     local preflight_cap_rc=0
@@ -1202,63 +1204,45 @@ install_autofix_service() {
     graphics_refuse_nonregular "$installed_script" "worker script" || return 1
     graphics_refuse_nonregular "$service_file" "unit file" || return 1
 
-    # Install a portable copy so the service does not depend on the git checkout path.
-    # The copy is self-contained for its --cycle-dpms* runtime (fallback
-    # loggers above); it must not be run as an installer (guard above).
-    local existed_script=0
-    if [ -e "$installed_script" ] || [ -L "$installed_script" ]; then
-        existed_script=1
-    fi
-    if ! graphics_backup_checked "$installed_script" "graphics"; then
-        log_error "Failed to back up/record $installed_script in the manifest; aborting before install."
-        return 1
-    fi
-    if ! graphics_atomic_install_file "${SCRIPT_DIR}/fix-graphics.sh" "$installed_script" 755; then
-        log_error "Failed to install $installed_script; aborting."
-        return 1
-    fi
-    # Ensure manifest records it (backup_file_manifest_aware may have already added, but ensure idempotent)
-    graphics_ensure_manifest_entry "$installed_script" "$existed_script" || return 1
-
-    local existed_service=0
-    if [ -e "$service_file" ] || [ -L "$service_file" ]; then
-        existed_service=1
-    fi
-    if ! graphics_backup_checked "$service_file" "graphics"; then
-        log_error "Failed to back up/record $service_file in the manifest; aborting before writing the unit."
-        return 1
-    fi
-    # Record the durable FIRST-INSTALL baseline BEFORE overwriting
-    # the unit (Stage R2, finding 2): the state must be captured
-    # from the pre-existing unit before we overwrite it, so rollback
-    # can restore the original enable/active state on uninstall.
+    # Record the durable FIRST-INSTALL baseline BEFORE this run
+    # backs up or overwrites the worker or the unit (Stage R2,
+    # finding 2, reordered for the merged #54 strict contract):
+    # the state must be captured from the pre-existing unit before
+    # we overwrite it, so rollback can restore the original
+    # enable/active state on uninstall. Capturing BEFORE this
+    # run's unit backup also means a unit_record=1 below is a
+    # PRE-EXISTING record, never one this run just added.
     # Under the older lib the manifest_add_service `systemctl cat`
-    # gate recorded NOTHING on a fresh install (no pre-existing unit),
-    # which left no service record at all; a later reinstall then
-    # snapshotted the installer-created enablement/active state as
+    # gate recorded no service record on a fresh install (no
+    # pre-existing unit); a later reinstall then snapshotted the
+    # installer-created enablement/active state as
     # the "original" state, and uninstall precedence (service record
     # over the fresh-install unit record) re-applied that installer
     # state forever. The merged #54 lib has no cat gate: it records
     # absent as was_enabled=false/was_active=false. Baseline-first
-    # rationale: the graphics baseline is written here, before the
-    # lib call below; both writes are append-if-absent, so the FIRST
-    # record wins forever and a refresh/reinstall never overwrites
-    # the original baseline.
+    # rationale: the FIRST record wins forever and a
+    # refresh/reinstall never overwrites the original baseline
+    # (both the legacy reinsert and the lib call below are
+    # append-if-absent / first-wins no-ops when a record exists).
     # Failures here propagate (#39 honesty): abort before writing
-    # or enabling the unit. Determination:
+    # the worker, the unit, or enabling anything. Determination:
     #   * service record already present: the baseline is already
-    #     durable, so skip the determination probes and the
-    #     reinsert entirely (a failed `systemctl cat` etc. must
-    #     not abort a refresh whose baseline is already recorded);
-    #   * legacy-fresh repair (no service record, a fresh-install
-    #     unit record was_existing=0 just recorded by the backup
-    #     above, and no vendor unit): baseline disabled/inactive,
+    #     durable, so skip the legacy reinsert entirely (live
+    #     queries must not abort or overwrite a recorded baseline);
+    #   * legacy-proven ONLY (no service record, a PRE-EXISTING
+    #     fresh-install unit record was_existing=0 captured above
+    #     before this run's unit backup, and no vendor unit):
+    #     explicit baseline disabled/inactive via the reinsert,
     #     even if the live installer unit would probe enabled;
-    #   * else `systemctl cat` succeeds: live is-enabled/is-active
-    #     probes (direct systemctl, like the lib);
-    #   * else a unit file/vendor unit exists but `systemctl cat`
-    #     failed: refuse to snapshot a guessed baseline;
-    #   * else fresh-absent: baseline disabled/inactive.
+    #   * ALL other cases: no direct systemctl probes here. The
+    #     strict capture is delegated entirely to the merged lib's
+    #     manifest_add_service (systemctl_query_state rc+token
+    #     contract): a confirmed absent pair records false/false,
+    #     while unknown/malformed/duplicate state fails closed
+    #     with no new baseline written by this call (any
+    #     pre-existing record is untouched). A bare nonzero rc is
+    #     UNKNOWN, never disabled/inactive, and rc0 static/indirect
+    #     are NOT enabled under that contract.
     local baseline_manifest_file=""
     baseline_manifest_file="$(graphics_manifest_file)"
     local cap_svc_record=0
@@ -1268,7 +1252,7 @@ install_autofix_service() {
     local cap_rc=0
     cap_output="$(graphics_capture_manifest_service_state "$baseline_manifest_file" "$service_file")" || cap_rc=$?
     if [ "$cap_rc" -ne 0 ]; then
-        log_error "Failed to capture existing chell-cdclk-fix.service manifest state (capture rc=$cap_rc for $baseline_manifest_file); aborting before writing $service_file."
+        log_error "Failed to capture existing chell-cdclk-fix.service manifest state (capture rc=$cap_rc for $baseline_manifest_file); aborting before writing worker/unit."
         return 1
     fi
     local cap_bad=0
@@ -1321,45 +1305,60 @@ install_autofix_service() {
         cap_bad=1
     fi
     if [ "$cap_bad" -ne 0 ] || [ "$cap_seen_svc" -ne 1 ] || [ "$cap_seen_unit" -ne 1 ]; then
-        log_error "unexpected output while capturing existing chell-cdclk-fix.service manifest state from $baseline_manifest_file; aborting before writing $service_file."
+        log_error "unexpected output while capturing existing chell-cdclk-fix.service manifest state from $baseline_manifest_file; aborting before writing worker/unit."
         return 1
     fi
     if [ "$cap_svc_record" = "1" ]; then
         log_info "chell-cdclk-fix.service baseline already recorded; not re-snapshotting on refresh"
-    else
-        local baseline_enabled=0
-        local baseline_active=0
-        if [ "$cap_svc_record" = "0" ] && [ "$cap_unit_record" = "1" ] && [ "$cap_unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
-            baseline_enabled=0
-            baseline_active=0
-        elif systemctl cat chell-cdclk-fix.service > /dev/null 2>&1; then
-            if systemctl is-enabled chell-cdclk-fix.service > /dev/null 2>&1; then
-                baseline_enabled=1
-            else
-                baseline_enabled=0
-            fi
-            if systemctl is-active chell-cdclk-fix.service > /dev/null 2>&1; then
-                baseline_active=1
-            else
-                baseline_active=0
-            fi
-        elif [ -e "$service_file" ] || graphics_vendor_unit_present; then
-            log_error "chell-cdclk-fix.service unit exists but systemctl cat failed; refusing to snapshot guessed baseline for $service_file; aborting before writing the unit."
-            return 1
-        else
-            baseline_enabled=0
-            baseline_active=0
-        fi
-        if ! graphics_reinsert_service_record "$baseline_enabled" "$baseline_active"; then
-            log_error "Failed to record original chell-cdclk-fix.service baseline (was_enabled=$baseline_enabled was_active=$baseline_active) in the manifest; aborting before writing $service_file."
+    elif [ "$cap_svc_record" = "0" ] && [ "$cap_unit_record" = "1" ] && [ "$cap_unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
+        # Legacy-proven only: a pre-existing fresh-install unit
+        # record (was_existing=0, captured before this run's unit
+        # backup) with no service record and no vendor unit proves
+        # the installer created the unit, so the explicit
+        # false/false baseline is retained. A reinsert failure
+        # aborts here, before any worker/unit write.
+        if ! graphics_reinsert_service_record 0 0; then
+            log_error "Failed to record original chell-cdclk-fix.service baseline (was_enabled=0 was_active=0) in the manifest; aborting before writing worker/unit."
             return 1
         fi
     fi
-    # Existing guarded lib snapshot, unchanged: a no-op when the
-    # baseline above (or any earlier record) already exists under
-    # both lib versions, and the lib's own snapshot otherwise.
+    # Strict lib capture for every remaining case (and the
+    # first-wins no-op when a record is already present, including
+    # the svc-present and legacy-reinsert paths above): a
+    # confirmed absent pair records false/false; unknown,
+    # malformed or duplicate state returns 1 with no new
+    # baseline written by this call, aborting before worker
+    # backup, unit backup, unit write or enable. Any
+    # pre-existing or legacy-proven record already in the
+    # manifest is untouched by this call.
     if ! manifest_add_service "chell-cdclk-fix.service" "graphics"; then
-        log_error "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing $service_file."
+        log_error "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing worker/unit; no new baseline written by this call (any pre-existing or legacy-proven record is untouched)."
+        return 1
+    fi
+    # Install a portable copy so the service does not depend on the git checkout path.
+    # The copy is self-contained for its --cycle-dpms* runtime (fallback
+    # loggers above); it must not be run as an installer (guard above).
+    local existed_script=0
+    if [ -e "$installed_script" ] || [ -L "$installed_script" ]; then
+        existed_script=1
+    fi
+    if ! graphics_backup_checked "$installed_script" "graphics"; then
+        log_error "Failed to back up/record $installed_script in the manifest; aborting before install."
+        return 1
+    fi
+    if ! graphics_atomic_install_file "${SCRIPT_DIR}/fix-graphics.sh" "$installed_script" 755; then
+        log_error "Failed to install $installed_script; aborting."
+        return 1
+    fi
+    # Ensure manifest records it (backup_file_manifest_aware may have already added, but ensure idempotent)
+    graphics_ensure_manifest_entry "$installed_script" "$existed_script" || return 1
+
+    local existed_service=0
+    if [ -e "$service_file" ] || [ -L "$service_file" ]; then
+        existed_service=1
+    fi
+    if ! graphics_backup_checked "$service_file" "graphics"; then
+        log_error "Failed to back up/record $service_file in the manifest; aborting before writing the unit."
         return 1
     fi
     # NOTE (#51): do not order After=graphical.target -- this unit is

@@ -143,6 +143,17 @@ cat > "$SANDBOX/stubbin/systemctl" << 'EOF'
 # enabled, active, static, fail-<verb> (present -> that verb exits
 # 1), kill-on-start (kill the fix-graphics.sh ancestor at start
 # entry, section 11). Every call is logged to $STUB_LOG when set.
+# Query tokens are canonical (section 14): is-enabled absent is
+# "not-found" rc4, is-active absent (no unit-exists, not active)
+# is "inactive" rc4. Token overrides take precedence over flag
+# derivation (logging above still happens first): a state file
+# named after an is-enabled token (indirect/enabled-runtime/
+# alias/generated/transient rc0; masked/masked-runtime/linked/
+# linked-runtime rc1), a generic token-is-enabled /
+# token-is-active file (line 1 = token, line 2 = rc, for
+# wrong-token pairings), and query-error-is-enabled /
+# query-error-is-active (rc1, empty stdout, bus diagnostic on
+# stderr; cat unaffected).
 # 'sudo systemctl' reaches this stub through the sudo stub's delegation;
 # STUB_SUDO_FAIL_PATTERN daemon-reload failures still preempt it.
 STATE_DIR="${STUB_SYSTEMCTL_STATE:-/nonexistent-disabled}"
@@ -159,6 +170,28 @@ case "$verb" in
         exit 1
         ;;
     is-enabled)
+        if [ -f "$STATE_DIR/query-error-is-enabled" ]; then
+            printf '%s\n' "Failed to get unit file state for $unit: transport error" >&2
+            exit 1
+        fi
+        if [ -f "$STATE_DIR/token-is-enabled" ]; then
+            override_token="$(sed -n '1p' "$STATE_DIR/token-is-enabled")"
+            override_rc="$(sed -n '2p' "$STATE_DIR/token-is-enabled")"
+            printf '%s\n' "$override_token"
+            exit "$override_rc"
+        fi
+        for named_token in enabled-runtime alias generated transient indirect; do
+            if [ -f "$STATE_DIR/$named_token" ]; then
+                printf '%s\n' "$named_token"
+                exit 0
+            fi
+        done
+        for named_token in masked masked-runtime linked linked-runtime; do
+            if [ -f "$STATE_DIR/$named_token" ]; then
+                printf '%s\n' "$named_token"
+                exit 1
+            fi
+        done
         if [ -f "$STATE_DIR/static" ]; then
             printf 'static\n'
             exit 0
@@ -171,16 +204,30 @@ case "$verb" in
             printf 'disabled\n'
             exit 1
         fi
-        printf 'could not be found\n'
-        exit 1
+        printf 'not-found\n'
+        exit 4
         ;;
     is-active)
+        if [ -f "$STATE_DIR/query-error-is-active" ]; then
+            printf '%s\n' "Failed to access unit $unit: transport error" >&2
+            exit 1
+        fi
+        if [ -f "$STATE_DIR/token-is-active" ]; then
+            override_token="$(sed -n '1p' "$STATE_DIR/token-is-active")"
+            override_rc="$(sed -n '2p' "$STATE_DIR/token-is-active")"
+            printf '%s\n' "$override_token"
+            exit "$override_rc"
+        fi
         if [ -f "$STATE_DIR/active" ]; then
             printf 'active\n'
             exit 0
         fi
+        if [ -f "$STATE_DIR/unit-exists" ]; then
+            printf 'inactive\n'
+            exit 3
+        fi
         printf 'inactive\n'
-        exit 3
+        exit 4
         ;;
     is-system-running)
         exit 1
@@ -288,6 +335,15 @@ chmod +x "$SANDBOX/stubbin/sudo" "$SANDBOX/stubbin/gdbus" "$SANDBOX/stubbin/chvt
 for tool in sudo gdbus chvt fgconsole sleep systemctl update-grub grub-mkconfig update-initramfs; do
     if [ ! -x "$SANDBOX/stubbin/$tool" ]; then
         echo "FAIL: stub missing or not executable: $SANDBOX/stubbin/$tool" >&2
+        exit 1
+    fi
+done
+# The stub lib's systemctl_query_state (section 6) fails closed to
+# unknown without timeout, and its manifest writers need python3:
+# both are hard preconditions, never silent skips.
+for tool in timeout python3; do
+    if ! command -v "$tool" > /dev/null 2>&1; then
+        echo "FAIL: required tool missing from PATH: $tool" >&2
         exit 1
     fi
 done
@@ -825,17 +881,120 @@ os.replace(tmp, mp)
 PYEOF
     return 0
 }
+systemctl_query_state() {
+    # Faithful copy of the merged lib/backup.sh contract (section
+    # 14): $1=is-enabled|is-active $2=unit. Prints enabled|
+    # disabled|absent|unknown (or active|inactive|absent|
+    # unknown). A known state requires BOTH the documented rc
+    # and stdout token; stderr is never parsed.
+    local verb="$1" unit="$2" rc=0 out="" timeout_s
+    case "$verb" in
+        is-enabled | is-active) ;;
+        *)
+            echo unknown
+            return 0
+            ;;
+    esac
+    timeout_s="${CROS_SYSTEMCTL_QUERY_TIMEOUT:-10}"
+    case "$timeout_s" in
+        '' | *[!0-9]*) timeout_s=10 ;;
+        *) [ "$timeout_s" -gt 0 ] 2> /dev/null || timeout_s=10 ;;
+    esac
+    if ! command -v timeout > /dev/null 2>&1; then
+        echo unknown
+        return 0
+    fi
+    out="$(timeout "$timeout_s" systemctl "$verb" "$unit" 2> /dev/null)" || rc=$?
+    out="${out%%$'\n'*}"
+    out="${out#"${out%%[![:space:]]*}"}"
+    out="${out%"${out##*[![:space:]]}"}"
+    if [ "$verb" = "is-enabled" ]; then
+        case "$rc:$out" in
+            0:enabled | 0:enabled-runtime | 0:alias | 0:generated | 0:transient) echo enabled ;;
+            0:static | 0:indirect) echo disabled ;;
+            1:disabled | 1:masked | 1:masked-runtime | 1:linked | 1:linked-runtime) echo disabled ;;
+            4:not-found) echo absent ;;
+            *) echo unknown ;;
+        esac
+    else
+        case "$rc:$out" in
+            0:active) echo active ;;
+            3:inactive) echo inactive ;;
+            4:inactive) echo absent ;;
+            *) echo unknown ;;
+        esac
+    fi
+}
 manifest_add_service() {
+    # Faithful strict semantics of the merged lib (section 14),
+    # with one deliberate injection deviation: ADD_SERVICE_RC, when
+    # nonzero, fails immediately after the log line (before the
+    # first-wins check and before any query/write), so the
+    # section 8.7 / 10e failure injections can force a lib failure
+    # at this exact call site. Otherwise: a valid existing record
+    # returns 0 WITHOUT querying (first record wins); a malformed
+    # or duplicate matching record, or an untrusted manifest,
+    # returns 1; unknown live state returns 1 and writes no new
+    # record (any pre-existing record is untouched); a confirmed
+    # absent pair records false/false; any other known pair
+    # appends was_enabled/was_active from the query tokens.
     if [ -n "${STUB_LOG:-}" ]; then
         printf 'manifest_add_service %s\n' "$1" >> "$STUB_LOG"
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record service state: $1"
+        return 0
     fi
     if [ "${ADD_SERVICE_RC:-0}" -ne 0 ]; then
         return "${ADD_SERVICE_RC:-0}"
     fi
-    # Bypass systemctl entirely (the section 9 systemctl stub models
-    # uninstall queries/verbs, not the install snapshot):
-    # was_enabled/was_active come from STUB_WAS_ENABLED/STUB_WAS_ACTIVE.
-    python3 - "$MANIFEST_FILE" "$1" "$2" "${STUB_WAS_ENABLED:-0}" "${STUB_WAS_ACTIVE:-0}" << 'PYEOF'
+    local rec_rc=0
+    python3 - "$MANIFEST_FILE" "$1" "$2" << 'PYEOF' || rec_rc=$?
+import json, os, sys
+mp, name, comp = sys.argv[1:4]
+if not os.path.exists(mp):
+    sys.exit(1)
+try:
+    with open(mp) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+services = data.get("services", [])
+if not isinstance(services, list):
+    sys.exit(2)
+matching = [
+    s for s in services
+    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+]
+if not matching:
+    sys.exit(1)
+if len(matching) > 1:
+    sys.exit(2)
+svc = matching[0]
+if type(svc.get("was_enabled")) is not bool or type(svc.get("was_active")) is not bool:
+    sys.exit(2)
+sys.exit(0)
+PYEOF
+    if [ "$rec_rc" -eq 0 ]; then
+        log_info "Service state already recorded for $1; keeping the first record."
+        return 0
+    fi
+    if [ "$rec_rc" -ne 1 ]; then
+        log_error "Cannot trust the recorded service state for $1; refusing to update it."
+        return 1
+    fi
+    local enabled=0 active=0 enabled_state active_state
+    enabled_state="$(systemctl_query_state is-enabled "$1")"
+    active_state="$(systemctl_query_state is-active "$1")"
+    if [ "$enabled_state" = "unknown" ] || [ "$active_state" = "unknown" ]; then
+        log_error "Cannot determine enable/active state of $1; not recording it."
+        return 1
+    fi
+    [ "$enabled_state" = "enabled" ] && enabled=1
+    [ "$active_state" = "active" ] && active=1
+    python3 - "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" << 'PYEOF'
 import json, os, sys
 mp, name, comp, enabled, active = sys.argv[1:6]
 data = {"version": "2.0", "records": [], "services": [], "groups": []}
@@ -844,16 +1003,32 @@ if os.path.exists(mp):
         with open(mp) as f:
             data = json.load(f)
     except Exception:
-        data = {"version": "2.0", "records": [], "services": [], "groups": []}
+        sys.exit(1)
+if not isinstance(data, dict):
+    sys.exit(1)
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("services", [])
 data.setdefault("groups", [])
-if not any(s.get("name") == name and s.get("component") == comp for s in data["services"]):
-    data["services"].append({
-        "name": name, "component": comp,
-        "was_enabled": enabled == "1", "was_active": active == "1"
-    })
+if not isinstance(data["services"], list):
+    sys.exit(1)
+matching = [
+    s for s in data["services"]
+    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+]
+if matching:
+    # First record wins (or a malformed/duplicate match appeared
+    # between the pre-check and here): never overwrite it.
+    if len(matching) > 1:
+        sys.exit(1)
+    svc = matching[0]
+    if type(svc.get("was_enabled")) is not bool or type(svc.get("was_active")) is not bool:
+        sys.exit(1)
+    sys.exit(0)
+data["services"].append({
+    "name": name, "component": comp,
+    "was_enabled": enabled == "1", "was_active": active == "1"
+})
 os.makedirs(os.path.dirname(mp), exist_ok=True)
 tmp = mp + ".tmp"
 with open(tmp, "w") as f:
@@ -1312,9 +1487,13 @@ assert_stub_absent "8.1 rc2 --install-service must abort in preflight before any
 # 8.2 rc=1 (absent) install proceeds end to end: worker install,
 #     manifest records for worker+unit, service-state snapshot,
 #     daemon-reload and enable all logged; the sandbox manifest JSON
-#     ends with both file records and the service record defaulting
-#     to was_enabled=false/was_active=false (stub defaults).
+#     ends with both file records and the service record at
+#     was_enabled=false/was_active=false, captured by the strict
+#     lib query from the seeded disabled/inactive manager state
+#     (unit-exists present, enabled/active flags explicitly absent
+#     below -- no stub fabrication).
 reset_install_state
+rm -f "$STUB_SYSTEMCTL_STATE/enabled" "$STUB_SYSTEMCTL_STATE/active"
 RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "8.2 rc1 --install-service proceeds"
@@ -1403,17 +1582,33 @@ assert_stub_not_contains "install -Dm755" "8.6 no worker install after manifest 
 assert_stub_not_contains "daemon-reload" "8.6 no daemon-reload after manifest failure"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.6 no success after manifest failure"
 
-# 8.7 Snapshot-guard failure (ADD_SERVICE_RC=1): the worker is
-#     already installed and manifest_add_service is attempted, but
-#     the failure aborts before the unit write, daemon-reload and
-#     enable -- no success wording is printed.
+# 8.7 Snapshot-guard failure (ADD_SERVICE_RC=1, non-legacy seeded
+#     case: no pre-existing records): the baseline determination
+#     now runs BEFORE the worker backup/install, so the lib
+#     failure aborts before the worker is touched at all (and
+#     before the unit write, daemon-reload and enable) -- no
+#     success wording is printed and no new baseline is written
+#     by this call.
 reset_install_state
 RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_SERVICE_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "8.7 snapshot-guard failure aborts install"
-assert_run_contains "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing" "8.7 snapshot-guard failure abort message"
+assert_run_contains "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing worker/unit; no new baseline written by this call (any pre-existing or legacy-proven record is untouched)." "8.7 snapshot-guard failure abort message"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.7 no success after snapshot failure"
-assert_stub_contains "install -Dm755" "8.7 worker install logged before snapshot failure"
+assert_stub_not_contains "install -Dm755" "8.7 worker NOT installed before snapshot failure (baseline runs first)"
+python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'
+import json, os, sys
+if not os.path.exists(sys.argv[1]):
+    sys.exit(0)
+data = json.load(open(sys.argv[1]))
+svcs = [s for s in data.get("services", []) if s.get("name") == "chell-cdclk-fix.service"]
+sys.exit(0 if len(svcs) == 0 else 1)
+PYEOF
+if [ "$?" -eq 0 ]; then
+    ok
+else
+    fail "8.7 no new service baseline written by failed call on snapshot failure"
+fi
 assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "8.7 manifest_add_service attempted"
 assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.7 no unit write after snapshot failure"
 assert_stub_not_contains_re "$UNIT_MV_RE" "8.7 no atomic unit install after snapshot failure"
@@ -1506,9 +1701,12 @@ PYEOF
 }
 
 assert_manifest_svc_absent() {
-    # $1 label
+    # $1 label. A missing manifest file is a missing record (the
+    # section 14 baseline aborts happen before any manifest write).
     if python3 - "$MANIFEST_JSON_FILE" << 'PYEOF'; then
-import json, sys
+import json, os, sys
+if not os.path.exists(sys.argv[1]):
+    sys.exit(0)
 try:
     with open(sys.argv[1]) as f:
         data = json.load(f)
@@ -2220,68 +2418,37 @@ JSON
 # 10a Fresh -> reinstall -> uninstall -> second uninstall. The
 #     first install runs with the unit invisible to the stub
 #     manager (unit-exists removed after reset_install_state,
-#     unit-exists-on-enable seeded so the install-time enable
-#     creates it) and STUB_WAS_ENABLED/STUB_WAS_ACTIVE=1, so the
-#     stub lib snapshot alone would record true/true: a resulting
-#     false/false record can only be the graphics baseline. Host
-#     branch: on a dev host the real /etc unit file shadows the
-#     install, so the absent-cat determination must refuse a
-#     guessed baseline; that branch then re-runs install1b with
-#     the unit visible (cat-ok path) and converges on the same
-#     reinstall/uninstall/second-uninstall assertions.
-if [ -e /etc/systemd/system/chell-cdclk-fix.service ]; then
-    # Dev-host branch (shadow unit file present).
-    reset_install_state
-    rm -f "$STUB_SYSTEMCTL_STATE/unit-exists"
-    seed_systemctl_state unit-exists-on-enable
-    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
-    RUN_RC=$?
-    assert_run_rc 1 "10a dev-host install1 refused guessed baseline (cat fails, shadow unit exists)"
-    assert_run_contains "unit exists but systemctl cat failed; refusing to snapshot guessed baseline" "10a dev-host install1 refusal wording"
-    assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10a dev-host install1 must not write the unit after refusing the baseline"
-    assert_stub_not_contains_re "$UNIT_MV_RE" "10a dev-host install1 must not atomically install the unit after refusing the baseline"
-    assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10a dev-host install1 must not enable after refusing the baseline"
-    # install1b: unit visible to the stub manager, is-enabled
-    # disabled / is-active inactive, so the cat-ok live probes
-    # yield the false/false baseline (pre-empting stub true/true).
-    reset_stub_log
-    seed_systemctl_state unit-exists
-    rm -f "$STUB_SYSTEMCTL_STATE/enabled" "$STUB_SYSTEMCTL_STATE/active"
-    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
-    RUN_RC=$?
-    assert_run_rc 0 "10a dev-host install1b cat-ok install"
-    assert_manifest_svc_record false false "10a dev-host install1b baseline false/false from cat-ok probes"
-    svc_line_10a="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
-    unit_line_10a="$(grep -nE "$UNIT_MV_RE" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
-    if [ -n "$svc_line_10a" ] && [ -n "$unit_line_10a" ] && [ "$svc_line_10a" -lt "$unit_line_10a" ]; then
-        ok
-    else
-        fail "10a dev-host install1b manifest_add_service (line '$svc_line_10a') must precede unit write (line '$unit_line_10a')"
-    fi
+#     enabled/active flags absent, unit-exists-on-enable seeded
+#     so the install-time enable creates it): the strict absent
+#     pair (is-enabled not-found rc4 + is-active inactive rc4)
+#     must record the false/false baseline via the lib capture.
+#     Host-independent by construction: the manager state is
+#     modelled only by the stub flags, and the baseline no
+#     longer consults any real /etc unit file (the old host
+#     branch and its cat-fail refusal are gone with the deleted
+#     direct probes; section 14 locks the query-error abort).
+reset_install_state
+rm -f "$STUB_SYSTEMCTL_STATE/unit-exists" "$STUB_SYSTEMCTL_STATE/enabled" "$STUB_SYSTEMCTL_STATE/active"
+seed_systemctl_state unit-exists-on-enable
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10a install1 fresh strict-absent install"
+assert_manifest_svc_record false false "10a install1 baseline false/false from strict absent-pair lib capture"
+svc_line_10a="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+unit_line_10a="$(grep -nE "$UNIT_MV_RE" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
+if [ -n "$svc_line_10a" ] && [ -n "$unit_line_10a" ] && [ "$svc_line_10a" -lt "$unit_line_10a" ]; then
+    ok
 else
-    # CI branch (no host shadow unit file).
-    reset_install_state
-    rm -f "$STUB_SYSTEMCTL_STATE/unit-exists"
-    seed_systemctl_state unit-exists-on-enable
-    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
-    RUN_RC=$?
-    assert_run_rc 0 "10a install1 fresh install"
-    assert_manifest_svc_record false false "10a install1 graphics baseline false/false pre-empts stub lib true/true"
-    svc_line_10a="$(grep -n '^manifest_add_service chell-cdclk-fix.service$' "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
-    unit_line_10a="$(grep -nE "$UNIT_MV_RE" "$STUB_LOG_FILE" 2> /dev/null | head -1 | cut -d: -f1)"
-    if [ -n "$svc_line_10a" ] && [ -n "$unit_line_10a" ] && [ "$svc_line_10a" -lt "$unit_line_10a" ]; then
-        ok
-    else
-        fail "10a install1 manifest_add_service (line '$svc_line_10a') must precede unit write (line '$unit_line_10a')"
-    fi
+    fail "10a install1 manifest_add_service (line '$svc_line_10a') must precede unit write (line '$unit_line_10a')"
 fi
 
-# Converged 10a continuation (both host branches): simulate a
-# boot (unit active; enabled already set by the first install),
-# reinstall, uninstall, then a second uninstall.
-seed_systemctl_state active
+# 10a continuation: simulate a boot (unit live enabled+active
+#     via seeded manager flags), reinstall, uninstall, then a
+#     second uninstall. The reinstall must keep the first record
+#     even though the live flags now read enabled+active.
+seed_systemctl_state enabled active
 reset_stub_log
-RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_WAS_ENABLED=1 STUB_WAS_ACTIVE=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "10a reinstall"
 assert_manifest_svc_record false false "10a reinstall keeps exactly one false/false (first baseline wins)"
@@ -2374,37 +2541,53 @@ assert_stub_contains "systemctl enable chell-cdclk-fix.service" "10d post-apply 
 assert_stub_contains "systemctl start chell-cdclk-fix.service" "10d post-apply start logged (svc precedence)"
 assert_manifest_svc_absent "10d JSON svc absent at end (consumed on success)"
 
-# 10e Baseline before a failed lib snapshot (section 8.7 analog
-#     with ADD_SERVICE_RC=1; unit-exists seeded by
-#     reset_install_state so the determination reaches the live
-#     probe path or the legacy-fresh path, both false/false):
-#     the graphics baseline is already durable when the lib call
-#     fails, the install aborts, and no unit is written.
+# 10e Legacy-proven reinsert before a failed lib snapshot
+#     (section 8.7 analog with ADD_SERVICE_RC=1): pre-seed a
+#     was_existing=0 unit record (a PRE-EXISTING record captured
+#     before this run's unit backup) with no vendor unit and no
+#     service record, so the legacy-proven path reinserts the
+#     explicit false/false baseline BEFORE the lib call. The lib
+#     then fails (stub ADD_SERVICE_RC injection fires after its
+#     log line), the install aborts rc 1, the reinserted baseline
+#     stays persisted, and neither worker nor unit is installed.
+assert_no_vendor_unit "10e precondition"
 reset_install_state
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": false, "backup_path": ""}
+  ],
+  "services": [],
+  "groups": []
+}
+JSON
 RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 ADD_SERVICE_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "10e baseline-before-failed-lib-snapshot install"
-assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "10e lib snapshot attempted after baseline"
+assert_run_contains "aborting before writing worker/unit" "10e abort before worker/unit wording"
+assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "10e lib snapshot attempted after legacy reinsert"
+assert_stub_not_contains "install -Dm755" "10e worker NOT installed after lib snapshot failure"
+assert_stub_not_contains_re "$WORKER_MV_RE" "10e no worker mv after lib snapshot failure"
 assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10e no unit write after lib snapshot failure"
 assert_stub_not_contains_re "$UNIT_MV_RE" "10e no atomic unit install after lib snapshot failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10e no enable after lib snapshot failure"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "10e no success after lib snapshot failure"
 assert_manifest_svc_record false false "10e graphics baseline persisted (exactly one false/false) before lib failure"
 
 # 10f Svc-present refresh short-circuit (Stage-R2 review finding 1):
 #     a durable service record (true/true) already recorded must
-#     skip the determination probes and the reinsert entirely, so
-#     a `systemctl cat` failure (no unit-exists flag, stub cat
-#     fails) with a vendor unit present -- the conditions that
-#     abort the svc-absent path as a guessed baseline -- proceeds
-#     to write/daemon-reload/enable with the seeded record
-#     unchanged. The vendor seam dir guarantees the abort branch
-#     would have fired host-independently (regardless of a host
+#     skip the legacy reinsert entirely and take the lib's
+#     first-wins no-op (no live re-snapshot), so a manager that
+#     cannot cat the unit (no unit-exists flag, stub cat fails)
+#     with a vendor unit present still proceeds to
+#     write/daemon-reload/enable with the seeded record
+#     unchanged. The vendor seam dir keeps the legacy-proven
+#     conditions false host-independently (regardless of a host
 #     /etc shadow unit). unit-exists-on-enable only materialises
 #     unit-exists at the enable verb, preserving cat-fail at
-#     determination time while letting enable succeed. The
-#     guarded lib manifest_add_service after the short-circuit
-#     appends-if-absent, so it is a no-op against the seeded
-#     record (exactly one true/true preserved).
+#     baseline time while letting enable succeed. Exactly one
+#     true/true record is preserved.
 reset_install_state
 rm -f "$STUB_SYSTEMCTL_STATE/unit-exists"
 seed_systemctl_state unit-exists-on-enable
@@ -3097,6 +3280,150 @@ else
 fi
 assert_manifest_svc_absent "13f second uninstall idle: svc still absent"
 assert_journal_absent "13f second uninstall idle: no journal"
+
+# ---------------------------------------------------------------------------
+# 14. Strict baseline capture (round 5 finding 1): the install-time
+#     baseline comes from manifest_add_service's rc+token contract
+#     (stub lib, section 6), never from rc-only probes. Unknown
+#     query state aborts BEFORE any worker/unit write with no
+#     new baseline written by this call, and a recovered retry
+#     records the true state; rc0 static/indirect and rc1 masked/linked
+#     tokens classify as disabled, a confirmed absent pair as
+#     false/false. Every case is flag-seeded (reset helpers), so
+#     PASS counts are identical on a polluted dev host (real /etc
+#     unit present) and a clean host: manager visibility is only
+#     ever the stub flags. Hermetic note: the log-only sudo stub
+#     never materialises worker/unit files, so "not installed /
+#     unchanged" is proven by the absence of install/mv stub-log
+#     lines, the section 8 pattern.
+# ---------------------------------------------------------------------------
+
+# 14a Query bus error aborts, then recovers: seeded enabled+active
+#     with both queries failing (rc1, empty stdout) must abort
+#     with no service record and no worker/unit writes; clearing
+#     the errors lets the retry record true/true, and uninstall
+#     then restores enabled+active. The seeded was_existing=true
+#     unit/worker records model the pre-existing unit backup
+#     (preserved first-wins through the install backups) so the
+#     uninstall derivation is svc-record precedence on any host.
+reset_install_state
+seed_systemctl_state enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [],
+  "groups": []
+}
+JSON
+seed_systemctl_state query-error-is-enabled query-error-is-active
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_nonzero "14a query-error install aborts"
+assert_run_contains "aborting before writing worker/unit; no new baseline written by this call (any pre-existing or legacy-proven record is untouched)" "14a abort wording (no new baseline by this call)"
+assert_manifest_svc_absent "14a no service record persisted on query error"
+assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "14a strict capture attempted"
+assert_stub_not_contains "install -Dm755" "14a worker NOT installed on query error"
+assert_stub_not_contains_re "$WORKER_MV_RE" "14a no worker mv on query error"
+assert_stub_not_contains_re "$UNIT_MV_RE" "14a no unit mv on query error"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "14a no enable on query error"
+rm -f "$STUB_SYSTEMCTL_STATE/query-error-is-enabled" "$STUB_SYSTEMCTL_STATE/query-error-is-active"
+reset_stub_log
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14a recovered retry install"
+assert_manifest_svc_record true true "14a recovered retry records true/true"
+assert_stub_contains "systemctl enable chell-cdclk-fix.service" "14a recovered retry enables"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14a uninstall restores original state"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "14a uninstall must end enabled+active"
+fi
+assert_journal_absent "14a journal absent after uninstall"
+assert_manifest_svc_absent "14a svc record consumed by uninstall"
+
+# 14b One query failing is enough: query-error-is-enabled alone
+#     (is-active still answers active) aborts with no record.
+reset_install_state
+seed_systemctl_state enabled active query-error-is-enabled
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_nonzero "14b one-query-error install aborts"
+assert_manifest_svc_absent "14b no service record persisted on single query error"
+assert_stub_not_contains "install -Dm755" "14b worker NOT installed on single query error"
+
+# 14c Token classification: rc0 static/indirect and rc1
+#     masked/masked-runtime/linked/linked-runtime are DISABLED
+#     (never enabled), with was_active from the seeded active
+#     flag; rc0 enabled-runtime/alias/generated/transient are
+#     enabled. A reinstall seeded enabled must not overwrite
+#     the first record in either loop (first-wins).
+for svc_token_14c in static indirect masked masked-runtime linked linked-runtime; do
+    reset_install_state
+    rm -f "$STUB_SYSTEMCTL_STATE/enabled"
+    seed_systemctl_state active "$svc_token_14c"
+    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "14c token=$svc_token_14c install"
+    assert_manifest_svc_record false true "14c token=$svc_token_14c records was_enabled=false was_active=true"
+    rm -f "$STUB_SYSTEMCTL_STATE/$svc_token_14c"
+    seed_systemctl_state enabled active
+    reset_stub_log
+    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "14c token=$svc_token_14c reinstall with enabled seed"
+    assert_manifest_svc_record false true "14c token=$svc_token_14c record unchanged on reinstall (first-wins)"
+done
+for svc_token_14c in enabled-runtime alias generated transient; do
+    reset_install_state
+    rm -f "$STUB_SYSTEMCTL_STATE/enabled"
+    seed_systemctl_state active "$svc_token_14c"
+    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "14c token=$svc_token_14c install"
+    assert_manifest_svc_record true true "14c token=$svc_token_14c records was_enabled=true was_active=true"
+    rm -f "$STUB_SYSTEMCTL_STATE/$svc_token_14c"
+    seed_systemctl_state enabled active
+    reset_stub_log
+    RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "14c token=$svc_token_14c reinstall with enabled seed"
+    assert_manifest_svc_record true true "14c token=$svc_token_14c record unchanged on reinstall (first-wins)"
+done
+
+# 14d Strict absent pair proceeds: no unit-exists and no
+#     enabled/active flags give the canonical absent tokens
+#     (is-enabled not-found rc4, is-active inactive rc4), which
+#     lock false/false -- absent is known, not unknown.
+reset_install_state
+rm -f "$STUB_SYSTEMCTL_STATE/unit-exists" "$STUB_SYSTEMCTL_STATE/enabled" "$STUB_SYSTEMCTL_STATE/active"
+seed_systemctl_state unit-exists-on-enable
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "14d strict-absent install proceeds"
+assert_manifest_svc_record false false "14d absent-pair records false/false (not unknown)"
+
+# 14e Wrong rc+token pairing is unknown: the generic token
+#     override answers "enabled" with rc1, which the strict
+#     contract does not accept as enabled, so the install aborts
+#     with no new baseline written by this call.
+reset_install_state
+seed_systemctl_state enabled active
+printf 'enabled\n1\n' > "$STUB_SYSTEMCTL_STATE/token-is-enabled"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_nonzero "14e wrong rc+token pair aborts"
+assert_manifest_svc_absent "14e no service record persisted on wrong-token pair"
+assert_stub_not_contains "install -Dm755" "14e worker NOT installed on wrong-token pair"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
