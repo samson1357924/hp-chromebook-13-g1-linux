@@ -284,17 +284,19 @@ graphics_backup_checked() {
     return 0
 }
 
-# Ensure a manifest record exists for a target (#54 forward-compat):
+# Ensure a manifest record exists for a target (merged #54 contract):
 # capture manifest_has_target's rc instead of treating every nonzero
 # as "absent" -- rc 0 = tracked, rc 1 = absent, rc > 1 = corrupt/
 # unreadable manifest (ownership UNKNOWN), which must abort rather
 # than silently re-record. stderr is deliberately NOT redirected:
 # the lib's own corrupt-manifest diagnostic stays visible and this
-# helper adds its own contextual log_error. NOTE residual: under the
-# current lib/backup.sh a corrupt-JSON manifest folds to rc 1 (that
-# is the lib #40 domain); the rc > 1 handling here is forward
-# defence for the post-#40 rc=2 semantics, a no-behaviour-change
-# layer until then. Between-backup-and-ensure window: an rc > 1
+# helper adds its own contextual log_error. The rc > 1 branch is the
+# live corrupt/unreadable contract of the merged #54 lib/backup.sh
+# (bash callers see rc 2 for both; its python helper distinguishes
+# rc 2 corrupt / rc 3 unreadable); uninstall/install gates abort on
+# a corrupt manifest before any mutation. (Pre-#40 libs folded
+# corrupt JSON to rc 1; out of scope here.) Between-backup-and-
+# ensure window: an rc > 1
 # (rc=2) arising after backup but before this ensure aborts after
 # that file's install/write already happened (honest abort rc 1,
 # no success claim); install preflight narrows the
@@ -1173,15 +1175,15 @@ install_autofix_service() {
     fi
 
     # Parse/shape preflight (Stage R4): validate the manifest with
-    # the capture helper BEFORE the first backup. Defence against
-    # the current lib, where a corrupt manifest folds to rc 1 in
-    # manifest_has_target (above) and backup_file_manifest_aware /
-    # manifest_add_entry would then RESET a NOT-JSON manifest to
-    # empty, destroying its bytes and other records while the
-    # install proceeded. Under the post-#40 lib the rc > 1 probe
-    # above already aborts, so this is belt-and-braces there, plus
-    # shape validation the probe cannot do (non-list
-    # services/records abort with capture rc 4). Captured values
+    # the capture helper BEFORE the first backup. Under the merged
+    # #54 lib a corrupt/unreadable manifest returns rc > 1 from
+    # manifest_has_target (above), and the uninstall/install gates
+    # abort before any mutation. This preflight is belt-and-braces
+    # there, and adds shape validation the probe cannot do
+    # (non-list services/records abort with capture rc 4).
+    # (Pre-#40 libs folded corrupt JSON to rc 1 and could RESET a
+    # NOT-JSON manifest to empty while the install proceeded;
+    # out of scope here.) Captured values
     # are discarded: the baseline block below re-captures after the
     # unit backup, which adds the unit record.
     local preflight_manifest_file=""
@@ -1603,10 +1605,10 @@ uninstall_graphics() {
     # leaves the marker in place, so pending regeneration stays
     # pending for the retry) and before quiesce/rollback consume or
     # overwrite anything. Exit 3 (unparseable) and exit 4 (malformed
-    # non-boolean record) abort before rollback; under the current
-    # lib the tracked gate above already folds a corrupt-JSON
-    # manifest to rc 1, so this is additional safety, and under a
-    # post-#40 lib the rc > 1 gate there fires first.
+    # non-boolean record) abort before rollback; under the merged
+    # #54 lib the tracked gate above returns rc > 1 for a corrupt/
+    # unreadable manifest, and the uninstall/install gates abort
+    # before any mutation, so this is additional safety.
     local svc_manifest_file=""
     svc_manifest_file="$(graphics_manifest_file)"
     local svc_record_present=0
@@ -1791,20 +1793,19 @@ uninstall_graphics() {
     fi
 
     # Checked quiesce of the OWNED installer unit before rollback;
-    # the unowned case below makes NO systemctl calls at all. Residual
-    # lib ordering issue (#54 follow-up, deliberately not forked
-    # here): lib rollback_component restores service state BEFORE
-    # touching files. The sanitize step between quiesce and rollback
-    # below (was_active=false) guarantees the lib never starts either
-    # unit (the current lib stops instead of starting; a future #54
-    # lib likewise finds nothing to start in the sanitized record),
-    # so no transient wrong-unit start is possible. The current
-    # lib's transient enable/disable-before-files still applies onto
-    # the installer unit and is reconciled by the authoritative
-    # post-apply after rollback, which re-applies the captured
-    # ORIGINAL state onto the RESTORED unit with checked failures;
-    # the root fix belongs in lib/#54 (stop/(disable) -> files ->
-    # daemon-reload -> enable/start).
+    # the unowned case below makes NO systemctl calls at all. The
+    # merged #54 lib is two-phase: teardown (stop/disable) before
+    # files, then daemon-reload and deferred enable/start after
+    # files. The sanitize step between quiesce and rollback below
+    # (was_active=false) leaves nothing to start in the record, so
+    # no transient wrong-unit start is possible; this matters for
+    # older one-phase libs that restored state before files. The
+    # authoritative post-apply after rollback reconciles exact
+    # enablement by re-applying the captured ORIGINAL state onto
+    # the RESTORED unit with checked failures. No lib-ordering
+    # root fix is pending in this stack: two-phase is already in
+    # the merged lib. See the start note in the post-apply block
+    # below for the same two-phase reasoning.
     local quiesce_stop_done=0
     if [ "$svc_owned" = "1" ]; then
         local quiesce_unit_absent_proven=0
@@ -1851,9 +1852,10 @@ uninstall_graphics() {
     # Sanitize the captured service record before rollback: when a
     # service record says the original was active, rewrite its
     # was_active to false in the manifest so rollback_component
-    # never starts a unit from it -- neither the installer unit
-    # (current lib applies state before files) nor any other unit
-    # (future #54 lib). The true active state is preserved in
+    # never starts a unit from it -- not the installer unit under
+    # older one-phase libs, nor any other unit; the merged two-phase
+    # lib finds nothing to start here either. The true active state
+    # is preserved in
     # $svc_was_active above and re-applied onto the RESTORED unit
     # by the post-apply plain start below (and restored in the
     # manifest by the rollback-failure upsert). This in-manifest
@@ -1949,10 +1951,10 @@ uninstall_graphics() {
     # enable/disable (disk symlinks) still runs. Then, when positive
     # service ownership was proven, authoritatively re-apply the
     # captured ORIGINAL state onto the RESTORED unit. The sanitize
-    # above guarantees the lib never started either unit during
-    # rollback (the current lib's transient enable/disable-before-
-    # files remains and is reconciled here by disable->enable), so
-    # this post-apply is what guarantees the final state.
+    # above leaves nothing for the merged two-phase lib to start
+    # during rollback (teardown before files, deferred enable/start
+    # after files + daemon-reload), and this post-apply reconciles
+    # exact enablement, so it guarantees the final state.
     # Regeneration below is still attempted afterwards even if
     # daemon-reload or the post-apply failed.
     local rc_daemon=0
