@@ -2889,6 +2889,191 @@ else
     fail "R2 expected 1 direct backup_file_manifest_aware call (inside the helper), got $backup_lib_count"
 fi
 
+# ---------------------------------------------------------------------------
+# 13. Stage A round-4 finding 1: install paths fail closed on a pending
+#     uninstall journal (written only by an interrupted uninstall). A valid
+#     or malformed journal refuses before any mutation; --dry-run only
+#     previews; and CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 is the sole
+#     explicit, logged mutation (rm). The restored true/true baseline must
+#     survive so uninstall still converges to the ORIGINAL enabled/active.
+# ---------------------------------------------------------------------------
+
+assert_journal_byte_identical() {
+    # $1=saved copy $2=label
+    if cmp -s "$1" "$JOURNAL_FILE"; then
+        ok
+    else
+        fail "$2: journal changed (expected byte-identical)"
+    fi
+}
+
+# 13a Valid journal + --install-service: refuse, no mutation, journal intact.
+reset_install_state
+seed_journal 0 0 manifest-service-record 0
+cp "$JOURNAL_FILE" "$SANDBOX/journal-13a.saved"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "13a install refuses a pending valid journal"
+assert_run_contains "pending uninstall journal exists" "13a refusal wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "13a no success claim"
+assert_stub_absent "13a no sudo/mutation"
+assert_journal_byte_identical "$SANDBOX/journal-13a.saved" "13a journal byte-identical"
+
+# 13b Same journal + default path (no subcommand): refuse before the
+#     diagnosis section / GRUB sed, no mutation, journal intact.
+reset_install_state
+seed_journal 0 0 manifest-service-record 0
+cp "$JOURNAL_FILE" "$SANDBOX/journal-13b.saved"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "13b default install refuses a pending valid journal"
+assert_run_contains "pending uninstall journal exists" "13b refusal wording"
+assert_run_not_contains "Graphics & Display Pipeline Diagnosis" "13b gate before diagnosis/GRUB"
+assert_stub_absent "13b no sudo/mutation (GRUB/backup untouched)"
+assert_journal_byte_identical "$SANDBOX/journal-13b.saved" "13b journal byte-identical"
+
+# 13c Malformed journal (garbage, then wrong JSON types): rc1,
+#     "unreadable/malformed", no mutation, journal left untouched.
+reset_install_state
+printf 'not json at all\n' > "$JOURNAL_FILE"
+cp "$JOURNAL_FILE" "$SANDBOX/journal-13c1.saved"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "13c garbage journal refuses"
+assert_run_contains "unreadable/malformed" "13c garbage refusal wording"
+assert_stub_absent "13c garbage no sudo/mutation"
+assert_journal_byte_identical "$SANDBOX/journal-13c1.saved" "13c garbage journal intact"
+
+reset_install_state
+cat > "$JOURNAL_FILE" << 'EOF'
+{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":"false","desired_active":false,"source":"manifest-service-record","sanitize_delete":false}
+EOF
+cp "$JOURNAL_FILE" "$SANDBOX/journal-13c2.saved"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "13c type-wrong journal refuses"
+assert_run_contains "unreadable/malformed" "13c type-wrong refusal wording"
+assert_run_contains "read rc=2" "13c type-wrong read rc reported"
+assert_stub_absent "13c type-wrong no sudo/mutation"
+assert_journal_byte_identical "$SANDBOX/journal-13c2.saved" "13c type-wrong journal intact"
+
+# 13d Dry-run preview: rc0, "Would refuse install", journal intact, no sudo.
+reset_install_state
+seed_journal 0 0 manifest-service-record 0
+cp "$JOURNAL_FILE" "$SANDBOX/journal-13d.saved"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "13d dry-run preview rc0"
+assert_run_contains "Would refuse install" "13d preview wording"
+assert_journal_byte_identical "$SANDBOX/journal-13d.saved" "13d journal byte-identical"
+assert_stub_absent "13d dry-run no sudo"
+# Discard env is ignored by the preview: journal must still exist.
+RUN_OUT="$(CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "13d dry-run with discard env rc0"
+assert_journal_exists "13d discard ignored in dry-run"
+assert_journal_byte_identical "$SANDBOX/journal-13d.saved" "13d discard-env journal byte-identical"
+assert_stub_absent "13d discard-env dry-run no sudo"
+
+# 13e Explicit discard with a legit true/true baseline: install proceeds,
+#     journal removed, the single true/true service record is kept (the
+#     baseline short-circuits), and uninstall restores enabled+active.
+reset_install_state
+seed_systemctl_state enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+seed_journal 0 0 fresh-install-default 1
+RUN_OUT="$(CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "13e discard install proceeds"
+assert_run_contains "Explicitly discarding" "13e explicit discard warning"
+assert_journal_absent "13e journal discarded"
+assert_manifest_svc_record true true "13e one true/true svc record kept"
+assert_stub_contains "install -Dm755" "13e install lines in stub log"
+assert_stub_contains "systemctl enable chell-cdclk-fix.service" "13e enable in stub log"
+reset_stub_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "13e uninstall rc0"
+assert_stub_contains "systemctl enable chell-cdclk-fix.service" "13e uninstall restores enabled"
+assert_stub_contains "systemctl start chell-cdclk-fix.service" "13e uninstall restores active"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "13e uninstall must end enabled+active"
+fi
+assert_manifest_svc_absent "13e svc record consumed by uninstall"
+assert_journal_absent "13e journal absent after uninstall"
+
+# 13f Full replay: a real after-consume kill writes a journal; stale it to
+#     false/false, install a fresh true/true baseline, and prove refuse ->
+#     discard -> uninstall keeps the new baseline and stays idle.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_graphics_active
+RUN_OUT="$(STUB_ROLLBACK_KILL=after-consume MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 137 "13f interrupted uninstall killed after consume"
+assert_journal_values true true manifest-service-record false "13f journal from real kill"
+reset_stub_log
+reset_rollback_log
+# Stale journal vs a newly installed true/true baseline.
+seed_journal 0 0 fresh-install-default 1
+seed_systemctl_state enabled active
+seed_manifest_graphics_active
+cp "$JOURNAL_FILE" "$SANDBOX/journal-13f.saved"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "13f stale journal blocks reinstall"
+assert_run_contains "pending uninstall journal exists" "13f refusal wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "13f no install success"
+assert_stub_absent "13f no mutation while refusing"
+assert_journal_byte_identical "$SANDBOX/journal-13f.saved" "13f stale journal intact"
+assert_manifest_svc_record true true "13f baseline untouched while refusing"
+reset_stub_log
+RUN_OUT="$(CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "13f discard re-run install proceeds"
+assert_journal_absent "13f journal discarded on re-run"
+assert_manifest_svc_record true true "13f true/true baseline preserved after discard"
+assert_stub_contains "install -Dm755" "13f install lines on re-run"
+reset_stub_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "13f uninstall rc0"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "13f uninstall must end enabled+active from the true/true baseline"
+fi
+assert_manifest_svc_absent "13f svc consumed"
+assert_journal_absent "13f journal absent after uninstall"
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "13f second uninstall idle rc0"
+assert_no_service_mutations "13f second uninstall idle: no service mutations"
+assert_stub_not_contains "rm -f" "13f second uninstall idle: no rm"
+assert_stub_not_contains "update-grub" "13f second uninstall idle: no regen"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ] && [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "13f second uninstall idle must leave enabled+active intact"
+fi
+assert_manifest_svc_absent "13f second uninstall idle: svc still absent"
+assert_journal_absent "13f second uninstall idle: no journal"
+
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1

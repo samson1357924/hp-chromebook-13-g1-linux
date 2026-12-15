@@ -710,8 +710,15 @@ graphics_pending_regen_clear() {
 # explicit-legacy-cleanup). Read is strict (version skew, missing/extra
 # keys or wrong types => rc 2 => abort before any mutation); clear is
 # warn-only rc 0 so a retry re-runs the idempotent post-apply. Install
-# paths NEVER read/write/clear this journal: only uninstall owns it, and
-# a valid journal is authoritative over a fresh manifest capture.
+# paths enforce fail-closed via graphics_check_uninstall_journal: a valid
+# or malformed pending journal blocks install until the pending uninstall
+# is completed or explicitly discarded (the only install-side mutation is
+# that explicit discard rm). A valid journal is authoritative over a fresh
+# manifest capture on the uninstall retry.
+# Durability caveat: process-interruption-safe (operator kill/retry); NOT
+# power-loss durable -- no fsync here or in the manifest/unit writes.
+# Recovery is at-least-once for unit side effects; boolean enabled/active
+# state converges.
 graphics_pending_service_state_file() {
     printf '%s\n' "${MANIFEST_DIR:-${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}}/graphics-service-state.pending.json"
 }
@@ -887,11 +894,57 @@ graphics_pending_service_state_clear() {
             return 0
         fi
     fi
-    # Clear failure is a warning only: the retry resumes from the
-    # retained journal and re-runs the already-applied post-apply
-    # idempotently (disable/enable/start are safe to repeat here).
+    # Clear failure is a warning only: recovery is at-least-once. A kill
+    # after a successful post-apply start but before this clear makes the
+    # retry re-run the quiesce stop plus the oneshot start; only the final
+    # enabled/active booleans converge -- there is no exactly-once
+    # guarantee for the unit's side effects.
     log_warn "Failed to clear pending service-state journal $pending_file; it will be retried (idempotent service post-apply) on the next --uninstall."
     return 0
+}
+
+# Install-side gate for a pending uninstall journal (Stage A, round 4
+# finding 1). An interrupted uninstall leaves a journal recording the
+# original service state; installing over it would let a later uninstall
+# resume from that stale state after new baseline writes. Fail closed:
+# refuse a valid OR malformed journal before any install mutation. The
+# only mutation here is the operator's explicit discard (rm); the helper
+# never writes the journal itself. Dry-run previews read only existence
+# and always return 0.
+graphics_check_uninstall_journal() {
+    local pending_file
+    pending_file="$(graphics_pending_service_state_file)"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if graphics_pending_service_state_exists; then
+            log_dryrun "Would refuse install until the pending uninstall recorded in $pending_file is completed (or explicitly discarded with CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1); this preview mutates nothing."
+        fi
+        return 0
+    fi
+    if [ "${CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL:-0}" = "1" ]; then
+        log_warn "Explicitly discarding the pending uninstall journal at $pending_file (CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1); the original state recorded there will NOT be restored by a later uninstall -- verify with 'systemctl is-enabled/is-active chell-cdclk-fix.service' if the original unit state matters."
+        graphics_pending_service_state_clear
+        if graphics_pending_service_state_exists; then
+            log_error "Failed to discard the pending uninstall journal at $pending_file; refusing to install."
+            return 1
+        fi
+        return 0
+    fi
+    local read_rc=0
+    graphics_pending_service_state_read > /dev/null || read_rc=$?
+    case "$read_rc" in
+        0)
+            log_error "pending uninstall journal exists at $pending_file; refusing to install; finish the pending uninstall (re-run --uninstall) or explicitly discard this journal with CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 before installing."
+            return 1
+            ;;
+        1)
+            # No journal: nothing pending, proceed.
+            return 0
+            ;;
+        *)
+            log_error "pending uninstall journal at $pending_file is unreadable/malformed (read rc=$read_rc); refusing to install; fix or remove it after verifying service state, or explicitly discard it with CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1."
+            return 1
+            ;;
+    esac
 }
 
 # GRUB/boot regeneration shared by the install and uninstall paths (#41).
@@ -1038,6 +1091,9 @@ install_autofix_service() {
     local installed_script="/usr/local/bin/chell-cdclk-fix.sh"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        # Stage A (round 4 finding 1): preview the pending-uninstall
+        # gate without reading, parsing or clearing anything.
+        graphics_check_uninstall_journal
         log_dryrun "Would backup file: $installed_script (if exists)"
         log_dryrun "Would record in manifest: [graphics] $installed_script"
         log_dryrun "Would install portable copy $SCRIPT_DIR/fix-graphics.sh -> $installed_script"
@@ -1053,13 +1109,17 @@ install_autofix_service() {
     # unit write, or enable is attempted (#39).
     graphics_require_backup_libs "install the CDCLK auto-fix service" || return 1
 
-    # Preflight (#54 forward-compat): probe manifest readability
-    # BEFORE the first backup/install mutation. rc > 1 (corrupt/
-    # unreadable, ownership unknown) aborts here, before `sudo
-    # install` can install a worker the manifest can no longer
-    # describe. stderr deliberately NOT redirected (see
-    # graphics_ensure_manifest_entry). No-behaviour-change defence
-    # under the current lib (rc is only ever 0/1 there).
+    # Stage A (round 4 finding 1): refuse to install over a pending
+    # uninstall journal. Read-only except the operator's explicit
+    # discard; fail closed before any backup/install mutation.
+    graphics_check_uninstall_journal || return 1
+
+    # Preflight (#54): probe manifest readability BEFORE the first
+    # backup/install mutation. rc > 1 (corrupt/unreadable, ownership
+    # unknown) aborts here, before `sudo install` can install a worker
+    # the manifest can no longer describe. stderr deliberately NOT
+    # redirected (see graphics_ensure_manifest_entry). rc=2 is live
+    # under the merged #54 lib, so this is a real abort there.
     local probe_rc=0
     manifest_has_target "$service_file" || probe_rc=$?
     if [ "$probe_rc" -gt 1 ]; then
@@ -1125,17 +1185,18 @@ install_autofix_service() {
     # the unit (Stage R2, finding 2): the state must be captured
     # from the pre-existing unit before we overwrite it, so rollback
     # can restore the original enable/active state on uninstall.
-    # The lib's manifest_add_service `systemctl cat` gate records
-    # NOTHING on a fresh install (no pre-existing unit), which left
-    # no service record at all; a later reinstall then snapshotted
-    # the installer-created enablement/active state as the
-    # "original" state, and uninstall precedence (service record
+    # Under the older lib the manifest_add_service `systemctl cat`
+    # gate recorded NOTHING on a fresh install (no pre-existing unit),
+    # which left no service record at all; a later reinstall then
+    # snapshotted the installer-created enablement/active state as
+    # the "original" state, and uninstall precedence (service record
     # over the fresh-install unit record) re-applied that installer
-    # state forever. Baseline-first rationale: the graphics
-    # baseline is written here, before the lib call below, because
-    # the lib cat-gate misses the absent case; both writes are
-    # append-if-absent, so the FIRST record wins forever and a
-    # refresh/reinstall never overwrites the original baseline.
+    # state forever. The merged #54 lib has no cat gate: it records
+    # absent as was_enabled=false/was_active=false. Baseline-first
+    # rationale: the graphics baseline is written here, before the
+    # lib call below; both writes are append-if-absent, so the FIRST
+    # record wins forever and a refresh/reinstall never overwrites
+    # the original baseline.
     # Failures here propagate (#39 honesty): abort before writing
     # or enabling the unit. Determination:
     #   * service record already present: the baseline is already
@@ -1634,13 +1695,15 @@ uninstall_graphics() {
     # Journal precedence: a loaded journal is authoritative BEFORE the
     # (a)/(b)/(c) manifest tree; svc_owned was already set at read time
     # and the capture vars stay untouched for tracked flags/rm.
-    # NOTE residual: by that precedence a stale pending-service-state
-    # journal is authoritative over a fresh manifest capture -- if an
-    # operator reinstalls between an interrupted uninstall (journal
-    # written) and the retry, the journal wins and re-applies the OLD
-    # desired state over the new install's legitimate state. Remedy:
-    # complete the pending uninstall first, or after verifying the live
-    # service state manually remove $journal_file.
+    # NOTE on a stale residual journal: by this precedence a journal
+    # left behind by a failed clear (or a kill before clear) is still
+    # authoritative for --uninstall, and now also BLOCKS install: both
+    # install paths refuse via graphics_check_uninstall_journal until
+    # the pending uninstall is completed (re-run --uninstall) or the
+    # journal is explicitly discarded with
+    # CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 after verifying the live
+    # service state. A stale journal no longer silently wins over a new
+    # install's fresh manifest capture.
     local desired_enabled=0
     local desired_active=0
     local desired_source="unknown"
@@ -1997,7 +2060,10 @@ uninstall_graphics() {
         # Clear the journal only after the authoritative post-apply
         # fully succeeded (including daemon-reload). A failed post-apply
         # or daemon-reload keeps it for the retry; regeneration is a
-        # separate concern handled by its own marker below.
+        # separate concern handled by its own marker below. A kill here
+        # between success and clear re-runs quiesce + post-apply on the
+        # retry (at-least-once window); power loss is outside the
+        # guaranteed contract (no fsync).
         if [ "$svc_journal_active" = "1" ]; then
             if [ "$svc_apply_fail" -eq 0 ] && [ "$rc_daemon" -eq 0 ]; then
                 graphics_pending_service_state_clear
@@ -2040,10 +2106,11 @@ show_help() {
     echo "  --uninstall, -u            Uninstall graphics fix and rollback configs"
     echo "                             Untracked worker/unit files are preserved unless CROS_GRAPHICS_REMOVE_UNTRACKED=1"
     echo "                             that opt-in also stops/disables a legacy unrecorded chell-cdclk-fix.service; without a service record, a fresh-install unit record, or the opt-in, the service is left completely alone"
-    echo "                             an interrupted uninstall with a pending service-state journal is resumed on the next --uninstall (graphics-service-state.pending.json in the manifest dir)"
+    echo "                             an interrupted uninstall with a pending service-state journal is resumed on the next --uninstall (graphics-service-state.pending.json in the manifest dir); service-state side effects are at-least-once (a kill after a successful start re-runs quiesce/post-apply), only the enabled/active booleans converge"
     echo "  --dry-run, -n              Preview without modifying system"
     echo "  --allow-unverified         Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1; install paths only)"
     echo "                             Note: if lib/syscheck.sh is missing, install paths fail closed even with --dry-run"
+    echo "CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1  Explicitly discard a pending uninstall journal before installing; install otherwise refuses while one exists (env; install paths; ignored by --dry-run)"
     echo "  --help, -h                 Show help"
 }
 
@@ -2154,6 +2221,12 @@ if [ "${DRY_RUN:-0}" != "1" ]; then
         log_error "install manifest corrupt/unreadable ($default_preflight_manifest_file, capture rc=$default_preflight_cap_rc); aborting before install."
         exit 1
     fi
+    # Stage A (round 4 finding 1): the default path edits GRUB before it
+    # reaches install_autofix_service, so the pending-uninstall gate must
+    # run here, before that first mutation (read-only except an explicit
+    # discard). Dry-run has no preview here; install_autofix_service
+    # previews later in its dry-run block.
+    graphics_check_uninstall_journal || exit 1
 fi
 
 log_section "Graphics & Display Pipeline Diagnosis for Chell (HD515 i915)"
