@@ -340,7 +340,9 @@ graphics_manifest_file() {
 # Exit 3 = manifest unparseable or not a regular file (a lexisting
 # FIFO/directory/dangling symlink is corrupt, never absent, and is
 # never opened), exit 4 = a matching record is malformed
-# (was_enabled/was_active/was_existing not boolean).
+# (was_enabled/was_active/was_existing not boolean) or the service
+# record is duplicated (more than one matching graphics
+# chell-cdclk-fix.service record).
 # Runner selection (Stage R4): direct python3 when the file is
 # readable or provably absent (manifest dir searchable and neither
 # -e nor -L matches), else `sudo python3` when passwordless sudo
@@ -391,17 +393,25 @@ services = data.get("services", [])
 records = data.get("records", [])
 if not isinstance(services, list) or not isinstance(records, list):
     sys.exit(4)
+svc_matches = [
+    svc for svc in services
+    if isinstance(svc, dict)
+    and svc.get("name") == "chell-cdclk-fix.service"
+    and svc.get("component") == "graphics"
+]
+for svc in svc_matches:
+    if type(svc.get("was_enabled")) is not bool or type(svc.get("was_active")) is not bool:
+        sys.exit(4)
+if len(svc_matches) > 1:
+    sys.exit(4)
 svc_record = 0
 svc_enabled = 0
 svc_active = 0
-for svc in services:
-    if isinstance(svc, dict) and svc.get("name") == "chell-cdclk-fix.service" and svc.get("component") == "graphics":
-        if type(svc.get("was_enabled")) is not bool or type(svc.get("was_active")) is not bool:
-            sys.exit(4)
-        svc_record = 1
-        svc_enabled = 1 if svc["was_enabled"] else 0
-        svc_active = 1 if svc["was_active"] else 0
-        break
+if svc_matches:
+    svc = svc_matches[0]
+    svc_record = 1
+    svc_enabled = 1 if svc["was_enabled"] else 0
+    svc_active = 1 if svc["was_active"] else 0
 unit_record = 0
 unit_existing = 0
 for rec in records:
@@ -431,6 +441,9 @@ PYEOF
 # preserved; the write is atomic (tmp + replace) preserving the
 # existing manifest's mode and ownership (stat-ed before the write
 # and applied to the tmp file, like the #54 save_or_exit pattern).
+# A sole matching record that is boolean-valid is left in place
+# with no rewrite; duplicate matching records or a malformed sole
+# match are refused (return 1 before any write, file untouched).
 # The manifest must already exist and parse; returns 1 otherwise
 # (callers log_warn with the values so they are not silently lost).
 # Writes directly when the file and its directory are writable,
@@ -471,13 +484,24 @@ if not isinstance(services, list):
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
 data.setdefault("groups", [])
-if not any(isinstance(s, dict) and s.get("name") == "chell-cdclk-fix.service" and s.get("component") == "graphics" for s in services):
-    services.append({
-        "name": "chell-cdclk-fix.service",
-        "component": "graphics",
-        "was_enabled": enabled == "1",
-        "was_active": active == "1",
-    })
+found = [
+    svc for svc in services
+    if isinstance(svc, dict)
+    and svc.get("name") == "chell-cdclk-fix.service"
+    and svc.get("component") == "graphics"
+]
+if len(found) > 1:
+    sys.exit(1)
+if found:
+    if type(found[0].get("was_enabled")) is not bool or type(found[0].get("was_active")) is not bool:
+        sys.exit(1)
+    sys.exit(0)
+services.append({
+    "name": "chell-cdclk-fix.service",
+    "component": "graphics",
+    "was_enabled": enabled == "1",
+    "was_active": active == "1",
+})
 tmp = mp + ".tmp"
 with open(tmp, "w") as f:
     json.dump(data, f, indent=2)
@@ -492,17 +516,18 @@ PYEOF
 }
 
 # Upsert (update-in-place or append) the graphics service record for
-# chell-cdclk-fix.service with the given enabled/active values. The
-# FIRST matching name+component entry is updated in place (other
-# keys and its position are preserved) and any subsequent graphics
-# duplicates are dropped; when no entry matches, the canonical
-# entry is appended. The write is atomic (tmp + replace) and
-# preserves the existing manifest's mode and ownership (stat-ed
+# chell-cdclk-fix.service with the given enabled/active values. A
+# sole matching name+component entry is updated in place (other
+# keys and its position are preserved); when no entry matches, the
+# canonical entry is appended. Duplicate matching records are
+# refused rather than dropped. The write is atomic (tmp + replace)
+# and preserves the existing manifest's mode and ownership (stat-ed
 # before the write and applied to the tmp file, like the #54
 # save_or_exit pattern). Returns 1 when the manifest is absent,
-# unparseable, not a dict/list-shaped manifest, or the matched
-# entry is malformed (was_enabled/was_active not boolean); the
-# file is left untouched in those cases. Uses the same python
+# unparseable, not a dict/list-shaped manifest, the matched entry
+# is malformed (was_enabled/was_active not boolean), or more than
+# one entry matches; the file is left untouched in those cases
+# (every refusal happens before the tmp write). Uses the same python
 # runner selection as graphics_reinsert_service_record above
 # (direct when the file and its directory are writable, else sudo).
 graphics_upsert_service_record() {
@@ -545,14 +570,14 @@ found = [
     and svc.get("name") == "chell-cdclk-fix.service"
     and svc.get("component") == "graphics"
 ]
+if len(found) > 1:
+    sys.exit(1)
 if found:
     first = services[found[0]]
     if type(first.get("was_enabled")) is not bool or type(first.get("was_active")) is not bool:
         sys.exit(1)
     first["was_enabled"] = enabled == "1"
     first["was_active"] = active == "1"
-    drop = set(found[1:])
-    data["services"] = [svc for i, svc in enumerate(services) if i not in drop]
 else:
     services.append({
         "name": "chell-cdclk-fix.service",
@@ -599,17 +624,21 @@ graphics_vendor_unit_present() {
     return 1
 }
 
-# Remove ALL graphics service records for chell-cdclk-fix.service
-# from the manifest (Stage R2, finding 2), preserving everything
-# else (other keys, sibling services/records/groups, manifest
-# mode and ownership via the same stat-preserve tmp+replace
-# pattern as the upsert helper). Uses the same python runner
-# selection as graphics_upsert_service_record (direct when the
-# file and its directory are writable, else sudo). Returns 1
+# Remove the sole matching graphics service record for
+# chell-cdclk-fix.service from the manifest (Stage R2, finding 2),
+# preserving everything else (other keys, sibling
+# services/records/groups, manifest mode and ownership via the
+# same stat-preserve tmp+replace pattern as the upsert helper).
+# Duplicate matching records or a malformed sole match are
+# refused rather than removed en masse. Uses the same python
+# runner selection as graphics_upsert_service_record (direct when
+# the file and its directory are writable, else sudo). Returns 1
 # when the manifest is absent, unparseable, not a dict, its
-# services value is not a list, or no matching entry exists; the
-# file is left untouched on every load/filter failure (the write
-# happens only after a successful parse and filter).
+# services value is not a list, no matching entry exists, more
+# than one entry matches, or the sole match is malformed
+# (was_enabled/was_active not boolean); the file is left untouched
+# on every load/filter failure (every refusal happens before the
+# tmp write).
 graphics_remove_service_record() {
     local manifest_file=""
     manifest_file="$(graphics_manifest_file)"
@@ -638,6 +667,16 @@ if not isinstance(data, dict):
     sys.exit(1)
 services = data.get("services")
 if not isinstance(services, list):
+    sys.exit(1)
+found = [
+    svc for svc in services
+    if isinstance(svc, dict)
+    and svc.get("name") == "chell-cdclk-fix.service"
+    and svc.get("component") == "graphics"
+]
+if len(found) != 1:
+    sys.exit(1)
+if type(found[0].get("was_enabled")) is not bool or type(found[0].get("was_active")) is not bool:
     sys.exit(1)
 kept = [
     svc for svc in services
@@ -1702,7 +1741,7 @@ uninstall_graphics() {
         return 1
     fi
     if [ "$precapture_rc" -eq 4 ]; then
-        log_error "manifest service/unit record for chell-cdclk-fix.service is malformed (was_enabled/was_active/was_existing must be boolean); cannot capture service state; aborting before rollback. Fix the manifest at $svc_manifest_file and re-run --uninstall."
+        log_error "manifest service/unit record for chell-cdclk-fix.service is malformed or duplicate (was_enabled/was_active/was_existing must be boolean and exactly one matching graphics service record may exist); cannot capture service state; aborting before rollback. Fix the manifest at $svc_manifest_file (remove/merge duplicate graphics service records, keeping the true original) and re-run --uninstall."
         return 1
     fi
     if [ "$precapture_rc" -ne 0 ]; then

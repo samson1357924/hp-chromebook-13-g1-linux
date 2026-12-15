@@ -2385,6 +2385,330 @@ fi
 assert_manifest_svc_absent "9o no service record synthesized"
 assert_stub_not_contains "rm -f" "9o tracked paths preserved without rm"
 
+# 9p Duplicate service records abort capture (R6 P1): two valid but
+#    contradictory graphics service records (true/true then
+#    false/false) for the unit (was_existing=true) must abort at
+#    precapture (capture rc 4) BEFORE ownership derivation, journal
+#    write, quiesce, sanitize or rollback, leaving the manifest
+#    bytes untouched. Mirror of the 9g malformed case, plus
+#    byte-preservation and enabled/active survival pins. (Numbered
+#    9p onward: 9n/9o above are the admin-untracked cases.)
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-9p.json"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9p duplicate TT/FF service records abort uninstall"
+assert_run_contains "malformed" "9p duplicate record wording"
+assert_run_contains "duplicate" "9p duplicate rc4 wording"
+assert_run_contains "aborting before rollback" "9p duplicate record abort wording"
+assert_rollback_absent "9p duplicate records must abort before rollback"
+assert_stub_absent "9p duplicate records must abort before any systemctl/sudo call (no service mutations)"
+assert_pending_marker_exists "9p marker written before capture persists on capture abort"
+assert_journal_absent "9p capture abort happens before derivation/journal write"
+if cmp -s "$SANDBOX/before-9p.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "9p manifest bytes unchanged after duplicate abort (both records survive)"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "9p no .tmp left after duplicate abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9p enabled flag must survive duplicate abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9p active flag must survive duplicate abort"
+fi
+
+# 9q Duplicate service records reversed (false/false then
+#    true/true): same precapture abort as 9p; record order must not
+#    pick a winner.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-9q.json"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9q duplicate FF/TT service records abort uninstall"
+assert_run_contains "malformed" "9q duplicate record wording"
+assert_run_contains "duplicate" "9q duplicate rc4 wording"
+assert_run_contains "aborting before rollback" "9q duplicate record abort wording"
+assert_rollback_absent "9q duplicate records must abort before rollback"
+assert_stub_absent "9q duplicate records must abort before any systemctl/sudo call (no service mutations)"
+assert_pending_marker_exists "9q marker written before capture persists on capture abort"
+assert_journal_absent "9q capture abort happens before derivation/journal write"
+if cmp -s "$SANDBOX/before-9q.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "9q manifest bytes unchanged after duplicate abort (both records survive)"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "9q no .tmp left after duplicate abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9q enabled flag must survive duplicate abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9q active flag must survive duplicate abort"
+fi
+
+# 9r Valid first / malformed second: capture must validate EVERY
+#    matching record, not stop at the valid first match.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": "yes", "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-9r.json"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9r valid-first malformed-second records abort uninstall"
+assert_run_contains "malformed" "9r malformed-second record wording"
+assert_run_contains "duplicate" "9r duplicate rc4 wording"
+assert_run_contains "aborting before rollback" "9r malformed-second abort wording"
+assert_rollback_absent "9r valid-first/malformed-second must abort before rollback"
+assert_stub_absent "9r valid-first/malformed-second must abort before any systemctl/sudo call"
+assert_pending_marker_exists "9r marker written before capture persists on capture abort"
+assert_journal_absent "9r capture abort happens before derivation/journal write"
+if cmp -s "$SANDBOX/before-9r.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "9r manifest bytes unchanged after malformed-second abort"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "9r no .tmp left after malformed-second abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9r enabled flag must survive malformed-second abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9r active flag must survive malformed-second abort"
+fi
+
+# 9s Malformed first / valid second (regression pin for the old
+#    first-match break in the other direction): same abort.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": "yes", "was_active": true},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true}
+  ],
+  "groups": []
+}
+JSON
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-9s.json"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9s malformed-first valid-second records abort uninstall"
+assert_run_contains "malformed" "9s malformed-first record wording"
+assert_run_contains "duplicate" "9s duplicate rc4 wording"
+assert_run_contains "aborting before rollback" "9s malformed-first abort wording"
+assert_rollback_absent "9s malformed-first/valid-second must abort before rollback"
+assert_stub_absent "9s malformed-first/valid-second must abort before any systemctl/sudo call"
+assert_pending_marker_exists "9s marker written before capture persists on capture abort"
+assert_journal_absent "9s capture abort happens before derivation/journal write"
+if cmp -s "$SANDBOX/before-9s.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "9s manifest bytes unchanged after malformed-first abort"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "9s no .tmp left after malformed-first abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9s enabled flag must survive malformed-first abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9s active flag must survive malformed-first abort"
+fi
+
+# 9t Pending journal + duplicate records: even a journal-owned
+#    retry must refuse duplicate manifest service records at
+#    precapture, before the sanitize-skip log, quiesce or any
+#    rewrite. The pre-existing journal and the manifest stay
+#    byte-identical; the marker (written before precapture) stays.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+seed_journal 1 1 manifest-service-record 0
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-9t.json"
+cp "$JOURNAL_FILE" "$SANDBOX/journal-before-9t.json"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9t pending-journal duplicate records abort uninstall"
+assert_run_contains "malformed" "9t duplicate record wording"
+assert_run_contains "duplicate" "9t duplicate rc4 wording"
+assert_run_contains "aborting before rollback" "9t duplicate record abort wording"
+assert_run_not_contains "Skipping sanitize-delete" "9t sanitize-skip log not reached on precapture abort"
+assert_rollback_absent "9t pending-journal duplicate must abort before rollback"
+assert_stub_absent "9t pending-journal duplicate must abort before any systemctl/sudo call"
+assert_pending_marker_exists "9t marker written before capture persists on capture abort"
+assert_journal_exists "9t pre-existing journal retained on precapture abort"
+if cmp -s "$SANDBOX/journal-before-9t.json" "$JOURNAL_FILE"; then
+    ok
+else
+    fail "9t journal bytes unchanged after precapture abort"
+fi
+if cmp -s "$SANDBOX/before-9t.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "9t manifest bytes unchanged after precapture abort (both records survive)"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "9t no .tmp left after precapture abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9t enabled flag must survive precapture abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9t active flag must survive precapture abort"
+fi
+
+# 9u Sanitize-delete shape + duplicates: a was_existing=false unit
+#    record with duplicate service records and no vendor unit must
+#    abort at precapture; the sanitize-delete removal must never
+#    run, so BOTH records survive byte-identical. The empty vendor
+#    seam dir guarantees no vendor unit host-independently (the
+#    capture abort fires before any vendor probe matters).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": false, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-9u.json"
+RUN_OUT="$(CROS_GRAPHICS_VENDOR_UNIT_DIRS="$SANDBOX/no-vendor-unit-dir" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "9u sanitize-delete-shape duplicate records abort uninstall"
+assert_run_contains "malformed" "9u duplicate record wording"
+assert_run_contains "duplicate" "9u duplicate rc4 wording"
+assert_run_contains "aborting before rollback" "9u duplicate record abort wording"
+assert_run_not_contains "Removed contradictory service record" "9u sanitize-delete removal must not run on precapture abort"
+assert_rollback_absent "9u duplicate records must abort before rollback"
+assert_stub_absent "9u duplicate records must abort before any systemctl/sudo call"
+assert_pending_marker_exists "9u marker written before capture persists on capture abort"
+assert_journal_absent "9u capture abort happens before derivation/journal write"
+if cmp -s "$SANDBOX/before-9u.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "9u manifest bytes unchanged after duplicate abort (both records survive)"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "9u no .tmp left after duplicate abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then
+    ok
+else
+    fail "9u enabled flag must survive duplicate abort"
+fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then
+    ok
+else
+    fail "9u active flag must survive duplicate abort"
+fi
+
 # ---------------------------------------------------------------------------
 # 10. First-install durable baseline + uninstall sanitize-delete
 #     (Stage R2, finding 2): a fresh install records a durable
@@ -2724,6 +3048,82 @@ if printf 'NOT JSON\n' | cmp -s - "$MANIFEST_JSON_FILE"; then
     ok
 else
     fail "10h manifest bytes unchanged after preflight abort"
+fi
+
+# 10i Duplicate service records on --install-service (R6 P1): the
+#     parse/shape capture preflight must refuse a manifest with two
+#     graphics service records (capture rc 4) before the first
+#     backup, the lib snapshot or any worker/unit write, leaving
+#     the manifest bytes untouched.
+reset_install_state
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-10i.json"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10i duplicate-service --install-service preflight abort"
+assert_run_contains "install manifest corrupt/unreadable" "10i preflight wording"
+assert_run_contains "capture rc=4" "10i duplicate-validation capture rc"
+assert_run_contains "aborting before install" "10i preflight abort wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "10i no success after preflight abort"
+assert_stub_absent "10i preflight before first backup: no sudo/manifest write at all"
+assert_stub_not_contains "manifest_add_service chell-cdclk-fix.service" "10i capture preflight aborts before lib snapshot"
+assert_stub_not_contains "install -Dm755" "10i no worker install after preflight abort"
+if cmp -s "$SANDBOX/before-10i.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "10i manifest bytes unchanged after preflight abort (both records survive)"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "10i no .tmp left after preflight abort"
+fi
+
+# 10j Duplicate service records on the default install path (no
+#     subcommand): the default-path capture preflight refuses the
+#     same manifest (capture rc 4) before the diagnosis section or
+#     the first GRUB backup, leaving bytes untouched.
+reset_install_state
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": true, "was_active": true},
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+cp "$MANIFEST_JSON_FILE" "$SANDBOX/before-10j.json"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10j duplicate-service default-path preflight abort"
+assert_run_contains "install manifest corrupt/unreadable" "10j preflight wording"
+assert_run_contains "capture rc=4" "10j duplicate-validation capture rc"
+assert_run_contains "aborting before install" "10j preflight abort wording"
+assert_run_not_contains "Graphics & Display Pipeline Diagnosis" "10j preflight before diagnosis section"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "10j no success after preflight abort"
+assert_stub_absent "10j preflight before first GRUB backup: no sudo/manifest write at all"
+if cmp -s "$SANDBOX/before-10j.json" "$MANIFEST_JSON_FILE"; then
+    ok
+else
+    fail "10j manifest bytes unchanged after preflight abort (both records survive)"
+fi
+if [ ! -e "$MANIFEST_JSON_FILE.tmp" ]; then
+    ok
+else
+    fail "10j no .tmp left after preflight abort"
 fi
 
 # ---------------------------------------------------------------------------
