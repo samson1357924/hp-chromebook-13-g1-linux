@@ -598,6 +598,75 @@ PYEOF
     return "$upsert_rc"
 }
 
+# List retained graphics file-record targets still in the manifest
+# after rollback_component "graphics" returns (Stage R6-2, round-6
+# P2): prints each deduped target (one per line, manifest order
+# preserved) for records whose component is "graphics", and exits 1
+# when any such record remains. Records-only by design: a retained
+# deferred service record already implies rollback_component returned
+# nonzero (the lib deferred-service gate), so this detector only has
+# to distinguish scope-skipped file records, which alone leave
+# rollback at rc 0 while the component is incompletely restored.
+# Component-scoped: other components' retained records never count.
+# Exit 0 (no output) when no graphics record remains or the manifest
+# is absent (lexists false). Exit 2 when the manifest cannot be
+# trusted: it lexists but is not a regular file, is unparseable, is
+# not a dict, its records value is not a list, or a graphics record's
+# target is not a non-empty string (fail closed: the caller must not
+# claim completion on an unverifiable manifest). Runner selection
+# copied from graphics_capture_manifest_service_state above.
+graphics_retained_graphics_records() {
+    local manifest_file=""
+    manifest_file="$(graphics_manifest_file)"
+    local manifest_dir=""
+    manifest_dir="$(dirname "$manifest_file")"
+    local -a py_runner=(python3)
+    if [ -r "$manifest_file" ]; then
+        py_runner=(python3)
+    elif [ -d "$manifest_dir" ] && [ -x "$manifest_dir" ] && [ ! -e "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
+        py_runner=(python3)
+    elif sudo -n true 2> /dev/null && { sudo -n test -e "$manifest_file" 2> /dev/null || sudo -n test -L "$manifest_file" 2> /dev/null; }; then
+        py_runner=(sudo python3)
+    else
+        py_runner=(python3)
+    fi
+    local retained_rc=0
+    "${py_runner[@]}" - "$manifest_file" << 'PYEOF' || retained_rc=$?
+import json, os, sys
+
+manifest_path = sys.argv[1]
+if not os.path.lexists(manifest_path):
+    sys.exit(0)
+if not os.path.isfile(manifest_path):
+    sys.exit(2)
+try:
+    with open(manifest_path) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(2)
+if not isinstance(data, dict):
+    sys.exit(2)
+records = data.get("records", [])
+if not isinstance(records, list):
+    sys.exit(2)
+seen = set()
+targets = []
+for rec in records:
+    if not isinstance(rec, dict) or rec.get("component") != "graphics":
+        continue
+    target = rec.get("target")
+    if not isinstance(target, str) or not target:
+        sys.exit(2)
+    if target not in seen:
+        seen.add(target)
+        targets.append(target)
+for target in targets:
+    print(target)
+sys.exit(1 if targets else 0)
+PYEOF
+    return "$retained_rc"
+}
+
 # Vendor-unit probe (Stage R2, finding 2): a vendor-shipped
 # chell-cdclk-fix.service in a system unit directory means the unit
 # is NOT installer-created even when the /etc unit record says
@@ -2014,7 +2083,31 @@ uninstall_graphics() {
     local rollback_svc_note="No captured service-state record was present to preserve for retry."
     local rollback_stop_note=""
     rollback_component "graphics" || rollback_rc=$?
-    if [ "$rollback_rc" -ne 0 ]; then
+    # A zero rollback exit does not prove every graphics file was
+    # restored: the lib deliberately keeps out-of-scope (resolved-path)
+    # file records verbatim without counting them as failures when no
+    # deferred positive service actions remain, so rollback_component
+    # can return 0 with a graphics record retained (round-6 P2).
+    # Distinguish that retained-record case -- and the fail-closed
+    # unverifiable case -- from complete rollback here, before any
+    # untracked-file handling, daemon-reload/post-apply, journal or
+    # marker cleanup, or success claim. Only runs on an rc0 rollback:
+    # a nonzero rollback already fails through the shared block below.
+    local retained_output=""
+    local retained_rc=0
+    local retained_count=0
+    local retained_list=""
+    # Mirror the lib rollback scope default (lib/backup.sh:1511) for
+    # the guidance message below.
+    local allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    if [ "$rollback_rc" -eq 0 ]; then
+        retained_output="$(graphics_retained_graphics_records)" || retained_rc=$?
+        if [ "$retained_rc" -eq 1 ] && [ -n "$retained_output" ]; then
+            retained_count="$(printf '%s\n' "$retained_output" | grep -c . || true)"
+            retained_list="$(printf '%s\n' "$retained_output" | awk 'BEGIN { first = 1 } { if (!first) printf ", "; printf "%s", $0; first = 0 } END { printf "\n" }')"
+        fi
+    fi
+    if [ "$rollback_rc" -ne 0 ] || [ "$retained_rc" -ne 0 ]; then
         # Single OWNED branch (journal or derived): always upsert the
         # authoritative desired values, with no sanitized-fresh special
         # case. The journal is retained on this path, so a failed upsert
@@ -2034,8 +2127,16 @@ uninstall_graphics() {
         if [ "$quiesce_stop_done" = "1" ]; then
             rollback_stop_note=" chell-cdclk-fix.service was stopped before rollback (and possibly disabled by quiesce)."
         fi
-        log_error "Rollback of the graphics component failed (rc=$rollback_rc); leaving tracked worker/unit files and manifest records untouched for retry. $rollback_svc_note$rollback_stop_note Fix the manifest/backup problem and re-run --uninstall; the re-run restores the captured state."
-        return "$rollback_rc"
+        if [ "$rollback_rc" -ne 0 ]; then
+            log_error "Rollback of the graphics component failed (rc=$rollback_rc); leaving tracked worker/unit files and manifest records untouched for retry. $rollback_svc_note$rollback_stop_note Fix the manifest/backup problem and re-run --uninstall; the re-run restores the captured state."
+            return "$rollback_rc"
+        elif [ "$retained_rc" -eq 1 ]; then
+            log_error "Rollback of the graphics component reported success (rc=0) but retained $retained_count graphics file record(s) outside the rollback scope: $retained_list. Their resolved paths are outside the allowed rollback prefixes (CROS_ENABLEMENT_ALLOWED_PREFIXES=$allowed_prefixes), so the lib skipped those files and kept their records while still returning 0; the graphics rollback is therefore incomplete. The retained files and their manifest records were left untouched, and no daemon-reload, service post-apply, GRUB regeneration, or uninstall completion was performed. $rollback_svc_note$rollback_stop_note Remedy: replace each retained symlink with a regular file, or move its referent into an allowed prefix, or widen CROS_ENABLEMENT_ALLOWED_PREFIXES to include the resolved path, then re-run --uninstall."
+            return 1
+        else
+            log_error "Rollback of the graphics component reported success (rc=0) but retained graphics file records could not be verified (detector rc=$retained_rc, manifest $svc_manifest_file); treating the rollback as incomplete fail-closed. The retained files and manifest records were left untouched, and no daemon-reload, service post-apply, GRUB regeneration, or uninstall completion was performed. $rollback_svc_note$rollback_stop_note Fix the manifest at $svc_manifest_file and re-run --uninstall."
+            return 1
+        fi
     fi
 
     # Rollback already removed tracked files that did not exist before

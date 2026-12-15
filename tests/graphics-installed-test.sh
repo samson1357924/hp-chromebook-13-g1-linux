@@ -821,10 +821,24 @@ PYEOF
         # rollback_component rewrites the manifest without them.
         # Other components' entries are preserved. Skipped when no
         # manifest JSON was seeded (sections 6/7 cases).
+        # STUB_ROLLBACK_RETAIN_TARGETS (space-separated) models the
+        # lib's scope-skip retention (lib/backup.sh:2137-2146,
+        # records kept verbatim): graphics records whose target is
+        # listed there are KEPT while other graphics records are
+        # stripped as above. Fidelity: only valid with ROLLBACK_RC=0
+        # and a no-deferred-positive seed (sanitized false/false
+        # service record) -- with a true/* POSITIVE retained seed the
+        # real lib would gate the deferred services and return
+        # nonzero, so such seeds must use ROLLBACK_RC=1 to model that
+        # gate instead (sections 15a-h). STUB_ROLLBACK_CORRUPT_AFTER=1
+        # writes garbage instead of the filtered JSON on this rc0
+        # path (section 15h).
         if [ -n "${MANIFEST_FILE:-}" ] && [ -f "$MANIFEST_FILE" ]; then
-            python3 - "$MANIFEST_FILE" << 'PYEOF'
-import json, sys
+            python3 - "$MANIFEST_FILE" "${STUB_ROLLBACK_RETAIN_TARGETS:-}" "${STUB_ROLLBACK_CORRUPT_AFTER:-}" << 'PYEOF'
+import json, os, sys
 mp = sys.argv[1]
+retain_targets = set(sys.argv[2].split())
+corrupt_after = len(sys.argv) > 3 and sys.argv[3] == "1"
 try:
     with open(mp) as f:
         data = json.load(f)
@@ -837,12 +851,14 @@ if isinstance(data, dict):
     ]
     data["records"] = [
         r for r in data.get("records", [])
-        if not (isinstance(r, dict) and r.get("component") == "graphics")
+        if not (isinstance(r, dict) and r.get("component") == "graphics" and r.get("target") not in retain_targets)
     ]
     tmp = mp + ".tmp"
     with open(tmp, "w") as f:
-        json.dump(data, f, indent=2)
-    import os
+        if corrupt_after:
+            f.write("NOT JSON\n")
+        else:
+            json.dump(data, f, indent=2)
     os.replace(tmp, mp)
 PYEOF
         fi
@@ -1762,6 +1778,52 @@ PYEOF
         ok
     else
         fail "$1: manifest unexpectedly still has a graphics chell-cdclk-fix.service record"
+    fi
+}
+
+assert_manifest_record_present() {
+    # $1 target $2 component $3 label
+    if python3 - "$MANIFEST_JSON_FILE" "$1" "$2" << 'PYEOF'; then
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+records = [
+    r for r in data.get("records", [])
+    if isinstance(r, dict)
+    and r.get("target") == sys.argv[2]
+    and r.get("component") == sys.argv[3]
+]
+sys.exit(0 if len(records) >= 1 else 1)
+PYEOF
+        ok
+    else
+        fail "$3: manifest missing $2 record for target $1"
+    fi
+}
+
+assert_manifest_record_absent() {
+    # $1 target $2 component $3 label
+    if python3 - "$MANIFEST_JSON_FILE" "$1" "$2" << 'PYEOF'; then
+import json, sys
+try:
+    with open(sys.argv[1]) as f:
+        data = json.load(f)
+except Exception:
+    sys.exit(1)
+records = [
+    r for r in data.get("records", [])
+    if isinstance(r, dict)
+    and r.get("target") == sys.argv[2]
+    and r.get("component") == sys.argv[3]
+]
+sys.exit(0 if len(records) == 0 else 1)
+PYEOF
+        ok
+    else
+        fail "$3: manifest unexpectedly still has $2 record for target $1"
     fi
 }
 
@@ -3518,17 +3580,18 @@ if [ "$pending_plain_mv_count" -eq 0 ]; then
 else
     fail "Stage 3 expected 0 plain pending mv call sites, got $pending_plain_mv_count"
 fi
-# Runner probes (Stage 3 fixer): the capture and journal-read sudo
-# runners must confirm existence via test -L as well as test -e, so a
-# dangling symlink in a root-owned 0700 dir selects sudo python3
-# (where lexists/isfile classify it corrupt) instead of falling back
-# to a direct python3 that reads it absent on EACCES. Exactly the 2
-# code call sites; comment lines are excluded from the count.
+# Runner probes (Stage 3 fixer): the capture, journal-read and
+# retained-records sudo runners must confirm existence via test -L
+# as well as test -e, so a dangling symlink in a root-owned 0700 dir
+# selects sudo python3 (where lexists/isfile classify it corrupt)
+# instead of falling back to a direct python3 that reads it absent
+# on EACCES. Exactly the 3 code call sites; comment lines are
+# excluded from the count.
 runner_l_probe_count="$(grep -F 'sudo -n test -L' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
-if [ "$runner_l_probe_count" -eq 2 ]; then
+if [ "$runner_l_probe_count" -eq 3 ]; then
     ok
 else
-    fail "Stage 3 expected 2 sudo -n test -L runner probes (capture + journal read), got $runner_l_probe_count"
+    fail "Stage 3 expected 3 sudo -n test -L runner probes (capture + journal read + retained records), got $runner_l_probe_count"
 fi
 postcheck_count="$(grep -c 'not a regular file after atomic replace' "$GRAPHICS_SCRIPT")"
 if [ "$postcheck_count" -eq 2 ]; then
@@ -4455,6 +4518,233 @@ else
     fail "14m5 manifest dangling link must still be present (not cleared by the failed capture)"
 fi
 rm -f "$MANIFEST_JSON_FILE"
+
+# ---------------------------------------------------------------------------
+# 15. Scope-skipped retained records after rollback rc0 (Stage R6-2,
+#     round-6 P2): the real lib keeps out-of-scope graphics file
+#     records verbatim and can still return 0 when no deferred
+#     positive service actions remain, so graphics must distinguish a
+#     retained graphics record (and a fail-closed unverifiable
+#     manifest) from complete rollback. The stub models the lib
+#     retention via STUB_ROLLBACK_RETAIN_TARGETS (see the stub
+#     rollback_component fidelity comment): retained seeds here are
+#     sanitized false/false with ROLLBACK_RC=0, the exact shape in
+#     which the real lib returns 0 despite the skip. Probes are rc0
+#     (all three targets tracked) and the manager knows the unit
+#     (unit-exists seeded, no enabled/active flags), so quiesce
+#     stop/disable may run pre-rollback while every post-apply/regen
+#     action must stay absent on every retained abort below.
+# ---------------------------------------------------------------------------
+
+seed_manifest_section15() {
+    seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+}
+
+# 15a Skipped worker: the retained worker record alone must abort
+#     the uninstall rc1 with precise guidance, retaining the journal
+#     and marker and every recovery record, with no post-apply,
+#     daemon-reload or regeneration.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/usr/local/bin/chell-cdclk-fix.sh" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "15a skipped-worker uninstall fails"
+assert_run_contains "graphics file record(s) outside the rollback scope" "15a retained wording"
+assert_run_contains "/usr/local/bin/chell-cdclk-fix.sh" "15a retained wording lists the worker target"
+assert_run_contains "CROS_ENABLEMENT_ALLOWED_PREFIXES" "15a retained wording names the scope env var"
+assert_run_not_contains "Graphics fix uninstalled" "15a retained abort must not claim success"
+assert_rollback_called "15a rollback ran before the retained abort"
+assert_stub_not_contains "daemon-reload" "15a retained abort precedes daemon-reload"
+assert_stub_not_contains "update-grub" "15a retained abort precedes GRUB regeneration"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "15a retained abort precedes post-apply enable"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "15a retained abort precedes post-apply start"
+assert_journal_exists "15a journal retained for retry"
+assert_journal_values false false manifest-service-record false "15a journal values false/false"
+assert_pending_marker_exists "15a pending-regeneration marker retained"
+assert_manifest_record_present "/usr/local/bin/chell-cdclk-fix.sh" graphics "15a worker record kept verbatim"
+assert_manifest_record_absent "/etc/systemd/system/chell-cdclk-fix.service" graphics "15a unit record consumed by rollback"
+assert_manifest_record_absent "/etc/default/grub" graphics "15a grub record consumed by rollback"
+assert_manifest_svc_record false false "15a svc exactly one false/false (failure-block upsert append after stub consumed it)"
+
+# 15b Skipped GRUB: the retained grub record aborts rc1 listing the
+#     grub target; the marker stays pending (never regenerated or
+#     cleared) and the journal is retained.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/etc/default/grub" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "15b skipped-grub uninstall fails"
+assert_run_contains "graphics file record(s) outside the rollback scope" "15b retained wording"
+assert_run_contains "/etc/default/grub" "15b retained wording lists the grub target"
+assert_run_not_contains "Graphics fix uninstalled" "15b retained abort must not claim success"
+assert_stub_not_contains "update-grub" "15b retained grub must not be regenerated"
+assert_stub_not_contains "daemon-reload" "15b retained abort precedes daemon-reload"
+assert_pending_marker_exists "15b marker retained"
+assert_pending_marker_content "pending" "15b marker content stays pending"
+assert_journal_exists "15b journal retained for retry"
+assert_journal_values false false manifest-service-record false "15b journal values false/false"
+assert_manifest_record_present "/etc/default/grub" graphics "15b grub record kept verbatim"
+assert_manifest_record_absent "/usr/local/bin/chell-cdclk-fix.sh" graphics "15b worker record consumed by rollback"
+assert_manifest_record_absent "/etc/systemd/system/chell-cdclk-fix.service" graphics "15b unit record consumed by rollback"
+assert_manifest_svc_record false false "15b svc exactly one false/false after failure-block upsert"
+
+# 15c Skipped unit: the retained unit record aborts rc1 before any
+#     post-apply could act on the (unrestored) installer unit.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/etc/systemd/system/chell-cdclk-fix.service" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "15c skipped-unit uninstall fails"
+assert_run_contains "graphics file record(s) outside the rollback scope" "15c retained wording"
+assert_run_contains "/etc/systemd/system/chell-cdclk-fix.service" "15c retained wording lists the unit target"
+assert_run_not_contains "Graphics fix uninstalled" "15c retained abort must not claim success"
+assert_stub_not_contains "daemon-reload" "15c retained abort precedes daemon-reload"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "15c post-apply must not act on the installer unit (no enable)"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "15c post-apply must not act on the installer unit (no start)"
+assert_stub_not_contains "update-grub" "15c retained abort precedes GRUB regeneration"
+assert_journal_exists "15c journal retained for retry"
+assert_journal_values false false manifest-service-record false "15c journal values false/false"
+assert_manifest_record_present "/etc/systemd/system/chell-cdclk-fix.service" graphics "15c unit record kept verbatim"
+assert_manifest_record_absent "/usr/local/bin/chell-cdclk-fix.sh" graphics "15c worker record consumed by rollback"
+assert_manifest_record_absent "/etc/default/grub" graphics "15c grub record consumed by rollback"
+assert_manifest_svc_record false false "15c svc exactly one false/false after failure-block upsert"
+
+# 15d Other-component retained record: an audio record kept by the
+#     stub (the lib keeps other components' records) must NOT count
+#     as a graphics failure -- the uninstall completes normally.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/default/grub", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/usr/share/audio/audio-fixture.conf", "component": "audio", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [
+    {"name": "chell-cdclk-fix.service", "component": "graphics", "was_enabled": false, "was_active": false}
+  ],
+  "groups": []
+}
+JSON
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/usr/share/audio/audio-fixture.conf" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "15d other-component retained record does not fail graphics"
+assert_run_contains "Graphics fix uninstalled" "15d success despite retained audio record"
+assert_run_not_contains "outside the rollback scope" "15d no retained-graphics wording for an audio record"
+assert_stub_contains "daemon-reload" "15d daemon-reload runs on complete rollback"
+assert_journal_absent "15d journal cleared on success"
+assert_pending_marker_absent "15d marker cleared on success"
+assert_manifest_record_present "/usr/share/audio/audio-fixture.conf" audio "15d audio record remains untouched"
+assert_manifest_record_absent "/usr/local/bin/chell-cdclk-fix.sh" graphics "15d worker record consumed"
+assert_manifest_record_absent "/etc/systemd/system/chell-cdclk-fix.service" graphics "15d unit record consumed"
+assert_manifest_record_absent "/etc/default/grub" graphics "15d grub record consumed"
+assert_manifest_svc_absent "15d graphics svc record consumed on success"
+
+# 15e Retain-nonexistent: a retain target matching no record leaves
+#     the rc0 success path completely unchanged.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/nonexistent/target" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "15e retain-nonexistent uninstall succeeds unchanged"
+assert_run_contains "Graphics fix uninstalled" "15e success"
+assert_run_not_contains "outside the rollback scope" "15e no retained wording when nothing is retained"
+assert_stub_contains "daemon-reload" "15e daemon-reload runs"
+assert_journal_absent "15e journal cleared on success"
+assert_pending_marker_absent "15e marker cleared on success"
+assert_manifest_graphics_clean "15e graphics records+services consumed"
+assert_manifest_svc_absent "15e svc record consumed on success"
+
+# 15f Rollback-fail precedence: with ROLLBACK_RC=1 the existing
+#     rollback-failed wording governs and the retained wording must
+#     not appear (the detector only runs on an rc0 rollback).
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/usr/local/bin/chell-cdclk-fix.sh" ROLLBACK_RC=1 MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "15f rollback-fail precedence uninstall fails"
+assert_run_contains "Rollback of the graphics component failed" "15f existing rollback-failed wording governs"
+assert_run_not_contains "outside the rollback scope" "15f retained wording must not appear on rollback failure"
+assert_run_not_contains "Graphics fix uninstalled" "15f no success claim on rollback failure"
+assert_rollback_called "15f rollback attempted"
+assert_stub_not_contains "daemon-reload" "15f rollback failure precedes daemon-reload"
+assert_stub_not_contains "update-grub" "15f rollback failure precedes regeneration"
+assert_journal_exists "15f journal retained on rollback failure"
+assert_journal_values false false manifest-service-record false "15f journal values false/false"
+
+# 15g Dry-run: the detector sits below the dry-run return, so a
+#     retained seed previews rc0 with no rollback, no retained error
+#     and the pre-seeded marker byte-unchanged.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+printf 'keep-me\n' > "$PENDING_REGEN_FILE"
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/usr/local/bin/chell-cdclk-fix.sh" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "15g dry-run with retained seed previews rc0"
+assert_run_not_contains "outside the rollback scope" "15g no retained error in dry-run"
+assert_rollback_absent "15g dry-run never invokes rollback"
+assert_stub_absent "15g dry-run invoked stubbed sudo"
+assert_pending_marker_content "keep-me" "15g marker content unchanged by dry-run"
+assert_journal_absent "15g dry-run writes no journal"
+
+# 15h Corrupt-after-rollback: the stub writes garbage instead of the
+#     filtered JSON, so the retained check cannot trust the manifest
+#     and must fail closed rc1 ("could not be verified") with the
+#     journal retained and no completion actions.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(STUB_ROLLBACK_CORRUPT_AFTER=1 MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "15h corrupt-after-rollback uninstall fails closed"
+assert_run_contains "could not be verified" "15h unverifiable wording"
+assert_run_not_contains "Graphics fix uninstalled" "15h no success claim on unverifiable manifest"
+assert_run_not_contains "graphics file record(s) outside the rollback scope" "15h unverifiable path must not use the retained wording"
+assert_rollback_called "15h rollback ran before the corrupt write"
+assert_stub_not_contains "daemon-reload" "15h abort precedes daemon-reload"
+assert_stub_not_contains "update-grub" "15h abort precedes regeneration"
+assert_journal_exists "15h journal retained for retry"
+assert_journal_values false false manifest-service-record false "15h journal values false/false"
+
+# 15i Multi-target retained list: with both the worker and grub
+#     records retained, the guidance must join them with a uniform
+#     ", " in manifest order (the paste -sd ', ' delimiter cycling
+#     rendered "worker,grub" without the space).
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/usr/local/bin/chell-cdclk-fix.sh /etc/default/grub" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "15i multi-target retained uninstall fails"
+assert_run_contains "/usr/local/bin/chell-cdclk-fix.sh, /etc/default/grub" "15i retained wording lists worker, grub joined exactly"
+assert_journal_exists "15i journal retained for retry"
+assert_pending_marker_exists "15i pending-regeneration marker retained"
+assert_manifest_record_present "/usr/local/bin/chell-cdclk-fix.sh" graphics "15i worker record kept verbatim"
+assert_manifest_record_present "/etc/default/grub" graphics "15i grub record kept verbatim"
+assert_manifest_record_absent "/etc/systemd/system/chell-cdclk-fix.service" graphics "15i unit record consumed by rollback"
+assert_stub_not_contains "daemon-reload" "15i retained abort precedes daemon-reload"
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

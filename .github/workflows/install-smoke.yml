@@ -2152,6 +2152,113 @@ jobs:
           rm -f /etc/modprobe.d/99-hp-chell-power.conf
           cp /tmp/s-grub.expected /etc/default/grub
 
+      - name: Scope-Skipped Rollback Record Retained Then Recovers
+        run: |
+          set -euo pipefail
+          chmod +x scripts/fix-graphics.sh
+          export CROS_DMI_DIR=/tmp/dmi-chell
+          export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
+          UNIT=/etc/systemd/system/chell-cdclk-fix.service
+          WORKER=/usr/local/bin/chell-cdclk-fix.sh
+          REFERENT=/tmp/r6-out-of-scope-referent
+          # Own minimal reset (the preceding symlink step cleans its
+          # own S8 paths; nothing here assumes its state beyond the
+          # stubs and the /tmp/dmi-chell fixture created above).
+          rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          rm -f "$UNIT" "$WORKER" "$REFERENT" /tmp/r6-worker.expected /tmp/r6-unit.expected /tmp/r6-referent.expected
+          # Sentinel regular worker+unit, disabled/inactive (the
+          # sentinel-install pattern): install captures exactly one
+          # false/false graphics service record.
+          printf 'CHELL-CDCLK-FIX WORKER SENTINEL R6 do-not-delete\n' > /tmp/r6-worker.expected
+          printf 'CHELL-CDCLK-FIX UNIT SENTINEL R6 do-not-delete\n' > /tmp/r6-unit.expected
+          cp /tmp/r6-worker.expected "$WORKER"
+          chmod +x "$WORKER"
+          cp /tmp/r6-unit.expected "$UNIT"
+          bash scripts/fix-graphics.sh --install-service
+          test -f "$WORKER"
+          test ! -L "$WORKER"
+          grep -qF 'log_info()' "$WORKER"
+          # Replace the installed worker with a symlink whose referent
+          # resolves outside the default rollback prefixes (/tmp/ is
+          # not among them): the lib must scope-skip and keep the
+          # worker record while still returning 0.
+          printf 'R6 OUT-OF-SCOPE REFERENT SENTINEL\n' > "$REFERENT"
+          cp "$REFERENT" /tmp/r6-referent.expected
+          rm -f "$WORKER"
+          ln -s "$REFERENT" "$WORKER"
+          rm -f /tmp/systemctl-state/calls.log
+          rc=0
+          bash scripts/fix-graphics.sh --uninstall > /tmp/r6-uninstall.out 2>&1 || rc=$?
+          cat /tmp/r6-uninstall.out
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::scope-skipped worker --uninstall must fail (retained graphics record)"
+            exit 1
+          fi
+          grep -qF 'outside the rollback scope' /tmp/r6-uninstall.out
+          grep -qF "$WORKER" /tmp/r6-uninstall.out
+          grep -qF 'CROS_ENABLEMENT_ALLOWED_PREFIXES' /tmp/r6-uninstall.out
+          if grep -qF 'Graphics fix uninstalled' /tmp/r6-uninstall.out; then
+            echo "::error::retained-record uninstall must not claim success"
+            exit 1
+          fi
+          if grep -q '^daemon-reload ' /tmp/systemctl-state/calls.log 2>/dev/null; then
+            echo "::error::retained-record uninstall must not daemon-reload"
+            exit 1
+          fi
+          test -L "$WORKER"
+          test "$(readlink "$WORKER")" = "$REFERENT"
+          cmp "$REFERENT" /tmp/r6-referent.expected
+          test -f /var/lib/cros-enablement/graphics-service-state.pending.json
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          records = [r.get("target") for r in d.get("records", []) if r.get("component") == "graphics"]
+          if records != ["/usr/local/bin/chell-cdclk-fix.sh"]:
+              print(f"::error::manifest graphics records after retained abort must be exactly [worker]: {records}")
+              sys.exit(1)
+          svcs = [s for s in d.get("services", []) if s.get("component") == "graphics"]
+          good = (
+              len(svcs) == 1
+              and svcs[0].get("name") == "chell-cdclk-fix.service"
+              and svcs[0].get("was_enabled") is False
+              and svcs[0].get("was_active") is False
+          )
+          if not good:
+              print(f"::error::manifest graphics services after retained abort must be exactly one false/false: {svcs}")
+              sys.exit(1)
+          '
+          # Retry with /tmp/ widened into the rollback scope: the
+          # worker record now restores the sentinel worker, the unit
+          # sentinel is restored, and the run completes honestly.
+          rc=0
+          CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /tmp/" bash scripts/fix-graphics.sh --uninstall > /tmp/r6-retry.out 2>&1 || rc=$?
+          cat /tmp/r6-retry.out
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::widened-scope retry --uninstall must succeed"
+            exit 1
+          fi
+          grep -qF 'Graphics fix uninstalled' /tmp/r6-retry.out
+          cmp /tmp/r6-worker.expected "$WORKER"
+          cmp /tmp/r6-unit.expected "$UNIT"
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          bad = [r for r in d.get("records", []) if r.get("component") == "graphics"]
+          bad += [s for s in d.get("services", []) if s.get("component") == "graphics"]
+          if bad:
+              print(f"::error::manifest graphics entries remain after widened retry: {bad}")
+              sys.exit(1)
+          '
+          test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
+          test ! -e /var/lib/cros-enablement/graphics-regen.pending
+          # Hygiene cleanup for following steps (neighbor-step
+          # pattern): remove the out-of-scope referent and reset the
+          # state directories.
+          rm -f "$WORKER" "$UNIT" "$REFERENT" /tmp/r6-referent.expected /tmp/r6-worker.expected /tmp/r6-unit.expected /tmp/r6-uninstall.out /tmp/r6-retry.out
+          rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          mkdir -p /tmp/systemctl-state
+
   rollback-tests:
     name: Backup / Rollback Sandbox Tests
     runs-on: ubuntu-latest
