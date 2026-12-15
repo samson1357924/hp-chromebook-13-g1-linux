@@ -677,10 +677,14 @@ else
 fi
 
 # 4. Prompt / enable persistent service. Re-run when the unit file is
-# missing, when the manifest has no matching service-state record, or when
-# the strict systemctl_query_state is-enabled query does not return
-# "enabled" (disabled, absent/not-found, or unknown — including a timed-out
-# or unparseable query such as chroot/offline without working systemd).
+# missing, when the manifest does not contain exactly one valid matching
+# service-state record (missing, malformed, duplicate, or untrusted manifest
+# all enter the step; malformed/duplicate/corrupt records then fail in
+# install_autofix_service instead of being treated as an already-configured
+# unit), or when the strict systemctl_query_state is-enabled query does not
+# return "enabled" (disabled, absent/not-found, or unknown — including a
+# timed-out or unparseable query such as chroot/offline without working
+# systemd).
 # The record is what lets uninstall restore the unit's prior state, and it
 # is written immediately before enabling; a run that wrote the unit file
 # but aborted during capture (corrupt/global validation) or enablement
@@ -693,14 +697,14 @@ fi
 # user disabled after install. Disabled, absent, and unknown query states
 # enter the step; capture/enable then fail loudly (Phase 12) for unknown
 # state rather than reporting success, which is the accepted fail-fast.
-# Only a strictly confirmed "enabled" state skips the step when the file
-# and record are present.
+# Only a strictly confirmed "enabled" state with a single valid record
+# skips the step when the file and record are present.
 # Re-entry is safe/idempotent: tracked file records keep their original
 # backups (no double-backup, baseline preserved) and manifest_add_service's
 # first record wins, so a retry only captures missing state and finishes
 # the enable without overwriting the original baseline.
 if [ ! -f "$CDCLK_SERVICE_FILE" ] \
-    || ! manifest_has_service "chell-cdclk-fix.service" "graphics" \
+    || ! manifest_service_record_state "chell-cdclk-fix.service" "graphics" \
     || [ "$(systemctl_query_state is-enabled chell-cdclk-fix.service)" != "enabled" ]; then
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would install chell-cdclk-fix.service (unit file, service state record, or enabled state missing)"

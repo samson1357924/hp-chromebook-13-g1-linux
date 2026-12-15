@@ -17018,9 +17018,10 @@ test_graphics_real_default_flow_dry_run_corrupt() {
     local modprobe_file="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
     local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
     local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
-    # Pre-create the unit file so step 4 must consult manifest_has_service
-    # on the corrupt manifest (rc2 -> the ! clause enters the dry-run
-    # preview branch) instead of short-circuiting on the missing-file test.
+    # Pre-create the unit file so step 4 must consult
+    # manifest_service_record_state on the corrupt manifest (no matching
+    # service record -> rc1 -> the ! clause enters the dry-run preview
+    # branch) instead of short-circuiting on the missing-file test.
     printf 'PREEXISTING SERVICE\n' > "$service_file"
     cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
     cp "$grub_file" "$sandbox/grub.before"
@@ -17312,6 +17313,62 @@ test_graphics_real_install_service_reload_failure_aborts_stateful() {
 }
 
 # ---------------------------------------------------------------------------
+# 199. Default-flow step-4 skip gate must validate the matching service
+#      record, not merely its presence: with an existing unit file and an
+#      already-enabled unit, malformed or duplicate matching graphics
+#      service records must not be treated as an already-configured
+#      service. The flow re-enters install_autofix_service and fails fast
+#      (rc!=0, no completion line, no enable/disable/start/stop mutation,
+#      raw service entries and unit state preserved).
+# ---------------------------------------------------------------------------
+test_graphics_real_default_flow_untrusted_service_record_stateful() {
+    local variant sandbox rc before_entries after_entries
+    for variant in string_enabled null_enabled missing_active duplicate_valid; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 0
+        local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        printf 'EXISTING SERVICE\n' > "$service_file"
+        python3 - "$sandbox/manifest/install-manifest.json" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+base = {
+    "name": "chell-cdclk-fix.service",
+    "component": "graphics",
+    "was_enabled": False,
+    "was_active": False,
+}
+if variant == "string_enabled":
+    services = [dict(base, was_enabled="false")]
+elif variant == "null_enabled":
+    services = [dict(base, was_enabled=None)]
+elif variant == "missing_active":
+    services = [{k: v for k, v in base.items() if k != "was_active"}]
+elif variant == "duplicate_valid":
+    services = [base, dict(base, was_enabled=True, was_active=True)]
+else:
+    raise SystemExit("unknown variant")
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+        before_entries="$(manifest_service_entries_raw "$sandbox/manifest/install-manifest.json" "chell-cdclk-fix.service" "graphics")"
+        if [ "$before_entries" != "[]" ]; then ok; else fail "#199 ($variant): seeded matching service entries must be present before the run"; fi
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#199 ($variant): default flow with an already-enabled unit and untrusted service record rc must be nonzero (rc=$rc)"; fi
+        assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "#199 ($variant): no completion line on the untrusted service record"
+        assert_contains "Cannot trust the recorded service state" "$(cat "$sandbox/out.txt")" "#199 ($variant): capture reports the untrusted matching record"
+        assert_contains "Could not record chell-cdclk-fix.service state" "$(cat "$sandbox/out.txt")" "#199 ($variant): capture abort names the service record"
+        assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#199 ($variant): capture abort refuses enable"
+        assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#199 ($variant): no false enable success line"
+        assert_eq "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#199 ($variant): step 4 re-enters and reload runs; no state query or enable"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#199 ($variant): no unit-state mutation"
+        assert_graphics_systemd_state "$sandbox" 1 1 0 "#199 ($variant): unit state stays unchanged enabled/inactive"
+        after_entries="$(manifest_service_entries_raw "$sandbox/manifest/install-manifest.json" "chell-cdclk-fix.service" "graphics")"
+        assert_eq "$before_entries" "$after_entries" "#199 ($variant): matching malformed/duplicate entries are preserved unchanged"
+    done
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -17520,6 +17577,7 @@ run_test test_graphics_real_install_service_query_unknown_enable_independent_sta
 run_test test_graphics_real_install_service_postcondition_missing_record_stateful
 run_test test_graphics_real_install_service_malformed_matching_record_aborts
 run_test test_graphics_real_install_service_reload_failure_aborts_stateful
+run_test test_graphics_real_default_flow_untrusted_service_record_stateful
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
