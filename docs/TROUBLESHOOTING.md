@@ -103,10 +103,11 @@ else
 fi
 ```
 
-In its `nomodeset` branch the script attempts Debian/Arch GRUB
+In its `nomodeset` branch the script writes the shared modprobe conf first
+(a modprobe deployment or dependency-registration failure aborts before the
+GRUB edit), then attempts Debian/Arch GRUB
 regeneration and a Debian initramfs update, both tolerating failure
-(`|| true`), before writing the modprobe conf — so after the script or a
-manual edit, install/restore all
+(`|| true`) — so after the script or a manual edit, install/restore all
 files first, run **one** final successful regeneration and initramfs
 rebuild, verify the active boot entry, and reboot only if both
 succeeded (complete literals for openSUSE, Arch, NixOS and systemd-boot
@@ -444,8 +445,13 @@ the baseline and reconcile by hand.
 
   3. **Ensure a power daemon is active**: `bash ./setup.sh --power` on
      Debian/Fedora/Arch/openSUSE families tries to install `thermald` +
-     `tlp` and enable them with `--now` (enable failures are ignored);
-     on NixOS/unsupported distros it does not install packages (install
+     `tlp`. The installer records their service state first, then enables
+     them with `systemctl enable --now thermald` and
+     `systemctl enable --now tlp`; it returns 1 if either service-state
+     capture fails (nothing is enabled) or either enable fails (both are
+     attempted; failures are logged), which fails the power install and an
+     `--all` run via setup's `set -e`. On NixOS/unsupported distros it does
+     not install packages (install
      them declaratively/manually) though the config files are still
      deployed. Verify with `systemctl is-active thermald tlp` —
      `bash ./power/install-power.sh --check` warns about an inactive
@@ -488,10 +494,11 @@ procedure; the short forms in Quick Start step 1, §2 above and §11 below, and
   experiment), `lsmod | grep i915`, and
   `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`
   (expect `0 0 0` when the shipped modprobe conf applies).
-* **Script scope:** in its `nomodeset` branch `fix-graphics.sh` attempts
-  Debian/Arch GRUB regeneration and a Debian initramfs update, both
-  tolerating failure (`|| true`), and it writes the modprobe conf
-  **after** those attempts;
+* **Script scope:** in its `nomodeset` branch `fix-graphics.sh` writes
+  the shared modprobe conf first (a modprobe deployment or
+  dependency-registration failure aborts before the GRUB edit), then
+  attempts Debian/Arch GRUB regeneration and a Debian initramfs update,
+  both tolerating failure (`|| true`);
   `power/install-power.sh` writes the same modprobe conf with **no**
   rebuild at all — so a manual final rebuild (below) is required even
   after a "successful" script run, once every file is in place.
@@ -1192,6 +1199,8 @@ your distro's initramfs generator (e.g. `sudo update-initramfs -u`,
 ## 📌 Other
 
 * **Install refused: "refusing to mutate unverified hardware"**: the #42 DMI gate blocks system mutations unless exact-tier Chell DMI is detected (`product_name` `Chell` (any vendor), or `HP Chromebook 13 G1` with an HP-family anchored vendor including `HP`/`Hewlett-Packard` prefix variants; board is decisive only if product is empty/generic); related Lars/Glados hardware is blocked except keyboard (see below); diagnostics (`--check`) and uninstall/rollback remain available. If you intentionally want device-specific settings on another machine, re-run with `--allow-unverified` or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1` (e.g. `bash setup.sh --all --allow-unverified`). Beyond the exact tier, keyboard-only needs no opt-in only when `sys_vendor`+`product_name` match a shipped hwdb rule (Google `Chell`/`Glados`/`Lars`/`Dratini`/`Hatch`; HP/Hewlett-Packard `Chell`, `HP Chromebook 13 G1`, `c640`) — board/family-only Lars/Glados does not qualify; raw vendor/product case and hyphenation must also match the shipped hwdb rules (e.g. `Lars` not `lars`, `Hewlett-Packard` with hyphen), other spellings need `--allow-unverified`. A `CROS_DMI_DIR` fixture counts as simulated (not a real DMI source) and also needs `--allow-unverified` for a real install (dry-run preview is OK without it). Put the flag after `sudo` (`sudo bash setup.sh --all --allow-unverified`); `VAR=1 sudo ...` is stripped by default sudoers `env_reset` (use the flag or `sudo env VAR=1 ...`, e.g. `sudo env CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 bash setup.sh --all`).
+* **Shared file still present after a single-module uninstall**: expected while another module still owns the file — rollback logs `[KEPT SHARED FILE]` (and `[MATERIALIZED CO-OWNER]` when a legacy single-owner record is reconciled from other manifest evidence). The two shared files are `/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf` (audio + power) and `/etc/modprobe.d/99-hp-chell-power.conf` (power + graphics). Check the `components` owners for the target record in `/var/lib/cros-enablement/install-manifest.json` (`bash ./scripts/backup-restore.sh --list` shows only the legacy first `component`, not all owners), then uninstall the remaining module(s) or run the full `bash ./setup.sh --uninstall` to restore/remove it. Duplicate valid records for one target are corrupt state, not auto-merged: target lookup, validation, and writers refuse them (`bash ./scripts/backup-restore.sh --list` still lists duplicates rather than refusing them), and rollback of that target keeps all duplicate copies, fails, and marks `_rollback_quarantine` on the selected copy or copies (a single-component rollback marks only the copies selected for that component; copies belonging to other components are untouched until their rollback); repair or quarantine the manifest manually (see [UNINSTALL](UNINSTALL.md)).
+* **`fix-graphics.sh` refuses to record the CDCLK service state or enable the unit**: the script fails fast, exits nonzero, skips its success lines, and leaves the unit's enable/active state unchanged when `manifest_add_service` fails — for example an unrelated malformed `components` record rejected by the manifest's global validation, an unclassifiable systemd state query, or a service-record write failure; it then logs `Could not record chell-cdclk-fix.service state in the install manifest ...` (an unreadable manifest may abort earlier during manifest access with its own error) — or when `systemctl enable` cannot see the installed unit (`Failed to enable chell-cdclk-fix.service ...`). This is deliberate fail-fast: enabling without a recorded baseline would make rollback unable to restore the prior state. Fix the manifest/unit error printed above and rerun `bash ./scripts/fix-graphics.sh` on a booted system with working systemd — a plain rerun re-enters the service step when the unit file, service record, or enabled state is missing, and `bash ./scripts/fix-graphics.sh --install-service` does the same explicitly. Offline/chroot builds cannot enable services; finish enablement on first boot. Failures after the script/unit files have been written (service-state capture or enable) leave them tracked, so a plain rerun first is the normal recovery (preflight failures before those writes do not); if a script/unit file later has no manifest record while an install manifest exists, uninstall keeps it in place (see [UNINSTALL](UNINSTALL.md)). The #42 hardware gate still applies to these install paths (diagnostics/runtime and uninstall remain available); overriding it requires the explicit `--allow-unverified` flag or `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`.
 * **Wi-Fi 7265 not found**: `lspci -k | grep 7265` -> `iwlwifi` should bind;
   after disconnecting, reload with
   `sudo modprobe -r iwlmvm iwlwifi && sudo modprobe iwlmvm`, or reboot.
