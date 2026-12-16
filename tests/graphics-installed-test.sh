@@ -1115,11 +1115,12 @@ reset_rollback_log() {
 RC2_STATE_DIR="$SANDBOX/rc2-state"
 PENDING_REGEN_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/graphics-regen.pending"
 JOURNAL_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/graphics-service-state.pending.json"
+PROVENANCE_FILE="$CROS_ENABLEMENT_MANIFEST_DIR/graphics-uninstall-provenance.pending"
 mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
 
 reset_rc2_state() {
     mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
-    rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE" "$JOURNAL_FILE"
+    rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE" "$JOURNAL_FILE" "$PROVENANCE_FILE"
     reset_systemctl_state
     reset_stub_log
     reset_rollback_log
@@ -1150,6 +1151,31 @@ assert_pending_marker_content() {
     else
         fail "$2: pending regeneration marker content mismatch at $PENDING_REGEN_FILE"
     fi
+}
+
+assert_provenance_exists() {
+    # $1=label
+    if [ -e "$PROVENANCE_FILE" ] || [ -L "$PROVENANCE_FILE" ]; then
+        ok
+    else
+        fail "$1: uninstall provenance tombstone missing at $PROVENANCE_FILE"
+    fi
+}
+
+assert_provenance_absent() {
+    # $1=label
+    if [ -e "$PROVENANCE_FILE" ] || [ -L "$PROVENANCE_FILE" ]; then
+        fail "$1: uninstall provenance tombstone unexpectedly present at $PROVENANCE_FILE"
+    else
+        ok
+    fi
+}
+
+seed_provenance() {
+    # Hand-seed a VALID provenance tombstone (section 16), mirroring
+    # seed_journal / the marker sentinel seeds.
+    mkdir -p "$(dirname "$PROVENANCE_FILE")"
+    printf 'managed\n' > "$PROVENANCE_FILE"
 }
 
 assert_journal_exists() {
@@ -1361,7 +1387,9 @@ RUN_OUT="$(STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG
 RUN_RC=$?
 assert_run_rc 0 "7a retry uninstall run 2 (consumed records, marker present)"
 assert_run_contains "Graphics fix uninstalled" "7a retry uninstall run 2"
-assert_run_contains "CROS_GRAPHICS_REMOVE_UNTRACKED" "7a retry uninstall run 2 preserves consumed/original files"
+assert_run_not_contains "re-run uninstall with CROS_GRAPHICS_REMOVE_UNTRACKED=1" "7a retry uninstall run 2 must not suggest the legacy opt-in for possibly-restored originals"
+assert_run_contains "they may be originals restored by manifest rollback" "7a retry uninstall run 2 manual-only guidance for consumed/original files"
+assert_run_contains "do NOT use CROS_GRAPHICS_REMOVE_UNTRACKED=1 for these paths on a retry" "7a retry uninstall run 2 preserved paths"
 assert_rollback_called "7a retry uninstall run 2"
 assert_stub_contains "update-grub" "7a retry uninstall run 2 regenerates GRUB from pending marker"
 assert_stub_not_contains "rm -f" "7a retry uninstall run 2 must not rm restored originals"
@@ -1410,6 +1438,7 @@ assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "7c untracked uni
 assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "7c untracked uninstall with opt-in removes unit"
 assert_stub_contains "systemctl stop chell-cdclk-fix.service" "7c untracked uninstall with opt-in stops legacy service"
 assert_stub_contains "systemctl disable chell-cdclk-fix.service" "7c untracked uninstall with opt-in disables legacy service"
+assert_provenance_absent "7c genuine legacy opt-in writes no provenance tombstone"
 # Ordering: the first quiesce stop/disable must precede unit
 # removal. First occurrence (not last) is used because the
 # post-apply may legitimately disable/stop again after removal
@@ -1479,6 +1508,7 @@ assert_stub_contains "systemctl disable chell-cdclk-fix.service" "7f opt-in disa
 assert_stub_contains "daemon-reload" "7f opt-in rm-fail uninstall still daemon-reloads after rm failure"
 assert_stub_not_contains "update-grub" "7f opt-in rm-fail uninstall must not regenerate GRUB (untracked, no marker)"
 assert_pending_marker_absent "7f opt-in rm-fail uninstall"
+assert_provenance_absent "7f genuine legacy opt-in writes no provenance tombstone"
 
 # (g) Daemon-reload failure continuation: tracked files, sudo
 #     daemon-reload injected to fail. The run reports rc 1 but GRUB
@@ -2061,18 +2091,20 @@ assert_pending_marker_exists "9g marker written before capture persists on captu
 assert_journal_absent "9g capture abort happens before derivation/journal write"
 
 # 9h Unparseable manifest aborts capture (extra, exit 3): the stub
-#    tracked gate cannot see the corruption, so the pre-capture
-#    parse check is what aborts before rollback.
+#    tracked gate cannot see the corruption, so the uninstall-start
+#    detector snapshot (rc2, cannot-verify) now aborts before the
+#    marker write/capture and before rollback.
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
 printf '{not valid json\n' > "$MANIFEST_JSON_FILE"
 RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "9h unparseable manifest aborts uninstall"
-assert_run_contains "cannot parse manifest to capture service state; aborting before rollback" "9h unparseable manifest abort wording"
+assert_run_contains "cannot verify whether graphics records are present at uninstall start" "9h unparseable manifest abort wording (detector snapshot precedes marker/capture)"
+assert_run_contains "detector rc=2" "9h unparseable manifest detector rc reported"
 assert_rollback_absent "9h unparseable manifest must abort before rollback"
 assert_stub_absent "9h unparseable manifest must abort before any systemctl/sudo call"
-assert_pending_marker_exists "9h marker written before capture persists on capture abort"
+assert_pending_marker_absent "9h detector abort precedes the marker write"
 assert_journal_absent "9h capture abort happens before derivation/journal write"
 
 # 9i Sibling preservation (extra): a successful uninstall consumes
@@ -2419,6 +2451,7 @@ fi
 assert_stub_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "9n opt-in removes untracked worker"
 assert_stub_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "9n opt-in removes untracked unit"
 assert_journal_absent "9n opt-in journal cleared after successful owned post-apply"
+assert_provenance_absent "9n genuine legacy opt-in writes no provenance tombstone"
 
 # 9o Opt-in guard: the opt-in WITH a unit record (was_existing=true,
 #    no service record) is NOT ownership -- a restored original
@@ -3476,6 +3509,7 @@ else
 fi
 assert_stub_not_contains "rm -f" "11f no opt-in: preserved files must not be rm-ed"
 assert_journal_absent "11f journal cleared after successful owned apply"
+assert_provenance_exists "11f journal retry writes provenance tombstone (not cleared by uninstall success)"
 
 # ---------------------------------------------------------------------------
 # 12. R2 (round 3 finding 2): symlink-safe atomic writes + backup
@@ -3566,10 +3600,10 @@ assert_file_not_contains "chmod 644 \"\$MODPROBE_CONF\"" "$GRAPHICS_SCRIPT" "R2 
 assert_file_not_contains "\"\$SCRIPT_DIR/fix-graphics.sh\" \"\$installed_script\"" "$GRAPHICS_SCRIPT" "R2 no direct worker install into destination"
 
 atomic_mv_count="$(grep -c 'sudo mv -fT' "$GRAPHICS_SCRIPT")"
-if [ "$atomic_mv_count" -eq 4 ]; then
+if [ "$atomic_mv_count" -eq 5 ]; then
     ok
 else
-    fail "Stage B expected 4 sudo mv -fT call sites (2 atomic writers + 2 journal/marker sudo branches), got $atomic_mv_count"
+    fail "Stage B expected 5 sudo mv -fT call sites (2 atomic writers + 3 journal/marker/provenance sudo branches), got $atomic_mv_count"
 fi
 # Journal/marker writers (Stage 3): every pending rename is -fT (2
 # direct + 2 sudo) so a directory-symlink destination is replaced
@@ -4459,8 +4493,8 @@ assert_run_not_contains "Enabled chell-cdclk-fix.service" "14m2 manifest FIFO no
 rm -f "$MANIFEST_JSON_FILE"
 
 # 14m3 Manifest FIFO on uninstall precapture: the stub tracked
-#     gate does not open the manifest, so the script capture
-#     python's lstat/isfile guard is what must refuse (exit 3)
+#     gate does not open the manifest, so the script detector
+#     snapshot's lstat/isfile guard is what must refuse (rc2)
 #     bounded instead of opening the FIFO and hanging.
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
@@ -4470,9 +4504,10 @@ mkfifo "$MANIFEST_JSON_FILE"
 RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "14m3 manifest FIFO uninstall precapture aborts bounded rc1 (not timeout)"
-assert_run_contains "cannot parse manifest to capture service state; aborting before rollback" "14m3 manifest FIFO capture rc3 wording"
+assert_run_contains "cannot verify whether graphics records are present at uninstall start" "14m3 manifest FIFO detector rc2 wording (snapshot precedes marker/capture)"
+assert_run_contains "detector rc=2" "14m3 manifest FIFO detector rc reported"
 assert_rollback_absent "14m3 manifest FIFO: no rollback"
-assert_pending_marker_exists "14m3 marker written before precapture persists"
+assert_pending_marker_absent "14m3 detector abort precedes the marker write"
 assert_journal_absent "14m3 capture abort precedes journal write"
 rm -f "$MANIFEST_JSON_FILE"
 
@@ -4925,6 +4960,327 @@ if [ "$(id -u)" -ne 0 ]; then
 else
     echo "SKIP: 15n capture open-arm (root bypasses DAC)"
 fi
+
+# ---------------------------------------------------------------------------
+# 16. Uninstall provenance tombstone + legacy-cleanup eligibility
+#     (round-7 P2): a partial rollback can restore an original
+#     worker/unit and consume its record while a sibling graphics
+#     record remains, so a retry with
+#     CROS_GRAPHICS_REMOVE_UNTRACKED=1 must never delete the restored
+#     originals or newly own/quiesce the restored unit. The
+#     tombstone (graphics-uninstall-provenance.pending) is written
+#     before rollback on any managed uninstall, is never cleared by
+#     an uninstall, and gates the opt-in to positively identified
+#     legacy-only first uninstalls only. Genuine legacy cases (7c
+#     opt-in, 9n opt-in, 7f) gained assert_provenance_absent pins in
+#     place (16e); 11f gained an exists pin.
+# ---------------------------------------------------------------------------
+
+# 16a Owned/journal retry: attempt 1 retains the grub record (the
+#     §15 seed shape), aborting rc1 after worker/unit records were
+#     consumed; attempt 2 (retain cleared, opt-in set on both) must
+#     complete via the journal without rm-ing the restored files.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_ROLLBACK_RETAIN_TARGETS="/etc/default/grub" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "16a attempt1 retained-grub uninstall fails"
+assert_run_contains "graphics file record(s) outside the rollback scope" "16a attempt1 retained wording"
+assert_run_not_contains "Graphics fix uninstalled" "16a attempt1 no success claim"
+assert_provenance_exists "16a attempt1 provenance tombstone written before rollback"
+assert_journal_exists "16a attempt1 journal retained for retry"
+assert_journal_values false false manifest-service-record false "16a attempt1 journal values false/false"
+assert_pending_marker_exists "16a attempt1 marker retained"
+assert_manifest_record_present "/etc/default/grub" graphics "16a attempt1 grub record retained (manifest grub only)"
+assert_manifest_record_absent "/usr/local/bin/chell-cdclk-fix.sh" graphics "16a attempt1 worker record consumed"
+assert_manifest_record_absent "/etc/systemd/system/chell-cdclk-fix.service" graphics "16a attempt1 unit record consumed"
+assert_manifest_svc_record false false "16a attempt1 svc restored false/false for retry"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16a attempt1 no targeted worker rm"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16a attempt1 no targeted unit rm"
+assert_stub_not_contains "daemon-reload" "16a attempt1 retained abort precedes daemon-reload"
+assert_stub_not_contains "update-grub" "16a attempt1 retained abort precedes GRUB regeneration"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16a attempt2 retry with opt-in succeeds"
+assert_run_contains "Graphics fix uninstalled" "16a attempt2 success"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16a attempt2 opt-in must not delete restored worker"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16a attempt2 opt-in must not delete restored unit"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "16a attempt2 no enable"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "16a attempt2 no start"
+assert_journal_absent "16a attempt2 journal cleared on success"
+assert_pending_marker_absent "16a attempt2 marker cleared on regen success"
+assert_provenance_exists "16a attempt2 provenance tombstone STILL present (never cleared by uninstall)"
+assert_manifest_record_absent "/etc/default/grub" graphics "16a attempt2 grub record consumed"
+assert_manifest_svc_absent "16a attempt2 svc consumed on success"
+assert_run_contains "they may be originals restored by manifest rollback" "16a attempt2 manual-only guidance"
+assert_run_not_contains "re-run uninstall with CROS_GRAPHICS_REMOVE_UNTRACKED=1" "16a attempt2 must not suggest the opt-in for preserved paths"
+
+# 16b Unowned/file-only retry (no journal, no marker): worker+unit+
+#     modprobe records was_existing=true, no service record. The
+#     retained modprobe record aborts attempt 1; attempt 2 with the
+#     opt-in must preserve both files and leave the enabled/active
+#     service completely untouched (derivation (c) blocked).
+seed_manifest_section16b() {
+    seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [
+    {"target": "/usr/local/bin/chell-cdclk-fix.sh", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/systemd/system/chell-cdclk-fix.service", "component": "graphics", "was_existing": true, "backup_path": ""},
+    {"target": "/etc/modprobe.d/99-hp-chell-power.conf", "component": "graphics", "was_existing": true, "backup_path": ""}
+  ],
+  "services": [],
+  "groups": []
+}
+JSON
+}
+
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_section16b
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_ROLLBACK_RETAIN_TARGETS="/etc/modprobe.d/99-hp-chell-power.conf" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "16b attempt1 retained-modprobe uninstall fails"
+assert_run_contains "graphics file record(s) outside the rollback scope" "16b attempt1 retained wording"
+assert_run_not_contains "Graphics fix uninstalled" "16b attempt1 no success claim"
+assert_provenance_exists "16b attempt1 provenance tombstone written"
+assert_journal_absent "16b attempt1 unowned: no journal written"
+assert_pending_marker_absent "16b attempt1 no grub record/marker"
+assert_manifest_svc_absent "16b attempt1 no svc synthesized"
+assert_manifest_record_present "/etc/modprobe.d/99-hp-chell-power.conf" graphics "16b attempt1 modprobe record retained"
+assert_manifest_record_absent "/usr/local/bin/chell-cdclk-fix.sh" graphics "16b attempt1 worker record consumed"
+assert_manifest_record_absent "/etc/systemd/system/chell-cdclk-fix.service" graphics "16b attempt1 unit record consumed"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16b attempt1 no targeted worker rm"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16b attempt1 no targeted unit rm"
+assert_stub_not_contains "daemon-reload" "16b attempt1 retained abort precedes daemon-reload"
+assert_stub_not_contains "update-grub" "16b attempt1 retained abort precedes regeneration"
+assert_no_service_mutations "16b attempt1 unowned must not mutate service"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then ok; else fail "16b attempt1 enabled flag must be intact"; fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then ok; else fail "16b attempt1 active flag must be intact"; fi
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16b attempt2 retry with opt-in succeeds"
+assert_run_contains "Graphics fix uninstalled" "16b attempt2 success"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16b attempt2 opt-in must not delete restored worker"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16b attempt2 opt-in must not delete restored unit"
+assert_no_service_mutations "16b attempt2 derivation (c) blocked by eligibility: no service mutations"
+assert_stub_not_contains "update-grub" "16b attempt2 must not regenerate GRUB (no grub record/marker)"
+assert_journal_absent "16b attempt2 unowned retry never creates a journal"
+assert_pending_marker_absent "16b attempt2 no marker"
+assert_provenance_exists "16b attempt2 provenance tombstone retained"
+assert_manifest_svc_absent "16b attempt2 no svc synthesized"
+assert_run_contains "they may be originals restored by manifest rollback" "16b attempt2 manual-only guidance"
+assert_run_not_contains "re-run uninstall with CROS_GRAPHICS_REMOVE_UNTRACKED=1" "16b attempt2 must not suggest the opt-in"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then ok; else fail "16b attempt2 enabled flag must be intact"; fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then ok; else fail "16b attempt2 active flag must be intact"; fi
+
+# 16b-retry-optin subvariant: opt-in absent on attempt 1, added only
+# on the retry -- same preserved/no-mutation outcome.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_section16b
+RUN_OUT="$(STUB_ROLLBACK_RETAIN_TARGETS="/etc/modprobe.d/99-hp-chell-power.conf" MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "16b-retry-optin attempt1 without opt-in fails retained"
+assert_provenance_exists "16b-retry-optin attempt1 provenance tombstone written"
+assert_journal_absent "16b-retry-optin attempt1 no journal"
+assert_pending_marker_absent "16b-retry-optin attempt1 no marker"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16b-retry-optin attempt2 with opt-in succeeds"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16b-retry-optin must not delete restored worker"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16b-retry-optin must not delete restored unit"
+assert_no_service_mutations "16b-retry-optin derivation (c) blocked: no service mutations"
+assert_stub_not_contains "update-grub" "16b-retry-optin must not regenerate GRUB"
+assert_provenance_exists "16b-retry-optin provenance retained"
+assert_manifest_svc_absent "16b-retry-optin no svc synthesized"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then ok; else fail "16b-retry-optin enabled flag must be intact"; fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then ok; else fail "16b-retry-optin active flag must be intact"; fi
+
+# 16c Kill-after-consume direct seed: consumed state, empty manifest,
+#     tombstone seeded, no journal/marker -- a single opt-in run must
+#     preserve everything (the post-partial-rollback retry shape).
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [],
+  "groups": []
+}
+JSON
+touch "$RC2_STATE_DIR/consumed"
+seed_provenance
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16c consumed+provenance opt-in uninstall succeeds preserved"
+assert_run_contains "Graphics fix uninstalled" "16c success"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16c no targeted worker rm"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16c no targeted unit rm"
+assert_no_service_mutations "16c derivation (c) blocked: no service mutations"
+assert_provenance_exists "16c provenance retained after success"
+assert_journal_absent "16c no journal"
+assert_pending_marker_absent "16c no marker"
+assert_run_contains "they may be originals restored by manifest rollback" "16c manual-only guidance"
+assert_run_not_contains "re-run uninstall with CROS_GRAPHICS_REMOVE_UNTRACKED=1" "16c must not suggest the opt-in"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then ok; else fail "16c enabled flag must be intact"; fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then ok; else fail "16c active flag must be intact"; fi
+
+# 16d Post-success second uninstall (direct-seed shape): two
+#     sequential opt-in runs over empty records + tombstone + consumed
+#     must both preserve with no mutations; the second run pins the
+#     never-clear-on-uninstall-success rule.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [],
+  "groups": []
+}
+JSON
+touch "$RC2_STATE_DIR/consumed"
+seed_provenance
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16d first post-success opt-in uninstall succeeds preserved"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16d run1 no targeted worker rm"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16d run1 no targeted unit rm"
+assert_no_service_mutations "16d run1 no service mutations"
+assert_provenance_exists "16d run1 provenance retained (not cleared on success)"
+
+reset_stub_log
+reset_rollback_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16d second post-success opt-in uninstall succeeds preserved"
+assert_run_contains "Graphics fix uninstalled" "16d run2 success"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16d run2 no targeted worker rm (never-clear pin)"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16d run2 no targeted unit rm (never-clear pin)"
+assert_no_service_mutations "16d run2 no service mutations"
+assert_provenance_exists "16d run2 provenance still retained"
+assert_run_contains "they may be originals restored by manifest rollback" "16d run2 manual-only guidance"
+if [ -f "$STUB_SYSTEMCTL_STATE/enabled" ]; then ok; else fail "16d run2 enabled flag must be intact"; fi
+if [ -f "$STUB_SYSTEMCTL_STATE/active" ]; then ok; else fail "16d run2 active flag must be intact"; fi
+
+# 16f Provenance write failure: the tombstone path pre-created as a
+#     DIRECTORY must abort rc1 before the marker write and before
+#     rollback (write-before-marker order), with no stub activity.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_section15
+mkdir -p "$PROVENANCE_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "16f provenance-directory uninstall aborts"
+assert_run_contains "Refusing to replace" "16f provenance directory refused as non-regular"
+assert_run_contains "Failed to record uninstall provenance" "16f failed-to-record wording"
+assert_run_not_contains "Graphics fix uninstalled" "16f no success claim"
+assert_rollback_absent "16f abort precedes rollback"
+assert_stub_absent "16f abort precedes any stubbed sudo call"
+assert_pending_marker_absent "16f provenance write precedes the marker write"
+assert_journal_absent "16f abort precedes derivation/journal write"
+assert_manifest_svc_record false false "16f manifest svc record intact"
+if [ -d "$PROVENANCE_FILE" ]; then ok; else fail "16f provenance directory must remain (refused, not replaced)"; fi
+rm -rf "$PROVENANCE_FILE"
+
+# 16f-dangling (cheap subvariant): a dangling symlink at the
+#     tombstone path counts as pre-existing provenance (ineligible),
+#     skips the writer, and the run proceeds preserved.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{
+  "version": "2.0",
+  "records": [],
+  "services": [],
+  "groups": []
+}
+JSON
+touch "$RC2_STATE_DIR/consumed"
+ln -s "$SANDBOX/no-such-provenance-target" "$PROVENANCE_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16f-dangling dangling-provenance opt-in uninstall proceeds preserved"
+assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "16f-dangling no targeted worker rm"
+assert_stub_not_contains "rm -f /etc/systemd/system/chell-cdclk-fix.service" "16f-dangling no targeted unit rm"
+assert_no_service_mutations "16f-dangling no service mutations"
+assert_provenance_exists "16f-dangling dangling provenance link retained (ineligible)"
+if [ -L "$PROVENANCE_FILE" ]; then ok; else fail "16f-dangling provenance symlink must still be present"; fi
+
+# 16g Install clears the tombstone only after a fully successful
+#     install (daemon-reload + enable); failures and dry-runs retain.
+reset_install_state
+seed_provenance
+rm -f "$STUB_SYSTEMCTL_STATE/enabled" "$STUB_SYSTEMCTL_STATE/active"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16g successful install"
+assert_run_contains "Enabled chell-cdclk-fix.service" "16g install success"
+assert_provenance_absent "16g successful install clears provenance tombstone"
+
+reset_install_state
+seed_provenance
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*daemon-reload*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "16g daemon-reload-fail install aborts"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "16g daemon-reload-fail no success claim"
+assert_provenance_exists "16g daemon-reload-fail install retains provenance tombstone"
+
+reset_install_state
+printf 'keep-me\n' > "$PROVENANCE_FILE"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16g install dry-run previews rc0"
+assert_stub_absent "16g install dry-run invoked stubbed sudo"
+assert_rollback_absent "16g install dry-run invoked rollback"
+if [ -f "$PROVENANCE_FILE" ] && [ "$(cat "$PROVENANCE_FILE")" = "keep-me" ]; then ok; else fail "16g install dry-run must not clear/rewrite provenance (sentinel unchanged)"; fi
+
+# Uninstall dry-run with a seeded provenance sentinel: existence-only
+# probe, not-eligible preview suffix, no writes of any kind.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+printf 'keep-me\n' > "$PROVENANCE_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16g uninstall dry-run with provenance previews rc0"
+assert_run_contains "legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification" "16g uninstall dry-run not-eligible preview suffix"
+assert_run_contains "positively identified legacy-only first uninstall" "16g uninstall dry-run eligible ownership wording"
+assert_run_not_contains "(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)" "16g uninstall dry-run must not suggest the opt-in suffix when provenance present"
+assert_stub_absent "16g uninstall dry-run invoked stubbed sudo"
+assert_rollback_absent "16g uninstall dry-run invoked rollback"
+assert_pending_marker_absent "16g uninstall dry-run writes no marker"
+assert_journal_absent "16g uninstall dry-run writes no journal"
+if [ -f "$PROVENANCE_FILE" ] && [ "$(cat "$PROVENANCE_FILE")" = "keep-me" ]; then ok; else fail "16g uninstall dry-run provenance sentinel must be unchanged"; fi
+
+# 16g corrupt-manifest dry-run subcase: with provenance seeded, the
+# rc>1 (ownership-unknown) preserve preview must use the same
+# not-eligible suffix, not suggest the legacy opt-in.
+reset_rc2_state
+seed_systemctl_state unit-exists
+seed_manifest_section15
+printf 'keep-me\n' > "$PROVENANCE_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=2 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "16g corrupt-manifest uninstall dry-run with provenance previews rc0"
+assert_run_contains "legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification" "16g corrupt-manifest uninstall dry-run not-eligible preview suffix"
+assert_run_not_contains "(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)" "16g corrupt-manifest uninstall dry-run must not suggest the opt-in suffix when provenance present"
+assert_stub_absent "16g corrupt-manifest uninstall dry-run invoked stubbed sudo"
+assert_rollback_absent "16g corrupt-manifest uninstall dry-run invoked rollback"
+if [ -f "$PROVENANCE_FILE" ] && [ "$(cat "$PROVENANCE_FILE")" = "keep-me" ]; then ok; else fail "16g corrupt-manifest uninstall dry-run provenance sentinel must be unchanged"; fi
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"

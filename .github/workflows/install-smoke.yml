@@ -2166,6 +2166,7 @@ jobs:
           # stubs and the /tmp/dmi-chell fixture created above).
           rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           mkdir -p /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
+          rm -f /var/lib/cros-enablement/graphics-uninstall-provenance.pending
           rm -f "$UNIT" "$WORKER" "$REFERENT" /tmp/r6-worker.expected /tmp/r6-unit.expected /tmp/r6-referent.expected
           # Sentinel regular worker+unit, disabled/inactive (the
           # sentinel-install pattern): install captures exactly one
@@ -2209,6 +2210,7 @@ jobs:
           test -L "$WORKER"
           test "$(readlink "$WORKER")" = "$REFERENT"
           cmp "$REFERENT" /tmp/r6-referent.expected
+          test -f /var/lib/cros-enablement/graphics-uninstall-provenance.pending
           test -f /var/lib/cros-enablement/graphics-service-state.pending.json
           python3 -c '
           import json, sys
@@ -2228,11 +2230,15 @@ jobs:
               print(f"::error::manifest graphics services after retained abort must be exactly one false/false: {svcs}")
               sys.exit(1)
           '
-          # Retry with /tmp/ widened into the rollback scope: the
-          # worker record now restores the sentinel worker, the unit
-          # sentinel is restored, and the run completes honestly.
+          # Retry with /tmp/ widened into the rollback scope AND the
+          # legacy opt-in set: the worker record now restores the
+          # sentinel worker, the unit sentinel is restored, and the
+          # run completes honestly. The provenance tombstone from the
+          # retained attempt must make the opt-in ineligible here, so
+          # the journal-restored unit sentinel survives the rm
+          # fallback decision on this retry.
           rc=0
-          CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /tmp/" bash scripts/fix-graphics.sh --uninstall > /tmp/r6-retry.out 2>&1 || rc=$?
+          CROS_GRAPHICS_REMOVE_UNTRACKED=1 CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /tmp/" bash scripts/fix-graphics.sh --uninstall > /tmp/r6-retry.out 2>&1 || rc=$?
           cat /tmp/r6-retry.out
           if [ "$rc" -ne 0 ]; then
             echo "::error::widened-scope retry --uninstall must succeed"
@@ -2252,10 +2258,36 @@ jobs:
           '
           test ! -e /var/lib/cros-enablement/graphics-service-state.pending.json
           test ! -e /var/lib/cros-enablement/graphics-regen.pending
+          test -f /var/lib/cros-enablement/graphics-uninstall-provenance.pending
+          grep -qF 'do NOT use CROS_GRAPHICS_REMOVE_UNTRACKED=1 for these paths on a retry' /tmp/r6-retry.out
+          # Third opt-in uninstall: the tombstone is never cleared by
+          # an uninstall, so this run stays ineligible and both
+          # restored sentinels survive with no graphics records.
+          rc=0
+          CROS_GRAPHICS_REMOVE_UNTRACKED=1 bash scripts/fix-graphics.sh --uninstall > /tmp/r6-third.out 2>&1 || rc=$?
+          cat /tmp/r6-third.out
+          if [ "$rc" -ne 0 ]; then
+            echo "::error::third opt-in --uninstall must succeed without deleting restored originals"
+            exit 1
+          fi
+          grep -qF 'Graphics fix uninstalled' /tmp/r6-third.out
+          cmp /tmp/r6-worker.expected "$WORKER"
+          cmp /tmp/r6-unit.expected "$UNIT"
+          test -f /var/lib/cros-enablement/graphics-uninstall-provenance.pending
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          bad = [r for r in d.get("records", []) if r.get("component") == "graphics"]
+          bad += [s for s in d.get("services", []) if s.get("component") == "graphics"]
+          if bad:
+              print(f"::error::manifest graphics entries remain after third opt-in uninstall: {bad}")
+              sys.exit(1)
+          '
           # Hygiene cleanup for following steps (neighbor-step
           # pattern): remove the out-of-scope referent and reset the
           # state directories.
-          rm -f "$WORKER" "$UNIT" "$REFERENT" /tmp/r6-referent.expected /tmp/r6-worker.expected /tmp/r6-unit.expected /tmp/r6-uninstall.out /tmp/r6-retry.out
+          rm -f /var/lib/cros-enablement/graphics-uninstall-provenance.pending
+          rm -f "$WORKER" "$UNIT" "$REFERENT" /tmp/r6-referent.expected /tmp/r6-worker.expected /tmp/r6-unit.expected /tmp/r6-uninstall.out /tmp/r6-retry.out /tmp/r6-third.out
           rm -rf /tmp/systemctl-state /var/lib/cros-enablement /var/backups/cros-enablement
           mkdir -p /tmp/systemctl-state
 

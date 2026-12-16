@@ -903,6 +903,128 @@ graphics_pending_regen_clear() {
     return 0
 }
 
+# Uninstall provenance tombstone (#60 round-7 P2): a partial or
+# interrupted uninstall may restore an original worker/unit and let
+# rollback consume its manifest record while a sibling graphics
+# record remains. Per-invocation tracked flags alone cannot tell a
+# later retry that the now-untracked file is a restored original, so
+# legacy cleanup (CROS_GRAPHICS_REMOVE_UNTRACKED=1) is permitted only
+# on a positively identified legacy-only first uninstall (see the
+# eligibility computation in uninstall_graphics). This marker records
+# that a managed uninstall was attempted; it is never cleared by an
+# uninstall (clearing it on success would let a second opt-in
+# uninstall delete the preserved originals), and a fully successful
+# install clears it (a fresh install re-establishes managed state).
+# Helpers clone the pending-regeneration marker pattern above.
+graphics_uninstall_provenance_file() {
+    printf '%s\n' "${MANIFEST_DIR:-${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}}/graphics-uninstall-provenance.pending"
+}
+
+graphics_uninstall_provenance_exists() {
+    local provenance_file
+    provenance_file="$(graphics_uninstall_provenance_file)"
+    if [ -e "$provenance_file" ] || [ -L "$provenance_file" ]; then
+        return 0
+    fi
+    return 1
+}
+
+graphics_uninstall_provenance_write() {
+    local provenance_file
+    local provenance_dir
+    local provenance_tmp
+    provenance_file="$(graphics_uninstall_provenance_file)"
+    provenance_dir="$(dirname "$provenance_file")"
+    provenance_tmp="${provenance_file}.tmp.$$"
+    if ! mkdir -p "$provenance_dir" 2> /dev/null; then
+        if ! sudo mkdir -p "$provenance_dir"; then
+            log_error "Failed to create uninstall provenance directory $provenance_dir; aborting before rollback."
+            return 1
+        fi
+    fi
+    # Refuse a non-regular destination or staging name upfront (real
+    # directory, FIFO, or directory symlink), exactly as the
+    # pending-regeneration writer does: callers invoke this helper only
+    # when the path is not already a regular file or symlink, so a
+    # planted directory/FIFO reaches this refusal and aborts.
+    if ! graphics_refuse_nonregular "$provenance_file" "uninstall provenance marker"; then
+        log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+        return 1
+    fi
+    if ! graphics_refuse_nonregular "$provenance_tmp" "staging file"; then
+        log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+        return 1
+    fi
+    if [ -w "$provenance_dir" ]; then
+        # Sweep a stale staging NAME first (regular file or symlink).
+        if [ -e "$provenance_tmp" ] || [ -L "$provenance_tmp" ]; then
+            if ! rm -f "$provenance_tmp" 2> /dev/null; then
+                log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+                return 1
+            fi
+        fi
+        if ! printf '%s\n' "managed" > "$provenance_tmp" 2> /dev/null; then
+            rm -f "$provenance_tmp" 2> /dev/null || true
+            log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+            return 1
+        fi
+        if ! mv -fT "$provenance_tmp" "$provenance_file" 2> /dev/null; then
+            rm -f "$provenance_tmp" 2> /dev/null || true
+            log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+            return 1
+        fi
+    else
+        if [ -e "$provenance_tmp" ] || [ -L "$provenance_tmp" ]; then
+            if ! sudo rm -f "$provenance_tmp"; then
+                log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+                return 1
+            fi
+        fi
+        if ! printf '%s\n' "managed" | sudo tee "$provenance_tmp" > /dev/null; then
+            sudo rm -f "$provenance_tmp" 2> /dev/null || true
+            log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+            return 1
+        fi
+        if ! sudo mv -fT "$provenance_tmp" "$provenance_file"; then
+            sudo rm -f "$provenance_tmp" 2> /dev/null || true
+            log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+            return 1
+        fi
+    fi
+    # Hermetic-safe success check: fail only on an actual symlink or an
+    # existing non-regular path (the log-only sudo stub may never
+    # materialise the destination).
+    if [ -L "$provenance_file" ] || { [ -e "$provenance_file" ] && [ ! -f "$provenance_file" ]; }; then
+        log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
+        return 1
+    fi
+    return 0
+}
+
+graphics_uninstall_provenance_clear() {
+    local provenance_file
+    provenance_file="$(graphics_uninstall_provenance_file)"
+    if [ ! -e "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
+        return 0
+    fi
+    if rm -f "$provenance_file" 2> /dev/null; then
+        if [ ! -e "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
+            return 0
+        fi
+    fi
+    if sudo rm -f "$provenance_file"; then
+        if [ ! -e "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
+            return 0
+        fi
+    fi
+    # Clear failure is a warning only, never fatal: the tombstone stays
+    # in place, so legacy cleanup stays ineligible until a later fully
+    # successful install clears it. (No guidance here suggests removing
+    # the tombstone to re-enable the legacy-cleanup opt-in.)
+    log_warn "Failed to clear uninstall provenance $provenance_file; the tombstone remains and will be retried on the next fully successful graphics install."
+    return 0
+}
+
 # Interruption-safe service-state journal (Stage R1, round 3 finding 1):
 # uninstall records the derived desired chell-cdclk-fix.service state BEFORE
 # quiesce/rollback/rm/post-apply, and a retry resumes from it even after
@@ -1597,6 +1719,12 @@ SERVICE_EOF
         log_error "systemctl enable chell-cdclk-fix.service failed; worker installed to $installed_script and unit written to $service_file, but the service is NOT enabled. Fix the error and re-run the installer."
         return 1
     fi
+    # Fully successful install (daemon-reload + enable succeeded):
+    # clear any uninstall-provenance tombstone warn-only. A fresh
+    # managed install re-establishes provenance, so the tombstone is
+    # no longer needed to protect possibly-restored originals. The
+    # dry-run early return above never reaches this (no clear).
+    graphics_uninstall_provenance_clear
     log_success "Enabled chell-cdclk-fix.service to automate CDCLK elevation on boot (installed to $installed_script)."
     return 0
 }
@@ -1608,7 +1736,15 @@ uninstall_graphics() {
     local grub_file="/etc/default/grub"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        local dryrun_ownership_line="Would stop/disable/re-apply chell-cdclk-fix.service only if positive graphics service ownership is proven (service record, fresh-install unit record, or CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with no unit record); otherwise the service is left completely untouched (including pending-regeneration retries)"
+        local dryrun_ownership_line="Would stop/disable/re-apply chell-cdclk-fix.service only if positive graphics service ownership is proven (service record, fresh-install unit record, or an eligible CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with no unit record on a positively identified legacy-only first uninstall); otherwise the service is left completely untouched (including pending-regeneration retries)"
+        # Existence-only provenance probe (#60 round-7 P2): a dry run
+        # writes nothing, but its preserve preview must not suggest
+        # the legacy opt-in when a provenance tombstone shows a
+        # previously managed uninstall may have restored originals.
+        local dryrun_preserve_suffix="(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
+        if graphics_uninstall_provenance_exists; then
+            dryrun_preserve_suffix="(legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification)"
+        fi
         # Existence probe only: a dry run never reads, parses, writes or
         # clears the journal (so a malformed journal cannot abort a
         # preview), it only mentions that a real run would resume.
@@ -1639,21 +1775,21 @@ uninstall_graphics() {
             manifest_has_target "$grub_file" || grub_rc=$?
             if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ]; then
                 log_warn "manifest tracked status unknown (manifest corrupt/unreadable; manifest_has_target rc worker=$worker_rc unit=$unit_rc grub=$grub_rc); a real uninstall would abort before rollback/removal/regeneration"
-                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1) -- ownership unknown here, so no removal is claimed in this preview"
+                log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix -- ownership unknown here, so no removal is claimed in this preview"
                 log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is proven tracked -- ownership unknown here, so no regeneration is claimed in this preview"
             elif [ "$grub_rc" -eq 0 ]; then
                 log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) after restoring $grub_file"
-                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
+                log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
             elif [ "$pending_regen" = "1" ]; then
                 log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) for pending regeneration from an earlier failed run"
-                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
+                log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
             else
                 log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics or pending regeneration is recorded (not tracked and no pending regeneration)"
-                log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
+                log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
             fi
         else
             log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics or pending regeneration is recorded (manifest helpers unavailable in this copy)"
-            log_dryrun "Would preserve untracked $installed_script and $service_file (remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
+            log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
         fi
         return 0
     fi
@@ -1739,6 +1875,22 @@ uninstall_graphics() {
         log_info "Resuming interrupted uninstall from pending service-state journal $journal_file (original source: $journal_source, desired_enabled=$journal_desired_enabled desired_active=$journal_desired_active sanitize_delete=$journal_sanitize_delete); the journal is authoritative over any fresh manifest capture for this service."
     fi
 
+    # Provenance snapshots (#60 round-7 P2) BEFORE the tracked gate,
+    # marker write and any rollback consumption: whether a previous
+    # managed uninstall already left a tombstone, and whether a
+    # pending regeneration already existed at entry. journal_loaded
+    # (captured above) is the third entry snapshot.
+    local provenance_file=""
+    provenance_file="$(graphics_uninstall_provenance_file)"
+    local provenance_preexists=0
+    if graphics_uninstall_provenance_exists; then
+        provenance_preexists=1
+    fi
+    local pending_regen_preexists=0
+    if graphics_pending_regen_exists; then
+        pending_regen_preexists=1
+    fi
+
     # Positive service ownership + desired end-state variables are
     # shared with the journal branch below; svc_owned is set to 1 by a
     # valid journal before the derivation tree runs.
@@ -1784,6 +1936,31 @@ uninstall_graphics() {
     fi
     if [ "$grub_rc" -eq 0 ]; then
         grub_tracked=1
+    fi
+
+    # Detector snapshot at uninstall start (#60 round-7 P2): whether
+    # any graphics file record is present BEFORE this run's rollback
+    # can consume/restore siblings. rc2/other is unverifiable: abort
+    # fail-closed here, before the marker write and any rollback.
+    local records_at_start_present=0
+    local detector_rc=0
+    graphics_retained_graphics_records > /dev/null || detector_rc=$?
+    if [ "$detector_rc" -eq 1 ]; then
+        records_at_start_present=1
+    elif [ "$detector_rc" -ne 0 ]; then
+        log_error "cannot verify whether graphics records are present at uninstall start (detector rc=$detector_rc); aborting before rollback/removal/regeneration. Fix the manifest and re-run --uninstall."
+        return 1
+    fi
+
+    # Provenance write #1 (#60 round-7 P2), before the marker write and
+    # any rollback: if this invocation is, or may resume, a managed
+    # uninstall, record the tombstone now so a later retry can never
+    # mistake restored originals for legacy-untracked files. Callers
+    # invoke the writer only when the path is not already a regular
+    # file or symlink, so a planted directory/FIFO reaches its
+    # non-regular refusal and aborts here, before rollback.
+    if { [ "$provenance_preexists" = "1" ] || [ "$journal_loaded" = "1" ] || [ "$pending_regen_preexists" = "1" ] || [ "$worker_tracked" = "1" ] || [ "$unit_tracked" = "1" ] || [ "$grub_tracked" = "1" ] || [ "$records_at_start_present" = "1" ]; } && [ ! -f "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
+        graphics_uninstall_provenance_write || return 1
     fi
 
     # Record pending regeneration BEFORE rollback consumes the manifest
@@ -1884,6 +2061,26 @@ uninstall_graphics() {
         return 1
     fi
 
+    # Provenance write #2 (#60 round-7 P2), after precapture validation
+    # and before sanitize-delete mutates the captured records: a
+    # captured service/unit record proves this is a managed uninstall
+    # even when no tracked flag fired. Same invocation rule as write
+    # #1 (only when not already a regular file or symlink).
+    if { [ "$svc_record_present" = "1" ] || [ "$unit_record_present" = "1" ]; } && [ ! -f "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
+        graphics_uninstall_provenance_write || return 1
+    fi
+
+    # Legacy-cleanup eligibility (#60 round-7 P2), opt-in-independent
+    # and computed from PRE-SANITIZE captured values: cleanup may act
+    # only on a positively identified legacy-only first uninstall --
+    # no tombstone, journal, pending regeneration, tracked flag,
+    # graphics record at start, or captured service/unit record.
+    # Anything else may be a retry over restored originals.
+    local legacy_cleanup_eligible=0
+    if [ "$provenance_preexists" = "0" ] && [ "$journal_loaded" = "0" ] && [ "$pending_regen_preexists" = "0" ] && [ "$worker_tracked" = "0" ] && [ "$unit_tracked" = "0" ] && [ "$grub_tracked" = "0" ] && [ "$records_at_start_present" = "0" ] && [ "$detector_rc" = "0" ] && [ "$svc_record_present" = "0" ] && [ "$unit_record_present" = "0" ]; then
+        legacy_cleanup_eligible=1
+    fi
+
     # Sanitize-delete a contradictory service record (Stage R2,
     # finding 2): a service record captured against a unit record
     # that says the unit was originally absent (was_existing=0)
@@ -1932,7 +2129,8 @@ uninstall_graphics() {
     # with was_existing=0, so such a unit with no service record
     # falls through to the unowned path), or (c) the explicit
     # CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with NO unit
-    # record (desired disabled/inactive). unit_tracked (has_target)
+    # record on an eligible legacy-only first uninstall (desired
+    # disabled/inactive). unit_tracked (has_target)
     # and any pending-regeneration marker are NOT ownership signals:
     # a consumed-record retry (records already consumed, marker
     # pre-existing) and the cat-gate-miss case (unit record
@@ -1969,7 +2167,7 @@ uninstall_graphics() {
         desired_enabled=0
         desired_active=0
         desired_source="fresh-install-default"
-    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$unit_record_present" = "0" ]; then
+    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$unit_record_present" = "0" ] && [ "$legacy_cleanup_eligible" = "1" ]; then
         svc_owned=1
         desired_enabled=0
         desired_active=0
@@ -1980,7 +2178,7 @@ uninstall_graphics() {
             log_info "Captured original chell-cdclk-fix.service state: enabled=$desired_enabled active=$desired_active (source: $desired_source); it will be re-applied to the restored unit after rollback."
         fi
     else
-        log_warn "no captured original service state for chell-cdclk-fix.service in the manifest (no service record, no fresh-install unit record, and no legacy-cleanup opt-in); no positive ownership (no service record, no fresh-install unit record, no legacy-cleanup opt-in), so the service will not be stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
+        log_warn "no captured original service state for chell-cdclk-fix.service in the manifest (no service record, no fresh-install unit record, and no eligible legacy-cleanup opt-in on this invocation); no positive ownership (no service record, no fresh-install unit record, no eligible legacy-cleanup opt-in on this invocation), so the service will not be stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
     fi
 
     # Record the derived state BEFORE quiesce/rollback/post-apply, so an
@@ -2166,28 +2364,43 @@ uninstall_graphics() {
     local preserved_untracked_paths=""
     if [ "$worker_tracked" = "1" ]; then
         log_info "Preserving $installed_script as restored/removed by manifest rollback (tracked for [graphics])."
-    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ]; then
+    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$legacy_cleanup_eligible" = "1" ]; then
         if ! sudo rm -f "$installed_script"; then
             log_error "Failed to remove untracked $installed_script after successful rollback."
             rc=1
         fi
     else
         preserved_untracked_paths="$preserved_untracked_paths $installed_script"
-        log_warn "Preserving untracked $installed_script (not manifest-tracked; rollback may have restored an original that now looks untracked)."
+        if [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$legacy_cleanup_eligible" = "0" ]; then
+            log_warn "CROS_GRAPHICS_REMOVE_UNTRACKED=1 not applied to $installed_script: this invocation is not a positively identified legacy-only first uninstall (previously managed/restored paths cannot be ruled out); preserving $installed_script (not manifest-tracked; rollback may have restored an original that now looks untracked)."
+        else
+            log_warn "Preserving untracked $installed_script (not manifest-tracked; rollback may have restored an original that now looks untracked)."
+        fi
     fi
     if [ "$unit_tracked" = "1" ]; then
         log_info "Preserving $service_file as restored/removed by manifest rollback (tracked for [graphics])."
-    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ]; then
+    elif [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$legacy_cleanup_eligible" = "1" ]; then
         if ! sudo rm -f "$service_file"; then
             log_error "Failed to remove untracked $service_file after successful rollback."
             rc=1
         fi
     else
         preserved_untracked_paths="$preserved_untracked_paths $service_file"
-        log_warn "Preserving untracked $service_file (not manifest-tracked; rollback may have restored an original that now looks untracked)."
+        if [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$legacy_cleanup_eligible" = "0" ]; then
+            log_warn "CROS_GRAPHICS_REMOVE_UNTRACKED=1 not applied to $service_file: this invocation is not a positively identified legacy-only first uninstall (previously managed/restored paths cannot be ruled out); preserving $service_file (not manifest-tracked; rollback may have restored an original that now looks untracked)."
+        else
+            log_warn "Preserving untracked $service_file (not manifest-tracked; rollback may have restored an original that now looks untracked)."
+        fi
     fi
     if [ -n "$preserved_untracked_paths" ]; then
-        log_warn "Untracked graphics files were preserved; remove them manually with 'sudo rm -f$preserved_untracked_paths' or re-run uninstall with CROS_GRAPHICS_REMOVE_UNTRACKED=1 to remove untracked files."
+        if [ "$legacy_cleanup_eligible" = "1" ] && [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" != "1" ]; then
+            log_warn "Untracked graphics files were preserved; remove them manually with 'sudo rm -f$preserved_untracked_paths' or re-run uninstall with CROS_GRAPHICS_REMOVE_UNTRACKED=1 to remove untracked files."
+        else
+            log_warn "Untracked graphics files were preserved; they may be originals restored by manifest rollback. Verify each file manually and remove only installer leftovers with 'sudo rm -f$preserved_untracked_paths'; do NOT use CROS_GRAPHICS_REMOVE_UNTRACKED=1 for these paths on a retry."
+            if [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = "1" ] && [ "$legacy_cleanup_eligible" = "0" ]; then
+                log_info "CROS_GRAPHICS_REMOVE_UNTRACKED=1 was not applied on this invocation because it is not a positively identified legacy-only first uninstall; uninstall provenance is recorded at $provenance_file (previously managed/restored paths cannot be ruled out), so the preserved paths above must be verified manually."
+            fi
+        fi
     fi
 
     # Reload units (restored/removed unit files). Daemon-reload is
@@ -2384,7 +2597,7 @@ uninstall_graphics() {
             fi
         fi
     else
-        log_warn "no captured original service state for chell-cdclk-fix.service; no positive ownership (no service record, no fresh-install unit record, no legacy-cleanup opt-in), so the service was not stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
+        log_warn "no captured original service state for chell-cdclk-fix.service; no positive ownership (no service record, no fresh-install unit record, no eligible legacy-cleanup opt-in on this invocation), so the service was not stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
     fi
     if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
         local regen_rc=0
@@ -2404,6 +2617,11 @@ uninstall_graphics() {
     if [ "$rc" -ne 0 ]; then
         return 1
     fi
+    # Tombstone rationale (#60 round-7 P2): deliberately do NOT clear
+    # the uninstall provenance here. Clearing it on a successful
+    # uninstall would let a second opt-in uninstall on this machine
+    # treat preserved restored originals as eligible legacy files and
+    # delete them. Only a fully successful install clears it.
     log_success "Graphics fix uninstalled."
     return 0
 }
@@ -2418,6 +2636,7 @@ show_help() {
     echo "  --uninstall, -u            Uninstall graphics fix and rollback configs"
     echo "                             Untracked worker/unit files are preserved unless CROS_GRAPHICS_REMOVE_UNTRACKED=1"
     echo "                             that opt-in also stops/disables a legacy unrecorded chell-cdclk-fix.service; without a service record, a fresh-install unit record, or the opt-in, the service is left completely alone"
+    echo "                             the opt-in is honoured only on a positively identified legacy-only first uninstall (no managed records, pending journal, pending regeneration, or uninstall provenance); otherwise it is ignored for possibly-restored originals and manual verification is advised"
     echo "                             an interrupted uninstall with a pending service-state journal is resumed on the next --uninstall (graphics-service-state.pending.json in the manifest dir); service-state side effects are at-least-once (a kill after a successful start re-runs quiesce/post-apply), only the enabled/active booleans converge"
     echo "  --dry-run, -n              Preview without modifying system"
     echo "  --allow-unverified         Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1; install paths only)"
