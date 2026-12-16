@@ -215,6 +215,39 @@ SERVICE_EOF
     log_success "Enabled chell-cdclk-fix.service to automate CDCLK elevation on boot (installed to $installed_script)."
 }
 
+write_pending_uninstall_marker() {
+    # $1=pending marker path $2=content — write a unique same-directory
+    # temp, set mode 0644, then atomically rename over the marker. On any
+    # failure the temp is removed and the previous marker is left intact.
+    local marker="$1" content="$2"
+    local marker_dir tmp="" rc=0
+    if [ -z "${MANIFEST_DIR:-}" ]; then
+        return 1
+    fi
+    marker_dir="${marker%/*}"
+    [ -n "$marker_dir" ] || marker_dir="."
+    sudo mkdir -p "$MANIFEST_DIR" 2> /dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        tmp="$(sudo mktemp -- "$marker_dir/.graphics-uninstall-pending.XXXXXX" 2> /dev/null)" || rc=$?
+    fi
+    if [ "$rc" -eq 0 ] && [ -z "$tmp" ]; then
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        printf '%s\n' "$content" | sudo tee -- "$tmp" > /dev/null 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        sudo chmod 0644 -- "$tmp" 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        sudo mv -f -- "$tmp" "$marker" > /dev/null 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -ne 0 ] && [ -n "$tmp" ]; then
+        sudo rm -f -- "$tmp" 2> /dev/null || true
+    fi
+    return "$rc"
+}
+
 uninstall_graphics() {
     log_section "Uninstalling Graphics Fix (graphics)"
 
@@ -283,12 +316,14 @@ uninstall_graphics() {
     # If the marker cannot be written and marker_content is non-empty
     # we abort BEFORE rollback: continuing would reopen the
     # retry-deletes-originals hazard for failures uncorrelated with
-    # manifest access (e.g. the marker path is a directory). No
-    # service-state mutation has run before this point (the legacy-only
-    # cleanup below is after the marker preflight), so aborting here
-    # leaves the unit state untouched. With nothing tracked/unknown and
-    # no pre-existing entries there is no retry hazard, so a
-    # marker-write failure only warns and continues.
+    # manifest access (e.g. a permissions or disk failure writing or
+    # renaming the temp marker; non-regular marker paths are rejected
+    # earlier by the read preflight). No service-state mutation has run
+    # before this point (the legacy-only cleanup below is after the
+    # marker preflight), so aborting here leaves the unit state
+    # untouched. With nothing tracked/unknown and no pre-existing
+    # entries there is no retry hazard, so a marker-write failure only
+    # warns and continues.
     local pending_marker="${MANIFEST_DIR:-}/graphics-uninstall-pending"
     local preexisting_marker_entries=""
     # Same sudo-aware tri-state for the marker: a root-owned 0700 directory
@@ -302,6 +337,11 @@ uninstall_graphics() {
         case "$marker_absent_rc" in
             0) ;;
             1)
+                if ! sudo test -f "$pending_marker" 2> /dev/null \
+                    || sudo test -L "$pending_marker" 2> /dev/null; then
+                    log_error "Could not read pending-uninstall marker $pending_marker (path is not a regular file or cannot be inspected); cannot read the pending-uninstall state, aborting before rollback. Fix or remove the marker path and rerun the uninstall."
+                    return 1
+                fi
                 local marker_read_rc=0
                 preexisting_marker_entries="$(sudo cat "$pending_marker" 2> /dev/null)" || marker_read_rc=$?
                 if [ "$marker_read_rc" -ne 0 ]; then
@@ -325,18 +365,10 @@ uninstall_graphics() {
 }$CDCLK_SERVICE_FILE"
     fi
     local marker_write_rc=0
-    if [ -z "${MANIFEST_DIR:-}" ]; then
-        marker_write_rc=1
-    fi
-    if [ "$marker_write_rc" -eq 0 ]; then
-        sudo mkdir -p "$MANIFEST_DIR" 2> /dev/null || marker_write_rc=$?
-    fi
-    if [ "$marker_write_rc" -eq 0 ]; then
-        printf '%s\n' "$marker_content" | sudo tee "$pending_marker" > /dev/null 2> /dev/null || marker_write_rc=$?
-    fi
+    write_pending_uninstall_marker "$pending_marker" "$marker_content" || marker_write_rc=$?
     if [ "$marker_write_rc" -ne 0 ]; then
         if [ -n "$marker_content" ]; then
-            log_error "Could not write pending-uninstall marker $pending_marker; cannot record pending-uninstall state for tracked/unknown targets or pre-existing marker entries, aborting before rollback. Fix the marker path/permissions and rerun the uninstall."
+            log_error "Could not write pending-uninstall marker $pending_marker; cannot record pending-uninstall state for tracked/unknown targets or pre-existing marker entries, aborting before rollback. The previous marker (if any) was left intact. Fix the marker path/permissions and rerun the uninstall."
             return 1
         fi
         log_warn "Could not write pending-uninstall marker $pending_marker; continuing uninstall without retry protection for restored originals (fix manifest directory permissions and rerun if the uninstall fails)."

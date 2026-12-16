@@ -15347,6 +15347,66 @@ EOF
     chmod +x "$1/stub/sudo"
 }
 
+write_partial_marker_tee_sudo_stub() {
+    # $1=sandbox — sudo passthrough except `tee`: opens the target, writes
+    # partial bytes, then fails. With the old in-place marker write this
+    # corrupts the marker; with the atomic temp write the previous marker
+    # stays intact and the temp is cleaned up.
+    cat > "$1/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "${1:-}" = "tee" ]; then
+    shift
+    [ "${1:-}" = "--" ] && shift
+    target="${1:-}"
+    if [ -n "$target" ]; then
+        printf 'PARTIAL\n' > "$target" 2> /dev/null || true
+    fi
+    echo "stub sudo: simulated marker write failure after open" >&2
+    exit 1
+fi
+exec "$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+write_failing_marker_mv_sudo_stub() {
+    # $1=sandbox $2=pending marker path — sudo passthrough except `mv`
+    # whose arguments name the marker destination: simulates a rename
+    # failure after the temp was written (cleanup must preserve the old
+    # marker and remove the temp).
+    cat > "$1/stub/sudo" << EOF
+#!/usr/bin/env bash
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "\$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "\${1:-}" = "mv" ]; then
+    case "\$*" in
+        *"$2"*)
+            echo "stub sudo: simulated marker rename failure" >&2
+            exit 1
+            ;;
+    esac
+fi
+exec "\$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
 write_root_escalating_sudo_stub() {
     # $1=sandbox — sudo façade for unprivileged permission-hidden tests:
     # non-systemctl commands run through real sudo -n (so path_absent /
@@ -15588,6 +15648,31 @@ run_real_graphics_capture() {
         LOG_FILE="$sandbox/log.txt" \
         PATH="$sandbox/stub:$PATH" \
         bash "$REPO_ROOT/scripts/fix-graphics.sh" "$@" > "$outfile" 2>&1 || rc=$?
+    set -e
+    echo "$rc"
+}
+
+run_real_graphics_capture_bounded() {
+    # $1=sandbox $2=outfile $3=seconds, remaining args go to
+    # fix-graphics.sh; bounded variant for FIFO/non-regular marker tests.
+    local sandbox="$1" outfile="$2" seconds="$3"
+    shift 3
+    local rc=0
+    set +e
+    env -u CHELL_SHARED_MODPROBE_TARGET -u CHELL_SHARED_WP_SUSPEND_TARGET -u DRY_RUN \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 \
+        CROS_ENABLEMENT_ALLOWED_PREFIXES="$sandbox/" \
+        CROS_ENABLEMENT_MODPROBE_TARGET="$sandbox/etc/modprobe.d/99-hp-chell-power.conf" \
+        CROS_ENABLEMENT_WP_SUSPEND_TARGET="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" \
+        CROS_ENABLEMENT_GRUB_FILE="$sandbox/etc/default/grub" \
+        CROS_ENABLEMENT_CMDLINE_FILE="$sandbox/cmdline" \
+        CROS_ENABLEMENT_CDCLK_SERVICE_FILE="$sandbox/etc/systemd/system/chell-cdclk-fix.service" \
+        CROS_ENABLEMENT_CDCLK_SCRIPT_FILE="$sandbox/usr-local-bin/chell-cdclk-fix.sh" \
+        LOG_FILE="$sandbox/log.txt" \
+        PATH="$sandbox/stub:$PATH" \
+        timeout "$seconds" bash "$REPO_ROOT/scripts/fix-graphics.sh" "$@" > "$outfile" 2>&1 || rc=$?
     set -e
     echo "$rc"
 }
@@ -16269,10 +16354,11 @@ EOF
 
 # ---------------------------------------------------------------------------
 # 174. real graphics uninstall with the pending-uninstall marker path
-#     pre-created as a directory: the marker write fails while tracked
-#     service/script targets are at stake, so the uninstall must abort
-#     BEFORE rollback — rc!=0, no success line, records and CUSTOM
-#     files untouched (rollback never ran)
+#     pre-created as a directory: non-regular marker preflight rejects it
+#     while tracked service/script targets are at stake, so the uninstall
+#     aborts BEFORE rollback — rc!=0, no success line, records and CUSTOM
+#     files untouched (rollback never ran). #209 covers actual write and
+#     rename failures with an atomically preserved previous marker.
 # ---------------------------------------------------------------------------
 test_graphics_real_uninstall_marker_write_failure_aborts() {
     local sandbox
@@ -18248,6 +18334,104 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 209. atomic pending-marker write: a partial temp write or failed rename
+#      leaves the previous marker byte-identical, cleans the temp, and
+#      aborts before rollback/service mutation; restoring normal sudo and
+#      rerunning succeeds while preserving restored originals.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_marker_atomic_write_failure_retry() {
+    local mode sandbox rc service_file script_file marker
+    for mode in partial mv; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 1
+        service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        marker="$sandbox/manifest/graphics-uninstall-pending"
+        mkdir -p "$(dirname "$script_file")"
+        printf 'ORIGINAL SERVICE\n' > "$service_file"
+        printf 'ORIGINAL SCRIPT\n' > "$script_file"
+        printf '%s\n%s\n' "$service_file" "$script_file" > "$marker"
+        cp "$marker" "$sandbox/marker.before"
+        case "$mode" in
+            partial) write_partial_marker_tee_sudo_stub "$sandbox" ;;
+            mv) write_failing_marker_mv_sudo_stub "$sandbox" "$marker" ;;
+        esac
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#209 ($mode): failed marker atomic write rc must be nonzero (rc=$rc)"; fi
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#209 ($mode): no success line after failed marker write"
+        assert_contains "Could not write pending-uninstall marker" "$(cat "$sandbox/out.txt")" "#209 ($mode): marker write failure is reported"
+        assert_contains "previous marker (if any) was left intact" "$(cat "$sandbox/out.txt")" "#209 ($mode): error states previous marker was preserved"
+        assert_file_unchanged "$marker" "$sandbox/marker.before" "#209 ($mode): previous marker remains byte-identical"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): restored service original untouched"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): restored script original untouched"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#209 ($mode): unit state untouched after marker failure"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): no service mutation after marker failure"
+        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): failed marker write cleans up its temp file"
+
+        write_generic_sudo_stub "$sandbox"
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        assert_eq "0" "$rc" "#209 ($mode): retry with normal sudo succeeds"
+        assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#209 ($mode): retry reports success"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): retry keeps restored service original"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): retry keeps restored script original"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#209 ($mode): retry keeps unit state unchanged"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): retry performs no service mutation"
+        if [ ! -e "$marker" ]; then ok; else fail "#209 ($mode): successful retry clears the pending marker"; fi
+        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): successful retry leaves no marker temp"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 210. non-regular/symlink marker preflight: directory, FIFO, and symlink
+#      marker paths are rejected before rollback/cat (FIFO bounded by
+#      timeout), keeping files, marker path, and unit state untouched.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_marker_nonregular_preflight() {
+    local kind sandbox rc service_file script_file marker
+    for kind in directory fifo symlink; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 1
+        service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        marker="$sandbox/manifest/graphics-uninstall-pending"
+        mkdir -p "$(dirname "$script_file")"
+        printf 'ORIGINAL SERVICE\n' > "$service_file"
+        printf 'ORIGINAL SCRIPT\n' > "$script_file"
+        case "$kind" in
+            directory) mkdir -p "$marker" ;;
+            fifo) mkfifo "$marker" ;;
+            symlink)
+                printf 'SYMLINK TARGET\n' > "$sandbox/marker.target"
+                ln -s "$sandbox/marker.target" "$marker"
+                ;;
+        esac
+
+        rc="$(run_real_graphics_capture_bounded "$sandbox" "$sandbox/out.txt" 15 --uninstall)"
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok; else fail "#210 ($kind): non-regular marker must fail without hanging (rc=$rc)"; fi
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#210 ($kind): no success line"
+        assert_contains "Could not read pending-uninstall marker" "$(cat "$sandbox/out.txt")" "#210 ($kind): preflight error names the unreadable marker"
+        assert_contains "not a regular file" "$(cat "$sandbox/out.txt")" "#210 ($kind): preflight rejects non-regular/symlink marker path"
+        assert_contains "aborting before rollback" "$(cat "$sandbox/out.txt")" "#210 ($kind): error states abort before rollback"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#210 ($kind): service file untouched"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#210 ($kind): script file untouched"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#210 ($kind): unit state untouched"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#210 ($kind): no service mutation"
+        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#210 ($kind): no marker temp created"
+        case "$kind" in
+            directory) if [ -d "$marker" ]; then ok; else fail "#210 (directory): marker directory preserved"; fi ;;
+            fifo) if [ -p "$marker" ]; then ok; else fail "#210 (fifo): marker FIFO preserved"; fi ;;
+            symlink)
+                if [ -L "$marker" ]; then ok; else fail "#210 (symlink): marker symlink preserved"; fi
+                assert_eq "SYMLINK TARGET" "$(cat "$sandbox/marker.target")" "#210 (symlink): marker target unchanged"
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -18466,6 +18650,8 @@ run_test test_preview_mixed_malformed_groups_partial_parity
 run_test test_preview_service_group_nul_safety
 run_test test_owner_field_consistency_validation_and_writers
 run_test test_owner_field_consistency_rollback_preview
+run_test test_graphics_real_uninstall_marker_atomic_write_failure_retry
+run_test test_graphics_real_uninstall_marker_nonregular_preflight
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
