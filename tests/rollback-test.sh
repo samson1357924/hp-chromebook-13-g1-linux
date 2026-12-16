@@ -14408,11 +14408,8 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
-# 146. preview per-record isolation: a high-surrogate co-owner in an
-#      otherwise valid shared record crashes the shared-kept print (join
-#      of remaining owners). It must be isolated (UnicodeEncodeError note)
-#      with explicit unknown-outcome wording while the sibling previews,
-#      mutating nothing, without fatal wording.
+# 146. A surrogate owner is escaped in both preview and release logs.
+#      Logging cannot make the real rollback append a duplicate record.
 # ---------------------------------------------------------------------------
 test_preview_high_surrogate_coowner_isolation() {
     local sandbox manifest rc
@@ -14442,9 +14439,7 @@ EOF
         rollback_component "demo"
     ')"
     assert_eq "0" "$rc" "#146: dry-run surrogate-co-owner preview succeeds (rc=0)"
-    assert_contains "unpreviewable record (UnicodeEncodeError)" "$(cat "$sandbox/out.txt")" "#146: dry-run isolates the surrogate co-owner record as unpreviewable"
-    assert_contains "attributed to demo: the real rollback outcome for this record is unknown" "$(cat "$sandbox/out.txt")" "#146: dry-run reports the unexpected preview error's outcome as unknown"
-    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#146: dry-run still describes possible partial rollback for siblings"
+    assert_contains '\ud800x' "$(cat "$sandbox/out.txt")" "#146: dry-run safely escapes owner"
     assert_contains "Dry-run rollback preview: shared record $sandbox/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#146: dry-run still previews the valid shared sibling"
     assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview does not use the fatal-before-modifying wording"
     assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview does not use the fatal corrupt wording"
@@ -14452,6 +14447,15 @@ EOF
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#146: dry-run leaves the manifest byte-identical"
     assert_file_unchanged "$sandbox/etc/surrogate-shared.conf" "$sandbox/surrogate.before" "#146: dry-run leaves the surrogate-shared file unchanged"
     assert_file_unchanged "$sandbox/etc/shared.conf" "$sandbox/shared.before" "#146: dry-run leaves the shared file unchanged"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq "0" "$rc" "#146: real owner release succeeds"
+    assert_contains '\ud800x' "$(cat "$sandbox/real.txt")" "#146: real release safely escapes owner"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#146: logging did not duplicate a record"
+    assert_eq '["\ud800x"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["records"][0]["components"]))' "$manifest")" "#146: real rollback releases only demo"
+    assert_file_unchanged "$sandbox/etc/surrogate-shared.conf" "$sandbox/surrogate.before" "#146: real release does not touch file"
 }
 
 # ---------------------------------------------------------------------------
@@ -15652,6 +15656,7 @@ run_real_graphics_capture() {
         CROS_ENABLEMENT_WP_SUSPEND_TARGET="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" \
         CROS_ENABLEMENT_GRUB_FILE="$sandbox/etc/default/grub" \
         CROS_ENABLEMENT_CMDLINE_FILE="$sandbox/cmdline" \
+        CROS_GRAPHICS_VENDOR_UNIT_DIRS="$sandbox/vendor" \
         CROS_ENABLEMENT_CDCLK_SERVICE_FILE="$sandbox/etc/systemd/system/chell-cdclk-fix.service" \
         CROS_ENABLEMENT_CDCLK_SCRIPT_FILE="$sandbox/usr-local-bin/chell-cdclk-fix.sh" \
         LOG_FILE="$sandbox/log.txt" \
@@ -15677,6 +15682,7 @@ run_real_graphics_capture_bounded() {
         CROS_ENABLEMENT_WP_SUSPEND_TARGET="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" \
         CROS_ENABLEMENT_GRUB_FILE="$sandbox/etc/default/grub" \
         CROS_ENABLEMENT_CMDLINE_FILE="$sandbox/cmdline" \
+        CROS_GRAPHICS_VENDOR_UNIT_DIRS="$sandbox/vendor" \
         CROS_ENABLEMENT_CDCLK_SERVICE_FILE="$sandbox/etc/systemd/system/chell-cdclk-fix.service" \
         CROS_ENABLEMENT_CDCLK_SCRIPT_FILE="$sandbox/usr-local-bin/chell-cdclk-fix.sh" \
         LOG_FILE="$sandbox/log.txt" \
@@ -18413,7 +18419,12 @@ test_graphics_real_uninstall_marker_atomic_write_failure_retry() {
         assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): retry keeps restored script original"
         assert_graphics_systemd_state "$sandbox" 1 1 1 "#209 ($mode): retry keeps unit state unchanged"
         assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): retry performs no service mutation"
-        if [ ! -e "$marker" ]; then ok; else fail "#209 ($mode): successful retry clears the pending marker"; fi
+        assert_file_unchanged "$marker" "$sandbox/marker.before" "#209 ($mode): missing manifest requires durable protection"
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/repeat.txt" --uninstall)"
+        assert_eq "0" "$rc" "#209 ($mode): protected repeat succeeds"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): repeat keeps original service"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): repeat keeps original script"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): repeat does not mutate restored service"
         assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): successful retry leaves no marker temp"
     done
 }
@@ -18799,6 +18810,98 @@ stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#218: 
 }
 
 # ---------------------------------------------------------------------------
+# A successful partial rollback can leave an out-of-scope graphics
+# co-owner, while the other shared target is released to power only.
+test_graphics_uninstall_remaining_ownership() {
+    local sandbox outside rc
+    make_sandbox sandbox
+    make_sandbox outside
+    setup_graphics_harness_stateful "$sandbox"
+    local retained="$sandbox/etc/retained" released="$sandbox/etc/released"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    printf 'USER FILE\n' > "$outside/user"
+    ln -s "$outside/user" "$retained"
+    printf 'SHARED\n' > "$released"
+    cat > "$sandbox/manifest/install-manifest.json" << EOF
+{"records":[
+  {"target":"$retained","component":"power","components":["power","graphics"],"was_existing":false},
+  {"target":"$released","component":"graphics","components":["graphics","power"],"was_existing":false}
+]}
+EOF
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "retained graphics ownership fails uninstall"
+    assert_contains "Retained graphics ownership" "$(cat "$sandbox/out.txt")" "scope failure names retained ownership"
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "scope skip suppresses success"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$released")" "properly released co-owner is not counted"
+    if [ -f "$marker" ] && [ -L "$retained" ]; then ok; else fail "scope skip retains marker and symlink"; fi
+    rm "$retained"
+    printf 'REPAIRED\n' > "$retained"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/retry.txt" --uninstall)"
+    assert_eq "0" "$rc" "scope repair permits successful retry"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$retained")" "retry releases only graphics"
+    assert_eq "USER FILE" "$(cat "$outside/user")" "scope retry preserves external file"
+    if [ ! -e "$marker" ]; then ok; else fail "scope retry clears marker"; fi
+}
+
+test_graphics_uninstall_alternate_unit() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    mkdir -p "$sandbox/vendor" "$sandbox/usr-local-bin"
+    printf 'VENDOR\n' > "$sandbox/vendor/chell-cdclk-fix.service"
+    printf 'LOCAL\n' > "$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    printf 'WORKER\n' > "$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    seed_older_graphics_created_manifest "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "same-name vendor service blocks teardown without a service baseline"
+    assert_contains "alternate unit" "$(cat "$sandbox/out.txt")" "vendor unit is identified"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "vendor service not stopped or disabled"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "vendor unit state unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before" "ambiguous unit keeps all records"
+    assert_eq "LOCAL" "$(cat "$sandbox/etc/systemd/system/chell-cdclk-fix.service")" "ambiguous unit keeps local file"
+    assert_eq "WORKER" "$(cat "$sandbox/usr-local-bin/chell-cdclk-fix.sh")" "ambiguous unit keeps worker"
+    if [ -f "$sandbox/manifest/graphics-uninstall-pending" ]; then ok; else fail "ambiguous unit keeps marker"; fi
+}
+
+test_graphics_uninstall_recorded_teardown_retry() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/install.txt" --install-service)"
+    assert_eq "0" "$rc" "tracked teardown fixture captures disabled/inactive baseline"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    : > "$sandbox/systemd/stop_fail"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/stop.txt" --uninstall)"
+    assert_eq "1" "$rc" "failed stop aborts before removing tracked files"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "failed stop retains both file records"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "failed stop retains baseline"
+    if [ -f "$sandbox/etc/systemd/system/chell-cdclk-fix.service" ] && [ -x "$sandbox/usr-local-bin/chell-cdclk-fix.sh" ] && [ -f "$marker" ]; then ok; else fail "failed stop retains unit, executable and marker"; fi
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/all.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rollback_component all
+    ')"
+    assert_eq "1" "$rc" "full rollback also aborts on failed CDCLK stop"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "full rollback retains graphics file records"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "full rollback keeps baseline for retry"
+    if [ -f "$sandbox/etc/systemd/system/chell-cdclk-fix.service" ] && [ -x "$sandbox/usr-local-bin/chell-cdclk-fix.sh" ]; then ok; else fail "full rollback retains unit and executable on failed stop"; fi
+    rm "$sandbox/systemd/stop_fail"
+    : > "$sandbox/systemd/daemon_reload_fail"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/reload.txt" --uninstall)"
+    assert_eq "1" "$rc" "failed final reload fails uninstall"
+    assert_contains "daemon-reload failed" "$(cat "$sandbox/reload.txt")" "failed final reload is visible"
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/reload.txt")" "failed reload suppresses success"
+    if [ -f "$marker" ]; then ok; else fail "failed reload retains marker"; fi
+    rm "$sandbox/systemd/daemon_reload_fail"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/retry.txt" --uninstall)"
+    assert_eq "0" "$rc" "repaired manager completes uninstall"
+    if [ ! -e "$marker" ]; then ok; else fail "successful reload clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -19027,6 +19130,9 @@ run_test test_graphics_real_uninstall_legacy_teardown_failure_stateful
 run_test test_graphics_real_uninstall_old_manifest_already_disabled_stateful
 run_test test_graphics_real_uninstall_old_manifest_query_unknown_stateful
 run_test test_graphics_real_uninstall_old_manifest_permission_hidden_stateful
+run_test test_graphics_uninstall_remaining_ownership
+run_test test_graphics_uninstall_alternate_unit
+run_test test_graphics_uninstall_recorded_teardown_retry
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"

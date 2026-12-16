@@ -384,7 +384,16 @@ disabled／absent 且 inactive／absent 才算成功（失敗、狀態未知，�
 設定 0644，成功後才以原子 rename 覆蓋 marker；寫入或替換失敗／中斷會保留先前
 marker，非一般檔案或 symlink 的 marker 路徑會在 rollback 前被拒絕。失敗的嘗試會保留
 pending-uninstall marker（`/var/lib/cros-enablement/graphics-uninstall-pending`），
-讓重試時保留已還原的原始檔；只有完全成功的解除安裝才會清除它。
+讓重試時保留已還原的原始檔。若 manifest 遺失，非空的 marker 會持續保護這些
+原始檔，即使多次執行解除安裝也不會清除。
+
+兩種舊版清理流程都會先檢查其他 systemd unit 目錄。若有同名 unit 或無法完成
+檢查，解除安裝會保留服務狀態與檔案。請先確認原始服務設定並復原其基線記錄，
+再重試。已追蹤的 CDCLK 服務若停用或停止失敗，也會保留 unit 與執行腳本。
+若 rollback 後仍有檔案由 graphics 持有（例如 symlink 指向允許範圍外），
+或最後的 `systemctl daemon-reload` 失敗，圖形解除安裝會回報錯誤。請先修正
+路徑或 systemd 錯誤，再執行 `bash ./scripts/fix-graphics.sh --uninstall`。
+若共用檔案只剩其他元件持有，則視為成功釋放。
 
 `bash ./scripts/fix-graphics.sh` 在沒有已驗證的服務狀態基線時拒絕啟用
 `chell-cdclk-fix.service`：它會在寫入 unit 後執行 `systemctl daemon-reload`、

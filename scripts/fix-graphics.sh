@@ -256,6 +256,35 @@ graphics_service_teardown_checked() {
     # requires strict queries confirming disabled/absent + inactive/absent.
     local unit="chell-cdclk-fix.service"
     local enabled_state active_state disable_rc=0 stop_rc=0
+    # A local unit may shadow a pre-existing service of the same name.
+    # Without a baseline we cannot undo a stop/disable by name.
+    local -a unit_dirs=(
+        /etc/systemd/system.control /run/systemd/system.control
+        /run/systemd/transient /run/systemd/generator.early
+        /etc/systemd/system.attached /run/systemd/system /run/systemd/system.attached
+        /run/systemd/generator /usr/local/lib/systemd/system
+        /usr/lib/systemd/system /lib/systemd/system /run/systemd/generator.late
+    )
+    if [ -n "${CROS_GRAPHICS_VENDOR_UNIT_DIRS:-}" ]; then
+        read -r -a unit_dirs <<< "$CROS_GRAPHICS_VENDOR_UNIT_DIRS"
+    fi
+    if ! sudo python3 - "$unit" "${unit_dirs[@]}" << 'PY'; then
+import os, sys
+for directory in sys.argv[2:]:
+    path = os.path.join(directory, sys.argv[1])
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        continue
+    except OSError as error:
+        print(f"Cannot inspect alternate unit {path}: {error}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Found alternate unit {path}", file=sys.stderr)
+    sys.exit(1)
+PY
+        log_error "Cannot rule out an alternate definition of $unit without a service baseline. Leaving service state, files and records intact. Verify the original unit and restore its baseline before retrying."
+        return 1
+    fi
     enabled_state="$(systemctl_query_state is-enabled "$unit")"
     active_state="$(systemctl_query_state is-active "$unit")"
     if { [ "$enabled_state" = "disabled" ] || [ "$enabled_state" = "absent" ]; } \
@@ -292,10 +321,11 @@ uninstall_graphics() {
     # without touching anything. log_error may itself be undefined when
     # the logger failed to load, hence the printf fallback.
     if ! command -v manifest_has_target > /dev/null 2>&1 \
+        || ! command -v manifest_verify_component_released > /dev/null 2>&1 \
         || ! command -v manifest_unit_teardown_state > /dev/null 2>&1 \
         || ! command -v systemctl_query_state > /dev/null 2>&1 \
         || ! command -v rollback_component > /dev/null 2>&1; then
-        local _uninstall_lib_msg="lib/backup.sh failed to load or is incomplete (manifest_has_target/manifest_unit_teardown_state/systemctl_query_state/rollback_component unavailable); refusing to uninstall graphics without rollback coverage. Repair the checkout and rerun the uninstall."
+        local _uninstall_lib_msg="lib/backup.sh failed to load or is incomplete (manifest_has_target/manifest_verify_component_released/manifest_unit_teardown_state/systemctl_query_state/rollback_component unavailable); refusing to uninstall graphics without rollback coverage. Repair the checkout and rerun the uninstall."
         log_error "$_uninstall_lib_msg" || printf 'ERROR: %s\n' "$_uninstall_lib_msg" >&2
         return 1
     fi
@@ -472,6 +502,11 @@ $CDCLK_SERVICE_FILE
         return "$rollback_rc"
     fi
 
+    if [ "$manifest_present" -eq 1 ] && ! manifest_verify_component_released graphics; then
+        log_error "Graphics uninstall incomplete: could not verify release of all graphics records. Check retained targets and rollback scope in $MANIFEST_FILE, then rerun the uninstall."
+        return 1
+    fi
+
     # Fallback cleanup for files that were untracked before rollback
     # (e.g. left behind by old manifests with no record), absent from
     # the pre-existing pending marker, and with NO install manifest
@@ -520,18 +555,20 @@ $CDCLK_SERVICE_FILE
         unknown=1
         log_warn "Could not confirm whether $CDCLK_SERVICE_FILE is tracked (manifest check rc=$service_tracked_rc); leaving it in place."
     fi
-    sudo systemctl daemon-reload 2> /dev/null || true
+    if ! sudo systemctl daemon-reload; then
+        log_error "Graphics uninstall incomplete: systemctl daemon-reload failed. Fix the systemd error and rerun the uninstall."
+        return 1
+    fi
     if [ "$unknown" -ne 0 ]; then
         log_error "Graphics uninstall incomplete: some script/service files were left in place because their tracked-ness could not be confirmed or they could not be removed. Fix the install manifest (see warnings above) and rerun the uninstall."
         return 1
     fi
-    # Full success only: clear the pending marker before reporting it.
-    # Guarded on MANIFEST_DIR so an empty value cannot turn this into
-    # "rm -f /graphics-uninstall-pending". A clear failure only warns:
-    # a stale marker is the fail-safe direction (a future retry leaves
-    # restored originals in place rather than deleting them), so the
-    # success result is unchanged.
-    if [ -n "${MANIFEST_DIR:-}" ] && ! sudo rm -f "$pending_marker" 2> /dev/null; then
+    # If the manifest disappeared after a partial rollback, the marker is
+    # now the only evidence that these files may be restored originals.
+    # Keep it across every repeat until a manifest protects them again.
+    if [ "$manifest_present" -eq 0 ] && [ -n "$marker_content" ]; then
+        log_info "Keeping $pending_marker to protect restored originals while the manifest is missing."
+    elif [ -n "${MANIFEST_DIR:-}" ] && ! sudo rm -f "$pending_marker" 2> /dev/null; then
         log_warn "Could not clear pending-uninstall marker $pending_marker; a stale marker remains, which only makes a future uninstall retry leave restored originals in place. Remove it manually or rerun the uninstall."
     fi
     log_success "Graphics fix uninstalled."

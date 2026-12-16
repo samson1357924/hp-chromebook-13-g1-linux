@@ -481,7 +481,19 @@ after a successful write; a failed or interrupted rewrite leaves the previous
 marker intact, and a non-regular or symlink marker path is rejected before
 rollback. A failed attempt retains the pending-uninstall marker
 (`/var/lib/cros-enablement/graphics-uninstall-pending`) so a retry leaves
-restored originals in place; only a fully successful uninstall clears it.
+restored originals in place. If the manifest is missing, a non-empty marker
+continues protecting these originals across repeated uninstalls.
+
+Both legacy teardown paths first check the other systemd unit directories.
+If a same-name unit exists there or the check fails, uninstall leaves the
+unit and files untouched. Check the original service policy and recover its
+recorded baseline before retrying. A failed stop or disable of a tracked
+CDCLK service also keeps the unit and worker for retry. Graphics uninstall
+returns an error if any file still has a graphics owner after rollback
+(for example, a symlink outside the allowed scope) or if the final
+`systemctl daemon-reload` fails. Correct the path or systemd error and
+rerun `bash ./scripts/fix-graphics.sh --uninstall`. A shared file that now
+belongs only to another component counts as successfully released.
 
 `bash ./scripts/fix-graphics.sh` refuses to enable the
 `chell-cdclk-fix.service` without a verified service-state baseline: it runs

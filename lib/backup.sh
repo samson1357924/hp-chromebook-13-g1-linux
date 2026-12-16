@@ -1224,6 +1224,21 @@ sys.exit(state)
     esac
 }
 
+manifest_verify_component_released() {
+    # Scope skips are non-fatal for generic rollback. A caller promising a
+    # complete uninstall must also verify ownership after persistence.
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+data = load_or_exit(sys.argv[1])
+component = sys.argv[2]
+for record in data.get("records", []):
+    if not isinstance(record, dict):
+        sys.exit(2)
+    if component in components_owners(record):
+        print("Retained", component, "ownership of", repr(record.get("target")), file=sys.stderr)
+        sys.exit(1)
+' "$MANIFEST_FILE" "$1"
+}
+
 manifest_unit_teardown_state() {
     # $1=target $2=component $3=unit — read-only classification of the
     # graphics unit-file teardown fallback for older/partial manifests:
@@ -2340,7 +2355,7 @@ for rec_index, rec in enumerate(records):
             print(f"Dry-run rollback preview: legacy shared record {target} would be KEPT via materialized co-owner {materialized_counterpart} (evidence: {materialized_evidence}); a real rollback would release {target_comp} without touching the file.")
             continue
         if remaining_owners:
-            remaining_str = ", ".join(remaining_owners)
+            remaining_str = ", ".join(safe_label(owner) for owner in remaining_owners)
             print(f"Dry-run rollback preview: shared record {target} would be KEPT for other owners ({remaining_str}) after releasing {target_comp}; the file would be left in place.")
             continue
         # Valid non-shared record: predict the read-only filesystem outcome
@@ -2923,6 +2938,12 @@ for svc in services:
                     failed = True
                     report_systemctl_failure("stop", name, result)
         if failed:
+            # Keep the unit and its executable together if the graphics
+            # installer cannot quiesce the service. Retry the same service
+            # baseline before consuming files on a later uninstall.
+            if svc_comp == "graphics" and name == "chell-cdclk-fix.service":
+                print("  [FAILED] CDCLK service teardown failed; retaining graphics files and records for retry.", file=sys.stderr)
+                sys.exit(1)
             service_failures += 1
             remaining_services.append(svc)
             continue
@@ -3159,9 +3180,11 @@ for rec_index, rec in enumerate(records):
             released = dict(rec)
             released["components"] = remaining_owners
             released["component"] = remaining_owners[0]
-            remaining_records.append(released)
-            remaining_str = ", ".join(remaining_owners)
+            # Logging an unencodable owner must neither interrupt a valid
+            # release nor make the exception handler retain a second copy.
+            remaining_str = ", ".join(repr(o) if _path_unusable(o) else o for o in remaining_owners)
             print(f"  [KEPT SHARED FILE] {target}: still owned by {remaining_str} after releasing {target_comp}; leaving file in place.")
+            remaining_records.append(released)
             continue
         if not os.path.lexists(target):
             if not was_existing:
