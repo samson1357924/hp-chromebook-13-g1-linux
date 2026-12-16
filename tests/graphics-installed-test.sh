@@ -2105,7 +2105,7 @@ assert_run_contains "detector rc=2" "9h unparseable manifest detector rc reporte
 assert_rollback_absent "9h unparseable manifest must abort before rollback"
 assert_stub_absent "9h unparseable manifest must abort before any systemctl/sudo call"
 assert_pending_marker_absent "9h detector abort precedes the marker write"
-assert_journal_absent "9h capture abort happens before derivation/journal write"
+assert_journal_absent "9h detector abort happens before derivation/journal write"
 
 # 9i Sibling preservation (extra): a successful uninstall consumes
 #    only the graphics manifest entries (stub rollback, modelling the
@@ -4492,7 +4492,7 @@ assert_stub_not_contains "install -Dm755" "14m2 manifest FIFO worker NOT install
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "14m2 manifest FIFO no success claim"
 rm -f "$MANIFEST_JSON_FILE"
 
-# 14m3 Manifest FIFO on uninstall precapture: the stub tracked
+# 14m3 Manifest FIFO at uninstall detector snapshot: the stub tracked
 #     gate does not open the manifest, so the script detector
 #     snapshot's lstat/isfile guard is what must refuse (rc2)
 #     bounded instead of opening the FIFO and hanging.
@@ -4503,12 +4503,12 @@ rm -f "$MANIFEST_JSON_FILE"
 mkfifo "$MANIFEST_JSON_FILE"
 RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
-assert_run_rc 1 "14m3 manifest FIFO uninstall precapture aborts bounded rc1 (not timeout)"
+assert_run_rc 1 "14m3 manifest FIFO uninstall detector snapshot aborts bounded rc1 (not timeout)"
 assert_run_contains "cannot verify whether graphics records are present at uninstall start" "14m3 manifest FIFO detector rc2 wording (snapshot precedes marker/capture)"
 assert_run_contains "detector rc=2" "14m3 manifest FIFO detector rc reported"
 assert_rollback_absent "14m3 manifest FIFO: no rollback"
 assert_pending_marker_absent "14m3 detector abort precedes the marker write"
-assert_journal_absent "14m3 capture abort precedes journal write"
+assert_journal_absent "14m3 detector abort precedes journal write"
 rm -f "$MANIFEST_JSON_FILE"
 
 # 14m4 Journal dangling symlink on owned uninstall: the read must
@@ -4973,7 +4973,7 @@ fi
 #     an uninstall, and gates the opt-in to positively identified
 #     legacy-only first uninstalls only. Genuine legacy cases (7c
 #     opt-in, 9n opt-in, 7f) gained assert_provenance_absent pins in
-#     place (16e); 11f gained an exists pin.
+#     place (no standalone 16e section); 11f gained an exists pin.
 # ---------------------------------------------------------------------------
 
 # 16a Owned/journal retry: attempt 1 retains the grub record (the

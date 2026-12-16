@@ -355,7 +355,9 @@ graphics_manifest_file() {
 # manifest dir. Falls back to direct python3 when sudo cannot
 # confirm existence; the lstat guard below fails closed there
 # (ENOENT absent; PermissionError/other OSError corrupt), never
-# a silent absent on EACCES.
+# a silent absent on EACCES -- including a truly absent file in an
+# unsearchable dir when sudo existence tests cannot confirm it
+# (fail-closed rc3 there, never false-absent).
 graphics_capture_manifest_service_state() {
     local manifest_file="$1"
     local target_service_file="$2"
@@ -615,11 +617,14 @@ PYEOF
 # Exit 0 (no output) when no graphics record remains or the manifest
 # is absent (lstat FileNotFoundError only). Exit 2 when the manifest
 # cannot be trusted: it is unstat-able (PermissionError/other OSError),
-# lexists but is not a regular file, is unparseable, is
+# lstats but is not a regular file, is unparseable, is
 # not a dict, its records value is not a list, or a graphics record's
 # target is not a non-empty string (fail closed: the caller must not
-# claim completion on an unverifiable manifest). Runner selection
-# copied from graphics_capture_manifest_service_state above.
+# claim completion on an unverifiable manifest; the fallback direct
+# python likewise cannot prove absence in an unsearchable dir
+# (lstat EACCES -> exit 2), including a truly absent file there
+# when sudo cannot confirm existence). Runner selection copied
+# from graphics_capture_manifest_service_state above.
 graphics_retained_graphics_records() {
     local manifest_file=""
     manifest_file="$(graphics_manifest_file)"
@@ -1741,6 +1746,9 @@ uninstall_graphics() {
         # writes nothing, but its preserve preview must not suggest
         # the legacy opt-in when a provenance tombstone shows a
         # previously managed uninstall may have restored originals.
+        # (Preview suffix is provenance-gated only; full eligibility
+        # additionally needs journal/records/tracked absence, which
+        # a real run recomputes.)
         local dryrun_preserve_suffix="(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
         if graphics_uninstall_provenance_exists; then
             dryrun_preserve_suffix="(legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification)"
@@ -2076,6 +2084,10 @@ uninstall_graphics() {
     # no tombstone, journal, pending regeneration, tracked flag,
     # graphics record at start, or captured service/unit record.
     # Anything else may be a retry over restored originals.
+    # Residual: state left by pre-tombstone code in consumed-all form
+    # (no tombstone/journal/marker/records) is indistinguishable from
+    # genuine legacy -- a one-time upgrade residual; new code always
+    # writes the tombstone before any rollback consumption.
     local legacy_cleanup_eligible=0
     if [ "$provenance_preexists" = "0" ] && [ "$journal_loaded" = "0" ] && [ "$pending_regen_preexists" = "0" ] && [ "$worker_tracked" = "0" ] && [ "$unit_tracked" = "0" ] && [ "$grub_tracked" = "0" ] && [ "$records_at_start_present" = "0" ] && [ "$detector_rc" = "0" ] && [ "$svc_record_present" = "0" ] && [ "$unit_record_present" = "0" ]; then
         legacy_cleanup_eligible=1
@@ -2358,7 +2370,8 @@ uninstall_graphics() {
     # sudo rm restored originals merely because they now look
     # untracked. Removal of untracked files (legacy installs predating
     # the manifest) requires the explicit CROS_GRAPHICS_REMOVE_UNTRACKED=1
-    # opt-in; an rm failure then accumulates into rc and the run still
+    # opt-in on an eligible legacy-only invocation; an rm failure then
+    # accumulates into rc and the run still
     # continues to daemon-reload/regeneration instead of aborting early.
     local rc=0
     local preserved_untracked_paths=""
@@ -2634,7 +2647,7 @@ show_help() {
     echo "  --cycle-dpms-if-needed     Trigger DPMS cycle only if CDCLK < 400 MHz"
     echo "  --install-service          Install persistent CDCLK auto-fix service"
     echo "  --uninstall, -u            Uninstall graphics fix and rollback configs"
-    echo "                             Untracked worker/unit files are preserved unless CROS_GRAPHICS_REMOVE_UNTRACKED=1"
+    echo "                             Untracked worker/unit files are preserved unless CROS_GRAPHICS_REMOVE_UNTRACKED=1 (eligible legacy-only first uninstall only; see below)"
     echo "                             that opt-in also stops/disables a legacy unrecorded chell-cdclk-fix.service; without a service record, a fresh-install unit record, or the opt-in, the service is left completely alone"
     echo "                             the opt-in is honoured only on a positively identified legacy-only first uninstall (no managed records, pending journal, pending regeneration, or uninstall provenance); otherwise it is ignored for possibly-restored originals and manual verification is advised"
     echo "                             an interrupted uninstall with a pending service-state journal is resumed on the next --uninstall (graphics-service-state.pending.json in the manifest dir); service-state side effects are at-least-once (a kill after a successful start re-runs quiesce/post-apply), only the enabled/active booleans converge"
