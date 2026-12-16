@@ -1849,34 +1849,108 @@ rollback_component() {
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
-        # Dry-run policy (mirrors backup_file_manifest_aware): a corrupt
-        # or unreadable manifest warns loudly but neither aborts the
-        # preview nor mutates anything; a real rollback would fail before
-        # touching any file. Validation tries plain python3 first and falls
-        # back to sudo -n, so a valid world-readable manifest does not warn
-        # just because sudo is unavailable. Per-record outcomes are
-        # classified as in the real records loop (services first and
-        # isolated per record): structural/whole-schema corruption is fatal
-        # (rc=2, main warning text), while previewable per-record shapes
-        # (malformed components, non-object entries, bad/unusable
-        # target/backup_path, quarantine/drift/duplicate refusals, scope
-        # skips, shared kept/materialized notes) are previewed without the
-        # fatal warning. The preview itself never mutates anything.
+        # Dry-run policy (mirrors backup_file_manifest_aware): a structurally
+        # corrupt or unreadable manifest (load_manifest failure) warns loudly
+        # but neither aborts the preview nor mutates anything; a real
+        # rollback would fail before touching any file. Validation tries
+        # plain python3 first and falls back to sudo -n, so a valid
+        # world-readable manifest does not warn just because sudo is
+        # unavailable. Per-record outcomes mirror the real services-first
+        # partial-rollback loop: malformed file fields, malformed service
+        # entries, and groups are classified per entry/attribution instead
+        # of being reported as fatal; only structural load failures keep the
+        # fatal no-files-modified warning, and unexpected preview errors say
+        # the outcome is unknown. The preview itself never mutates anything.
         if ! command -v python3 > /dev/null 2>&1; then
             log_warn "Dry-run rollback: python3 unavailable, cannot validate install manifest $MANIFEST_FILE; a real rollback would fail. Preview only, nothing mutated."
         else
             local preview_rc=0
             manifest_python "$_MANIFEST_PY_HELPERS"'
-import fnmatch
+import fnmatch, glob
 
 manifest_path = sys.argv[1]
 target_comp = sys.argv[2]
 shared_wp_target = sys.argv[3] if len(sys.argv) > 3 else ""
 shared_modprobe_target = sys.argv[4] if len(sys.argv) > 4 else ""
 allowed_prefixes = tuple(sys.argv[5].split()) if len(sys.argv) > 5 else ()
+backup_base = sys.argv[6] if len(sys.argv) > 6 else ""
 
 def in_scope(path):
     return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+
+def safe_label(value):
+    # Preserve the familiar raw rendering for usable strings, but never
+    # emit raw NUL/surrogate/non-string values into preview stdout.
+    if isinstance(value, str) and not _path_unusable(value):
+        return value
+    return repr(value)
+
+def record_problem(rec):
+    # Mirror the real rollback per-record validation order (inside its
+    # try block): target, was_existing, backup_path, usable paths,
+    # _canonical_key baseline, contradictory created-file-with-backup.
+    target = rec.get("target")
+    if not isinstance(target, str) or not target:
+        return "target is not a non-empty string"
+    if not isinstance(rec.get("was_existing"), bool):
+        return "was_existing is not a real boolean"
+    if "backup_path" in rec and not isinstance(rec["backup_path"], str):
+        return "backup_path is not a string"
+    if _path_unusable(target) or (
+            isinstance(rec.get("backup_path"), str)
+            and _path_unusable(rec["backup_path"])):
+        return "path contains NUL or unencodable characters"
+    if "_canonical_key" in rec:
+        baseline = rec["_canonical_key"]
+        if not isinstance(baseline, str) or not baseline or _path_unusable(baseline):
+            return "_canonical_key is not a non-empty usable string"
+    if rec["was_existing"] is False and rec.get("backup_path"):
+        return "was_existing is false but backup_path is set"
+    return None
+
+def service_problem(svc):
+    # Mirror valid_service field checks for a service already selected by
+    # component (invalid components are handled before selection).
+    name = svc.get("name")
+    comp = svc.get("component")
+    if not isinstance(name, str) or not name:
+        return "name is not a non-empty string"
+    if not isinstance(comp, str) or not comp:
+        return "component is not a non-empty string"
+    if not isinstance(svc.get("was_enabled"), bool):
+        return "was_enabled is not a real boolean"
+    if not isinstance(svc.get("was_active"), bool):
+        return "was_active is not a real boolean"
+    if _path_unusable(name) or _path_unusable(comp):
+        return "name or component contains NUL or unencodable characters"
+    return None
+
+def preview_find_backup(rec, target):
+    # Read-only mirror of find_backup recorded-path containment/glob
+    # fallback so preview can predict the valid-sibling restore outcome
+    # without opening or changing anything.
+    def containment_ok(candidate):
+        stripped = candidate.rstrip("/") or "/"
+        base_name = os.path.basename(stripped)
+        if base_name in ("", ".", ".."):
+            return False
+        base_real = os.path.realpath(backup_base)
+        parent_real = os.path.realpath(os.path.dirname(stripped) or ".")
+        candidate_real = os.path.normpath(os.path.join(parent_real, base_name))
+        return candidate_real.startswith(base_real + os.sep)
+    if "backup_path" in rec and rec.get("backup_path"):
+        recorded = rec["backup_path"].rstrip("/") or "/"
+        if not containment_ok(recorded):
+            return None
+        return recorded if os.path.lexists(recorded) else None
+    legacy_target = target.rstrip("/") or "/"
+    pattern = os.path.join(backup_base, "*", glob.escape(legacy_target.lstrip("/")))
+    for match in sorted(glob.glob(pattern)):
+        match = match.rstrip("/") or "/"
+        if not containment_ok(match):
+            continue
+        return match
+    return None
 
 data, kind, detail = load_manifest(manifest_path)
 if kind == "absent":
@@ -1891,27 +1965,6 @@ records = data.get("records", [])
 services = data.get("services", [])
 groups = data.get("groups", [])
 
-# Broader validate_entries-style duplicate keys (live target, persisted
-# baseline key + cross-union) kept ONLY for the fatal-stage compatibility
-# pass below: validate_entries would reject those keys, so records in one of
-# its duplicate sets are excluded from fatal_data and classified per record
-# instead of aborting the whole preview. Per-record duplicate classification
-# uses the real rollback effective keys (next block), not these sets.
-live_keys = [
-    _target_key_safe(r["target"]) if isinstance(r, dict)
-    and isinstance(r.get("target"), str) and r["target"] else None
-    for r in records]
-baseline_keys = [_baseline_key(r) for r in records]
-broad_effective_keys = [
-    baseline_keys[i] if baseline_keys[i] is not None else live_keys[i]
-    for i in range(len(records))]
-dup_live_targets = _dup_keys(live_keys, lambda k: k)
-dup_baselines = _dup_keys(baseline_keys, lambda k: k)
-for i, bkey in enumerate(baseline_keys):
-    if bkey is not None and any(
-            j != i and live_keys[j] == bkey for j in range(len(records))):
-        dup_baselines.add(bkey)
-dup_broad_effective_targets = _dup_keys(broad_effective_keys, lambda k: k)
 dup_service_keys = _dup_keys(
     services,
     lambda s: (s["component"], s["name"]) if isinstance(s, dict)
@@ -1923,54 +1976,6 @@ dup_group_keys = _dup_keys(
     and isinstance(g.get("component"), str) and g["component"]
     and isinstance(g.get("group"), str) and g["group"]
     and isinstance(g.get("user"), str) and g["user"] else None)
-
-def is_previewable_record(rec):
-    # Per-record categories that must NOT use the fatal corrupt warning:
-    # non-object records, malformed/missing owner lists, malformed or
-    # unusable target/backup_path, invalid legacy component, quarantine
-    # markers (refused per-record below).
-    if not isinstance(rec, dict):
-        return True
-    if "components" in rec and not valid_components(rec["components"]):
-        return True
-    target = rec.get("target")
-    if not isinstance(target, str) or not target:
-        return True
-    if _path_unusable(target):
-        return True
-    if "backup_path" in rec:
-        bp = rec["backup_path"]
-        if not isinstance(bp, str):
-            return True
-        if _path_unusable(bp):
-            return True
-    comp = rec.get("component")
-    if not isinstance(comp, str) or not comp:
-        return True
-    if "_rollback_quarantine" in rec:
-        return True
-    return False
-
-def record_is_validate_duplicate(rec_index):
-    rec = records[rec_index]
-    if not isinstance(rec, dict):
-        return False
-    lk = live_keys[rec_index]
-    bk = baseline_keys[rec_index]
-    ek = broad_effective_keys[rec_index]
-    if lk is not None and lk in dup_live_targets:
-        return True
-    if bk is not None and bk in dup_baselines:
-        return True
-    if ek is not None and ek in dup_broad_effective_targets:
-        return True
-    if bk is not None and any(
-            j != rec_index and live_keys[j] == bk for j in range(len(records))):
-        return True
-    if lk is not None and any(
-            j != rec_index and baseline_keys[j] == lk for j in range(len(records))):
-        return True
-    return False
 
 # Rollback effective keys mirror the real records loop: freeze initial target
 # keys, simulate the protective baseline fill in memory (on copies; preview
@@ -2012,50 +2017,11 @@ def record_is_duplicate(rec_index):
     ek = effective_keys[rec_index]
     return ek is not None and ek in dup_effective_targets
 
-# Whole-schema/structural compatibility: validate all non-previewable
-# entries with the shared validators (same error text as validate_entries),
-# skipping duplicate keys (classified per record below). Malformed
-# was_existing/baseline/contradictory records, malformed service/group
-# entries and non-list containers stay fatal with the main warning text.
-fatal_data = {"version": data.get("version", "2.0"),
-              "records": [], "services": [], "groups": []}
-for i, rec in enumerate(records):
-    if not isinstance(rec, dict):
-        continue
-    if is_previewable_record(rec):
-        continue
-    if not valid_record(rec):
-        print(f"Error: corrupt install manifest {manifest_path}: malformed record: {rec!r}", file=sys.stderr)
-        sys.exit(2)
-    if record_is_validate_duplicate(i):
-        continue
-    fatal_data["records"].append(rec)
-for svc in services:
-    if not isinstance(svc, dict):
-        continue
-    if not valid_service(svc):
-        print(f"Error: corrupt install manifest {manifest_path}: malformed service record: {svc!r}", file=sys.stderr)
-        sys.exit(2)
-    if (isinstance(svc.get("component"), str) and svc["component"]
-            and isinstance(svc.get("name"), str) and svc["name"]
-            and (svc["component"], svc["name"]) in dup_service_keys):
-        continue
-    fatal_data["services"].append(svc)
-for grp in groups:
-    if not valid_group(grp):
-        print(f"Error: corrupt install manifest {manifest_path}: malformed group record: {grp!r}", file=sys.stderr)
-        sys.exit(2)
-    if (isinstance(grp.get("component"), str) and grp["component"]
-            and isinstance(grp.get("group"), str) and grp["group"]
-            and isinstance(grp.get("user"), str) and grp["user"]
-            and (grp["component"], grp["group"], grp["user"]) in dup_group_keys):
-        continue
-    fatal_data["groups"].append(grp)
-try:
-    validate_entries(fatal_data)
-except ValueError as e:
-    print(f"Error: corrupt install manifest {manifest_path}: {e}", file=sys.stderr)
-    sys.exit(2)
+# Only structural load failures above are fatal before any mutation. Every
+# record-level problem (including invalid was_existing/baseline/contradiction,
+# malformed service fields, and groups) is classified here with the same
+# attribution/partial-rollback policy as the real rollback loops; clones of
+# mixed fixtures pin preview claims against the real partial result.
 
 # Keep in sync with the real rollback copies of entry_owners/
 # counterpart_evidence/rec_owners below (evidence snapshot holds the
@@ -2124,30 +2090,42 @@ def rec_owners(rec):
     comp = rec.get("component")
     return ([comp] if isinstance(comp, str) and comp else []), False
 
-def type_problem(rec, target):
-    if not isinstance(target, str) or not target:
-        return "target is not a non-empty string"
-    if "backup_path" in rec and not isinstance(rec["backup_path"], str):
-        return "backup_path is not a string"
-    return None
+safe_target_comp = safe_label(target_comp)
 
 if any(not isinstance(svc, dict) for svc in services):
     print("Dry-run rollback preview: malformed service entry (not an object) would fail a real rollback (service failure counted, malformed service record kept); valid services and sibling records may still be processed and persisted (partial rollback).")
 
+# Services preview mirrors the real services-first pass: invalid components
+# fail every component before filtering; other-component entries are kept
+# untouched without validation (an informative note for malformed ones);
+# selected entries check duplicates before valid_service, then classify
+# malformed fields as attributed failures with partial-rollback wording.
 for svc in services:
-    if isinstance(svc, dict):
-        svc_name = svc.get("name")
-        svc_comp = svc.get("component")
-        if (isinstance(svc_name, str) and svc_name
-                and isinstance(svc_comp, str) and svc_comp
-                and (target_comp == "all" or svc_comp == target_comp)
-                and (svc_comp, svc_name) in dup_service_keys):
-            print(f"Dry-run rollback preview: duplicate service record for component {svc_comp} name {svc_name}; a real rollback would refuse it, keep all duplicate records, and fail the rollback.")
+    if not isinstance(svc, dict):
+        continue
+    svc_comp = svc.get("component")
+    svc_name = svc.get("name")
+    if not isinstance(svc_comp, str) or not svc_comp:
+        print(f"Dry-run rollback preview: malformed service record {svc!r} (component is not a non-empty string) would fail a real rollback for every component (service failure counted, malformed service record kept); valid services and sibling records may still be processed and persisted (partial rollback).")
+        continue
+    if target_comp != "all" and svc_comp != target_comp:
+        detail = service_problem(svc)
+        if detail is not None:
+            print(f"Dry-run rollback preview: malformed service record {svc!r} ({detail}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
+        continue
+    if (isinstance(svc_name, str) and svc_name
+            and (svc_comp, svc_name) in dup_service_keys):
+        print(f"Dry-run rollback preview: duplicate service record for component {safe_label(svc_comp)} name {safe_label(svc_name)}; a real rollback would refuse it, keep all duplicate records, and fail the rollback.")
+        continue
+    detail = service_problem(svc)
+    if detail is not None:
+        print(f"Dry-run rollback preview: malformed service record {svc!r} ({detail}) attributed to {safe_target_comp}: a real rollback would fail this service record and keep it; valid services and sibling file records may still be processed and persisted (partial rollback).")
 # Groups are never processed by rollback_component (only used as legacy
-# materialization evidence): report duplicate group keys neutrally, without
-# falsely claiming a rollback refusal/failure.
+# materialization evidence): report duplicate group keys and malformed
+# groups neutrally, without falsely claiming a rollback refusal/failure.
 for grp in groups:
     if not isinstance(grp, dict):
+        print(f"Dry-run rollback preview: malformed group record {grp!r}; manifest validation rejects it, but rollback does not process groups and would leave it untouched.")
         continue
     grp_comp = grp.get("component")
     grp_name = grp.get("group")
@@ -2156,7 +2134,10 @@ for grp in groups:
             and isinstance(grp_name, str) and grp_name
             and isinstance(grp_user, str) and grp_user
             and (grp_comp, grp_name, grp_user) in dup_group_keys):
-        print(f"Dry-run rollback preview: duplicate group record for component {grp_comp} group {grp_name} user {grp_user}; manifest validation rejects duplicate group keys, but rollback does not process groups and would leave them untouched.")
+        print(f"Dry-run rollback preview: duplicate group record for component {safe_label(grp_comp)} group {safe_label(grp_name)} user {safe_label(grp_user)}; manifest validation rejects duplicate group keys, but rollback does not process groups and would leave them untouched.")
+        continue
+    if not valid_group(grp):
+        print(f"Dry-run rollback preview: malformed group record {grp!r}; manifest validation rejects it, but rollback does not process groups and would leave it untouched.")
 
 PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64", "/home", "/root"}
 
@@ -2164,6 +2145,7 @@ for rec_index, rec in enumerate(records):
     owners_list = []
     owners_malformed = False
     comp = ""
+    attributed = False
     try:
         if not isinstance(rec, dict):
             print(f"Dry-run rollback preview: malformed record (not an object) {rec!r} would fail a real rollback for every component and be kept; services may already have been restored before the failure and valid sibling records may still be processed and persisted (partial rollback).")
@@ -2178,40 +2160,27 @@ for rec_index, rec in enumerate(records):
             continue
         owners_list, owners_malformed = rec_owners(rec)
         if owners_malformed:
-            if target_comp == "all" or comp == target_comp:
-                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            attributed = target_comp == "all" or comp == target_comp
+            if attributed:
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
             else:
-                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
             continue
-        problem = type_problem(rec, target)
-        if target_comp != "all" and target_comp not in owners_list:
+        attributed = target_comp == "all" or target_comp in owners_list
+        problem = record_problem(rec)
+        if not attributed:
             if problem is not None:
-                print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {target_comp}: a real rollback would keep it untouched and it would not fail the {target_comp} rollback.")
+                print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
             continue
         if problem is not None:
-            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
             continue
-        # Real per-record validation checks usable paths BEFORE quarantine,
-        # duplicate and drift refusal; isolate unusable targets/backup_paths
-        # first so raw NUL/surrogate targets are never printed in those lines.
-        if _path_unusable(target) or (isinstance(rec.get("backup_path"), str) and _path_unusable(rec["backup_path"])):
-            raise ValueError("malformed record (path contains NUL or unencodable characters)")
-        # Previewable records that also carry malformed schema fields (e.g. a
-        # quarantined record with non-boolean was_existing) fail those
-        # validations in the real loop before quarantine/duplicate/drift.
-        if not isinstance(rec.get("was_existing"), bool):
-            raise ValueError("malformed record (was_existing is not a real boolean)")
-        if "_canonical_key" in rec:
-            _stored_baseline = rec["_canonical_key"]
-            if not isinstance(_stored_baseline, str) or not _stored_baseline or _path_unusable(_stored_baseline):
-                raise ValueError("malformed record (_canonical_key is not a non-empty usable string)")
-        if rec["was_existing"] is False and rec.get("backup_path"):
-            raise ValueError("contradictory record (was_existing is false but backup_path is set)")
         if "_rollback_quarantine" in rec:
             print(f"Dry-run rollback preview: quarantined record for target {target}; a real rollback would refuse it, keep the record, and fail the rollback (quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest).")
             continue
         if effective_keys[rec_index] is None:
-            raise ValueError("malformed record (target cannot be canonicalized)")
+            print(f"Dry-run rollback preview: malformed record {rec!r} (target cannot be canonicalized) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            continue
         if record_is_duplicate(rec_index):
             print(f"Dry-run rollback preview: duplicate record for target {target}; a real rollback would refuse it, keep all duplicate records, and fail the rollback (record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest).")
             continue
@@ -2220,7 +2189,11 @@ for rec_index, rec in enumerate(records):
             continue
         normalized_target = target.rstrip("/") or "/"
         if os.path.basename(normalized_target) in (".", ".."):
-            raise ValueError(f"malformed record (target final component is {os.path.basename(normalized_target)!r}): {rec!r}")
+            print(f"Dry-run rollback preview: malformed record {rec!r} (target final component is {os.path.basename(normalized_target)!r}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            continue
+        # Match the real rollback, which normalizes trailing slashes before
+        # filesystem checks/messages.
+        target = normalized_target
         real = os.path.realpath(target)
         if real in PROTECTED_DIRS or not in_scope(real):
             print(f"Dry-run rollback preview: record {target} would be skipped as out-of-scope and kept untouched.")
@@ -2250,27 +2223,43 @@ for rec_index, rec in enumerate(records):
         if remaining_owners:
             remaining_str = ", ".join(remaining_owners)
             print(f"Dry-run rollback preview: shared record {target} would be KEPT for other owners ({remaining_str}) after releasing {target_comp}; the file would be left in place.")
+            continue
+        # Valid non-shared record: predict the read-only filesystem outcome
+        # (mirroring the real restore/remove branches) without opening or
+        # mutating anything; any unexpected probe error is caught below and
+        # reported as an unknown outcome.
+        was_existing = rec["was_existing"]
+        if not os.path.lexists(target):
+            if not was_existing:
+                print(f"Dry-run rollback preview: record {target} was created by install and is already gone; its record would be dropped.")
+            else:
+                backup = preview_find_backup(rec, target)
+                if backup:
+                    print(f"Dry-run rollback preview: record {target} would be RESTORED from {backup} and its record dropped; a restore failure would keep the record and fail the rollback.")
+                else:
+                    print(f"Dry-run rollback preview: record {target} would fail: it existed before install but is missing and no usable backup was found; the record would be kept and the rollback would fail (partial rollback).")
+        elif not was_existing:
+            print(f"Dry-run rollback preview: record {target} would be REMOVED (created by install) and its record dropped; a removal failure would keep the record and fail the rollback.")
+        else:
+            backup = preview_find_backup(rec, target)
+            if backup:
+                print(f"Dry-run rollback preview: record {target} would be RESTORED from {backup} and its record dropped; a restore failure would keep the record and fail the rollback.")
+            else:
+                print(f"Dry-run rollback preview: record {target} would fail: it existed before install and no usable backup was found; the record would be kept and the rollback would fail (partial rollback).")
     except Exception as e:
         # Per-record isolation: the handler prints only {rec!r} (repr
         # escapes NUL/lone surrogates) and the exception type name --
         # never str(e) or a raw target, both of which may themselves be
-        # unencodable (e.g. a lone-surrogate target). No stdout
-        # reconfigure: strict encoding mirrors the real rollback, whose
-        # per-record try catches the same print/realpath failures.
+        # unencodable (e.g. a lone-surrogate target). An unexpected
+        # exception means the real outcome cannot be determined here:
+        # say so explicitly instead of promising a definite failure.
         problem = f"unpreviewable record ({type(e).__name__})"
-        safe_target_comp = target_comp.encode("ascii", "backslashreplace").decode("ascii") if isinstance(target_comp, str) else repr(target_comp)
-        attributed = (
-            target_comp == "all"
-            or not isinstance(rec, dict)
-            or (owners_malformed and comp == target_comp)
-            or (not owners_malformed and target_comp in owners_list)
-        )
         if attributed:
-            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+            print(f"Dry-run rollback preview: {problem} {rec!r} attributed to {safe_target_comp}: the real rollback outcome for this record is unknown (it may fail and be kept, or proceed); valid sibling records may still be processed and persisted (partial rollback).")
         else:
-            print(f"Dry-run rollback preview: malformed record {rec!r} ({problem}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
+            print(f"Dry-run rollback preview: {problem} {rec!r} is not attributed to {safe_target_comp}: the real rollback outcome for this record is unknown (it may be left untouched or processed under another selection).")
         continue
-' "$MANIFEST_FILE" "$target_comp" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" "$allowed_prefixes" || preview_rc=$?
+' "$MANIFEST_FILE" "$target_comp" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" "$allowed_prefixes" "$BACKUP_BASE_DIR" || preview_rc=$?
             if [ "$preview_rc" -eq 2 ] || [ "$preview_rc" -eq 3 ]; then
                 log_warn "Dry-run rollback: install manifest $MANIFEST_FILE is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually."
             elif [ "$preview_rc" -ne 0 ]; then
