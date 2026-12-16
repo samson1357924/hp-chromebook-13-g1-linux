@@ -40,7 +40,7 @@ bash setup.sh --uninstall
 
 Removes: (list order is not execution order)
 
-1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest)
+1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest) See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
 2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
@@ -531,6 +531,216 @@ installer records its baseline. The #42 hardware gate still applies to
 graphics install paths (not to `--uninstall` or runtime `--cycle-dpms*`
 paths); overriding it requires the explicit `--allow-unverified` flag or
 `CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`.
+
+## Audio Rollback
+
+`./audio/install-audio.sh --uninstall` restores the audio changes tracked in
+the install manifest, subject to the limits below. Audio user state that
+install changes (and that uninstall therefore has to restore) is:
+
+* **Legacy per-user WirePlumber overrides**: install backs up, then removes,
+  the invoking (real) user's legacy overrides that shadow the system config
+  (`50-avs-rules.conf` and `50-avs-chell.conf` under
+  `wireplumber/wireplumber.conf.d/` in `~/.config`, or that user's
+  `$XDG_CONFIG_HOME` equivalent when set). `$XDG_CONFIG_HOME` is honored
+  only when queryable from the real user's session and inside their home
+  (otherwise a `~/.config` fallback with a warning); uninstall restores by
+  the record's owner. If the backup or manifest record fails, the legacy
+  file is left in place instead of being removed. Install commits
+  `removed=false` together with the baseline backup record, before the
+  legacy file is removed, and marks it removed only after the removal
+  is verified — so a crash or failed commit mid-transaction never loses
+  track of the backup. At uninstall, such an unconfirmed removal is
+  reconciled against the current file: a present file is preserved
+  (including later edits), an absent file is restored from the recorded
+  backup (or simply dropped when it never existed before install), and
+  an absent file with no usable backup fails loudly with the record
+  kept for manual recovery.
+* **ALSA mixer state**: before install changes any mixer state, it captures
+  BOTH the persisted baseline and the live controls. The persisted
+  `/var/lib/alsa/asound.state` snapshot is required; if the file did not
+  exist before install, the record notes that, and uninstall removes the
+  file that `alsactl` created. The live controls are captured best-effort
+  (`alsactl -f <live-snapshot> store`); if that capture fails for an
+  install cycle, a live-capture-unavailable record is stored for that
+  cycle and uninstall falls back to restoring only the persisted
+  baseline — never controls captured after install already mutated
+  them, and a later reinstall does not recapture them either. If
+  neither a live snapshot nor a persisted baseline exists, uninstall
+  warns that no original ALSA baseline is available to reapply and
+  leaves the live mixer unchanged until reboot/login.
+* **Default sink pin**: before pinning the SSM4567 sink as the default,
+  install captures the previous **configured** `wpctl` default policy —
+  the persisted WirePlumber Audio/Sink selection, recorded before install
+  changes anything, as state plus node name (or a successfully observed
+  unset policy) — not the effective sink that automatic priority selection
+  may have picked. If the configured default cannot be captured (for
+  example, no active PipeWire session at install), the SSM4567 pin is
+  skipped entirely and uninstall will not change the default sink on
+  account of that run (an earlier captured default may still be restored).
+
+Uninstall restores, for the records tracked in the manifest:
+
+* the system WirePlumber/UCM configs (files co-owned with other components,
+  e.g. `50-disable-suspend.conf` shared with power, are only released by
+  this uninstall and left in place);
+* the invoking (real) user's legacy WirePlumber overrides listed above
+  (restored by the record's owner when install actually removed them; if
+  install could not remove one, uninstall preserves the current file
+  instead of overwriting it with the recorded backup — see the
+  legacy-overrides limit below);
+* the pre-install ALSA state: the live mixer snapshot captured before
+  install when it exists (preferred — unless this cycle's live capture
+  was recorded unavailable, in which case the persisted baseline is
+  used and any leftover live snapshot is never applied), otherwise the
+  persisted `/var/lib/alsa/asound.state` baseline (or removal of the
+  `alsactl`-created file if none existed before install and no live
+  snapshot was captured); and
+* the previous `wpctl` **configured** default policy, when it was
+  captured: a configured sink is pinned again only if it resolves uniquely
+  by node name, and a captured unset policy clears install's pin with
+  `wpctl clear-default 0` — the Audio/Sink Settings index, never the
+  bare form — regardless of whether the currently configured sink
+  still exists. Before restoring it, uninstall restarts
+  PipeWire/WirePlumber in each sidecar owner's session (see the
+  `wpctl` limit below). Friendly descriptions are never used as
+  identity. Legacy pre-upgrade sidecars restore by node name when they
+  carry one; id-only legacy sidecars fail closed (the stored
+  session-scoped id is never reused) and are kept for manual recovery
+  (`wpctl set-default <live-node-id>` to pin a sink, or
+  `wpctl clear-default 0` to clear the configured Audio/Sink default).
+
+Limits and best-effort steps:
+
+* **Legacy overrides (install-time migration scope)**: only the invoking
+  user's home is migrated at install; uninstall restores tracked legacy
+  records by their recorded owner (whoever runs it); untracked files of
+  other users are not touched — remove them manually if needed. (When no
+  non-root real user is detected, legacy cleanup is skipped entirely.) When
+  install could not remove a legacy override (it changed during backup or
+  removal failed), the record stays unconfirmed (`removed=false`, committed
+  together with the baseline backup before any removal is attempted), and
+  uninstall reconciles it against the current file: a present file is
+  preserved instead of overwritten with the recorded backup, so later
+  edits survive; an absent file is restored from the recorded backup
+  (when it never existed before install, the record is simply dropped);
+  an absent file with no usable backup fails nonzero with the record
+  kept for manual recovery — restore your copy of the file, then re-run
+  uninstall. If other components still co-own the record, this uninstall
+  only releases its share and the last owner performs that reconciliation.
+* **Live ALSA reload**: uninstall reapplies the pre-install state to the
+  running cards with `alsactl -I -f <file> restore` (no-init-fallback: a
+  failed reload never initializes the cards), preferring the live snapshot
+  captured before install and otherwise the restored persisted file. Live
+  capture is best-effort: if it failed at install, a
+  live-capture-unavailable record is kept for that install cycle, only
+  the persisted baseline is restored (a leftover live snapshot from
+  after install is never applied, and a reinstall never recaptures the
+  already-mutated live controls), and live controls that were never
+  saved to that file and were not captured cannot be recovered. When
+  the original live capture was unavailable and no persisted baseline
+  exists either, uninstall warns explicitly that there is no original
+  ALSA baseline to reapply (that warning means exactly that — what
+  install discarded is unrecoverable) and leaves the live mixer
+  unchanged until reboot/login. A failed reload is
+  reported as a failure (not an init fallback) and stays pending via a
+  pending-reapply marker; the restored persisted file (when one was
+  restored) also applies at next boot/login. The marker is persisted
+  before any rollback runs: if it cannot be written (for example the
+  backup directory is not writable), uninstall aborts before rolling
+  back anything, leaving the manifest records intact — fix the
+  backup-directory permissions and re-run `--uninstall`. When the
+  manifest is corrupt and ALSA ownership of `asound.state` cannot be
+  proven from an attributable audio record or a captured live
+  snapshot, no marker is written and the mixer is left untouched:
+  repair the install manifest and re-run `--uninstall`; after the
+  repair, nothing is reloaded from the current (post-install) state.
+  If uninstall is deferred (a
+  sibling record failed or a shared owner still holds the record), the
+  marker is kept and re-running uninstall — after the sibling is fixed, or
+  once the last owner rolls back — completes the reload. If the persisted
+  file did not exist before install and no live snapshot was captured, the
+  live mixer state is unchanged until reboot.
+* **Live `wpctl` restore needs an active session**: the restored value is
+  the pre-install **configured** default (persisted WirePlumber policy),
+  not the effective sink automatic priority selection picked. Before
+  restoring, uninstall restarts PipeWire/WirePlumber in the session of
+  each user who owns a pending `wpctl` sidecar (sidecar owners with an
+  invalid user name are skipped with a warning, and no other session is
+  touched for them); when audio manifest records also roll back, the
+  invoking user's session is restarted as well — once, if that user
+  already owns a sidecar. Restarts happen in each owner's own session
+  only, never in the invoking user's session on another user's behalf,
+  and the restore waits briefly for each owner's session to answer
+  before resolving. A configured
+  sink is restored only when its node name resolves uniquely; if it no
+  longer exists or is ambiguous, that step fails, the current default is
+  left unchanged, and the snapshot is kept for retry/manual recovery (log
+  in and re-run `./audio/install-audio.sh --uninstall`). If nothing was
+  configured before install, uninstall clears install's pin with
+  `wpctl clear-default 0` — the Audio/Sink Settings index, never the
+  bare form — and the currently configured sink need not still exist;
+  an unavailable session or unreadable Settings still fails closed with
+  the snapshot kept. Legacy named
+  sidecars restore by node name; legacy id-only sidecars fail closed with
+  manual-recovery instructions — the stored session-scoped id is never
+  reused, and friendly descriptions are never used as identity. If the
+  manifest rollback itself fails, the ALSA/`wpctl` restores are deferred
+  until a re-run succeeds. Configured `node.name` values may embed card
+  indexes that change across sessions (observed `.7` vs `.22` on
+  Chell-class hardware), so a configured sink can fail to resolve
+  uniquely at uninstall even though it is unchanged — that restore then
+  fails closed and keeps the snapshot (the unset clear-by-index path
+  above is unaffected by card indexes).
+* **Ownership (brief)**: restored files keep their original owner/group,
+  including non-primary groups and intentional root ownership (entry
+  modes themselves are preserved via the backup). The backup store
+  itself stays admin/root-controlled: backups no longer hand backup-tree
+  directories to the source owners, so a user cannot tamper with their
+  own pre-install backup. Instead each new record stores its source
+  ancestors' `uid`/`gid`/`mode` as metadata, and parent directories
+  recreated during restore get that recorded owner, group, and mode;
+  pre-existing parents are never touched. Legacy records written before
+  this metadata existed fall back to the backup counterpart's owner for
+  recreated parents (their modes are not restored). Backups taken by
+  old code may still sit under user-owned backup ancestors; once no
+  legacy records remain, an admin may reclaim the store with
+  `sudo chown -R root /var/backups/cros-enablement` (or the configured
+  `CROS_ENABLEMENT_BACKUP_DIR`).
+* **Scope failures are failures**: if an attributable user-scoped record's
+  home has moved (or NSS scope no longer matches), uninstall of that
+  component reports failure (nonzero), keeps the record, and does not
+  claim success — fix the scope/NSS and re-run uninstall.
+* **Backups**: recorded backups live under the backup directory
+  (`/var/backups/cros-enablement` by default; override:
+  `CROS_ENABLEMENT_BACKUP_DIR` — must match the value used at install, or
+  recorded paths are rejected), and uninstall only restores from backups
+  under that directory. If backups were moved or deleted, the affected
+  records fail loudly and their manifest records are kept for manual
+  recovery; uninstall does not silently succeed for them. Then either:
+  (A) put the backup file back — find the target's record in
+  `/var/lib/cros-enablement/install-manifest.json` and read its
+  `backup_path`. If the record has a `backup_path`, first create its
+  parent chain with `sudo mkdir -p "$(dirname "$backup_path")"`, then
+  copy your copy back with `sudo cp -a <your-copy> "$backup_path"`
+  (`cp -a` preserves symlinks/modes), and re-run uninstall. If no
+  `backup_path` is recorded (legacy record), rollback falls back to
+  the oldest `<backup-dir>/*<target>` glob match, so put the copy at
+  `<backup-dir>/<timestamp><target>` (reusing a sibling backup's
+  timestamp; create the parent chain first), or use option B.
+  Re-running this component's uninstall on a shared record only
+  releases your component; the last remaining owner restores (or
+  removes) the file; or (B) restore the target file yourself from any
+  copy, then edit `/var/lib/cros-enablement/install-manifest.json`:
+  back up `install-manifest.json` before editing and validate the
+  result with `python3 -m json.tool install-manifest.json > /dev/null`
+  (corrupt JSON aborts rollback loudly with the manifest preserved).
+  If the record lists multiple `components`, remove only your
+  component from the `components` list and set `component` to the
+  first remaining owner; remove the whole record only if you are the
+  sole owner. Then re-run uninstall. Removing the record (or your
+  component from it) without restoring the target abandons rollback
+  for that file (the installed file stays).
 
 ## keyd Rollback (optional F1-F10 layer)
 

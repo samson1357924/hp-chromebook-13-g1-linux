@@ -12,6 +12,13 @@ SCRIPT_DIR_BACKUP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR_BACKUP/logger.sh"
 
 BACKUP_BASE_DIR="${CROS_ENABLEMENT_BACKUP_DIR:-/var/backups/cros-enablement}"
+# Normalise away trailing slashes (except for the root "/" itself) so
+# the orphan-prune loop's "$parent != $BACKUP_BASE_DIR" bound and the
+# "$BACKUP_BASE_DIR/$timestamp$target" join behave identically whether
+# or not the configured base carried a trailing slash.
+while [ "$BACKUP_BASE_DIR" != "/" ] && [ "${BACKUP_BASE_DIR%/}" != "$BACKUP_BASE_DIR" ]; do
+    BACKUP_BASE_DIR="${BACKUP_BASE_DIR%/}"
+done
 MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
 MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 
@@ -24,11 +31,188 @@ MANIFEST_FILE="$MANIFEST_DIR/install-manifest.json"
 export CHELL_SHARED_WP_SUSPEND_TARGET="${CHELL_SHARED_WP_SUSPEND_TARGET:-${CROS_ENABLEMENT_WP_SUSPEND_TARGET:-/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf}}"
 export CHELL_SHARED_MODPROBE_TARGET="${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENABLEMENT_MODPROBE_TARGET:-/etc/modprobe.d/99-hp-chell-power.conf}}"
 
+# User-scoped manifest records (#48, shared contract with #47): a record
+# may carry "user": "<username>" (absent = system/root record, as before).
+# rollback_component scopes such a record to its owner's home only —
+# a single canonical home (pw_dir when it really is that user's home,
+# else /home/<user>/; /root/ only for root, never /home/root/) — never
+# a blanket /home.
+# Ownership on restore preserves the ORIGINAL metadata, not the record
+# user: backups are taken with cp -a, so each restored entry is chowned
+# to the lstat owner of its backup counterpart ALWAYS (user, root, and
+# system records alike — a root-owned original in a user home stays
+# root-owned, a non-primary gid stays). The record user is a FALLBACK
+# only, used when the backup counterpart is missing or unstatable; if
+# that user does not resolve either, warn and keep the current owner.
+# Parent directories created by a restore are chowned the same way
+# (counterpart-mapped, record-user fallback, else warn + leave) —
+# with one refinement for NEW-format records (see "ancestors" below):
+# recreated parents take their RECORDED uid/gid/mode instead.
+# backup_file does NOT chown the backup tree any more: backup-store
+# ancestors stay installer/admin (root) controlled with their mkdir
+# modes (typically 755), so the user whose files were backed up can
+# never delete/replace entries under a user-owned backup ancestor.
+# Instead backup_file captures each existing source ancestor's
+# uid/gid/mode (stat-follow semantics, keyed by the logical ancestor
+# path) as metadata and threads it via BACKUP_LAST_ANCESTORS_JSON
+# (backup_file_manifest_aware $6 -> manifest_add_entry $9) into an
+# optional per-record field:
+#   "ancestors": [{"path": "/home/alice/.config", "uid": 1000,
+#                  "gid": 1001, "mode": 488}, ...]
+# "mode" is the decimal integer permission bits (stat S_IMODE,
+# 0..0o7777; 488 = 0750), not a string. Semantics: a new record sets
+# the field iff the validated capture is non-empty; a non-refresh
+# merge never touches an existing field (first-install baseline, like
+# backup_path); a force refresh replaces it with the new capture or,
+# when the new capture is empty/absent, pops it (a stale baseline must
+# never survive rebaselining to a backup taken without metadata).
+# Rollback discriminates on the field's SHAPE: a list value (even one
+# whose entries all fail validation) marks a new-format record whose
+# backup-tree ancestors are root stubs and must NOT be trusted as
+# counterparts — recreated parents use the validated metadata, and a
+# missing/invalid entry falls back per-entry (record user, else warn +
+# keep current owner) WITHOUT failing the record. An absent or
+# non-list field is a legacy record: the pre-existing
+# counterpart-mapped branch applies unchanged (the restore bounds each
+# mapped parent counterpart to the backup base before trusting it;
+# outside the bound: record-user fallback), and modes are not
+# restored (legacy backups recorded no ancestor modes). Metadata
+# modes are applied with chmod AFTER lchown, only to newly created
+# parents inside the existing euid-0 gate and per-dir TOCTOU scope
+# rechecks; pre-existing parents are never touched in owner or mode.
+# Capture failure is warn-only (the cp -a backup remains the fatal
+# boundary): the record is then written without the field and restore
+# takes the legacy branch on root-stub counterparts (degraded
+# recreated-parent ownership, content still restored).
+# Validation posture: the incoming threaded value is validated
+# strictly by the manifest_add_entry writer (malformed => rc=1,
+# byte-preserving); the rollback reader validates per-entry and
+# leniently (invalid entry dropped with a warning naming "ancestors";
+# invalid mode drops only the mode). "ancestors" is NOT a
+# corrupt-abort field in any writer/reader: every other writer dumps
+# the whole data dict, so the unknown key round-trips untouched on
+# merges elsewhere, and the dry-run preview's outcome classification
+# does not depend on it (malformed metadata still previews as
+# "restored" via the fallback), so neither needs changes.
+# Transaction flag (#48 finding 3): a record may carry "removed": bool
+# (absent = legacy semantics, treated as removed). The audio legacy
+# deploy commits removed=false atomically with its baseline backup
+# (backup_file_manifest_aware $5 -> manifest_add_entry $8; a fail-closed
+# pre-mark covers already-tracked records before the drift reads) and
+# sets true only after the legacy file was actually removed and its
+# absence verified (manifest_set_removed_flag). So false is the
+# explicit in-progress/uncertain state, and presence disambiguates it
+# at rollback: present -> preserve untouched + release (last owner
+# drops); absent + shared -> release only (last owner reconciles);
+# absent + last owner -> fall through to the normal scope/confinement/
+# missing-file machinery (was_existing=false drops, a confined backup
+# is restored then dropped, a missing/escaping backup is rc=1 with the
+# record KEPT — never silently discarded). That reconciliation is what
+# makes a crash or failed mark-true between the rm and its commit
+# recoverable instead of orphaning the backup. A non-bool value is a
+# per-record failure (record kept).
+# Writer validation is scoped by writer: manifest_add_entry (file
+# records) validates the user against ^[a-z_][a-z0-9_-]*$ (root
+# matches) AND that the target really is inside the EFFECTIVE user's
+# resolved home — force-refresh with a non-empty user re-scopes to the
+# incoming user, otherwise an existing record's user wins (first-wins)
+# over a differing incoming user — aborting loudly otherwise. Its
+# dry-run performs the same effective-user check (when the manifest is
+# loadable enough to determine the effective user), warns that a real
+# run would abort and returns non-zero if it would fail. The
+# service/group writers (manifest_add_service/manifest_add_group)
+# validate user-field format only; they have no file target, so no
+# target-scope check applies. A malformed records[].user value is
+# validated by every writer/reader that consults records (corrupt-
+# abort, except rollback which isolates it per-record) and by the
+# dry-run validator (INDETERMINATE/warning); a malformed
+# groups[].user value is likewise corrupt-abort in every
+# group-touching writer (manifest_add_group, manifest_add_service,
+# manifest_add_entry and remove_group_membership — the latter both
+# before its gpasswd mutation and in its cleanup writer).
+# Readers normalise "user": "" to
+# absent/system, but round-trip writers may preserve a pre-existing
+# "" on an existing record; writers must omit the key entirely when
+# creating a record instead of writing an empty value.
+# Backup-path confinement: recorded backup paths must lie in the
+# backup base: regular files by strict realpath; a final-component
+# symlink by its parent-resolved location (restore recreates the
+# link, never reads through it). The no-recorded-path glob fallback
+# in find_backup escapes the target suffix and realpath-checks every
+# match against that base; an escape
+# is a per-record rollback failure, never a restore from outside the
+# backup base. Test sandboxes may add
+# a <root>/home/<user>/ (or /root/) tree via
+# CROS_ENABLEMENT_ALLOWED_PREFIXES as a scope hatch; that env var is a
+# trusted-environment-only test hatch (production defaults add none),
+# so a hostile environment can widen scope exactly like BACKUP_DIR /
+# MANIFEST_DIR already can — never set it from untrusted input.
+
+_backup_path_is_confined() {
+    # $1=candidate path; returns 0 only if realpath($1) lies strictly
+    # under realpath($BACKUP_BASE_DIR). Fails closed (rc 1) on empty
+    # inputs or a missing python3, so an rm -rf guarded by this check
+    # never runs on an unverified path.
+    [ -n "${BACKUP_BASE_DIR:-}" ] && [ -n "${1:-}" ] || return 1
+    command -v python3 > /dev/null 2>&1 || return 1
+    python3 -c '
+import os, sys
+base = os.path.realpath(sys.argv[1])
+cand = os.path.realpath(sys.argv[2])
+prefix = "/" if base == "/" else base.rstrip("/") + "/"
+sys.exit(0 if cand != base and cand.startswith(prefix) else 1)
+' "$BACKUP_BASE_DIR" "$1" 2> /dev/null
+}
+
+_backup_path_is_deletable() {
+    # $1=candidate path; deletion confinement for a backup THIS call
+    # just created (orphan/partial cleanup only — the pre-creation
+    # write check in backup_file stays strict via
+    # _backup_path_is_confined). A final-component symlink (cp -a
+    # preserves the original link, which may point outside the base)
+    # is confined by its parent-resolved LOCATION strictly under the
+    # base — the same rule as rollback confinement for a recorded
+    # symlink backup, and safe to delete with rm -f, which unlinks
+    # the link itself and never its target. Everything else requires
+    # the strict full realpath strictly under the base. The candidate
+    # is normalised first (trailing slashes stripped, except root):
+    # islink("link/") is False on Linux, so an unstripped trailing
+    # slash would take the strict branch and resolve through the
+    # link to its target instead of confining by parent location.
+    # Fails closed.
+    [ -n "${BACKUP_BASE_DIR:-}" ] && [ -n "${1:-}" ] || return 1
+    command -v python3 > /dev/null 2>&1 || return 1
+    python3 -c '
+import os, sys
+base = os.path.realpath(sys.argv[1])
+cand_path = sys.argv[2]
+cand_path = cand_path.rstrip("/") or "/"
+if os.path.islink(cand_path) and os.path.basename(cand_path) not in (".", "..", ""):
+    cand = os.path.join(os.path.realpath(os.path.dirname(cand_path) or "."), os.path.basename(cand_path))
+else:
+    cand = os.path.realpath(cand_path)
+prefix = "/" if base == "/" else base.rstrip("/") + "/"
+sys.exit(0 if cand != base and cand.startswith(prefix) else 1)
+' "$BACKUP_BASE_DIR" "$1" 2> /dev/null
+}
+
 # Shared Python manifest helpers, embedded in every reader/writer below so
 # all entry points classify the path and validate the schema identically.
 # read -d '' stores the here-doc verbatim and returns nonzero at EOF only.
 read -r -d '' _MANIFEST_PY_HELPERS << 'PY' || true
-import copy, json, os, stat, sys, tempfile
+import copy, json, os, stat, sys, tempfile, re, pwd, fnmatch
+
+def valid_user(user):
+    return isinstance(user, str) and (not user or re.fullmatch(r"[a-z_][a-z0-9_-]*", user))
+
+def validate_users(data, mp, code, groups=False):
+    for key in (("records", "groups") if groups else ("records",)):
+        for entry in data.get(key, []):
+            if isinstance(entry, dict) and not valid_user(entry.get("user", "")):
+                field = "user" if key == "records" else "groups[].user"
+                print(f'Error: corrupt install manifest {mp}: "{field}" is not a valid username', file=sys.stderr)
+                sys.exit(code)
+
 
 def manifest_state(mp):
     # Classify the path WITHOUT opening it: opening a FIFO would block
@@ -85,6 +269,7 @@ def load_or_exit(mp):
     sys.exit(2)
 
 def reject_non_object_records(data, mp, code):
+    validate_users(data, mp, code)
     # Global non-object record rejection: a non-object entry anywhere in
     # "records" makes the manifest untrustworthy for readers/writers. Kept
     # out of load_manifest so rollback can still isolate per-record
@@ -105,6 +290,7 @@ def load_for_write_or_exit(mp):
     data, kind, detail = load_manifest(mp)
     if kind == "ok":
         reject_non_object_records(data, mp, 1)
+        validate_users(data, mp, 1, groups=True)
         return data
     if kind == "absent":
         return {"version": "2.0", "records": [], "services": [], "groups": []}
@@ -204,6 +390,7 @@ def components_owners(entry):
     return [comp] if isinstance(comp, str) and comp else []
 
 def validate_records_components_global(data, mp, code):
+    validate_users(data, mp, code, groups=True)
     # Service/group writers and the group-record remover have no single
     # file target to scope record validation to, so any non-object record
     # or invalid "components" owner list anywhere aborts byte-preserving.
@@ -230,6 +417,8 @@ def valid_record(rec):
     if not (isinstance(rec, dict)
             and isinstance(rec.get("target"), str) and bool(rec["target"])
             and isinstance(rec.get("component"), str) and bool(rec["component"])
+            and valid_user(rec.get("user", ""))
+            and isinstance(rec.get("removed", True), bool)
             and isinstance(rec.get("was_existing"), bool)
             # "backup_path": null is rejected deliberately: no writer emits
             # it, and a present-but-null path must not silently mean "none".
@@ -293,7 +482,7 @@ def valid_service(svc):
 def valid_group(grp):
     if not (isinstance(grp, dict)
             and isinstance(grp.get("group"), str) and bool(grp["group"])
-            and isinstance(grp.get("user"), str) and bool(grp["user"])
+            and valid_user(grp.get("user")) and bool(grp["user"])
             and isinstance(grp.get("component"), str) and bool(grp["component"])
             and isinstance(grp.get("was_member"), bool)):
         return False
@@ -529,6 +718,91 @@ def validate_entries(data):
     if dup_groups:
         dup_comp, dup_group, dup_user = sorted(dup_groups)[0]
         raise ValueError(f"duplicate group record for component {dup_comp!r} group {dup_group!r} user {dup_user!r}")
+
+
+def checked_target(data, mp, target, code):
+    # User-scope and removal transactions must agree with the strict
+    # canonical readers, including alias matches and immutable baselines.
+    reject_non_object_records(data, mp, code)
+    key = _target_key_safe(target)
+    if key is None or _path_unusable(target):
+        sys.exit(code)
+    matches = [r for r in data.get("records", []) if _record_matches_key(r, key)]
+    if len(matches) > 1 or any(not valid_record(r) or _record_drifted(r) for r in matches):
+        print(f"Error: corrupt install manifest {mp}: ambiguous, malformed or drifted record for {target!r}", file=sys.stderr)
+        sys.exit(code)
+    return matches[0] if matches else None
+
+def _is_glob_pattern(p):
+    # Glob-ness is decided ONCE, at construction, for entries sourced
+    # from the allowed-prefixes string (env/defaults): an entry
+    # containing * ? [ there is an intended pattern. Prefixes
+    # constructed from a pw_dir/fallback/root home are literals and
+    # are stored with is_glob=False below, so a bracket in a real
+    # home path (e.g. /tmp/al[ice]/home/alice/) is never fnmatched.
+    return any(c in p for c in "*?[")
+
+def user_scope_prefixes(user):
+    # Single canonical home for a user-scoped record (#48), mirroring
+    # the writer check in manifest_add_entry: the pw_dir (realpathd)
+    # ONLY, and only when it really is that user home (basename ==
+    # user; for root only /root/ itself, never /home/root/). A
+    # pw_dir that is a parent/shared dir (e.g. /var/home) does not
+    # widen scope to a blanket prefix. Fallback is /home/<user>/
+    # (/root/ for root). Test sandboxes may add an allowed prefix
+    # that is exactly a fake <root>/home/<user>/ (or /root/) tree via
+    # CROS_ENABLEMENT_ALLOWED_PREFIXES (trusted-env-only test hatch);
+    # production defaults add none. Hatch entries are realpathd too.
+    # Returns (literal_prefixes, hatch_prefixes) as (prefix, is_glob)
+    # pairs: homes constructed here (pw_dir/fallback//root) are
+    # literals (is_glob=False, matched with plain startswith only,
+    # never fnmatch, even if the path contains brackets); hatch
+    # entries keep the glob-ness of their allowed-prefixes source
+    # entry (is_glob=True only when that source contained * ? [).
+    try:
+        pw_dir = pwd.getpwnam(user).pw_dir
+    except KeyError:
+        pw_dir = None
+    # realpath("") is the CWD, not "no home": an empty pw_dir must take
+    # the fallback path, never widen scope to the CWD.
+    pw_real = os.path.realpath(pw_dir) if pw_dir else None
+    if pw_real and user == "root":
+        literals = [("/root/", False)]
+    elif pw_real and os.path.basename(pw_real) == user:
+        literals = [(pw_real.rstrip("/") + "/", False)]
+    elif user == "root":
+        literals = [("/root/", False)]
+    else:
+        literals = [(os.path.realpath("/home/" + user).rstrip("/") + "/", False)]
+    hatch = []
+    for p in allowed_prefixes:
+        if p.endswith(f"/home/{user}/") or (user == "root" and p.endswith("/root/")):
+            hatch.append((os.path.realpath(p).rstrip("/") + "/", _is_glob_pattern(p)))
+    return literals, hatch
+
+def _matches_user_prefixes(path, literals, hatch):
+    for p, is_glob in literals:
+        if is_glob:
+            if fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, p.rstrip("/") + "/*"):
+                return True
+        elif path.startswith(p):
+            return True
+    for p, is_glob in hatch:
+        if is_glob:
+            if fnmatch.fnmatch(path, p) or fnmatch.fnmatch(path, p.rstrip("/") + "/*"):
+                return True
+        elif path.startswith(p):
+            return True
+    return False
+
+
+def effective_user(rec, user, refresh):
+    existing = rec.get("user") if rec else None
+    return user if refresh and user else existing or user
+
+def user_in_scope(target, user):
+    return not user or _matches_user_prefixes(_target_key(target), *user_scope_prefixes(user))
+
 PY
 
 manifest_python() {
@@ -793,6 +1067,9 @@ if _path_unusable(target):
     sys.exit(2)
 matching = [rec for rec in data.get("records", []) if _record_matches_key(rec, query_key)]
 for rec in matching:
+    if components_problem(rec) == "shape":
+        print(f"Error: corrupt install manifest {sys.argv[1]}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+        sys.exit(2)
     if not valid_record(rec):
         sys.exit(2)
 for rec in matching:
@@ -832,8 +1109,46 @@ sys.exit(0)
     esac
 }
 
+manifest_recorded_backup_path() {
+    # Audio drift check: absent and legacy-without-path both return an
+    # empty string. Unreadable, ambiguous and unconfined paths fail closed.
+    local rc=0 path=""
+    path="$(manifest_recorded_backup "$1")" || rc=$?
+    case "$rc" in
+        0) printf '%s' "$path" ;;
+        1) return 0 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_recorded_removed_flag() {
+    local rc=0 out=""
+    out="$(manifest_python "$_MANIFEST_PY_HELPERS"'
+mp, target, comp = sys.argv[1:4]
+rec = checked_target(load_or_exit(mp), mp, target, 2)
+if rec is not None and comp in components_owners(rec) and "removed" in rec:
+    print("true" if rec["removed"] else "false")
+else:
+    print("<absent>")
+' "$MANIFEST_FILE" "$1" "$2")" || rc=$?
+    case "$rc" in
+        0) printf '%s\n' "$out" ;;
+        1) printf '%s\n' "<absent>" ;;
+        *) return 2 ;;
+    esac
+}
+
 backup_file_manifest_aware() {
     # $1=target $2=component [$3=force refresh: 1 backs up even if tracked]
+    # [$4=user: owning username for user-scoped records; empty = system]
+    # [$5=removed: "" (default) applies nothing; "true"/"false" is
+    # committed atomically by manifest_add_entry $8 in the SAME manifest
+    # write as the baseline record/co-owner merge, so an initial
+    # removed=false never exists without its baseline (and vice versa)]
+    # [$6=ancestors_json: optional explicit override threaded to
+    # manifest_add_entry $9 for the baseline write; ""/absent (every
+    # pre-existing caller) means use the BACKUP_LAST_ANCESTORS_JSON
+    # captured by backup_file for this target]
     # On re-install of an already-tracked target, keep the ORIGINAL backup
     # (first backup) instead of overwriting it with our custom version, so
     # rollback can always restore the pre-customization file. If the recorded
@@ -841,7 +1156,37 @@ backup_file_manifest_aware() {
     # the installed file as the original. Force refresh (explicit opt-in) is
     # used when the target has reverted to a package-provided file (e.g.
     # after an alsa-ucm-conf upgrade) so rollback restores the upgraded file.
-    local target="$1" component="$2" force="${3:-0}"
+    local target="$1" component="$2" force="${3:-0}" user="${4:-}"
+    local removed_arg="${5:-}"
+    local ancestors_arg="${6:-}"
+    local quoted_removed="" quoted_target=""
+    case "$removed_arg" in
+        "" | true | false) ;;
+        *)
+            printf -v quoted_removed '%q' "$removed_arg"
+            printf -v quoted_target '%q' "$target"
+            log_error "Invalid removed flag value $quoted_removed for backup of $quoted_target; refusing to back up or record it (expected empty, true, or false)."
+            return 1
+            ;;
+    esac
+    local quoted_user=""
+    # bash =~ ^...$ also matches before a trailing newline, so reject
+    # control chars (incl. CR/newline) explicitly first; %q keeps the
+    # offending value from forging log lines.
+    case "$user" in
+        *$'\n'* | *$'\r'* | *[[:cntrl:]]*)
+            printf -v quoted_user '%q' "$user"
+            printf -v quoted_target '%q' "$target"
+            log_error "Invalid user $quoted_user for user-scoped backup of $quoted_target; refusing to record it."
+            return 1
+            ;;
+    esac
+    if [ -n "$user" ] && ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        printf -v quoted_user '%q' "$user"
+        printf -v quoted_target '%q' "$target"
+        log_error "Invalid user $quoted_user for user-scoped backup of $quoted_target; refusing to record it."
+        return 1
+    fi
     local existed=0
     if [ -e "$target" ] || [ -L "$target" ]; then
         existed=1
@@ -892,10 +1237,10 @@ backup_file_manifest_aware() {
                     # Co-owner registration only: explicit merge mode ($5=0)
                     # appends $component idempotently without touching the
                     # baseline backup/was_existing/installed_at, and
-                    # require-existing ($6=1) refuses to create a record if
+                    # require-existing ($7=1) refuses to create a record if
                     # the track vanished in between. In dry-run
                     # manifest_add_entry is a no-op preview.
-                    if ! manifest_add_entry "$target" "$component" "$existed" "" 0 1; then
+                    if ! manifest_add_entry "$target" "$component" "$existed" "" 0 "$user" 1 "$removed_arg"; then
                         log_error "Failed to record component '$component' as co-owner of $target in install manifest; aborting."
                         return 1
                     fi
@@ -906,7 +1251,7 @@ backup_file_manifest_aware() {
             # Legacy record without a recorded path: keep the first backup
             # (rollback's legacy glob fallback still applies).
             log_info "Reinstall: keeping original backup for $target"
-            if ! manifest_add_entry "$target" "$component" "$existed" "" 0 1; then
+            if ! manifest_add_entry "$target" "$component" "$existed" "" 0 "$user" 1 "$removed_arg"; then
                 log_error "Failed to record component '$component' as co-owner of $target in install manifest; aborting."
                 return 1
             fi
@@ -924,21 +1269,72 @@ backup_file_manifest_aware() {
     fi
 
     BACKUP_LAST_PATH=""
+    BACKUP_LAST_ANCESTORS_JSON=""
     backup_file "$target" || return 1
-    # Explicit writer mode: force=1 refreshes the baseline while preserving
-    # existing co-owners; force=0 creates a fresh record (or merges without
-    # refreshing if a record appeared in the window).
-    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}" "$force"; then
-        log_error "Failed to record backup for $target in install manifest; aborting."
-        # The backup just created is referenced by nothing; leaving it
-        # behind lets a later legacy-glob rollback mistake it for the
-        # pre-install original.
-        if [ -n "${BACKUP_LAST_PATH:-}" ]; then
-            if ! sudo rm -rf -- "$BACKUP_LAST_PATH"; then
-                log_warn "Could not remove orphan backup $BACKUP_LAST_PATH; remove it manually."
+    # Ancestor metadata for the baseline write: an explicit non-empty
+    # $6 overrides the capture from backup_file; otherwise the captured
+    # BACKUP_LAST_ANCESTORS_JSON is threaded through ($9).
+    if [ -z "$ancestors_arg" ]; then
+        ancestors_arg="${BACKUP_LAST_ANCESTORS_JSON:-}"
+    fi
+    # $force is forwarded so a refresh updates the baseline backup while
+    # preserving any existing co-owners (see manifest_add_entry).
+    if ! manifest_add_entry "$target" "$component" "$existed" "${BACKUP_LAST_PATH:-}" "$force" "$user" "0" "$removed_arg" "$ancestors_arg"; then
+        # Recording failed (e.g. effective-user scope rejection AFTER
+        # backup_file already copied): delete the timestamped copy THIS
+        # call just created so it is not orphaned as a fake pre-install
+        # baseline. BACKUP_LAST_PATH is reset above and set by
+        # backup_file only when it made this call's copy (its
+        # nanosecond-timestamped path), so a pre-existing first-wins
+        # baseline recorded in the manifest is never touched here; on a
+        # force refresh the old baseline likewise stays recorded and
+        # on disk. In dry-run BACKUP_LAST_PATH stays empty, so this is
+        # a no-op. Empty parent dirs left by the copy are pruned up to
+        # (not including) BACKUP_BASE_DIR. The deletion itself is
+        # confined for deletion (_backup_path_is_deletable: a
+        # just-created final-component symlink backup is confined by
+        # its parent-resolved location and unlinked with rm -f, never
+        # followed; only a real dir — after stripping trailing
+        # slashes, so [ -L ] sees a "link/" backup as a link — gets
+        # rm -rf) or it is left in place with an outside-base warning.
+        local stripped_orphan_path="${BACKUP_LAST_PATH:-}"
+        while [ "$stripped_orphan_path" != "/" ] && [ "${stripped_orphan_path%/}" != "$stripped_orphan_path" ]; do
+            stripped_orphan_path="${stripped_orphan_path%/}"
+        done
+        if [ -n "${BACKUP_LAST_PATH:-}" ] && { [ -e "$stripped_orphan_path" ] || [ -L "$stripped_orphan_path" ]; }; then
+            local quoted_backup_path="" quoted_target=""
+            printf -v quoted_backup_path '%q' "$BACKUP_LAST_PATH"
+            printf -v quoted_target '%q' "$target"
+            if ! _backup_path_is_deletable "$stripped_orphan_path"; then
+                log_warn "Refusing to remove orphaned backup $quoted_backup_path for $quoted_target after manifest recording failed: path is outside the backup base; remove it manually."
+            else
+                local orphan_rm_failed=0
+                if [ -d "$stripped_orphan_path" ] && [ ! -L "$stripped_orphan_path" ]; then
+                    sudo rm -rf -- "$stripped_orphan_path" || orphan_rm_failed=1
+                else
+                    sudo rm -f -- "$stripped_orphan_path" || orphan_rm_failed=1
+                fi
+                if [ "$orphan_rm_failed" = "1" ]; then
+                    log_warn "Could not remove orphaned backup $quoted_backup_path for $quoted_target after manifest recording failed; remove it manually."
+                else
+                    local orphan_parent orphan_base="$BACKUP_BASE_DIR"
+                    # Defensive normalisation (the assignment at the top
+                    # of this file already strips trailing slashes, but a
+                    # caller may have reassigned BACKUP_BASE_DIR since).
+                    while [ "$orphan_base" != "/" ] && [ "${orphan_base%/}" != "$orphan_base" ]; do
+                        orphan_base="${orphan_base%/}"
+                    done
+                    orphan_parent="$(dirname "$stripped_orphan_path")"
+                    while [ -n "$orphan_parent" ] && [ "$orphan_parent" != "$orphan_base" ] && [ "$orphan_parent" != "/" ]; do
+                        sudo rmdir -- "$orphan_parent" 2> /dev/null || break
+                        orphan_parent="$(dirname "$orphan_parent")"
+                    done
+                fi
             fi
-            BACKUP_LAST_PATH=""
         fi
+        BACKUP_LAST_PATH=""
+        BACKUP_LAST_ANCESTORS_JSON=""
+        log_error "Failed to record backup for $target in install manifest; aborting."
         return 1
     fi
 }
@@ -972,8 +1368,8 @@ register_dependency_if_tracked() {
     # the rc=1/rc=2 distinction.
     # Dry-run contract: manifest_has_target still returns 2 for a corrupt
     # manifest under DRY_RUN (only the log is downgraded), while
-    # manifest_add_entry is a no-op preview returning 0 before any python
-    # runs. So in DRY_RUN this helper previews without mutating: tracked ->
+    # manifest_add_entry previews without mutating and checks user scope.
+    # In DRY_RUN, for a valid scope, this helper returns: tracked ->
     # 0, untracked -> 1, corrupt-for-target -> 2.
     local target="${1:-}" component="${2:-}"
     if [ -z "$target" ] || [ -z "$component" ]; then
@@ -999,7 +1395,7 @@ register_dependency_if_tracked() {
     # Residual race: concurrent writers can still overwrite between read
     # and os.replace (pre-existing; flock is a follow-up).
     local add_rc=0
-    manifest_add_entry "$target" "$component" "" "" "0" "1" || add_rc=$?
+    manifest_add_entry "$target" "$component" "" "" "0" "" "1" || add_rc=$?
     if [ "$add_rc" -eq 0 ]; then
         return 0
     fi
@@ -1504,6 +1900,9 @@ manifest_add_group() {
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp, member = sys.argv[1:6]
+if not valid_user(user):
+    print(f"Error: invalid user {user!r} for group {group}", file=sys.stderr)
+    sys.exit(1)
 data = load_for_write_or_exit(mp)
 data.setdefault("version", "2.0")
 data.setdefault("records", [])
@@ -1707,11 +2106,18 @@ sys.exit(4)
 
 backup_file() {
     local target="$1"
-    [ -z "$target" ] && return 0
 
     # Track the path of the backup we create so manifest_add_entry can record
     # it; without this, rollback falls back to the oldest glob match.
     BACKUP_LAST_PATH=""
+    # Ancestor metadata captured for this backup (see the header
+    # contract): JSON list of {path,uid,gid,mode} for the existing
+    # source ancestors, or "" when not captured (dry-run, missing or
+    # relative target, capture failure). Reset on every exit path
+    # alongside BACKUP_LAST_PATH so a stale capture can never thread
+    # into a later record.
+    BACKUP_LAST_ANCESTORS_JSON=""
+    [ -z "$target" ] && return 0
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would backup file: $target (if exists)"
@@ -1721,6 +2127,111 @@ backup_file() {
     if [ -e "$target" ] || [ -L "$target" ]; then
         local timestamp
         timestamp="$(date '+%Y%m%d_%H%M%S%N')"
+        # Both staging and publication append the absolute target to a
+        # new directory. Never allow either path to climb out of it.
+        case "$target" in
+            /*) ;;
+            *)
+                log_error "Refusing to back up a relative target: $target"
+                return 1
+                ;;
+        esac
+        case "/$target/" in
+            */../*)
+                if ! python3 -c '
+import sys
+depth = 0
+for part in sys.argv[1].split("/"):
+    if part not in ("", "."):
+        depth += -1 if part == ".." else 1
+        if depth < 0:
+            sys.exit(1)
+sys.exit(0 if depth else 1)
+' "$target"; then
+                    log_error "Refusing to back up $target: backup path is outside the backup base."
+                    return 1
+                fi
+                ;;
+        esac
+        local backup_path="$BACKUP_BASE_DIR/$timestamp$target"
+        if ! _backup_path_is_confined "$backup_path"; then
+            local quoted_backup_path="" quoted_target=""
+            printf -v quoted_backup_path '%q' "$backup_path"
+            printf -v quoted_target '%q' "$target"
+            log_error "Refusing to back up $quoted_target to $quoted_backup_path: backup path is outside the backup base (or python3 is unavailable to verify confinement); refusing to continue without a confined backup."
+            BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
+            return 1
+        fi
+        # Capture source ancestor metadata as DATA (never chown the
+        # backup tree — see the header contract). Identical range and
+        # stat-follow semantics as the former chown loop: absolute
+        # targets only, dirname(target) up to but excluding "/", only
+        # existing dirs, os.stat (follow) keyed by the LOGICAL
+        # ancestor path (a symlinked level records the resolved real
+        # dir's uid/gid/mode — the recreated destination parent is a
+        # real dir and must take the resolved dir's metadata). One
+        # python3 helper emits the whole JSON list so paths with
+        # tabs/newlines survive encoding; a per-ancestor OSError warns
+        # (stderr) and skips that entry. A per-ancestor path that is
+        # not encodable as UTF-8 (a non-UTF8 ancestor name, decoded
+        # with surrogateescape) likewise warns and skips only that
+        # entry: UTF-8 ancestors above it are still recorded (the
+        # rule is per full ancestor path, so every level at/below a
+        # non-UTF8 segment is skipped while levels above it are
+        # not), and the manifest writer's strict $9 encode check can
+        # never reject the whole threaded list — which would abort
+        # the install and delete the just-made backup, breaking the
+        # warn-only contract; restore falls back per-entry for the
+        # skipped level(s) instead. The cursor is normpath'd each
+        # iteration (logical keying unchanged) so recorded paths are
+        # normalized for targets bearing "//", "/./" or ".."
+        # segments, which the rollback reader would otherwise drop.
+        # A total capture failure
+        # (rc!=0/empty stdout) is warn-only: the cp -a below stays the
+        # fatal boundary, and the record is written without the field
+        # so restore takes the legacy fallback. Capture runs BEFORE
+        # mkdir/cp (source state at backup decision). python3 is
+        # already a hard dependency here (_backup_path_is_confined
+        # above fails closed without it).
+        case "$target" in
+            /*)
+                local ancestors_capture="" ancestors_capture_rc=0
+                ancestors_capture="$(python3 -c '
+import json, os, stat, sys
+target = sys.argv[1]
+entries = []
+cursor = os.path.dirname(target) or "/"
+while True:
+    cursor = os.path.normpath(cursor)
+    if cursor == "//":
+        cursor = "/"
+    if cursor != "/" and os.path.isdir(cursor):
+        try:
+            cursor.encode("utf-8")
+            st = os.stat(cursor)
+        except UnicodeEncodeError as e:
+            print(f"Warning: ancestor {cursor!r} for backup of {target!r} is not encodable as UTF-8: {e}; skipping its ancestor metadata", file=sys.stderr)
+        except OSError as e:
+            print(f"Warning: could not stat ancestor {cursor!r} for backup of {target!r}: {e}; skipping its ancestor metadata", file=sys.stderr)
+        else:
+            entries.append({"path": cursor, "uid": st.st_uid, "gid": st.st_gid, "mode": stat.S_IMODE(st.st_mode)})
+    if cursor == "/":
+        break
+    nxt = os.path.dirname(cursor)
+    if nxt == cursor:
+        break
+    cursor = nxt
+print(json.dumps(entries))
+' "$target")" || ancestors_capture_rc=$?
+                if [ "$ancestors_capture_rc" -ne 0 ] || [ -z "$ancestors_capture" ]; then
+                    log_warn "Could not capture ancestor metadata for $target; ancestor metadata not recorded, restore will fall back to the legacy recreated-parent ownership for this backup"
+                    BACKUP_LAST_ANCESTORS_JSON=""
+                else
+                    BACKUP_LAST_ANCESTORS_JSON="$ancestors_capture"
+                fi
+                ;;
+        esac
         # Check mkdir/cp/mv explicitly: callers invoke backup_file in an
         # OR-list (backup_file ... || return 1), which suppresses errexit
         # for the whole function body, so an unchecked failure here would
@@ -1729,6 +2240,7 @@ backup_file() {
         if ! sudo mkdir -p "$BACKUP_BASE_DIR"; then
             log_error "Failed to create backup directory $BACKUP_BASE_DIR; refusing to continue without a backup."
             BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
         # Stage under a hidden first-level component: the legacy glob
@@ -1741,6 +2253,7 @@ backup_file() {
         if ! staging_root="$(sudo mktemp -d "$BACKUP_BASE_DIR/.staging.XXXXXX")"; then
             log_error "Failed to create staging directory for $target; refusing to continue without a backup."
             BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
         staging_path="$staging_root$target"
@@ -1748,18 +2261,20 @@ backup_file() {
             sudo rm -rf -- "$staging_root"
             log_error "Failed to create staging directory for $target; refusing to continue without a backup."
             BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
         if ! sudo cp -a "$target" "$staging_path"; then
             sudo rm -rf -- "$staging_root"
             log_error "Failed to back up $target; refusing to overwrite the original without a backup."
             BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
         # Publish atomically under a fresh root: the timestamp can collide
         # (two backups of one target in the same second), and mkdir is the
         # atomic claim, so neither backup can overwrite the other.
-        local backup_root="$timestamp" n=0 backup_path
+        local backup_root="$timestamp" n=0
         while ! sudo mkdir "$BACKUP_BASE_DIR/$backup_root" 2> /dev/null; do
             # Only an existing root means a collision; anything else
             # (read-only/full backup dir) is a real error, not a reason to
@@ -1768,6 +2283,7 @@ backup_file() {
                 sudo rm -rf -- "$staging_root"
                 log_error "Failed to create backup directory $BACKUP_BASE_DIR/$backup_root for $target; refusing to continue without a backup."
                 BACKUP_LAST_PATH=""
+                BACKUP_LAST_ANCESTORS_JSON=""
                 return 1
             fi
             n=$((n + 1))
@@ -1775,6 +2291,7 @@ backup_file() {
                 sudo rm -rf -- "$staging_root"
                 log_error "Failed to allocate a unique backup directory for $target; refusing to continue without a backup."
                 BACKUP_LAST_PATH=""
+                BACKUP_LAST_ANCESTORS_JSON=""
                 return 1
             fi
             backup_root="$timestamp.$n"
@@ -1784,12 +2301,14 @@ backup_file() {
             sudo rm -rf -- "$staging_root" "$BACKUP_BASE_DIR/$backup_root"
             log_error "Failed to create backup directory for $target (expected $backup_path); refusing to continue without a backup."
             BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
         if ! sudo mv "$staging_path" "$backup_path"; then
             sudo rm -rf -- "$staging_root" "$BACKUP_BASE_DIR/$backup_root"
             log_error "Failed to publish backup for $target at $backup_path; refusing to overwrite the original without a backup."
             BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
         sudo rm -rf -- "$staging_root"
@@ -1800,7 +2319,7 @@ backup_file() {
 
 manifest_add_entry() {
     # $1=target $2=component $3=was_existing $4=backup_path
-    # [$5=refresh mode] [$6=require-existing]
+    # [$5=refresh mode] [$6=user] [$7=require-existing]
     # Mode $5:
     #   omitted  = legacy replace/replace-baseline semantics for existing
     #              direct 4-arg callers (main compatibility);
@@ -1809,7 +2328,7 @@ manifest_add_entry() {
     #   "1"      = force refresh: update was_existing/installed_at/
     #              backup_path to the newly taken backup while preserving
     #              existing co-owners (plus the caller if new).
-    # With $6=1 the write only merges into an already-tracked record: if
+    # With $7=1 the write only merges into an already-tracked record: if
     # no record for $1 exists when the python writer re-reads the manifest
     # it exits rc=3 before any write (and this wrapper returns 3) instead
     # of creating a new record or manifest file. Other failures return 1.
@@ -1819,15 +2338,109 @@ manifest_add_entry() {
     # legacy record without "components" legacy (popping "components" also
     # normalizes [] to absent). A record dict unchanged by the merge skips
     # save_or_exit so reinstall stays byte-identical.
+    # [$6=user: owning username for user-scoped records; empty = system]
+    # [$7=require-existing: 1 = merge only into an already-tracked record]
+    # [$8=removed: "" (default) applies nothing — a new record omits the
+    # "removed" key entirely (pre-existing writer output byte-shape for
+    # every existing caller) and a merge preserves any existing flag;
+    # "true"/"false" sets the flag in the same atomic write as the
+    # baseline record/co-owner merge. Any other value refuses rc=1
+    # before any write (also under DRY_RUN).]
+    # [$9=ancestors_json: "" (default, every pre-threaded caller)
+    # applies nothing — a new record omits "ancestors" and a merge
+    # preserves any existing field, EXCEPT a force refresh ($5=1),
+    # which pops the field when no validated non-empty list is
+    # threaded in (see the header contract). A non-empty value must
+    # be a JSON list of {path,uid,gid[,mode]} entries; the python
+    # writer validates it strictly (absolute path string, type-int
+    # uid/gid in [0, 2^31-1], type-int mode in [0, 0o7777] when
+    # present) and refuses rc=1 byte-preserving on malformed input.
+    # The DRY_RUN preview ignores $9 (zero change, per plan).]
     local target="$1"
     local component="$2"
     local was_existing="$3" # 1 = yes, 0 = created new
     local backup_path="${4:-}"
     local refresh_mode="${5-default}"
-    local require_existing="${6:-0}"
+    local user="${6:-}"
+    # Preserve the six-argument #46 interface. Numeric values cannot
+    # name a valid user, and the new explicit form supplies $7.
+    local require_existing="${7:-0}"
+    if [ "$#" -eq 6 ] && { [ "$user" = 1 ] || [ "$user" = 0 ]; }; then
+        require_existing="$user"
+        user=""
+    fi
+    local quoted_user="" quoted_target=""
+    # See backup_file_manifest_aware: =~ ^...$ matches before a
+    # trailing newline, so reject control chars explicitly first.
+    case "$user" in
+        *$'\n'* | *$'\r'* | *[[:cntrl:]]*)
+            printf -v quoted_user '%q' "$user"
+            printf -v quoted_target '%q' "$target"
+            log_error "Invalid user $quoted_user for manifest record of $quoted_target; refusing to record it."
+            return 1
+            ;;
+    esac
+    if [ -n "$user" ] && ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        printf -v quoted_user '%q' "$user"
+        printf -v quoted_target '%q' "$target"
+        log_error "Invalid user $quoted_user for manifest record of $quoted_target; refusing to record it."
+        return 1
+    fi
+    local removed_arg="${8:-}"
+    case "$removed_arg" in
+        "" | true | false) ;;
+        *)
+            local quoted_removed=""
+            printf -v quoted_removed '%q' "$removed_arg"
+            printf -v quoted_target '%q' "$target"
+            log_error "Invalid removed flag value $quoted_removed for manifest record of $quoted_target; refusing to record it (expected empty, true, or false)."
+            return 1
+            ;;
+    esac
+    # $9 ancestors JSON: threaded verbatim to the python writer (argv
+    # [14], len-guarded), which validates it strictly before any write.
+    # "" is the no-metadata shape for every pre-existing caller.
+    local ancestors_arg="${9:-}"
 
+    local allowed_prefixes
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /var/lib/alsa/}"
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
+        if command -v python3 > /dev/null 2>&1; then
+            local dry_out="" dry_rc=0
+            dry_out="$(manifest_python "$_MANIFEST_PY_HELPERS"'
+mp, target, refresh_mode, user, prefixes = sys.argv[1:]
+allowed_prefixes = tuple(prefixes.split())
+data, kind, detail = load_manifest(mp)
+if kind == "unreadable":
+    sys.exit(3)
+if kind == "corrupt":
+    sys.exit(2)
+data = data or {}
+validate_users(data, mp, 2, groups=True)
+rec = checked_target(data, mp, target, 2)
+eff_user = effective_user(rec, user, refresh_mode in ("default", "1"))
+print("SCOPE_OK" if user_in_scope(target, eff_user) else "SCOPE_FAIL")
+' "$MANIFEST_FILE" "$target" "$refresh_mode" "$user" "$allowed_prefixes")" || dry_rc=$?
+            if [ "$dry_rc" -ne 0 ]; then
+                dry_out="INDETERMINATE"
+            fi
+            if [ "$dry_out" = "SCOPE_FAIL" ]; then
+                local quoted_target=""
+                printf -v quoted_target '%q' "$target"
+                log_warn "Dry-run: a real run would abort recording $quoted_target: target is outside the effective user's home; refusing to record a user-scoped entry that rollback could never restore."
+                return 1
+            fi
+            if [ "$dry_out" = "INDETERMINATE" ]; then
+                local quoted_target=""
+                printf -v quoted_target '%q' "$target"
+                log_warn "Dry-run: scope check skipped for $quoted_target (install manifest corrupt or unreadable); a real run may abort here."
+            fi
+        fi
+        if [ -n "$removed_arg" ]; then
+            log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing removed=$removed_arg)"
+        else
+            log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing)"
+        fi
         return 0
     fi
 
@@ -1851,7 +2464,59 @@ existing = sys.argv[4] == "1"
 ts = sys.argv[5]
 bp = sys.argv[6] if len(sys.argv) > 6 else ""
 refresh_mode = sys.argv[7] if len(sys.argv) > 7 else "default"
-require_existing = len(sys.argv) > 8 and sys.argv[8] == "1"
+rec_user, require_existing_arg, prefixes, removed_arg, ancestors_arg = sys.argv[8:13]
+require_existing = require_existing_arg == "1"
+allowed_prefixes = tuple(prefixes.split())
+if removed_arg not in ("", "true", "false"):
+    print(f"Error: invalid removed flag value {removed_arg!r} for manifest record of {target}", file=sys.stderr)
+    sys.exit(1)
+removed_set = None if removed_arg == "" else (removed_arg == "true")
+# $9 ancestors JSON (argv[14], len-guarded like $8): "" = no incoming
+# metadata; a non-empty value must validate strictly BEFORE any
+# manifest write (this writer is the trusted construction site, so
+# it is stricter than the lenient per-entry rollback reader). The
+# validated list is rebuilt canonically (path/uid/gid[/mode] only).
+# ancestors_list stays None for "" and is a list (possibly empty)
+# for an explicitly threaded value: new records set the field only
+# for a non-empty list, merges preserve, refresh replaces-or-pops.
+ancestors_list = None
+if ancestors_arg != "":
+    def _ancestors_fail(_why):
+        print(f"Error: invalid ancestors metadata for manifest record of {target}: {_why}", file=sys.stderr)
+        sys.exit(1)
+    try:
+        _ancestors_parsed = json.loads(ancestors_arg)
+    except Exception as _anc_e:
+        _ancestors_fail(f"not valid JSON ({_anc_e})")
+    if not isinstance(_ancestors_parsed, list):
+        _ancestors_fail("value is not a JSON list")
+    ancestors_list = []
+    for _ent in _ancestors_parsed:
+        if not isinstance(_ent, dict):
+            _ancestors_fail("entry is not a JSON object")
+        _apath = _ent.get("path")
+        _auid = _ent.get("uid")
+        _agid = _ent.get("gid")
+        if not isinstance(_apath, str) or not _apath or not _apath.startswith("/") or "\x00" in _apath:
+            _ancestors_fail(f"entry path {_apath!r} is not an absolute path string")
+        try:
+            _apath.encode("utf-8")
+        except Exception:
+            _ancestors_fail(f"entry path {_apath!r} is not encodable as UTF-8")
+        if type(_auid) is not int or not (0 <= _auid <= 2**31 - 1):
+            _ancestors_fail(f"entry uid {_auid!r} for {_apath!r} is not an integer in [0, 2^31-1]")
+        if type(_agid) is not int or not (0 <= _agid <= 2**31 - 1):
+            _ancestors_fail(f"entry gid {_agid!r} for {_apath!r} is not an integer in [0, 2^31-1]")
+        _new_ent = {"path": _apath, "uid": _auid, "gid": _agid}
+        if "mode" in _ent:
+            _amode = _ent["mode"]
+            if type(_amode) is not int or not (0 <= _amode <= 0o7777):
+                _ancestors_fail(f"entry mode {_amode!r} for {_apath!r} is not an integer in [0, 0o7777]")
+            _new_ent["mode"] = _amode
+        ancestors_list.append(_new_ent)
+if rec_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", rec_user):
+    print(f"Error: invalid user {rec_user!r} for manifest record of {target}", file=sys.stderr)
+    sys.exit(1)
 
 data = load_for_write_or_exit(manifest_path)
 data.setdefault("version", "2.0")
@@ -1905,6 +2570,11 @@ if require_existing and not matching:
     sys.exit(3)
 
 refresh = refresh_mode in ("1", "default")
+existing_user = matching[0].get("user") if matching else None
+eff_user = effective_user(matching[0] if matching else None, rec_user, refresh)
+if eff_user and not user_in_scope(target, eff_user):
+    print(f"Error: target {target} is outside the home of user {eff_user!r}; refusing to record a user-scoped entry that rollback could never restore", file=sys.stderr)
+    sys.exit(1)
 if matching:
     rec = matching[0]
     original = copy.deepcopy(rec)
@@ -1944,12 +2614,33 @@ if matching:
         rec["was_existing"] = existing
         rec["installed_at"] = ts
         rec["backup_path"] = bp
+        if rec_user:
+            if existing_user and existing_user != rec_user:
+                print(f"Warning: force refresh of {target} overwrites existing user scope {existing_user!r} with {rec_user!r}", file=sys.stderr)
+            elif not existing_user:
+                print(f"Warning: system record for {target} is being upgraded to user-scoped record for {rec_user!r}", file=sys.stderr)
+            rec["user"] = rec_user
+    elif rec_user and not existing_user:
+        # Upgrade a legacy system record to user-scoped.
+        print(f"Warning: system record for {target} is being upgraded to user-scoped record for {rec_user!r}", file=sys.stderr)
+        rec["user"] = rec_user
+    elif rec_user and existing_user and existing_user != rec_user:
+        # An existing user field is first-wins like the baseline
+        # backup fields; the incoming user is ignored.
+        print(f"Warning: ignoring user {rec_user!r} for {target} because the existing record is already scoped to {existing_user!r} (first-wins)", file=sys.stderr)
+    if removed_set is not None:
+        rec["removed"] = removed_set
+    if refresh:
+        if ancestors_list:
+            rec["ancestors"] = ancestors_list
+        else:
+            rec.pop("ancestors", None)
     if rec == original:
         # Ownership-neutral no-op: preserve the manifest byte-for-byte
         # (no temp file, no os.replace).
         sys.exit(0)
 else:
-    data["records"].append({
+    new_rec = {
         "target": target,
         "component": comp,
         "components": [comp] if comp else [],
@@ -1960,14 +2651,82 @@ else:
         # replaced baseline): a later ancestor flip must drift-refuse
         # against the referent this record was written for.
         "_canonical_key": query_key
-    })
+    }
+    if rec_user:
+        new_rec["user"] = rec_user
+    # $8 removed flag: omitted entirely when "" (absent = legacy
+    # semantics for every pre-existing caller), else committed in the
+    # same atomic write as the new baseline record.
+    if removed_set is not None:
+        new_rec["removed"] = removed_set
+    # $9 ancestors metadata: set iff the validated threaded list is
+    # non-empty; omitted when empty/absent (did-not-exist target,
+    # relative target, total capture failure) — absent then selects
+    # the legacy counterpart branch at rollback, which is exactly
+    # right for those cases.
+    if ancestors_list:
+        new_rec["ancestors"] = ancestors_list
+    data["records"].append(new_rec)
 save_or_exit(manifest_path, data)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh_mode" "$require_existing" || py_rc=$?
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh_mode" "$user" "$require_existing" "$allowed_prefixes" "$removed_arg" "$ancestors_arg" || py_rc=$?
     # Propagate the writer rc=3 (require-existing: record vanished)
     # distinctly; every other failure keeps the historical rc=1.
     if [ "$py_rc" -eq 3 ]; then
         return 3
     fi
+    if [ "$py_rc" -ne 0 ]; then
+        return 1
+    fi
+}
+
+manifest_set_removed_flag() {
+    # $1=target $2=component $3=true|false — set the transaction flag on
+    # manifest records for $1 attributable to $2, using rollback's
+    # precedence (a valid non-empty "components" list wins; otherwise
+    # the legacy "component" field): "removed" records whether
+    # the installer actually removed the pre-existing target (#48
+    # finding 3). The audio legacy deploy commits false atomically
+    # with its baseline backup via backup_file_manifest_aware $5 /
+    # manifest_add_entry $8 (plus this helper as a fail-closed
+    # pre-mark for already-tracked records), verifies it by read-back,
+    # and sets true only after the rm succeeds and absence is
+    # verified. manifest_add_entry $8="" never touches the flag
+    # (absent = legacy semantics; an existing flag is preserved by
+    # dict round-trip on refresh). Absent manifest / no attributable
+    # match: rc=0,
+    # no file created or rewritten. Corrupt manifest: rc=1, warn, no
+    # write (the file is preserved byte-for-byte).
+    local target="${1:-}"
+    local component="${2:-}"
+    local removed="${3:-}"
+    case "$removed" in
+        true | false) ;;
+        *)
+            log_error "Invalid removed flag value '${removed:-<empty>}' for manifest record of $target; expected true or false."
+            return 1
+            ;;
+    esac
+    if [ -z "$target" ] || [ -z "$component" ]; then
+        log_error "manifest_set_removed_flag requires a target and a component."
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would set removed=$removed in manifest for [$component] $target"
+        return 0
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_warn "python3 not found; cannot set the removed flag for $target in the install manifest."
+        return 1
+    fi
+    local py_rc=0
+    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+mp, target, comp, removed = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "true"
+data = load_for_write_or_exit(mp)
+rec = checked_target(data, mp, target, 1)
+if rec is not None and comp in components_owners(rec) and rec.get("removed") is not removed:
+    rec["removed"] = removed
+    save_or_exit(mp, data)
+' "$MANIFEST_FILE" "$target" "$component" "$removed" || py_rc=$?
     if [ "$py_rc" -ne 0 ]; then
         return 1
     fi
@@ -1998,7 +2757,7 @@ rollback_component() {
     fi
 
     local allowed_prefixes
-    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/ /var/lib/alsa/}"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Rollback would process records in $MANIFEST_FILE for component: $target_comp"
@@ -2028,8 +2787,36 @@ shared_modprobe_target = sys.argv[4] if len(sys.argv) > 4 else ""
 allowed_prefixes = tuple(sys.argv[5].split()) if len(sys.argv) > 5 else ()
 backup_base = sys.argv[6] if len(sys.argv) > 6 else ""
 
+# (prefix, is_glob) pairs for system records; threaded through
+# expected_prefixes so _prefix_contains never re-derives glob-ness
+# from the string (which would misread literal brackets).
+allowed_prefix_pairs = tuple((p, _is_glob_pattern(p)) for p in allowed_prefixes)
+
 def in_scope(path):
-    return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+    # Same (prefix, is_glob) matching as _matches_user_prefixes (and
+    # the TOCTOU _prefix_contains recheck): literals are
+    # startswith+boundary (the prefix root itself or beneath it;
+    # "/" contains everything), globs are fnmatch against the
+    # pattern itself and against base+"/*" so a slashless glob
+    # pattern still covers targets at depth beneath it. Glob
+    # entries must NOT also use unconditional startswith, which
+    # would accept literal-pattern prefixes _prefix_contains
+    # rejects (and would miss glob targets at depth).
+    for p, is_glob in allowed_prefix_pairs:
+        if is_glob:
+            base = p.rstrip("/")
+            if not base:
+                return True
+            if fnmatch.fnmatch(path, base) or fnmatch.fnmatch(path, base + "/*"):
+                return True
+        elif p == "/":
+            return True
+        else:
+            base = p.rstrip("/")
+            if not base or path == base or path.startswith(base + "/"):
+                return True
+    return False
+
 
 def safe_label(value):
     # Preserve the familiar raw rendering for usable strings, but never
@@ -2045,6 +2832,10 @@ def record_problem(rec):
     target = rec.get("target")
     if not isinstance(target, str) or not target:
         return "target is not a non-empty string"
+    if not valid_user(rec.get("user", "")):
+        return "user is not a valid username"
+    if not isinstance(rec.get("removed", True), bool):
+        return "removed is not a boolean"
     if not isinstance(rec.get("was_existing"), bool):
         return "was_existing is not a real boolean"
     if "backup_path" in rec and not isinstance(rec["backup_path"], str):
@@ -2328,10 +3119,6 @@ for rec_index, rec in enumerate(records):
         # Match the real rollback, which normalizes trailing slashes before
         # filesystem checks/messages.
         target = normalized_target
-        real = os.path.realpath(target)
-        if real in PROTECTED_DIRS or not in_scope(real):
-            print(f"Dry-run rollback preview: record {target} would be skipped as out-of-scope and kept untouched.")
-            continue
         materialized_counterpart = None
         materialized_evidence = None
         target_key = _target_key_safe(target)
@@ -2351,6 +3138,59 @@ for rec_index, rec in enumerate(records):
             remaining_owners = []
         else:
             remaining_owners = [owner for owner in owners_list if owner != target_comp]
+        real = _target_key(target)
+        rec_user_value = rec.get("user") or None
+        if rec_user_value:
+            _lits, _hatches = user_scope_prefixes(rec_user_value)
+            scoped = _matches_user_prefixes(real, _lits, _hatches)
+        else:
+            # System targets retain the strict resolved-path guard. An
+            # in-scope link can still point to a protected or external
+            # location. User overrides operate on the link itself.
+            resolved = os.path.realpath(target)
+            scoped = in_scope(real) and resolved not in PROTECTED_DIRS and in_scope(resolved)
+        if real in PROTECTED_DIRS or not scoped:
+            if rec_user_value:
+                # Attributable user-scoped out-of-scope: the real
+                # rollback counts a failure (rc=1) and keeps the
+                # record, so the preview classifies it would-fail.
+                # Non-attributable user records never reach here
+                # (kept untouched earlier); system records keep the
+                # rc=0 skip wording below.
+                print(f"Dry-run rollback preview: record {target} would fail as out-of-scope for user {rec_user_value!r} (user-scoped record attributable to {target_comp}) and keep the record (rc=1); home/NSS may have moved; fix scope and re-run uninstall.")
+            else:
+                print(f"Dry-run rollback preview: record {target} would be skipped as out-of-scope and kept untouched.")
+            continue
+        # A pending removal can only be released after scope validation.
+        if "removed" in rec and rec["removed"] is False:
+            if remaining_owners:
+                remaining_str = ", ".join(safe_label(owner) for owner in remaining_owners)
+                print(f"Dry-run rollback preview: record {target} was never removed by install (removed=false); a real rollback would release {target_comp} without touching the file and keep it for other owners ({remaining_str}).")
+                continue
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                pass
+            else:
+                print(f"Dry-run rollback preview: record {target} was never removed by install (removed=false); a real rollback would preserve the current file untouched and drop the record (install never removed this target; preserving current file).")
+                continue
+            if not rec.get("was_existing", False):
+                print(f"Dry-run rollback preview: record {target} was never confirmed removed (removed=false) and is absent; a real rollback would drop the record without creating anything (was_existing=false, nothing to restore).")
+                continue
+            backup_found = preview_find_backup(rec, target)
+            backup_problem = "no backup was found"
+            if rec.get("backup_path") and not backup_found:
+                recorded = rec["backup_path"].rstrip("/") or "/"
+                if (os.path.basename(recorded) in ("", ".", "..")
+                        or not _target_key(recorded).startswith(os.path.realpath(backup_base) + os.sep)):
+                    backup_problem = "recorded backup is outside the backup base"
+                else:
+                    backup_problem = "recorded backup is missing"
+            if backup_found is not None:
+                print(f"Dry-run rollback preview: record {target} was never confirmed removed (removed=false) and is absent; a real rollback would reconcile the uncertain removal by restoring from backup {backup_found} and dropping the record (reconciling against recorded backup).")
+            else:
+                print(f"Dry-run rollback preview: record {target} was never confirmed removed (removed=false) and is absent and {backup_problem}; a real rollback would fail (rc=1) and keep the record (keeping record for manual recovery; never silently discard).")
+            continue
         if materialized_counterpart is not None:
             print(f"Dry-run rollback preview: legacy shared record {target} would be KEPT via materialized co-owner {materialized_counterpart} (evidence: {materialized_evidence}); a real rollback would release {target_comp} without touching the file.")
             continue
@@ -2415,9 +3255,99 @@ allowed_prefixes = tuple(sys.argv[4].split())
 shared_wp_target = sys.argv[5] if len(sys.argv) > 5 else ""
 shared_modprobe_target = sys.argv[6] if len(sys.argv) > 6 else ""
 
+# (prefix, is_glob) pairs for system records; threaded through
+# expected_prefixes so _prefix_contains never re-derives glob-ness
+# from the string (which would misread literal brackets).
+allowed_prefix_pairs = tuple((p, _is_glob_pattern(p)) for p in allowed_prefixes)
+
 def in_scope(path):
-    # Literal prefix (system defaults like /etc/) or glob pattern (tests)
-    return any(path.startswith(p) or fnmatch.fnmatch(path, p) for p in allowed_prefixes)
+    # Same (prefix, is_glob) matching as _matches_user_prefixes (and
+    # the TOCTOU _prefix_contains recheck): literals are
+    # startswith+boundary (the prefix root itself or beneath it;
+    # "/" contains everything), globs are fnmatch against the
+    # pattern itself and against base+"/*" so a slashless glob
+    # pattern still covers targets at depth beneath it. Glob
+    # entries must NOT also use unconditional startswith, which
+    # would accept literal-pattern prefixes _prefix_contains
+    # rejects (and would miss glob targets at depth).
+    for p, is_glob in allowed_prefix_pairs:
+        if is_glob:
+            base = p.rstrip("/")
+            if not base:
+                return True
+            if fnmatch.fnmatch(path, base) or fnmatch.fnmatch(path, base + "/*"):
+                return True
+        elif p == "/":
+            return True
+        else:
+            base = p.rstrip("/")
+            if not base or path == base or path.startswith(base + "/"):
+                return True
+    return False
+
+def _prefix_contains(path, prefixes):
+    # Boundary-aware containment for the TOCTOU parent recheck: the
+    # prefix root itself counts (a target directly inside the home
+    # has the home as its parent), as does anything beneath it.
+    # Prefixes are (prefix, is_glob) pairs threaded from scope
+    # construction: literals are matched by startswith only (a
+    # bracket in a literal home stays literal), globs by fnmatch,
+    # and the root "/" prefix contains everything.
+    for p, is_glob in prefixes:
+        if p == "/":
+            return True
+        base = p.rstrip("/")
+        if not base:
+            return True
+        if is_glob:
+            if fnmatch.fnmatch(path, base) or fnmatch.fnmatch(path, base + "/*"):
+                return True
+        elif path == base or path.startswith(base + "/"):
+            return True
+    return False
+
+def _verify_parent_still_in_scope(target, expected_prefixes):
+    # TOCTOU recheck: the realpathd parent of the target must still be
+    # inside the scope established at record-validation time. A parent
+    # component swapped for a symlink to outside the scope after that
+    # check (the newly exploitable race in user-writable homes) makes
+    # this raise instead of mutating the wrong place.
+    # Rechecked immediately before each mutation class: the build
+    # (temp creation in the parent), the swap (rename/replace into
+    # place), removal of created files, disposal of the old directory
+    # (trash rmtree), and the ownership chown — plus the gated
+    # finally-cleanup (see restore_backup), which leaks its temp on a
+    # failed recheck instead of deleting through a swapped parent.
+    # Residual race, not overclaimed: each step is a multi-syscall
+    # window, not one syscall — the build (mkstemp/copytree/copy2
+    # writes followed by copystat), the directory chown walk (one
+    # lchown per entry), the swap and the trash disposal each span
+    # several syscalls after their recheck, so a swap landing between
+    # a recheck and any later syscall in that window (including
+    # copystat and each lchown-after-verify) can still redirect that
+    # one syscall; lchown/copystat with follow_symlinks=False do not
+    # follow a final symlink but do follow parent components.
+    # The recorded backup_path has the same residual class: its
+    # confinement is checked in the caller, then restore_backup
+    # reads/copies from it — a type swap of backup_path itself in
+    # that window (requiring write access to the backup base) can
+    # still redirect the copy; see the confinement check below.
+    # Closing that fully needs dirfd/openat-style traversal anchored
+    # at a verified parent directory fd.
+    if expected_prefixes is None:
+        return
+    # Parent-resolved (NOT dirname(realpath(target))): the final
+    # component is never resolved, so a target that IS an
+    # outside-pointing symlink does not fail here — only a parent
+    # component swapped/resolving outside the scope does. Derived
+    # from the scope path itself: dirname(_target_key(t)) is
+    # realpath(dirname(t)) for normal targets, while a final
+    # "."/".." target yields the parent OF its realpath (e.g.
+    # "/home/alice/.." -> parent "/"), which is correctly outside
+    # the user scope instead of the fake child of the home.
+    parent_now = os.path.dirname(_target_key(target))
+    if not _prefix_contains(parent_now, expected_prefixes):
+        raise RuntimeError(f"target {target} parent {parent_now} is no longer within its expected scope (possible symlink swap); refusing to mutate")
 
 def find_backup(rec, target):
     # Prefer the backup recorded at install time. This is the
@@ -2527,7 +3457,67 @@ def _restore_tree_metadata(src_root, dst_root):
     for rel in sorted(entries, key=lambda p: p.count(os.sep), reverse=True):
         _copystat_entry(*entry_paths(rel))
 
-def restore_backup(original_backup, target):
+def _validated_ancestors(rec, target):
+    # Parse the optional "ancestors" metadata field for one record.
+    # Returns None for a LEGACY record (field absent or not a list;
+    # a non-list field warns and is ignored as legacy) — the caller
+    # then uses the pre-existing counterpart-mapped parent logic.
+    # Returns a dict {normalized path: (uid, gid, mode|None)} for a
+    # NEW-format record (any list value, even empty after entry
+    # validation — the list shape is the discriminator that its
+    # backup-tree ancestors are root stubs, never counterparts).
+    # Per-entry validation is lenient (plan §3.4): an invalid entry
+    # warns (naming "ancestors") and is dropped, falling back
+    # per-entry at restore time — NEVER a per-record failure, because
+    # ancestors are auxiliary to the confined cp -a file restore.
+    # An invalid mode drops only the mode (ownership still applies);
+    # duplicate paths are first-wins.
+    if "ancestors" not in rec:
+        return None
+    raw = rec.get("ancestors")
+    if not isinstance(raw, list):
+        print(f"Warning: ignoring malformed \"ancestors\" field for {target}: value is not a list; treating the record as legacy for recreated-parent ownership", file=sys.stderr)
+        return None
+    parent_norm = os.path.normpath(os.path.dirname(target) or "/")
+    validated = {}
+    for ent in raw:
+        if not isinstance(ent, dict):
+            print(f"Warning: dropping invalid \"ancestors\" entry for {target}: entry {ent!r} is not an object; recreated-parent ownership will fall back for that path", file=sys.stderr)
+            continue
+        path = ent.get("path")
+        if not isinstance(path, str) or not path.startswith("/") or "\x00" in path:
+            print(f"Warning: dropping invalid \"ancestors\" entry for {target}: path {path!r} is not an absolute path string; recreated-parent ownership will fall back for that path", file=sys.stderr)
+            continue
+        try:
+            path.encode("utf-8")
+        except Exception:
+            print(f"Warning: dropping invalid \"ancestors\" entry for {target}: path {path!r} is not encodable as UTF-8; recreated-parent ownership will fall back for that path", file=sys.stderr)
+            continue
+        if os.path.normpath(path) != path:
+            print(f"Warning: dropping invalid \"ancestors\" entry for {target}: path {path!r} is not normalized; recreated-parent ownership will fall back for that path", file=sys.stderr)
+            continue
+        if not (path == "/" or parent_norm == path or parent_norm.startswith(path.rstrip("/") + "/")):
+            print(f"Warning: dropping invalid \"ancestors\" entry for {target}: path {path!r} is not an ancestor of the target parent {parent_norm!r}; recreated-parent ownership will fall back for that path", file=sys.stderr)
+            continue
+        uid = ent.get("uid")
+        gid = ent.get("gid")
+        if type(uid) is not int or type(gid) is not int or not (0 <= uid <= 2**31 - 1) or not (0 <= gid <= 2**31 - 1):
+            print(f"Warning: dropping invalid \"ancestors\" entry for {target}: uid/gid {uid!r}/{gid!r} for {path!r} are not integers in [0, 2^31-1]; recreated-parent ownership will fall back for that path", file=sys.stderr)
+            continue
+        mode = None
+        if "mode" in ent:
+            _mode_val = ent["mode"]
+            if type(_mode_val) is int and 0 <= _mode_val <= 0o7777:
+                mode = _mode_val
+            else:
+                print(f"Warning: ignoring invalid \"ancestors\" mode {_mode_val!r} for {target} at {path!r}: not an integer in [0, 0o7777]; applying recorded ownership without a recorded mode", file=sys.stderr)
+        if path in validated:
+            print(f"Warning: ignoring duplicate \"ancestors\" entry for {target} at {path!r}; first entry wins", file=sys.stderr)
+            continue
+        validated[path] = (uid, gid, mode)
+    return validated
+
+def restore_backup(original_backup, target, rec_user=None, expected_prefixes=None, rec_ancestors=None):
     # Atomic restore: build the restored content at a unique temp sibling
     # in the target parent directory, then rename it into place. Any
     # validation/copy failure removes only the temp and leaves the
@@ -2546,12 +3536,180 @@ def restore_backup(original_backup, target):
                 if not (os.path.islink(entry_path) or os.path.isdir(entry_path) or os.path.isfile(entry_path)):
                     raise RuntimeError(f"backup entry {entry_path} is not a file, directory, or symlink")
     parent = os.path.dirname(target)
+    # TOCTOU recheck before the first mutation (makedirs): the
+    # expected prefixes were established when the record was
+    # validated; refuse to proceed if the parent has been swapped
+    # out of scope since. The caller keeps the record (per-record
+    # failure) and siblings proceed.
+    _verify_parent_still_in_scope(target, expected_prefixes)
+    # Ownership helper (used for newly created parents below and for
+    # the restored entries after the swap): the lstat owner of the
+    # backup counterpart ALWAYS wins (cp -a preserved the original
+    # uid/gid, including non-primary groups and root-owned originals
+    # in a user home). The record user is a FALLBACK only, when the
+    # counterpart is missing or lstat fails; with no resolvable
+    # fallback, warn and return None (keep the current owner, no
+    # chown) — never homogenise to the record user.
+    def _counterpart_owner(counterpart_path, restored_path):
+        try:
+            counterpart_stat = os.lstat(counterpart_path)
+            return (counterpart_stat.st_uid, counterpart_stat.st_gid)
+        except OSError as e:
+            if rec_user:
+                try:
+                    pw = pwd.getpwnam(rec_user)
+                    return (pw.pw_uid, pw.pw_gid)
+                except KeyError:
+                    print(f"Warning: cannot resolve user {rec_user!r} for ownership of restored {restored_path} (backup counterpart {counterpart_path} unavailable: {e}); keeping current owner", file=sys.stderr)
+                    return None
+            print(f"Warning: could not lstat backup counterpart {counterpart_path} for restored {restored_path}: {e}; keeping current owner", file=sys.stderr)
+            return None
+    # Record which ancestors of the target parent do not yet exist
+    # BEFORE makedirs, so exactly the newly created chain can be
+    # chowned afterwards (root-created parents would otherwise stay
+    # root-owned and unwritable by the owning user).
+    missing_parents = []
+    _cursor = parent
+    while _cursor and not os.path.lexists(_cursor):
+        missing_parents.append(_cursor)
+        _next_cursor = os.path.dirname(_cursor)
+        if _next_cursor == _cursor:
+            break
+        _cursor = _next_cursor
     if parent:
         os.makedirs(parent, exist_ok=True)
+    if missing_parents and os.geteuid() == 0:
+        # TOCTOU recheck before chowning the new chain, mirroring the
+        # restored-entry ownership below.
+        # A failure here raises (per-record failure, record kept)
+        # before the build/swap, leaving the target untouched.
+        # Ownership/mode source per recreated parent:
+        # - NEW-format records (rec_ancestors is a dict, see
+        #   _validated_ancestors): the RECORDED ancestor metadata,
+        #   matched by normalized logical path. The backup-tree
+        #   ancestors of a new-format record are root/admin-owned
+        #   store dirs (backup_file no longer chowns them), so the
+        #   counterpart must NEVER be consulted in this branch. A
+        #   missing/invalid entry warns and falls back to the record
+        #   user (primary gid), else warns and keeps the current
+        #   owner. A recorded mode is applied with chmod AFTER the
+        #   lchown (chown may clear setid bits), overriding the
+        #   makedirs umask mode for this dir only.
+        # - LEGACY records (rec_ancestors is None: field absent or
+        #   non-list): dirname(original_backup) corresponds to
+        #   dirname(target) for recorded and glob-fallback backups
+        #   alike, so a created dir maps to its counterpart via its
+        #   relpath from the target parent (bounded below before
+        #   trusting it); a missing counterpart takes the record-user
+        #   fallback inside _counterpart_owner (or warn + leave, for
+        #   system records). Modes are NOT restored in this branch:
+        #   legacy backups recorded no ancestor modes (backup
+        #   ancestors carry ownership only), so a counterpart chmod
+        #   would restore the mkdir -p default, not the source mode;
+        #   created dirs keep their makedirs default mode.
+        # Pre-existing parents are never in missing_parents, so they
+        # keep their current owner AND mode in both branches.
+        _verify_parent_still_in_scope(target, expected_prefixes)
+        _backup_parent_norm = os.path.normpath(os.path.dirname(original_backup))
+        _backup_parent_real = os.path.realpath(_backup_parent_norm)
+        _base_real = os.path.realpath(backup_base)
+        _base_prefix = "/" if _base_real == "/" else _base_real.rstrip("/") + "/"
+        for _new_dir in missing_parents:
+            # Per-dir TOCTOU recheck before the chown of this dir (in
+            # addition to the pre-loop recheck above): a parent
+            # swapped out of scope during the loop must not be
+            # chowned through the escape. A failure raises
+            # (per-record failure, record kept) like the pre-loop
+            # recheck.
+            _verify_parent_still_in_scope(_new_dir, expected_prefixes)
+            _new_owner = None
+            _new_mode = None
+            if rec_ancestors is not None:
+                # New-format record: recorded metadata only (never
+                # the root-stub backup counterpart). Exact
+                # normalized-path match; no match warns and falls
+                # back to the record user, else warn + keep current.
+                _ancestor_key = os.path.normpath(_new_dir)
+                _ancestor_meta = rec_ancestors.get(_ancestor_key)
+                if _ancestor_meta is not None:
+                    _new_owner = (_ancestor_meta[0], _ancestor_meta[1])
+                    _new_mode = _ancestor_meta[2]
+                elif rec_user:
+                    print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir}; falling back to record user {rec_user!r} for its ownership", file=sys.stderr)
+                    try:
+                        _pw = pwd.getpwnam(rec_user)
+                        _new_owner = (_pw.pw_uid, _pw.pw_gid)
+                    except KeyError:
+                        print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir} and record user {rec_user!r} cannot be resolved; keeping current owner", file=sys.stderr)
+                        _new_owner = None
+                else:
+                    print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir} and no record user fallback is available; keeping current owner", file=sys.stderr)
+                    _new_owner = None
+            else:
+                # Legacy record: bound the mapped counterpart before
+                # trusting it. A created parent maps via its relpath
+                # from the target parent, so the leaf parent maps to
+                # dirname(backup) itself and grandparents map to its
+                # ancestors in the backup tree. Require the
+                # parent-resolved (realpath -m equivalent: realpath
+                # on the normpath-joined path) mapped path to be
+                # dirname(backup) itself, under it, or an ancestor
+                # of it — and strictly under the real backup base in
+                # every case. A mapped path outside that bound (e.g.
+                # a shallow hand-seeded backup_path joined with
+                # enough ".." segments to walk above the base, or a
+                # backup-tree symlink resolving outside the base) is
+                # not used for ownership: fall back to the record
+                # user if resolvable, else warn and skip the chown.
+                _counterpart_dir = os.path.normpath(os.path.join(os.path.dirname(original_backup), os.path.relpath(_new_dir, parent)))
+                _counterpart_real = os.path.realpath(_counterpart_dir)
+                _counterpart_parent_prefix = "/" if _backup_parent_real == "/" else _backup_parent_real.rstrip("/") + "/"
+                _counterpart_root_prefix = "/" if _counterpart_real == "/" else _counterpart_real.rstrip("/") + "/"
+                _in_bound = (
+                    _counterpart_real != _base_real
+                    and _counterpart_real.startswith(_base_prefix)
+                    and (
+                        _counterpart_real == _backup_parent_real
+                        or _counterpart_real.startswith(_counterpart_parent_prefix)
+                        or _backup_parent_real.startswith(_counterpart_root_prefix)
+                    )
+                )
+                if _in_bound:
+                    _new_owner = _counterpart_owner(_counterpart_dir, _new_dir)
+                elif rec_user:
+                    try:
+                        _pw = pwd.getpwnam(rec_user)
+                        _new_owner = (_pw.pw_uid, _pw.pw_gid)
+                    except KeyError:
+                        print(f"Warning: cannot resolve user {rec_user!r} for ownership of newly created parent directory {_new_dir} (mapped backup counterpart {_counterpart_dir} is outside the backup base); keeping current owner", file=sys.stderr)
+                        _new_owner = None
+                else:
+                    print(f"Warning: mapped backup counterpart {_counterpart_dir} for newly created parent directory {_new_dir} is outside the backup base and no record user fallback is available; keeping current owner", file=sys.stderr)
+                    _new_owner = None
+            if _new_owner is not None:
+                try:
+                    os.lchown(_new_dir, _new_owner[0], _new_owner[1])
+                except OSError as e:
+                    print(f"Warning: could not chown newly created parent directory {_new_dir} to {_new_owner[0]}:{_new_owner[1]}: {e}", file=sys.stderr)
+            if _new_mode is not None:
+                # Recorded mode (new-format only), applied after the
+                # chown so setid bits survive. The recreated dir is
+                # a real dir made by makedirs above; the islink guard
+                # keeps a swapped-in link from redirecting the chmod
+                # (chmod follows a final symlink, lchown does not)
+                # within the documented multi-syscall TOCTOU residual.
+                if os.path.islink(_new_dir):
+                    print(f"Warning: skipping recorded ancestors mode {_new_mode:o} for newly created parent directory {_new_dir}: path is now a symlink", file=sys.stderr)
+                else:
+                    try:
+                        os.chmod(_new_dir, _new_mode)
+                    except OSError as e:
+                        print(f"Warning: could not chmod newly created parent directory {_new_dir} to recorded ancestors mode {_new_mode:o}: {e}", file=sys.stderr)
     parent_dir = parent or "."
     tmp = None
     trash = None
     try:
+        _verify_parent_still_in_scope(target, expected_prefixes)
         # Build the restored content beside the target, then apply owner/
         # mode/times/xattrs to the TEMP before the swap. A chown after the
         # rename would clear setuid/setgid and file capabilities, and for
@@ -2576,6 +3734,7 @@ def restore_backup(original_backup, target):
             shutil.copyfile(original_backup, tmp)
             _chown_entry(original_backup, tmp)
             _copystat_entry(original_backup, tmp)
+        _verify_parent_still_in_scope(target, expected_prefixes)
         # Swap into place. Files/symlinks replace atomically. For a
         # directory target, rename the old dir aside first (rename
         # cannot replace a non-empty dir), swap the new dir in, then
@@ -2592,6 +3751,13 @@ def restore_backup(original_backup, target):
                 trash = None
                 raise
             tmp = None
+            # TOCTOU recheck immediately before disposing of the old
+            # dir: the new dir is already in place, but deleting the
+            # trash through a parent swapped since the swap recheck
+            # would delete outside the scope. A failure here raises
+            # (per-record failure, record kept; the trash leaks rather
+            # than being deleted through the swapped parent).
+            _verify_parent_still_in_scope(target, expected_prefixes)
             shutil.rmtree(trash, ignore_errors=True)
             trash = None
         elif os.path.lexists(target):
@@ -2602,6 +3768,22 @@ def restore_backup(original_backup, target):
             tmp = None
     finally:
         if tmp is not None and os.path.lexists(tmp):
+            # Gate the cleanup deletion on a passing parent recheck:
+            # deleting the temp through a parent swapped out of scope
+            # could remove an outside path that replaced the temp
+            # location. On failure, warn and leak the temp instead;
+            # raising makes this a per-record failure (record kept).
+            # Capture the in-flight exception BEFORE the nested try:
+            # inside the except block sys.exc_info() would report the
+            # cleanup error and mask the original failure that brought
+            # us into finally.
+            _orig_type, _orig_value, _ = sys.exc_info()
+            _orig_desc = f"{_orig_type.__name__}: {_orig_value}" if _orig_type is not None else "no active exception"
+            try:
+                _verify_parent_still_in_scope(target, expected_prefixes)
+            except Exception as cleanup_err:
+                print(f"Warning: leaking rollback temp {tmp} for {target}: parent scope recheck failed during cleanup ({cleanup_err}); original error: {_orig_desc}; refusing to delete through a possibly swapped parent", file=sys.stderr)
+                raise RuntimeError(f"rollback temp cleanup for {target} failed: parent scope recheck failed during cleanup ({cleanup_err!r}); original error: {_orig_desc}; leaking temp {tmp}") from cleanup_err
             if os.path.isdir(tmp) and not os.path.islink(tmp):
                 shutil.rmtree(tmp, ignore_errors=True)
             else:
@@ -3018,6 +4200,11 @@ for rec_index, rec in enumerate(records):
     try:
         if not isinstance(target, str) or not target:
             raise ValueError(f"malformed record (target is not a non-empty string): {rec!r}")
+        if not valid_user(rec.get("user", "")):
+            raise ValueError(f"malformed record (user is not a valid username): {rec!r}")
+        rec_user = rec.get("user") or None
+        if not isinstance(rec.get("removed", True), bool):
+            raise ValueError(f"malformed record (removed is not a boolean): {rec!r}")
         # Real booleans only: 0/1/"false"/null/missing are corrupt, never
         # coerced, or a typo could make rollback delete an original file.
         if not isinstance(rec.get("was_existing"), bool):
@@ -3101,6 +4288,8 @@ for rec_index, rec in enumerate(records):
         if current_key != initial_key or (frozen_key is not None and current_key != frozen_key):
             snapshot_detail = f"; in-run snapshot was {frozen_key}" if frozen_key is not None and frozen_key != initial_key else ""
             print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}{snapshot_detail}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
+            if rec_user and not user_in_scope(target, rec_user):
+                print(f"Warning: user-scoped record for {target!r} is out of scope; fix scope and re-run uninstall after repairing the quarantined record.", file=sys.stderr)
             rec_copy = dict(rec)
             rec_copy["_rollback_quarantine"] = {"reason": "drift", "key": initial_key}
             remaining_records.append(rec_copy)
@@ -3120,24 +4309,6 @@ for rec_index, rec in enumerate(records):
         if os.path.basename(target) in (".", ".."):
             raise ValueError(f"malformed record (target final component is {os.path.basename(target)!r}): {rec!r}")
         was_existing = rec["was_existing"]
-        real = os.path.realpath(target)
-        if real in PROTECTED_DIRS or not in_scope(real):
-            # Out-of-scope records are deliberately kept but do not count as
-            # matched: a component with only such records still warns. This
-            # record IS for the selected component (other components were
-            # continued above), so track the skip separately to gate any
-            # deferred service actions for this component.
-            scope_skips += 1
-            print(f"  [SKIPPED OUT-OF-SCOPE TARGET] {target}", file=sys.stderr)
-            remaining_records.append(rec)
-            continue
-        matched += 1
-        # Name the requesting component, not the legacy first owner in
-        # "component": for a shared record rolled back by a non-first
-        # owner the latter misattributes the rollback. For "all" there
-        # is no single requester, so keep the per-record component.
-        display_comp = comp if target_comp == "all" else target_comp
-        print(f"Processing rollback for: {target} (component: {display_comp})")
         # Lazy reconciliation for legacy shared records: a known shared
         # target whose record is legacy ("components" absent or an empty
         # list), rolled back by its sole legacy owner, would be
@@ -3168,6 +4339,44 @@ for rec_index, rec in enumerate(records):
             remaining_owners = []
         else:
             remaining_owners = [owner for owner in owners if owner != target_comp]
+        real = _target_key(target)
+        # Per-record scope: a user record is judged against its OWN
+        # canonical user home; system records keep the allowed-prefix
+        # logic. expected_prefixes threads that exact scope into
+        # restore_backup for the TOCTOU parent recheck (and into the
+        # remove/rmtree paths below).
+        if rec_user:
+            _lits, _hatches = user_scope_prefixes(rec_user)
+            expected_prefixes = tuple(_lits) + tuple(_hatches)
+            scoped = _matches_user_prefixes(real, _lits, _hatches)
+        else:
+            expected_prefixes = allowed_prefix_pairs
+            # System targets retain the strict resolved-path guard. An
+            # in-scope link can still point to a protected or external
+            # location. User overrides operate on the link itself.
+            resolved = os.path.realpath(target)
+            scoped = in_scope(real) and resolved not in PROTECTED_DIRS and in_scope(resolved)
+        if real in PROTECTED_DIRS or not scoped:
+            # Out-of-scope records are deliberately kept but do not count as
+            # matched: a component with only such records still warns. This
+            # record IS for the selected component (other components were
+            # continued above), so track the skip separately to gate any
+            # deferred service actions for this component.
+            scope_skips += 1
+            print(f"  [SKIPPED OUT-OF-SCOPE TARGET] {target}", file=sys.stderr)
+            if rec_user:
+                print(f"Warning: user-scoped record for target {target!r} (user {rec_user!r}) attributable to {target_comp} is out of scope; skipping rollback for it, record kept. The original file cannot be restored while the target is outside the user home; home/NSS may have moved; fix scope and re-run uninstall.", file=sys.stderr)
+                failures += 1
+                attributable_failures += 1
+            remaining_records.append(rec)
+            continue
+        matched += 1
+        # Name the requesting component, not the legacy first owner in
+        # "component": for a shared record rolled back by a non-first
+        # owner the latter misattributes the rollback. For "all" there
+        # is no single requester, so keep the per-record component.
+        display_comp = comp if target_comp == "all" else target_comp
+        print(f"Processing rollback for: {target} (component: {display_comp})")
         if remaining_owners:
             # Shared file with other owners remaining: release only this
             # component. The file (and its first-install baseline backup)
@@ -3186,6 +4395,14 @@ for rec_index, rec in enumerate(records):
             print(f"  [KEPT SHARED FILE] {target}: still owned by {remaining_str} after releasing {target_comp}; leaving file in place.")
             remaining_records.append(released)
             continue
+        if rec.get("removed") is False:
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                print(f"  [UNCERTAIN REMOVAL] {target}: install never confirmed removal (removed=false); target absent, reconciling against recorded backup before dropping the record.")
+            else:
+                print(f"  [NOTE] {target}: install never removed this target; preserving current file and dropping record.")
+                continue
         if not os.path.lexists(target):
             if not was_existing:
                 print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
@@ -3203,9 +4420,10 @@ for rec_index, rec in enumerate(records):
                 failures += 1
                 continue
             print(f"  [RESTORING MISSING FILE] {original_backup} -> {target}")
-            restore_backup(original_backup, target)
+            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None, expected_prefixes, _validated_ancestors(rec, target))
             continue
         if not was_existing:
+            _verify_parent_still_in_scope(target, expected_prefixes)
             if os.path.isdir(target) and not os.path.islink(target):
                 shutil.rmtree(target)
                 if os.path.lexists(target):
@@ -3220,7 +4438,7 @@ for rec_index, rec in enumerate(records):
         original_backup = find_backup(rec, target)
         if original_backup:
             print(f"  [RESTORING PREVIOUS BACKUP] {original_backup} -> {target}")
-            restore_backup(original_backup, target)
+            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None, expected_prefixes, _validated_ancestors(rec, target))
         else:
             print(f"  [FAILED] {target} existed prior to install but no backup was found; leaving intact and keeping record.", file=sys.stderr)
             remaining_records.append(rec)
