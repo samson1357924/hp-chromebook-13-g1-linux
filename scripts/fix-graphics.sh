@@ -338,9 +338,11 @@ graphics_manifest_file() {
 # for chell-cdclk-fix.service exists) and unit_was_existing (only
 # when a record for the unit target exists; unit record: first
 # match wins; service records: duplicate/malformed -> rc4 below).
-# Exit 3 = manifest unparseable or not a regular file (a lexisting
-# FIFO/directory/dangling symlink is corrupt, never absent, and is
-# never opened), exit 4 = a matching record is malformed
+# Exit 3 = manifest unparseable, not a regular file, or unstat-able
+# (PermissionError/other OSError; a lexisting FIFO/directory/dangling
+# symlink is corrupt, never absent, and is never opened; only an
+# lstat FileNotFoundError proves absence), exit 4 = a matching record
+# is malformed
 # (was_enabled/was_active/was_existing not boolean) or the service
 # record is duplicated (more than one matching graphics
 # chell-cdclk-fix.service record).
@@ -350,13 +352,10 @@ graphics_manifest_file() {
 # confirms the entry exists via `test -e` OR `test -L` (the -L arm
 # covers a dangling symlink, which -e misses; mirrors
 # lib/backup.sh path_absent) -- this covers a root-owned 0700
-# manifest dir, where a non-root caller's direct
-# os.path.lexists() fails on EACCES and would otherwise silently
-# report "absent" (a dangling link would then escape the exit-3
-# lexists/isfile guard below). Falls back to direct python3 when
-# sudo cannot confirm existence (residual: absent-on-EACCES can
-# only occur when sudo is unavailable or cannot confirm, so a
-# dangling link in a 0700 dir then still reads absent).
+# manifest dir. Falls back to direct python3 when sudo cannot
+# confirm existence; the lstat guard below fails closed there
+# (ENOENT absent; PermissionError/other OSError corrupt), never
+# a silent absent on EACCES.
 graphics_capture_manifest_service_state() {
     local manifest_file="$1"
     local target_service_file="$2"
@@ -377,10 +376,14 @@ graphics_capture_manifest_service_state() {
 import json, os, sys
 
 manifest_path, service_file = sys.argv[1], sys.argv[2]
-if not os.path.lexists(manifest_path):
+try:
+    os.lstat(manifest_path)
+except FileNotFoundError:
     print("svc_record=0")
     print("unit_record=0")
     sys.exit(0)
+except OSError:
+    sys.exit(3)
 if not os.path.isfile(manifest_path):
     sys.exit(3)
 try:
@@ -610,8 +613,9 @@ PYEOF
 # rollback at rc 0 while the component is incompletely restored.
 # Component-scoped: other components' retained records never count.
 # Exit 0 (no output) when no graphics record remains or the manifest
-# is absent (lexists false). Exit 2 when the manifest cannot be
-# trusted: it lexists but is not a regular file, is unparseable, is
+# is absent (lstat FileNotFoundError only). Exit 2 when the manifest
+# cannot be trusted: it is unstat-able (PermissionError/other OSError),
+# lexists but is not a regular file, is unparseable, is
 # not a dict, its records value is not a list, or a graphics record's
 # target is not a non-empty string (fail closed: the caller must not
 # claim completion on an unverifiable manifest). Runner selection
@@ -636,8 +640,12 @@ graphics_retained_graphics_records() {
 import json, os, sys
 
 manifest_path = sys.argv[1]
-if not os.path.lexists(manifest_path):
+try:
+    os.lstat(manifest_path)
+except FileNotFoundError:
     sys.exit(0)
+except OSError:
+    sys.exit(2)
 if not os.path.isfile(manifest_path):
     sys.exit(2)
 try:
@@ -1061,9 +1069,8 @@ graphics_pending_service_state_read() {
     # sudo python3 when sudo confirms the entry exists via `test -e`
     # OR `test -L` (root-owned 0700 manifest dir; the -L arm covers a
     # dangling symlink, which -e misses), falling back to direct
-    # python. Residual: absent-on-EACCES can only occur when sudo is
-    # unavailable or cannot confirm, so a dangling link in a 0700 dir
-    # then still reads absent (rc 1) instead of malformed (rc 2).
+    # python. The lstat guard fails closed on that fallback (ENOENT
+    # absent rc 1; PermissionError/other OSError malformed rc 2).
     local -a py_runner=(python3)
     if [ -r "$pending_file" ]; then
         py_runner=(python3)
@@ -1079,8 +1086,12 @@ graphics_pending_service_state_read() {
 import json, os, sys
 
 pending_path = sys.argv[1]
-if not os.path.lexists(pending_path):
+try:
+    os.lstat(pending_path)
+except FileNotFoundError:
     sys.exit(1)
+except OSError:
+    sys.exit(2)
 if not os.path.isfile(pending_path):
     sys.exit(2)
 try:

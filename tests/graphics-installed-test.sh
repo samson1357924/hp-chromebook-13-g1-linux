@@ -832,7 +832,11 @@ PYEOF
         # nonzero, so such seeds must use ROLLBACK_RC=1 to model that
         # gate instead (sections 15a-i). STUB_ROLLBACK_CORRUPT_AFTER=1
         # writes garbage instead of the filtered JSON on this rc0
-        # path (section 15h).
+        # path (section 15h). STUB_ROLLBACK_CHMOD_MANIFEST_DIR (a
+        # mode such as 000), when set, chmods the manifest dir AFTER
+        # the consumption python above, modelling rollback leaving
+        # the dir inaccessible to the following retained detector
+        # (section 15j).
         if [ -n "${MANIFEST_FILE:-}" ] && [ -f "$MANIFEST_FILE" ]; then
             python3 - "$MANIFEST_FILE" "${STUB_ROLLBACK_RETAIN_TARGETS:-}" "${STUB_ROLLBACK_CORRUPT_AFTER:-}" << 'PYEOF'
 import json, os, sys
@@ -861,6 +865,9 @@ if isinstance(data, dict):
             json.dump(data, f, indent=2)
     os.replace(tmp, mp)
 PYEOF
+        fi
+        if [ -n "${STUB_ROLLBACK_CHMOD_MANIFEST_DIR:-}" ]; then
+            chmod "$STUB_ROLLBACK_CHMOD_MANIFEST_DIR" "$MANIFEST_DIR"
         fi
     fi
     if [ "${STUB_ROLLBACK_KILL:-}" = "after-consume" ]; then
@@ -3583,15 +3590,25 @@ fi
 # Runner probes (Stage 3 fixer): the capture, journal-read and
 # retained-records sudo runners must confirm existence via test -L
 # as well as test -e, so a dangling symlink in a root-owned 0700 dir
-# selects sudo python3 (where lexists/isfile classify it corrupt)
-# instead of falling back to a direct python3 that reads it absent
-# on EACCES. Exactly the 3 code call sites; comment lines are
+# selects sudo python3 (where lstat/isfile classify it corrupt)
+# instead of falling back to a direct python3 that cannot prove
+# absence on EACCES. Exactly the 3 code call sites; comment lines are
 # excluded from the count.
 runner_l_probe_count="$(grep -F 'sudo -n test -L' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
 if [ "$runner_l_probe_count" -eq 3 ]; then
     ok
 else
     fail "Stage 3 expected 3 sudo -n test -L runner probes (capture + journal read + retained records), got $runner_l_probe_count"
+fi
+# Lstat guards (round 7): capture, detector and journal readers must
+# prove absence via the lstat try (FileNotFoundError only), never via
+# a lexists-style check that folds EACCES to absent. Exactly the 3
+# python try-lines; comment lines are excluded from the count.
+lstat_count="$(grep -F 'os.lstat' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
+if [ "$lstat_count" -eq 3 ]; then
+    ok
+else
+    fail "round 7 expected 3 lstat guards (capture + detector + journal read), got $lstat_count"
 fi
 postcheck_count="$(grep -c 'not a regular file after atomic replace' "$GRAPHICS_SCRIPT")"
 if [ "$postcheck_count" -eq 2 ]; then
@@ -4411,7 +4428,7 @@ rm -f "$JOURNAL_FILE"
 
 # 14m2 Manifest FIFO on install: the stub probe short-circuits on
 #     MANIFEST_HAS_TARGET_RC=1 without opening the manifest, so the
-#     script preflight capture guard (lexists/isfile, exit 3) is
+#     script preflight capture guard (lstat/isfile, exit 3) is
 #     what must abort rc 1 bounded before any worker/unit write
 #     instead of opening the FIFO and hanging. MANIFEST_HAS_TARGET_RC=1
 #     passes the probe gate (only rc > 1 aborts there); the abort here
@@ -4443,7 +4460,7 @@ rm -f "$MANIFEST_JSON_FILE"
 
 # 14m3 Manifest FIFO on uninstall precapture: the stub tracked
 #     gate does not open the manifest, so the script capture
-#     python's lexists/isfile guard is what must refuse (exit 3)
+#     python's lstat/isfile guard is what must refuse (exit 3)
 #     bounded instead of opening the FIFO and hanging.
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
@@ -4464,7 +4481,7 @@ rm -f "$MANIFEST_JSON_FILE"
 #     nonexistent target) as malformed (exit 2) bounded, never as
 #     absent (exit 1) and never clear it on the failed read. The
 #     readable sandbox dir makes the direct-python fallback reach
-#     lexists/isfile; STUB_SUDO_FAIL_PATTERN='-n true*' forces that
+#     lstat/isfile; STUB_SUDO_FAIL_PATTERN='-n true*' forces that
 #     fallback hermetically because the stub sudo is log-only/no-exec
 #     (a successful -n probe would select a no-op sudo python3). On a
 #     real system working sudo python3 classifies it identically;
@@ -4494,7 +4511,7 @@ rm -f "$JOURNAL_FILE"
 #     probe short-circuits on MANIFEST_HAS_TARGET_RC=1 (passes the
 #     probe gate; abort layer is the capture preflight, not the
 #     probe and not the stub manifest_add_service writer guard), so
-#     the script capture guard (lexists/isfile, exit 3) must abort
+#     the script capture guard (lstat/isfile, exit 3) must abort
 #     rc 1 bounded before any worker write. Discriminant vs an old
 #     exists-based capture: os.path.exists(dangling)=False would
 #     print absent rc0 and proceed. STUB_SUDO_FAIL_PATTERN='-n true*'
@@ -4748,6 +4765,166 @@ assert_manifest_record_present "/usr/local/bin/chell-cdclk-fix.sh" graphics "15i
 assert_manifest_record_present "/etc/default/grub" graphics "15i grub record kept verbatim"
 assert_manifest_record_absent "/etc/systemd/system/chell-cdclk-fix.service" graphics "15i unit record consumed by rollback"
 assert_stub_not_contains "daemon-reload" "15i retained abort precedes daemon-reload"
+
+# ---------------------------------------------------------------------------
+# 15j-n. EACCES fail-closed readers (round 7): when sudo cannot
+#     confirm existence (STUB_SUDO_FAIL_PATTERN='-n true*' forces the
+#     direct-python fallback), an inaccessible manifest dir must not
+#     read as absent. Only an lstat FileNotFoundError proves absence;
+#     PermissionError/other OSError maps to the corrupt code for each
+#     reader (detector 2, journal 2, capture 3). Snapshots live
+#     outside the manifest dir and the mode is restored IMMEDIATELY
+#     after capturing rc/output, before any filesystem assert. Root
+#     bypasses DAC, so each case is skipped wholesale under root.
+# ---------------------------------------------------------------------------
+
+# 15j Detector EACCES + recovered retry: the stub consumes the
+#     graphics records in rollback, then chmods the manifest dir 000
+#     (STUB_ROLLBACK_CHMOD_MANIFEST_DIR hook), so the retained
+#     detector's lstat gets PermissionError -> rc2 -> unverifiable
+#     abort with journal and marker retained. The retry (no
+#     chmod/pattern) resumes from the retained journal: the consumed
+#     stub reports untracked, but the journal false/false still owns
+#     the service, so the uninstall completes and clears both files.
+if [ "$(id -u)" -ne 0 ]; then
+    reset_rc2_state
+    seed_systemctl_state unit-exists
+    seed_manifest_section15
+    RUN_OUT="$(STUB_SUDO_FAIL_PATTERN='-n true*' STUB_ROLLBACK_CHMOD_MANIFEST_DIR=000 MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --uninstall 2>&1)"
+    RUN_RC=$?
+    chmod 755 "$CROS_ENABLEMENT_MANIFEST_DIR"
+    assert_run_rc 1 "15j detector EACCES uninstall fails"
+    assert_run_contains "could not be verified" "15j detector rc2 unverifiable wording"
+    assert_run_contains "detector rc=2" "15j detector rc reported"
+    assert_run_not_contains "Graphics fix uninstalled" "15j no success claim on unverifiable manifest"
+    assert_run_not_contains "outside the rollback scope" "15j unverifiable path must not use the retained wording"
+    assert_rollback_called "15j rollback ran before detector EACCES"
+    assert_stub_not_contains "daemon-reload" "15j abort precedes daemon-reload"
+    assert_stub_not_contains "update-grub" "15j abort precedes regeneration"
+    assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "15j abort precedes post-apply enable"
+    assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "15j abort precedes post-apply start"
+    assert_journal_exists "15j journal retained for retry"
+    assert_journal_values false false manifest-service-record false "15j journal values false/false"
+    assert_pending_marker_exists "15j marker retained"
+    assert_pending_marker_content "pending" "15j marker content stays pending"
+    assert_manifest_graphics_clean "15j graphics records consumed before chmod (post-restore read)"
+    reset_stub_log
+    reset_rollback_log
+    RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "15j retry succeeds after EACCES clears"
+    assert_run_contains "Graphics fix uninstalled" "15j retry success"
+    assert_run_not_contains "could not be verified" "15j retry no unverifiable wording"
+    assert_stub_contains "daemon-reload" "15j retry daemon-reload runs"
+    assert_stub_not_contains "rm -f /usr/local/bin/chell-cdclk-fix.sh" "15j retry preserves untracked worker (no rm)"
+    assert_journal_absent "15j retry clears journal on success"
+    assert_pending_marker_absent "15j retry clears marker on success"
+else
+    echo "SKIP: 15j detector EACCES (root bypasses DAC)"
+fi
+
+# 15k Journal EACCES on uninstall: the journal read is the first
+#     gate, so an inaccessible manifest dir (journal lstat
+#     PermissionError -> rc2) aborts as malformed before the tracked
+#     gate, marker write, precapture or any stop/rollback.
+if [ "$(id -u)" -ne 0 ]; then
+    reset_rc2_state
+    seed_systemctl_state unit-exists enabled active
+    seed_manifest_graphics_active
+    seed_journal 1 1 manifest-service-record 0
+    cp "$MANIFEST_JSON_FILE" "$SANDBOX/snap-15k-manifest.json"
+    cp "$JOURNAL_FILE" "$SANDBOX/snap-15k-journal.json"
+    chmod 000 "$CROS_ENABLEMENT_MANIFEST_DIR"
+    RUN_OUT="$(STUB_SUDO_FAIL_PATTERN='-n true*' MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --uninstall 2>&1)"
+    RUN_RC=$?
+    chmod 755 "$CROS_ENABLEMENT_MANIFEST_DIR"
+    assert_run_rc 1 "15k journal EACCES uninstall fails"
+    assert_run_contains "is malformed" "15k journal rc2 malformed wording"
+    assert_rollback_absent "15k no rollback on journal EACCES"
+    assert_stub_not_contains "systemctl stop" "15k no stop on journal EACCES"
+    assert_pending_marker_absent "15k read abort precedes marker write"
+    if cmp -s "$SANDBOX/snap-15k-manifest.json" "$MANIFEST_JSON_FILE"; then
+        ok
+    else
+        fail "15k manifest bytes unchanged"
+    fi
+    assert_journal_byte_identical "$SANDBOX/snap-15k-journal.json" "15k journal bytes unchanged"
+    assert_manifest_svc_record true true "15k svc record intact true/true"
+else
+    echo "SKIP: 15k journal EACCES uninstall (root bypasses DAC)"
+fi
+
+# 15l Journal EACCES on the install gate: --install-service must
+#     refuse (read rc=2) before any worker install when the pending
+#     journal in an inaccessible dir cannot be proven absent.
+if [ "$(id -u)" -ne 0 ]; then
+    reset_rc2_state
+    seed_systemctl_state unit-exists enabled active
+    seed_manifest_graphics_active
+    seed_journal 1 1 manifest-service-record 0
+    cp "$JOURNAL_FILE" "$SANDBOX/snap-15l-journal.json"
+    chmod 000 "$CROS_ENABLEMENT_MANIFEST_DIR"
+    RUN_OUT="$(STUB_SUDO_FAIL_PATTERN='-n true*' CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    chmod 755 "$CROS_ENABLEMENT_MANIFEST_DIR"
+    assert_run_rc 1 "15l journal EACCES install gate fails"
+    assert_run_contains "unreadable/malformed (read rc=2)" "15l journal rc2 install-gate wording"
+    assert_run_contains "refusing to install" "15l install refused on unreadable journal"
+    assert_stub_not_contains "install -Dm755" "15l journal EACCES worker NOT installed"
+    assert_journal_byte_identical "$SANDBOX/snap-15l-journal.json" "15l journal bytes unchanged"
+else
+    echo "SKIP: 15l journal EACCES install gate (root bypasses DAC)"
+fi
+
+# 15m Capture EACCES on the default path: the default preflight
+#     capture runs before the journal gate, so an inaccessible
+#     manifest dir (manifest lstat PermissionError -> capture rc3)
+#     aborts the bare default install before any mutation.
+if [ "$(id -u)" -ne 0 ]; then
+    reset_install_state
+    printf '%s\n' '{"version":"2.0","records":[],"services":[],"groups":[]}' > "$MANIFEST_JSON_FILE"
+    cp "$MANIFEST_JSON_FILE" "$SANDBOX/snap-15m-manifest.json"
+    chmod 000 "$CROS_ENABLEMENT_MANIFEST_DIR"
+    RUN_OUT="$(STUB_SUDO_FAIL_PATTERN='-n true*' CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" 2>&1)"
+    RUN_RC=$?
+    chmod 755 "$CROS_ENABLEMENT_MANIFEST_DIR"
+    assert_run_rc 1 "15m capture EACCES default install fails"
+    assert_run_contains "manifest corrupt/unreadable" "15m capture rc3 preflight wording"
+    assert_run_contains "capture rc=3" "15m capture rc reported"
+    assert_stub_not_contains "install -Dm755" "15m capture EACCES worker NOT installed"
+    if cmp -s "$SANDBOX/snap-15m-manifest.json" "$MANIFEST_JSON_FILE"; then
+        ok
+    else
+        fail "15m manifest bytes unchanged"
+    fi
+else
+    echo "SKIP: 15m capture EACCES default path (root bypasses DAC)"
+fi
+
+# 15n Capture open-arm: the manifest FILE is chmod 000 in a
+#     searchable dir, so lstat succeeds and the open arm must exit
+#     capture rc3 (the pre-existing pin, cf. 14m5) before any worker
+#     install. Restores the file mode immediately after the run.
+if [ "$(id -u)" -ne 0 ]; then
+    reset_install_state
+    printf '%s\n' '{"version":"2.0","records":[],"services":[],"groups":[]}' > "$MANIFEST_JSON_FILE"
+    cp "$MANIFEST_JSON_FILE" "$SANDBOX/snap-15n-manifest.json"
+    chmod 000 "$MANIFEST_JSON_FILE"
+    RUN_OUT="$(STUB_SUDO_FAIL_PATTERN='-n true*' CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" timeout 15 bash "$RC2_BIN" --install-service 2>&1)"
+    RUN_RC=$?
+    chmod 644 "$MANIFEST_JSON_FILE"
+    assert_run_rc 1 "15n capture open-arm install fails"
+    assert_run_contains "manifest corrupt/unreadable" "15n capture rc3 preflight wording"
+    assert_run_contains "capture rc=3" "15n capture rc reported"
+    assert_stub_not_contains "install -Dm755" "15n capture open-arm worker NOT installed"
+    if cmp -s "$SANDBOX/snap-15n-manifest.json" "$MANIFEST_JSON_FILE"; then
+        ok
+    else
+        fail "15n manifest content unchanged"
+    fi
+else
+    echo "SKIP: 15n capture open-arm (root bypasses DAC)"
+fi
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
