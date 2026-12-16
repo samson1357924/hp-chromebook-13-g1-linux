@@ -50,11 +50,18 @@ bash setup.sh --uninstall
 5. 移除圖形修正（nomodeset 移除）：還原清單中已記錄的圖形檔案（包含已記錄的 `/etc/default/grub`）、透過 manifest 服務階段還原 `chell-cdclk-fix.service` 的已記錄 systemd 狀態，且僅在 graphics 是最後擁有者時還原／移除共用 modprobe conf（全自動流程先解除 power 再解除 graphics，因此 graphics 為最後擁有者）。
    **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若 power 仍持有共用 modprobe conf 的擁有權）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節標準程序執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線，並讀取 `/var/backups/chell/grubby-before.d/` 下的各 kernel 記錄（絕不重新覆寫兩者），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
    已記錄的 `/usr/local/bin/chell-cdclk-fix.sh` 與
-   `/etc/systemd/system/chell-cdclk-fix.service` 檔案由 rollback 還原／移除；
-   manifest 仍存在時，未記錄的殘留會保留（可能為已還原的原始檔）；只有真正的
-   舊版殘留（無 manifest、未記錄、不在 pending-uninstall marker 中）才會在移除前
-   被停用／停止。失敗會被回報：若圖形步驟失敗，`bash setup.sh --uninstall`
-   會以非零狀態結束並記錄 `One or more components failed to uninstall; check log.`。
+   `/etc/systemd/system/chell-cdclk-fix.service` 檔案由 rollback 還原／移除。
+   舊版 manifest 若有已記錄且由安裝器建立的單一擁有者 unit 檔案
+   （`was_existing: false`）但沒有符合的服務狀態記錄，解除安裝會在移除檔案前對
+   `chell-cdclk-fix.service` 執行確認式停用／停止；若 teardown 失敗，或
+   manifest／服務狀態格式錯誤、重複、
+   無法讀取或不明確，檔案、記錄與 pending marker 都會保留，解除安裝以非零狀態
+   結束。已記錄的既有 unit 檔案會從備份還原，不直接變更 unit 狀態；manifest
+   仍存在時，未記錄的殘留會保留（可能為已還原的原始檔）。只有真正的舊版殘留
+   （無 manifest、未記錄、不在既有 marker 中）才會在 fallback 移除前使用確認式
+   停用／停止；teardown 失敗時保留檔案。失敗會被回報：若圖形步驟失敗，
+   `bash setup.sh --uninstall` 會以非零狀態結束並記錄
+   `One or more components failed to uninstall; check log.`。
 6. 從清單記錄的檔案備份還原，並還原安裝器曾修改的 systemd 服務啟用/運作
    狀態（`thermald`、`tlp`、`c640-battery-limit.service` 等）；成功的服務狀態
    記錄會被消耗，若 `systemctl` 動作失敗，該服務記錄會保留在 manifest 中供
@@ -307,6 +314,22 @@ force-refresh 重新建立基線會取代已記錄的基線（例如音訊安裝
 的有效記錄、移除重複項，修復完成後才依 rollback 訊息移除
 `_rollback_quarantine` 與 `_canonical_key`——再重試；不要期待系統自動分組或合併。
 
+非空的 `components` 擁有者清單必須以舊版 `component` 欄位開頭；`components`
+未提供或 `[]` 仍與舊版相容。首位擁有者與 `component` 矛盾的記錄屬於格式錯誤／
+損壞狀態：驗證、讀取器、寫入器與全域服務／群組／移除預檢都會拒絕
+（`backup-restore.sh --list` 仍會像其他損壞記錄一樣列出它），rollback 會逐筆
+隔離（依舊版 `component` 或 `all` 歸屬，或原樣保留且不讓不相關元件的 rollback
+失敗），manifest 證據解析則退回舊版 `component`，不信任矛盾清單。請手動修復，
+將 `components[0]` 改為等於 `component` 或移除格式錯誤的清單。
+
+Rollback 的 dry-run 預覽為唯讀，並反映真實的逐筆部分 rollback 政策：結構性
+manifest 損壞保留致命的「不修改任何檔案即失敗」警告；格式錯誤的逐筆欄位（例如
+無效的 `was_existing`、無效的 `_canonical_key`，或建立檔案卻帶備份路徑）會逐筆
+回報歸屬／部分 rollback，格式錯誤的服務記錄會逐筆回報歸屬／部分 rollback，
+群組則以中性措辭說明不受處理。其他有效記錄在真實執行時仍可能被處理並持久化；
+若預覽無法判定結果，會明確標示結果未知，而不會承諾不變更檔案；預覽本身永不
+修改任何內容。
+
 ### 從舊版共享擁有權之前升級
 
 共享擁有權之前寫入的 manifest 只在 `component` 列出單一擁有者，即使兩個模組
@@ -346,13 +369,22 @@ early-return 而保留記錄。若已在裝有模組的狀態下降級，請回�
 圖形解除安裝會 rollback 清單中已記錄的檔案（GRUB `nomodeset` 編輯、共用 modprobe
 conf 與已記錄的 CDCLK 腳本／服務），並透過 manifest 服務階段還原已記錄的
 systemd 服務狀態（`was_enabled`/`was_active`），包含 `chell-cdclk-fix.service`。
-它絕不會在 rollback 前搶先停用已記錄、manifest 存在、受 marker 保護或狀態未知的
-unit；只有真正的舊版殘留（無安裝 manifest、未記錄、不在 pending-uninstall marker
-中）才會在移除前被停用／停止。manifest 仍存在時，未記錄的腳本或 unit 檔案會像
-已記錄的殘留一樣保留（可能為已還原的原始檔）；重複執行 `--uninstall` 為冪等。
-失敗的嘗試會保留 pending-uninstall marker
-（`/var/lib/cros-enablement/graphics-uninstall-pending`），讓重試時保留已還原的
-原始檔；只有完全成功的解除安裝才會清除它。
+已記錄的既有 unit 原始檔、有效且已記錄的服務狀態基線、受 marker 保護的已還原
+原始檔／舊版殘留、共享／其他擁有者記錄或追蹤狀態未知的情況都不會直接
+teardown；直接停用／停止僅用於兩種情況：(1) 舊版 manifest 有已確認由安裝器建立
+的單一擁有者 unit 檔案（`was_existing: false`）但沒有符合的服務記錄——rollback
+消耗檔案記錄前會分開呼叫 `systemctl disable` 與 `systemctl stop`（若嚴格查詢已
+確認 disabled／absent 且 inactive／absent 則不呼叫），並以嚴格查詢確認其為
+disabled／absent 且 inactive／absent 才算成功（失敗、狀態未知，或服務／記錄
+格式錯誤、重複、不明確時，會保留檔案、記錄與 marker 並以非零狀態結束）；
+(2) 真正的舊版殘留（無 manifest、未記錄、不在既有 marker 中）在 fallback 移除前
+使用相同的確認式 teardown，無法確認時不刪除檔案並失敗。manifest 仍存在時，
+未記錄的腳本或 unit 檔案會像已記錄的殘留一樣保留（可能為已還原的原始檔）；
+重複執行 `--uninstall` 為冪等。pending marker 更新會先寫入同目錄的唯一暫存檔、
+設定 0644，成功後才以原子 rename 覆蓋 marker；寫入或替換失敗／中斷會保留先前
+marker，非一般檔案或 symlink 的 marker 路徑會在 rollback 前被拒絕。失敗的嘗試會保留
+pending-uninstall marker（`/var/lib/cros-enablement/graphics-uninstall-pending`），
+讓重試時保留已還原的原始檔；只有完全成功的解除安裝才會清除它。
 
 `bash ./scripts/fix-graphics.sh` 在沒有已驗證的服務狀態基線時拒絕啟用
 `chell-cdclk-fix.service`：它會在寫入 unit 後執行 `systemctl daemon-reload`、

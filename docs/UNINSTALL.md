@@ -71,13 +71,21 @@ Removes: (list order is not execution order)
    not be active. After reboot verify `cat /proc/cmdline` and `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`.**
    Tracked `/usr/local/bin/chell-cdclk-fix.sh` and
    `/etc/systemd/system/chell-cdclk-fix.service` files are restored/removed
-   by rollback; an untracked leftover in a present install manifest is kept
-   (it may be a restored original), and only a genuine legacy leftover (no
-   manifest, untracked, not protected by the pending-uninstall marker) is
-   disabled/stopped before removal. Failures are reported:
-   `bash setup.sh --uninstall` exits nonzero and logs
-   `One or more components failed to uninstall; check log.` if the graphics
-   step fails.
+   by rollback. An older manifest with a confirmed single-owner
+   installer-created unit file (`was_existing: false`) but no matching
+   service-state record triggers checked disable/stop of
+   `chell-cdclk-fix.service` before rollback removes the files; if teardown
+   fails, or the manifest/service state is malformed,
+   duplicated, unreadable, or ambiguous, the files, records, and pending
+   marker are retained and uninstall exits nonzero. Pre-existing recorded
+   unit files are restored from backup without directly changing unit state,
+   and an untracked leftover in a present install manifest is kept (it may
+   be a restored original). Only a genuine legacy leftover (no manifest,
+   untracked, not protected by a pre-existing marker) also uses checked
+   disable/stop before fallback removal; a teardown failure retains the
+   files. Failures are reported: `bash setup.sh --uninstall` exits nonzero
+   and logs `One or more components failed to uninstall; check log.` if the
+   graphics step fails.
 6. Restores the recorded backups and recorded systemd service states
    (`thermald`, `tlp`, `c640-battery-limit.service`, ...). Successful
    service-state records are consumed; a failed `systemctl` action keeps that
@@ -379,6 +387,28 @@ duplicate, and only then remove `_rollback_quarantine` and `_canonical_key`
 (as the rollback message instructs) — then retry; do not expect automatic
 grouping or merging.
 
+A non-empty `components` owner list must start with the legacy `component`
+field; `components` absent or `[]` remains legacy-compatible. A record whose
+first owner contradicts `component` is malformed/corrupt state: validation,
+readers, writers, and the global service/group/remove preflights reject it
+(`backup-restore.sh --list` still lists it like other corrupt records),
+rollback isolates it per record (attributed by its legacy `component` or
+`all`, or kept untouched without failing an unrelated component's rollback),
+and evidence extraction falls back to the legacy `component` rather than
+trusting the contradictory list. Repair it manually by making
+`components[0] == component` or removing the malformed list.
+
+Dry-run rollback preview is read-only and mirrors the real per-record
+partial-rollback policy: structural manifest corruption keeps the fatal
+"fail without modifying any files" warning, while malformed per-record
+fields (for example invalid `was_existing`, invalid `_canonical_key`, or a
+created file with a backup path), malformed service entries, and groups are
+reported per record with attribution/partial-rollback or neutral
+untouched-group wording. Valid siblings may still be processed and persisted
+in a real run; if the preview cannot determine an outcome it says so
+explicitly instead of promising no changes, and the preview never mutates
+anything.
+
 ### Upgrading from a pre-shared-ownership install
 
 Manifests written before shared ownership list a single owner in `component`
@@ -428,14 +458,28 @@ there; from old code, only a full (`all`) uninstall is a safe end state.
 Graphics uninstall rolls back manifest-recorded files (the GRUB `nomodeset`
 edit, the shared modprobe conf, and the tracked CDCLK script/service) and
 restores recorded systemd service states (`was_enabled`/`was_active`) through
-the manifest services pass, including `chell-cdclk-fix.service`. It never
-pre-disables tracked, manifest-present, marker-protected, or unknown units;
-only a genuine legacy leftover (no install manifest, untracked, not
-protected by the pending-uninstall marker) is disabled/stopped before
-removal. A script or unit file that is untracked while an install manifest
-exists is kept in place like a tracked leftover (it may be a restored
-original), and repeated `--uninstall` runs are idempotent. A failed attempt
-retains the pending-uninstall marker
+the manifest services pass, including `chell-cdclk-fix.service`. No direct
+teardown runs for tracked pre-existing originals, valid recorded baselines,
+marker-protected restored originals/legacy leftovers, shared/other-owner
+records, or unknown trackedness. Instead, checked disable/stop applies in
+two cases: (1) an older manifest with a confirmed installer-created
+single-owner unit file (`was_existing: false`) but no matching service record,
+where separate `systemctl disable` and `systemctl stop` run before rollback
+consumes the file records unless strict queries already confirm
+disabled/absent and inactive/absent, and success requires those strict
+queries to confirm disabled/absent and inactive/absent (failure, unknown state, or
+malformed/duplicate/ambiguous service or record state retains files,
+records, and the marker and exits nonzero); and (2) a genuine legacy leftover
+(no manifest, untracked, not protected by a pre-existing marker), which uses
+the same checked teardown before fallback removal and fails without deleting
+files if teardown cannot be confirmed. A script or unit file that is
+untracked while an install manifest exists is kept in place like a tracked
+leftover (it may be a restored original), and repeated `--uninstall` runs are
+idempotent. Pending-marker updates are written to a unique temporary file in
+the same directory, mode 0644, and atomically renamed over the marker only
+after a successful write; a failed or interrupted rewrite leaves the previous
+marker intact, and a non-regular or symlink marker path is rejected before
+rollback. A failed attempt retains the pending-uninstall marker
 (`/var/lib/cros-enablement/graphics-uninstall-pending`) so a retry leaves
 restored originals in place; only a fully successful uninstall clears it.
 
