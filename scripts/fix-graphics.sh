@@ -248,12 +248,42 @@ write_pending_uninstall_marker() {
     return "$rc"
 }
 
+graphics_service_teardown_checked() {
+    # Checked disable/stop for a graphics unit that must be torn down
+    # outside the services pass (legacy no-manifest cleanup or an older
+    # installer-created unit file lacking a service-state baseline).
+    # Separate actions cover disabled-but-active/partial retries; success
+    # requires strict queries confirming disabled/absent + inactive/absent.
+    local unit="chell-cdclk-fix.service"
+    local enabled_state active_state disable_rc=0 stop_rc=0
+    enabled_state="$(systemctl_query_state is-enabled "$unit")"
+    active_state="$(systemctl_query_state is-active "$unit")"
+    if { [ "$enabled_state" = "disabled" ] || [ "$enabled_state" = "absent" ]; } \
+        && { [ "$active_state" = "inactive" ] || [ "$active_state" = "absent" ]; }; then
+        log_info "Service $unit is already disabled/inactive; no teardown action needed."
+        return 0
+    fi
+    sudo systemctl disable "$unit" || disable_rc=$?
+    sudo systemctl stop "$unit" || stop_rc=$?
+    enabled_state="$(systemctl_query_state is-enabled "$unit")"
+    active_state="$(systemctl_query_state is-active "$unit")"
+    if { [ "$enabled_state" = "disabled" ] || [ "$enabled_state" = "absent" ]; } \
+        && { [ "$active_state" = "inactive" ] || [ "$active_state" = "absent" ]; }; then
+        if [ "$disable_rc" -ne 0 ] || [ "$stop_rc" -ne 0 ]; then
+            log_info "Service $unit teardown reported errors but final state is confirmed disabled/inactive (disable rc=$disable_rc, stop rc=$stop_rc)."
+        fi
+        return 0
+    fi
+    log_error "Failed to disable/stop $unit safely (disable rc=$disable_rc, stop rc=$stop_rc; is-enabled=$enabled_state, is-active=$active_state); leaving its files and manifest records in place. Fix the systemd error above and rerun the uninstall."
+    return 1
+}
+
 uninstall_graphics() {
     log_section "Uninstalling Graphics Fix (graphics)"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would roll back the graphics component and restore its recorded service state (legacy leftover with no manifest: disable/stop)"
-        log_dryrun "Would remove $CDCLK_SCRIPT_FILE and $CDCLK_SERVICE_FILE if untracked, no install manifest exists, and no pending-uninstall marker protects them"
+        log_dryrun "Would roll back the graphics component and restore its recorded service state; for an older tracked installer-created unit file without a service baseline, confirm disable/stop of chell-cdclk-fix.service before removing files (legacy leftover with no manifest: checked disable/stop)"
+        log_dryrun "Would remove $CDCLK_SCRIPT_FILE and $CDCLK_SERVICE_FILE if untracked, no install manifest exists, and no pending-uninstall marker protects them; teardown failures retain files, records, and the pending marker"
         return 0
     fi
 
@@ -261,8 +291,11 @@ uninstall_graphics() {
     # successful uninstall (or trigger fallback removals): fail loudly
     # without touching anything. log_error may itself be undefined when
     # the logger failed to load, hence the printf fallback.
-    if ! command -v manifest_has_target > /dev/null 2>&1 || ! command -v rollback_component > /dev/null 2>&1; then
-        local _uninstall_lib_msg="lib/backup.sh failed to load or is incomplete (manifest_has_target/rollback_component unavailable); refusing to uninstall graphics without rollback coverage. Repair the checkout and rerun the uninstall."
+    if ! command -v manifest_has_target > /dev/null 2>&1 \
+        || ! command -v manifest_unit_teardown_state > /dev/null 2>&1 \
+        || ! command -v systemctl_query_state > /dev/null 2>&1 \
+        || ! command -v rollback_component > /dev/null 2>&1; then
+        local _uninstall_lib_msg="lib/backup.sh failed to load or is incomplete (manifest_has_target/manifest_unit_teardown_state/systemctl_query_state/rollback_component unavailable); refusing to uninstall graphics without rollback coverage. Repair the checkout and rerun the uninstall."
         log_error "$_uninstall_lib_msg" || printf 'ERROR: %s\n' "$_uninstall_lib_msg" >&2
         return 1
     fi
@@ -392,23 +425,40 @@ $CDCLK_SERVICE_FILE
 
     # Service-state mutation policy: rollback's services pass owns
     # recorded state (restores was_enabled/was_active and drops the
-    # record). No pre-rollback disable/stop for tracked, manifest-present,
-    # marker-protected, or unknown (rc>1) targets: a retry/repeat must
-    # never undo a restored unit state, and an abort must not mutate it.
-    # Only legacy cleanup -- no manifest, untracked, not marker-protected
-    # -- disables/stops the unit before the fallback file removal.
+    # record). No pre-rollback disable/stop for tracked pre-existing
+    # originals, marker-protected restored originals/legacy leftovers,
+    # shared/other-owner records, or valid-baseline targets: a
+    # retry/repeat must never undo a restored unit state, and an abort
+    # must not mutate it. Two direct-teardown cases remain:
+    #   1) an older manifest with a confirmed installer-created
+    #      single-owner unit file record (was_existing=false) but no
+    #      matching service baseline: checked disable/stop must succeed
+    #      (or be confirmed not needed) BEFORE rollback consumes files;
+    #      ambiguous/corrupt service state fails closed leaving records,
+    #      files, and marker in place;
+    #   2) genuine legacy cleanup -- no manifest, untracked, not
+    #      marker-protected -- checked disable/stop before fallback removal.
     local legacy_service_cleanup=0
     if [ "$manifest_present" -eq 0 ] \
         && [ "$service_tracked_rc" -eq 1 ] \
         && [ "$service_in_preexisting_marker" -eq 0 ]; then
         legacy_service_cleanup=1
     fi
-    if [ "$legacy_service_cleanup" -eq 1 ]; then
-        if systemctl is-enabled chell-cdclk-fix.service 2> /dev/null; then
-            sudo systemctl disable --now chell-cdclk-fix.service 2> /dev/null || true
-        else
-            sudo systemctl stop chell-cdclk-fix.service 2> /dev/null || true
-        fi
+    if [ "$manifest_present" -eq 1 ] && [ "$service_tracked_rc" -ne 1 ]; then
+        local teardown_state_rc=0
+        manifest_unit_teardown_state "$CDCLK_SERVICE_FILE" "graphics" "chell-cdclk-fix.service" || teardown_state_rc=$?
+        case "$teardown_state_rc" in
+            0)
+                graphics_service_teardown_checked || return 1
+                ;;
+            1) ;;
+            *)
+                log_error "Cannot safely determine graphics service teardown state for $CDCLK_SERVICE_FILE (manifest/service state ambiguous or corrupt); leaving its files, manifest records, and pending-uninstall marker in place. Fix the manifest/service state above and rerun the uninstall."
+                return 1
+                ;;
+        esac
+    elif [ "$legacy_service_cleanup" -eq 1 ]; then
+        graphics_service_teardown_checked || return 1
     fi
 
     # Rollback tracked files via manifest (grub, modprobe, service, script).

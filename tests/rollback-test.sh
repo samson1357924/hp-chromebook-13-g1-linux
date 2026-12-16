@@ -15528,7 +15528,8 @@ setup_graphics_harness_stateful() {
     # markers under $sandbox/systemd/: query_unknown makes both query
     # verbs return mismatched rc/token pairs that classify unknown while
     # leaving enable independent; daemon_reload_fail fails daemon-reload
-    # with stderr; enable_fail fails enable with a conflicting-wants error.
+    # with stderr; enable_fail fails enable with a conflicting-wants error;
+    # disable_fail/stop_fail fail those verbs before mutating state.
     local sandbox="$1"
     setup_graphics_harness "$sandbox"
     mkdir -p "$sandbox/systemd"
@@ -15599,6 +15600,10 @@ case "\${1:-}" in
         : > "\$state_dir/enabled"
         ;;
     disable)
+        if [ -f "\$state_dir/disable_fail" ]; then
+            echo "Failed to disable unit: simulated disable failure" >&2
+            exit 1
+        fi
         if [ "\${2:-}" = "--now" ]; then
             rm -f "\$state_dir/enabled" "\$state_dir/active"
         else
@@ -15609,6 +15614,10 @@ case "\${1:-}" in
         : > "\$state_dir/active"
         ;;
     stop)
+        if [ -f "\$state_dir/stop_fail" ]; then
+            echo "Failed to stop unit: simulated stop failure" >&2
+            exit 1
+        fi
         rm -f "\$state_dir/active"
         ;;
     daemon-reload)
@@ -15688,6 +15697,30 @@ seed_power_modprobe() {
         backup_file_manifest_aware "$2/etc/modprobe.d/99-hp-chell-power.conf" "power"
     '
     cp "$REPO_ROOT/power/modprobe.d/99-hp-chell-power.conf" "$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+}
+
+seed_older_graphics_created_manifest() {
+    # $1=sandbox — older base-style manifest with tracked installer-created
+    # unit/script file records (component graphics, legacy shape without
+    # components/_canonical_key, was_existing=false) and NO service record.
+    local sandbox="$1"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$sandbox/manifest/install-manifest.json" "$service_file" "$script_file" << 'EOF'
+import json, sys
+mp, service, script = sys.argv[1:4]
+records = [
+    {"target": service, "component": "graphics",
+     "was_existing": False, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": script, "component": "graphics",
+     "was_existing": False, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []},
+          open(mp, "w"), indent=2)
+EOF
 }
 
 seed_graphics_corrupt_unrelated_record() {
@@ -16867,9 +16900,11 @@ test_graphics_real_uninstall_legacy_service_cleanup_stateful() {
     assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#183: legacy cleanup success line present"
     if [ ! -e "$service_file" ]; then ok; else fail "#183: legacy cleanup removes the untracked service file"; fi
     if [ ! -e "$script_file" ]; then ok; else fail "#183: legacy cleanup removes the untracked script file"; fi
-    assert_contains "disable --now chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#183: legacy cleanup disables/stops through the stateful stub"
-    if [ -n "$(graphics_service_mutations "$sandbox" | grep -E '^(disable|stop)( |$)')" ]; then ok; else fail "#183: legacy cleanup logs a disable/stop mutation"; fi
-    assert_graphics_systemd_state "$sandbox" 1 0 0 "#183: legacy cleanup clears enabled+active via disable --now"
+    assert_contains "disable chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#183: legacy cleanup disables through the stateful stub"
+    assert_contains "stop chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#183: legacy cleanup stops through the stateful stub"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#183: legacy cleanup runs separate disable/stop mutations"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#183: legacy cleanup clears enabled+active via checked disable/stop"
 }
 
 # ---------------------------------------------------------------------------
@@ -18432,6 +18467,338 @@ test_graphics_real_uninstall_marker_nonregular_preflight() {
 }
 
 # ---------------------------------------------------------------------------
+# 211. older base-style graphics manifest with tracked installer-created
+#      unit/script records (was_existing=false) and no service record:
+#      uninstall performs checked disable/stop BEFORE removing files/records,
+#      restoring the unit to disabled/inactive and clearing the marker; a
+#      repeat uninstall is idempotent with no service mutations.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_created_teardown_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#211: old created/no-baseline uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#211: uninstall success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#211: old created unit is disabled/inactive before/for file removal"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#211: checked teardown runs separate disable/stop"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#211: uninstall removes installer-created unit/script files"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#211: uninstall drops tracked file records"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#211: no synthetic service record added"
+    if [ ! -e "$marker" ]; then ok; else fail "#211: uninstall clears pending marker"; fi
+
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#211: repeat uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#211: repeat uninstall success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#211: repeat uninstall keeps disabled/inactive state"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#211: repeat uninstall performs no service mutation"
+}
+
+# ---------------------------------------------------------------------------
+# 212. old created/no-baseline teardown failure: failed disable/stop retains
+#      files, manifest byte-identical, marker, and unit state, exits nonzero
+#      without success; clearing failures and retrying succeeds.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_teardown_failure_retry_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    : > "$sandbox/systemd/disable_fail"
+    : > "$sandbox/systemd/stop_fail"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#212: failed legacy teardown rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#212: no success line on teardown failure"
+    assert_contains "Failed to disable/stop chell-cdclk-fix.service safely" "$(cat "$sandbox/out.txt")" "#212: teardown failure is reported"
+    assert_contains "simulated disable failure" "$(cat "$sandbox/out.txt")" "#212: disable stderr is visible"
+    assert_contains "simulated stop failure" "$(cat "$sandbox/out.txt")" "#212: stop stderr is visible"
+    assert_contains "leaving its files and manifest records in place" "$(cat "$sandbox/out.txt")" "#212: error states files/records retained"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#212: unit state unchanged after failed teardown"
+    assert_eq "OLD SERVICE" "$(cat "$service_file")" "#212: service file retained after failed teardown"
+    assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#212: script file retained after failed teardown"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#212: manifest byte-identical after failed teardown"
+    if [ -f "$marker" ]; then ok; else fail "#212: pending marker retained after failed teardown"; fi
+    assert_contains "disable chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#212: disable attempted before abort"
+    assert_contains "stop chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#212: stop attempted before abort"
+
+    rm -f "$sandbox/systemd/disable_fail" "$sandbox/systemd/stop_fail"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#212: retry after clearing teardown failures rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#212: retry reports success"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#212: retry disables/stops the unit"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#212: retry removes old created files"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#212: retry drops file records"
+    if [ ! -e "$marker" ]; then ok; else fail "#212: retry clears pending marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 213. pre-existing recorded unit/script without service baseline: restore
+#      originals from backup without direct disable/stop or unit-state change,
+#      and drop records.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_pre_existing_no_baseline_control_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")" "$sandbox/backups/manual"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    printf 'ORIGINAL SERVICE\n' > "$sandbox/backups/manual/service"
+    printf 'ORIGINAL SCRIPT\n' > "$sandbox/backups/manual/script"
+    python3 - "$sandbox/manifest/install-manifest.json" "$service_file" "$script_file" "$sandbox/backups/manual" << 'EOF'
+import json, sys
+mp, service, script, backups = sys.argv[1:5]
+records = [
+    {"target": service, "component": "graphics", "was_existing": True,
+     "backup_path": f"{backups}/service"},
+    {"target": script, "component": "graphics", "was_existing": True,
+     "backup_path": f"{backups}/script"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []},
+          open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#213: pre-existing no-baseline uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#213: success line"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#213: original service file restored"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#213: original script file restored"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#213: pre-existing unit state untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#213: no direct disable/stop/enable/start for pre-existing originals"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#213: pre-existing records dropped after restore"
+}
+
+# ---------------------------------------------------------------------------
+# 214. ambiguous service state for a confirmed created/no-baseline unit:
+#      malformed, duplicate, wrong-component, or non-object service entries
+#      fail closed before rollback: nonzero/no success, files/records/raw
+#      service entries/marker retained, no service mutation.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_ambiguous_service_stateful() {
+    local variant sandbox rc before_services after_services
+    for variant in malformed duplicate wrong_component nondict nondict_record; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 1
+        local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        local marker="$sandbox/manifest/graphics-uninstall-pending"
+        mkdir -p "$(dirname "$script_file")"
+        printf 'OLD SERVICE\n' > "$service_file"
+        printf 'OLD SCRIPT\n' > "$script_file"
+        seed_older_graphics_created_manifest "$sandbox"
+        python3 - "$sandbox/manifest/install-manifest.json" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+d = json.load(open(mp))
+if variant == "malformed":
+    d["services"] = [{"name": "chell-cdclk-fix.service", "component": "graphics",
+                      "was_enabled": None, "was_active": False}]
+elif variant == "duplicate":
+    d["services"] = [
+        {"name": "chell-cdclk-fix.service", "component": "graphics",
+         "was_enabled": False, "was_active": False},
+        {"name": "chell-cdclk-fix.service", "component": "graphics",
+         "was_enabled": True, "was_active": True},
+    ]
+elif variant == "wrong_component":
+    d["services"] = [{"name": "chell-cdclk-fix.service", "component": "power",
+                      "was_enabled": False, "was_active": False}]
+elif variant == "nondict":
+    d["services"] = ["bogus-service"]
+else:
+    d["records"].append("bogus-record")
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        before_services="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", []), sort_keys=True))' "$sandbox/manifest/install-manifest.json")"
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#214 ($variant): ambiguous service state teardown must fail (rc=$rc)"; fi
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#214 ($variant): no success line"
+        assert_contains "Cannot safely determine graphics service teardown state" "$(cat "$sandbox/out.txt")" "#214 ($variant): ambiguity error names teardown state"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#214 ($variant): unit state untouched"
+        assert_eq "OLD SERVICE" "$(cat "$service_file")" "#214 ($variant): service file retained"
+        assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#214 ($variant): script file retained"
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#214 ($variant): manifest byte-identical"
+        after_services="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", []), sort_keys=True))' "$sandbox/manifest/install-manifest.json")"
+        assert_eq "$before_services" "$after_services" "#214 ($variant): raw service entries preserved"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#214 ($variant): no direct service mutation on ambiguity"
+        if [ -f "$marker" ]; then ok; else fail "#214 ($variant): pending marker retained after ambiguity abort"; fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 215. no-manifest legacy cleanup teardown failure: nonzero/no success,
+#      files and unit state retained with stderr visible; clearing failures
+#      and retrying removes files after confirmed teardown.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_legacy_teardown_failure_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    : > "$sandbox/systemd/disable_fail"
+    : > "$sandbox/systemd/stop_fail"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#215: legacy teardown failure rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#215: no success line"
+    assert_contains "Failed to disable/stop chell-cdclk-fix.service safely" "$(cat "$sandbox/out.txt")" "#215: legacy teardown failure reported"
+    assert_contains "simulated disable failure" "$(cat "$sandbox/out.txt")" "#215: legacy disable stderr visible"
+    assert_contains "simulated stop failure" "$(cat "$sandbox/out.txt")" "#215: legacy stop stderr visible"
+    assert_eq "CUSTOM SERVICE" "$(cat "$service_file")" "#215: legacy service file retained on failure"
+    assert_eq "CUSTOM SCRIPT" "$(cat "$script_file")" "#215: legacy script file retained on failure"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#215: legacy unit state unchanged on teardown failure"
+    if [ -f "$marker" ]; then ok; else fail "#215: marker retained on legacy teardown failure"; fi
+
+    rm -f "$sandbox/systemd/disable_fail" "$sandbox/systemd/stop_fail"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#215: legacy retry after clearing failures rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#215: legacy retry success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#215: legacy retry confirms disabled/inactive"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#215: legacy retry performs checked disable/stop"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#215: legacy retry removes leftover files"; fi
+    if [ ! -e "$marker" ]; then ok; else fail "#215: legacy retry clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 216. old created/no-baseline unit already disabled+inactive: checked
+#      teardown performs no disable/stop actions, removes files/records cleanly.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_already_disabled_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 0 0
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#216: already-disabled old manifest uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#216: success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#216: disabled/inactive state unchanged"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#216: no disable/stop needed for already-disabled unit"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#216: removes files after confirmed safe state"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#216: records dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 217. strict confirmation: query_unknown for old created/no-baseline unit
+#      fails closed even if disable/stop mutate state; files/records/marker
+#      retained with nonzero/no success; clearing query_unknown retries safely.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_query_unknown_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    : > "$sandbox/systemd/query_unknown"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#217: query-unknown teardown rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#217: no success line"
+    assert_contains "Failed to disable/stop chell-cdclk-fix.service safely" "$(cat "$sandbox/out.txt")" "#217: unconfirmed state reported"
+    assert_contains "is-enabled=unknown, is-active=unknown" "$(cat "$sandbox/out.txt")" "#217: strict unknown query state reported"
+    assert_eq "OLD SERVICE" "$(cat "$service_file")" "#217: service file retained when state unconfirmed"
+    assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#217: script file retained when state unconfirmed"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#217: manifest byte-identical when state unconfirmed"
+    if [ -f "$marker" ]; then ok; else fail "#217: marker retained when state unconfirmed"; fi
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#217: stub disable/stop changed state but final state remained unconfirmed"
+
+    rm -f "$sandbox/systemd/query_unknown"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#217: retry after clearing query_unknown rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#217: retry success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#217: retry confirms disabled/inactive"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#217: retry sees confirmed-safe state and needs no disable/stop"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#217: retry removes old files"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#217: retry drops records"
+    if [ ! -e "$marker" ]; then ok; else fail "#217: retry clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 218. permission-hidden root-owned manifest dir with old created/no-baseline
+#      records and enabled/active unit: sudo-aware classification and checked
+#      teardown succeed for an unprivileged caller (skips under root).
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_permission_hidden_stateful() {
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "permission-hidden old-manifest teardown (root bypasses DAC)"
+        return 0
+    fi
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    write_root_escalating_sudo_stub "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+    as_root chown -R root:root "$sandbox/manifest"
+    as_root chmod 700 "$sandbox/manifest"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#218: hidden old-manifest uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#218: hidden old-manifest success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#218: hidden old-manifest unit disabled/stopped"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#218: hidden old-manifest checked teardown runs"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#218: hidden old-manifest removes installer-created files"; fi
+    assert_eq "0" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "#218: hidden old-manifest drops records"
+    if ! as_root test -e "$marker"; then ok; else fail "#218: hidden old-manifest clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -18652,6 +19019,14 @@ run_test test_owner_field_consistency_validation_and_writers
 run_test test_owner_field_consistency_rollback_preview
 run_test test_graphics_real_uninstall_marker_atomic_write_failure_retry
 run_test test_graphics_real_uninstall_marker_nonregular_preflight
+run_test test_graphics_real_uninstall_old_manifest_created_teardown_stateful
+run_test test_graphics_real_uninstall_old_manifest_teardown_failure_retry_stateful
+run_test test_graphics_real_uninstall_pre_existing_no_baseline_control_stateful
+run_test test_graphics_real_uninstall_old_manifest_ambiguous_service_stateful
+run_test test_graphics_real_uninstall_legacy_teardown_failure_stateful
+run_test test_graphics_real_uninstall_old_manifest_already_disabled_stateful
+run_test test_graphics_real_uninstall_old_manifest_query_unknown_stateful
+run_test test_graphics_real_uninstall_old_manifest_permission_hidden_stateful
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"

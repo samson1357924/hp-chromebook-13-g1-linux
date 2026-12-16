@@ -1224,6 +1224,92 @@ sys.exit(state)
     esac
 }
 
+manifest_unit_teardown_state() {
+    # $1=target $2=component $3=unit — read-only classification of the
+    # graphics unit-file teardown fallback for older/partial manifests:
+    #   0 = confirmed installer-created single-owner target record with no
+    #       matching service-state record: direct checked disable/stop must
+    #       run BEFORE rollback consumes the file records;
+    #   1 = no direct fallback (valid matching service record exists so the
+    #       services pass owns teardown; pre-existing unit restored from
+    #       backup; absent/shared/other-owner target; malformed/duplicate/
+    #       drifted/quarantined target rollback already refuses and keeps;
+    #       or manifest absent — legacy cleanup handles it);
+    #   2 = ambiguous/untrusted for a confirmed installer-created target
+    #       (corrupt/unreadable manifest, malformed/duplicate/mismatched
+    #       service state, or non-object record/service entries). Callers
+    #       fail closed before rollback.
+    local target="$1" component="$2" unit="$3" rc=0
+    if ! command -v python3 > /dev/null 2>&1; then
+        return 2
+    fi
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+mp, target, component, unit = sys.argv[1:5]
+data, kind, detail = load_manifest(mp)
+if kind == "absent":
+    sys.exit(1)
+if kind == "unreadable":
+    sys.exit(3)
+if kind == "corrupt":
+    print(f"Error: corrupt install manifest {mp}: {detail}", file=sys.stderr)
+    sys.exit(2)
+query_key = _target_key_safe(target)
+if query_key is None:
+    sys.exit(2)
+records = data.get("records", [])
+matching = [
+    r for r in records
+    if isinstance(r, dict) and _record_matches_key(r, query_key)]
+if len(matching) != 1:
+    sys.exit(1)
+rec = matching[0]
+# Malformed/duplicate/drifted/quarantined target records are refused and
+# kept by rollback itself; do not add direct teardown for them.
+if not valid_record(rec) or _record_drifted(rec):
+    sys.exit(1)
+owners = components_owners(rec)
+if owners != [component]:
+    sys.exit(1)
+if rec.get("was_existing") is not False:
+    sys.exit(1)
+# Confirmed installer-created single-owner target. Service state must be
+# unambiguous before deciding a baseline is missing.
+services = data.get("services", [])
+matching_services = []
+for svc in services:
+    if not isinstance(svc, dict):
+        print(f"Error: graphics unit teardown state ambiguous: service entry is not a JSON object: {svc!r}", file=sys.stderr)
+        sys.exit(2)
+    name = svc.get("name")
+    if name == unit:
+        if not valid_service(svc) or svc.get("component") != component:
+            print(f"Error: graphics unit teardown state ambiguous: malformed or mismatched service record for {unit}: {svc!r}", file=sys.stderr)
+            sys.exit(2)
+        matching_services.append(svc)
+if len(matching_services) > 1:
+    print(f"Error: graphics unit teardown state ambiguous: duplicate service records for {unit}", file=sys.stderr)
+    sys.exit(2)
+if len(matching_services) == 1:
+    # Services pass owns teardown/restore; no direct fallback.
+    sys.exit(1)
+for svc in services:
+    if not valid_service(svc):
+        print(f"Error: graphics unit teardown state ambiguous: malformed service record: {svc!r}", file=sys.stderr)
+        sys.exit(2)
+# A non-object record sibling makes the manifest untrusted for standard
+# readers; fail closed for a confirmed created target (pre-existing
+# targets returned 1 above so partial rollback behavior is preserved).
+if any(not isinstance(r, dict) for r in records):
+    print("Error: graphics unit teardown state ambiguous: a records entry is not a JSON object", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0)
+' "$MANIFEST_FILE" "$target" "$component" "$unit" || rc=$?
+    case "$rc" in
+        0 | 1) return "$rc" ;;
+        *) return 2 ;;
+    esac
+}
+
 manifest_records_components_preflight() {
     # Read-only global "components" preflight for the service/group writers
     # and the group-record remover: a manifest whose records carry malformed
