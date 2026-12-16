@@ -2209,20 +2209,21 @@ test_fast_path_malformed_record() {
 
 # ---------------------------------------------------------------------------
 # 33. remove_group_membership validates the FULL manifest (not only
-#     "groups"): corrupt records/services blocks gpasswd and the rewrite
+#     "groups"): corrupt records/services or invalid owner fields block
+#     gpasswd and the rewrite
 # ---------------------------------------------------------------------------
 test_remove_group_corrupt_manifest() {
-    local variant sandbox manifest rc
-    for variant in records_dict services_string records_malformed groups_dict group_malformed; do
+    local variant sandbox manifest rc sb
+    for variant in records_dict services_string records_malformed records_components_shape records_components_mismatch groups_dict group_malformed; do
         make_sandbox sandbox
         manifest="$sandbox/manifest/install-manifest.json"
         mkdir -p "$sandbox/backups" "$sandbox/manifest"
         install_sudo_shim "$sandbox"
         install_gpasswd_stub "$sandbox" 0
 
-        python3 - "$manifest" "$variant" << 'EOF'
+        python3 - "$manifest" "$variant" "$sandbox" << 'EOF'
 import json, sys
-mp, variant = sys.argv[1:3]
+mp, variant, sb = sys.argv[1:4]
 d = {"version": "2.0", "records": [], "services": [],
      "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}]}
 if variant == "records_dict":
@@ -2231,6 +2232,12 @@ elif variant == "services_string":
     d["services"] = "bad"
 elif variant == "records_malformed":
     d["records"] = [{"target": 123, "component": "demo", "was_existing": True}]
+elif variant == "records_components_shape":
+    d["records"] = [{"target": f"{sb}/etc/demo.conf", "component": "audio",
+                     "components": "power", "was_existing": True, "backup_path": ""}]
+elif variant == "records_components_mismatch":
+    d["records"] = [{"target": f"{sb}/etc/demo.conf", "component": "audio",
+                     "components": ["power"], "was_existing": True, "backup_path": ""}]
 elif variant == "groups_dict":
     d["groups"] = {"bad": 1}
 elif variant == "group_malformed":
@@ -8109,9 +8116,9 @@ EOF
 
 # ---------------------------------------------------------------------------
 # 93. manifest_remove_group_record alignment: a single MATCHING but
-#     malformed group record is refused (rc1, manifest unchanged) like
-#     the writers, while a single valid record is still removed (the EC
-#     undo path for a just-written valid record is unaffected)
+#     malformed group record or an invalid records-level owner field is
+#     refused (rc1, manifest unchanged) like the writers, while a single
+#     valid record is still removed (the EC undo path is unaffected)
 # ---------------------------------------------------------------------------
 test_remove_group_malformed_record() {
     local sandbox manifest rc
@@ -8135,6 +8142,41 @@ EOF
     assert_eq "1" "$rc" "remove_group_record over a malformed matching record refuses (rc=1)"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "remove_group_record malformed refusal preserves the manifest"
     assert_contains "malformed" "$(cat "$sandbox/out.txt")" "remove_group_record malformed refusal is reported"
+
+    # Records-level global components preflight (shape and first-owner
+    # mismatch) also blocks the group-record remover before any rewrite.
+    for variant in shape mismatch; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+rec = {"target": f"{sb}/etc/demo.conf", "component": "audio",
+       "was_existing": True, "backup_path": ""}
+rec["components"] = "power" if variant == "shape" else ["power"]
+json.dump({
+    "version": "2.0", "records": [rec], "services": [],
+    "groups": [{"group": "cros-testgrp", "user": "testuser",
+                "component": "demo", "was_member": False}],
+}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_remove_group_record "cros-testgrp" "testuser" "demo"
+        ')"
+        assert_eq "1" "$rc" "remove_group_record refuses records components $variant (rc=1)"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "remove_group_record preserves manifest on records components $variant"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "remove_group_record reports records components $variant"
+        assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "remove_group_record keeps group record on records components $variant"
+    done
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
 
     python3 - "$manifest" << 'EOF'
 import json, sys
@@ -11843,10 +11885,11 @@ test_manifest_has_service_presence() {
 }
 
 # ---------------------------------------------------------------------------
-# 113. service/group writers globally validate record components shape:
-#      malformed components anywhere (or non-object records) abort both
-#      writers rc1 byte-preserving; a valid manifest with an unrelated
-#      malformed dict lacking components still records service and group
+# 113. service/group writers globally validate record components shape and
+#      first-owner consistency: invalid components anywhere (or non-object
+#      records) abort both writers rc1 byte-preserving; a valid manifest
+#      with an unrelated malformed dict lacking components still records
+#      service and group
 # ---------------------------------------------------------------------------
 test_service_group_global_components_validation() {
     local sandbox manifest rc bad
@@ -11855,7 +11898,7 @@ test_service_group_global_components_validation() {
     mkdir -p "$sandbox/manifest" "$sandbox/stub"
     install_systemctl_state_stub "$sandbox"
 
-    for bad in '"power"' '[""]'; do
+    for bad in '"power"' '[""]' '["power"]'; do
         printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"audio","components":%s,"was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox" "$bad" > "$manifest"
         cp "$manifest" "$sandbox/manifest.before"
         rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
@@ -11863,17 +11906,23 @@ test_service_group_global_components_validation() {
             source "$1/lib/backup.sh"
             manifest_add_service "demo.service" "demo"
         ')"
-        assert_eq "1" "$rc" "#113: manifest_add_service aborts on malformed components $bad"
-        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: service writer reports malformed components $bad"
-        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: service writer preserves manifest on malformed components $bad"
+        assert_eq "1" "$rc" "#113: manifest_add_service aborts on invalid components $bad"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: service writer reports invalid components $bad"
+        if [ "$bad" = '["power"]' ]; then
+            assert_contains "first owner does not match legacy component" "$(cat "$sandbox/out.txt")" "#113: service writer reports first-owner mismatch $bad"
+        fi
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: service writer preserves manifest on invalid components $bad"
         rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
             export PATH="$2/stub:$PATH"
             source "$1/lib/backup.sh"
             manifest_add_group "plugdev" "testuser" "demo" "0"
         ')"
-        assert_eq "1" "$rc" "#113: manifest_add_group aborts on malformed components $bad"
-        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: group writer reports malformed components $bad"
-        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: group writer preserves manifest on malformed components $bad"
+        assert_eq "1" "$rc" "#113: manifest_add_group aborts on invalid components $bad"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: group writer reports invalid components $bad"
+        if [ "$bad" = '["power"]' ]; then
+            assert_contains "first owner does not match legacy component" "$(cat "$sandbox/out.txt")" "#113: group writer reports first-owner mismatch $bad"
+        fi
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: group writer preserves manifest on invalid components $bad"
     done
 
     printf '{"version":"2.0","records":["bogus"],"services":[],"groups":[]}' > "$manifest"
@@ -12351,50 +12400,52 @@ EOF
 
 # ---------------------------------------------------------------------------
 # 117. Service/group writer global ownership preflight: a manifest with a
-#      valid matching record AND an unrelated malformed components record
-#      must abort rc1 byte-preserving BEFORE the first-wins probe returns 0
-#      and before any live systemctl/id query runs.
+#      valid matching record AND an unrelated malformed or contradictory
+#      components record must abort rc1 byte-preserving BEFORE the
+#      first-wins probe returns 0 and before any live systemctl/id query.
 # ---------------------------------------------------------------------------
 test_service_group_global_preflight_before_queries() {
-    local sandbox manifest rc
-    make_sandbox sandbox
-    manifest="$sandbox/manifest/install-manifest.json"
-    mkdir -p "$sandbox/manifest" "$sandbox/stub"
-    install_systemctl_state_stub "$sandbox"
-    python3 - "$manifest" "$sandbox" << 'EOF'
+    local sandbox manifest rc bad
+    for bad in '"power"' '["power"]'; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_systemctl_state_stub "$sandbox"
+        python3 - "$manifest" "$sandbox" "$bad" << 'EOF'
 import json, sys
-mp, sb = sys.argv[1:3]
+mp, sb, bad = sys.argv[1:4]
 json.dump({
     "version": "2.0",
     "records": [{"target": f"{sb}/etc/unrelated.conf", "component": "audio",
-                 "components": "power", "was_existing": True, "backup_path": ""}],
+                 "components": json.loads(bad), "was_existing": True, "backup_path": ""}],
     "services": [{"name": "demo.service", "component": "demo",
                   "was_enabled": False, "was_active": False}],
     "groups": [{"group": "plugdev", "user": "testuser",
                 "component": "demo", "was_member": False}],
 }, open(mp, "w"), indent=2)
 EOF
-    cp "$manifest" "$sandbox/manifest.before"
-    : > "$sandbox/stub/calls.log"
+        cp "$manifest" "$sandbox/manifest.before"
+        : > "$sandbox/stub/calls.log"
 
-    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
-        export PATH="$2/stub:$PATH"
-        export STUB_SYSTEMCTL_LOG="$2/stub/calls.log"
-        source "$1/lib/backup.sh"
-        manifest_add_service "demo.service" "demo"
-    ')"
-    assert_eq "1" "$rc" "#117: add_service refuses rc1 even with a valid matching service record"
-    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_service preserves the manifest"
-    if ! grep -qE '^(is-enabled|is-active|cat)( |$)' "$sandbox/stub/calls.log" 2> /dev/null; then ok; else fail "#117: add_service performs no live systemctl query before the preflight abort"; fi
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            export STUB_SYSTEMCTL_LOG="$2/stub/calls.log"
+            source "$1/lib/backup.sh"
+            manifest_add_service "demo.service" "demo"
+        ')"
+        assert_eq "1" "$rc" "#117: add_service refuses rc1 for invalid components $bad"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_service preserves the manifest ($bad)"
+        if ! grep -qE '^(is-enabled|is-active|cat)( |$)' "$sandbox/stub/calls.log" 2> /dev/null; then ok; else fail "#117: add_service performs no live systemctl query before the preflight abort ($bad)"; fi
 
-    : > "$sandbox/stub/calls.log"
-    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
-        source "$1/lib/backup.sh"
-        manifest_add_group "plugdev" "testuser" "demo" "0"
-    ')"
-    assert_eq "1" "$rc" "#117: add_group refuses rc1 even with a valid matching group record"
-    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_group preserves the manifest"
-    if [ ! -s "$sandbox/stub/calls.log" ]; then ok; else fail "#117: add_group performs no live queries before the preflight abort"; fi
+        : > "$sandbox/stub/calls.log"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_group "plugdev" "testuser" "demo" "0"
+        ')"
+        assert_eq "1" "$rc" "#117: add_group refuses rc1 for invalid components $bad"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_group preserves the manifest ($bad)"
+        if [ ! -s "$sandbox/stub/calls.log" ]; then ok; else fail "#117: add_group performs no live queries before the preflight abort ($bad)"; fi
+    done
 }
 
 # ---------------------------------------------------------------------------
@@ -13293,8 +13344,9 @@ EOF
     assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: malformed evidence materializes power"
     assert_eq '"power"|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#130: malformed evidence record unchanged"
 
-    # Valid non-empty components wins over legacy component in evidence
-    # attribution: evidence record component audio, components ["power"].
+    # Valid non-empty components list whose first owner matches legacy
+    # component is trusted for evidence attribution: evidence record
+    # component graphics, components ["graphics", "power"].
     make_sandbox sandbox
     target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
     evidence_target="$sandbox/etc/power-exclusive.conf"
@@ -13304,15 +13356,15 @@ mp, evidence_target = sys.argv[1:3]
 d = json.load(open(mp))
 for r in d["records"]:
     if r["target"] == evidence_target:
-        r["component"] = "audio"
-        r["components"] = ["power"]
+        r["component"] = "graphics"
+        r["components"] = ["graphics", "power"]
 json.dump(d, open(mp, "w"), indent=2)
 EOF
     rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
     assert_eq "0" "$rc" "#130: valid-components evidence rollback succeeds"
     assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#130: valid-components evidence materializes"
     assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: valid-components evidence materializes power"
-    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#130: evidence record skipped by its non-owner components"
+    assert_eq '["graphics", "power"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#130: valid consistency-preserving evidence record owner fields preserved"
 
     # components=[] is legacy-readable and materializes with evidence.
     make_sandbox sandbox
@@ -13337,7 +13389,7 @@ EOF
 # ---------------------------------------------------------------------------
 # 131. service-skip evidence rule: a service whose legacy component is the
 #      requesting component is not counterpart evidence even when its
-#      components list names the counterpart
+#      consistent components list also names the counterpart
 # ---------------------------------------------------------------------------
 test_rollback_legacy_shared_service_skip_evidence() {
     local sandbox target rc
@@ -13349,7 +13401,7 @@ mp = sys.argv[1]
 d = json.load(open(mp))
 for s in d["services"]:
     s["component"] = "audio"
-    s["components"] = ["power"]
+    s["components"] = ["audio", "power"]
 json.dump(d, open(mp, "w"), indent=2)
 EOF
     assert_eq "1" "$(manifest_entry_count "$sandbox" "services")" "#131: seeded requesting-component service"
@@ -13677,7 +13729,7 @@ mp, target, backup = sys.argv[1:4]
 records = [
     {"target": target, "component": "audio", "components": ["audio", "power"],
      "was_existing": True, "backup_path": backup},
-    {"target": target, "component": "power", "components": ["audio", "power"],
+    {"target": target, "component": "power", "components": ["power", "audio"],
      "was_existing": True, "backup_path": backup},
 ]
 json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
@@ -13924,8 +13976,8 @@ EOF
 # ---------------------------------------------------------------------------
 # 139. owner-aware baseline selection: a non-first owner listed in valid
 #      components selects the record and freezes the protective baseline; a
-#      valid components list excluding the requested component wins over
-#      the legacy component field and performs no baseline write
+#      consistency-preserving valid components list excluding the requested
+#      component is not selected for baseline freeze
 # ---------------------------------------------------------------------------
 test_rollback_owner_aware_baseline_selection() {
     local sandbox manifest target canonical rc
@@ -13961,9 +14013,8 @@ EOF
     if [ ! -e "$target" ]; then ok; else fail "#139: last owner removes created file"; fi
     assert_eq "0" "$(manifest_record_count "$sandbox")" "#139: last owner drops record"
 
-    # Valid components list wins over legacy component: audio is not an
-    # owner even though "component":"audio", so rollback is a no-op with no
-    # baseline freeze/write.
+    # Valid components list whose first owner matches legacy component
+    # excludes audio: rollback is a no-op with no baseline freeze/write.
     make_sandbox sandbox
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/shared.conf"
@@ -13973,7 +14024,7 @@ EOF
 import json, sys
 mp, target = sys.argv[1:3]
 json.dump({"version": "2.0", "records": [{
-    "target": target, "component": "audio", "components": ["power"],
+    "target": target, "component": "power", "components": ["power", "graphics"],
     "was_existing": False, "backup_path": ""
 }], "services": [], "groups": []}, open(mp, "w"), indent=2)
 EOF
@@ -13988,7 +14039,7 @@ EOF
     assert_not_contains "Processing rollback" "$(cat "$sandbox/out.txt")" "#139: valid components exclusion does not process record"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#139: valid components exclusion performs no baseline write"
     assert_file_unchanged "$target" "$sandbox/target.before" "#139: valid components exclusion leaves file untouched"
-    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#139: valid components exclusion keeps record unchanged"
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#139: valid components exclusion keeps record unchanged"
     assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#139: valid components exclusion does not freeze baseline"
 }
 
@@ -14585,7 +14636,7 @@ mp, target, backup = sys.argv[1:4]
 records = [
     {"target": target, "component": "audio", "components": ["audio", "power"],
      "was_existing": True, "backup_path": backup},
-    {"target": target, "component": "power", "components": ["audio", "power"],
+    {"target": target, "component": "power", "components": ["power", "audio"],
      "was_existing": True, "backup_path": backup},
 ]
 json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
@@ -17884,6 +17935,319 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 207. owner-field consistency validation and writers: non-empty components
+#      must start with the legacy component (absent/empty compatible);
+#      invalid records reject validation/readers/writers; unrelated
+#      mismatch is tolerated by innocent scoped file ops but blocked by
+#      service/group/remove global preflights.
+# ---------------------------------------------------------------------------
+test_owner_field_consistency_validation_and_writers() {
+    local variant sandbox manifest rc
+    for variant in valid_absent valid_empty valid_multi valid_duplicate invalid_mismatch_first invalid_mismatch_later invalid_missing_component invalid_shape; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+rec = {"target": f"{sb}/etc/demo.conf", "component": "audio",
+       "was_existing": True, "backup_path": ""}
+if variant == "valid_absent":
+    pass
+elif variant == "valid_empty":
+    rec["components"] = []
+elif variant == "valid_multi":
+    rec["components"] = ["audio", "power"]
+elif variant == "valid_duplicate":
+    rec["components"] = ["audio", "audio"]
+elif variant == "invalid_mismatch_first":
+    rec["components"] = ["power"]
+elif variant == "invalid_mismatch_later":
+    rec["components"] = ["power", "audio"]
+elif variant == "invalid_missing_component":
+    del rec["component"]
+    rec["components"] = ["power"]
+else:
+    rec["components"] = "power"
+json.dump({"version": "2.0", "records": [rec], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_validate || rc=$?
+            echo "$rc" > "$2/validate.rc"
+            h=0
+            manifest_has_target "$2/etc/demo.conf" || h=$?
+            echo "$h" > "$2/has.rc"
+            b=0
+            manifest_recorded_backup "$2/etc/demo.conf" > /dev/null 2>&1 || b=$?
+            echo "$b" > "$2/recorded.rc"
+        ')"
+        case "$variant" in
+            valid_*)
+                assert_eq "0" "$(cat "$sandbox/validate.rc")" "#207 ($variant): manifest_validate accepts $variant"
+                assert_eq "0" "$(cat "$sandbox/has.rc")" "#207 ($variant): manifest_has_target accepts $variant"
+                assert_eq "1" "$(cat "$sandbox/recorded.rc")" "#207 ($variant): manifest_recorded_backup accepts $variant as valid but has no recorded path"
+                ;;
+            *)
+                assert_eq "2" "$(cat "$sandbox/validate.rc")" "#207 ($variant): manifest_validate rejects $variant (rc=2)"
+                assert_eq "2" "$(cat "$sandbox/has.rc")" "#207 ($variant): manifest_has_target rejects $variant (rc=2)"
+                assert_eq "2" "$(cat "$sandbox/recorded.rc")" "#207 ($variant): manifest_recorded_backup rejects $variant (rc=2)"
+                assert_contains "malformed record" "$(cat "$sandbox/out.txt")" "#207 ($variant): manifest_validate reports the malformed record"
+                ;;
+        esac
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207 ($variant): validation leaves manifest byte-identical"
+    done
+
+    # Writer refuses a matching first-owner mismatch byte-preserving.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/demo.conf", "component": "audio",
+    "components": ["power"], "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "" "0"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_add_entry refuses a matching first-owner mismatch"
+    assert_contains "matching record for $sandbox/etc/demo.conf is malformed" "$(cat "$sandbox/out.txt")" "#207: writer reports matching malformed mismatch record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: writer preserves manifest byte-identical on mismatch"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        r=0
+        register_dependency_if_tracked "$2/etc/demo.conf" "audio" > /dev/null 2>&1 || r=$?
+        echo "$r"
+    ')"
+    assert_eq "0" "$rc" "#207: dependency registration probe snippet exits rc0"
+    assert_eq "2" "$(cat "$sandbox/out.txt")" "#207: register_dependency_if_tracked rejects a matching mismatch target (rc=2)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: dependency registration leaves mismatch manifest byte-identical"
+
+    # Unrelated mismatch record: an innocent scoped file writer works and
+    # preserves it; service/group/remove global preflights refuse.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+    install_sudo_shim "$sandbox"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/bad.conf", "component": "audio",
+    "components": ["power"], "was_existing": True, "backup_path": ""
+}], "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+   "groups": [{"group": "plugdev", "user": "testuser", "component": "demo", "was_member": False}]},
+   open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/good.conf" "demo" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#207: scoped file writer tolerates unrelated mismatch record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#207: scoped writer adds the innocent record"
+    assert_eq '["power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/bad.conf")" "#207: unrelated mismatch record owner fields preserved"
+    cp "$manifest" "$sandbox/manifest.before"
+    : > "$sandbox/stub/calls.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SYSTEMCTL_LOG="$2/stub/calls.log"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_add_service refuses global first-owner mismatch during write"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: service writer preserves manifest on global mismatch"
+    if ! grep -qE '^(is-enabled|is-active|cat)( |$)' "$sandbox/stub/calls.log" 2> /dev/null; then ok; else fail "#207: service writer performs no live query on global mismatch"; fi
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "security" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_add_group refuses global first-owner mismatch during write"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: group writer preserves manifest on global mismatch"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_remove_group_record "plugdev" "testuser" "demo"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_remove_group_record refuses global first-owner mismatch"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: group-record remover preserves manifest on global mismatch"
+}
+
+# ---------------------------------------------------------------------------
+# 208. owner-field consistency rollback/preview: contradictory record is
+#      classified as malformed (attributed by legacy component or untouched
+#      when unattributed), keeps valid siblings rolling back, never selects
+#      or releases via a contradictory components list, and evidence
+#      extraction falls back to legacy component consistently in preview
+#      and real rollback.
+# ---------------------------------------------------------------------------
+test_owner_field_consistency_rollback_preview() {
+    local sandbox_a sandbox_b rc
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    local sb
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups/manual" "$sb/manifest"
+        printf 'ORIGINAL-OWN\n' > "$sb/backups/manual/own.conf"
+        printf 'CUSTOM-OWN\n' > "$sb/etc/own.conf"
+        printf 'ORIGINAL-SHARED\n' > "$sb/backups/manual/shared.conf"
+        printf 'CUSTOM-SHARED\n' > "$sb/etc/shared.conf"
+        printf 'ORIGINAL-BADATTR\n' > "$sb/backups/manual/bad-attr.conf"
+        printf 'CUSTOM-BADATTR\n' > "$sb/etc/bad-attr.conf"
+        printf 'ORIGINAL-BADUNATTR\n' > "$sb/backups/manual/bad-unattr.conf"
+        printf 'CUSTOM-BADUNATTR\n' > "$sb/etc/bad-unattr.conf"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/own.conf", "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/own.conf"},
+    {"target": f"{sb}/etc/shared.conf", "component": "other", "components": ["other", "demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/shared.conf"},
+    {"target": f"{sb}/etc/bad-attr.conf", "component": "demo", "components": ["power"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/bad-attr.conf"},
+    {"target": f"{sb}/etc/bad-unattr.conf", "component": "other", "components": ["demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/bad-unattr.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/own.conf" "$sandbox_a/own.before"
+    cp "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before"
+    cp "$sandbox_a/etc/bad-attr.conf" "$sandbox_a/bad-attr.before"
+    cp "$sandbox_a/etc/bad-unattr.conf" "$sandbox_a/bad-unattr.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#208: dry-run first-owner mismatch preview succeeds (rc=0)"
+    assert_contains "(components first owner does not match legacy component) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox_a/out.txt")" "#208: preview classifies attributed first-owner mismatch as malformed"
+    assert_contains "(components first owner does not match legacy component) is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox_a/out.txt")" "#208: preview classifies unattributed first-owner mismatch as untouched/no-fail"
+    assert_contains "would be RESTORED from $sandbox_a/backups/manual/own.conf and its record dropped" "$(cat "$sandbox_a/out.txt")" "#208: preview still predicts valid own sibling restore"
+    assert_contains "shared record $sandbox_a/etc/shared.conf would be KEPT for other owners (other)" "$(cat "$sandbox_a/out.txt")" "#208: preview still predicts valid shared release"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#208: preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#208: preview avoids fatal-before-modifying wording"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: preview leaves manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/own.conf" "$sandbox_a/own.before" "#208: preview leaves own file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before" "#208: preview leaves shared file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-attr.conf" "$sandbox_a/bad-attr.before" "#208: preview leaves attributed mismatch target unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-unattr.conf" "$sandbox_a/bad-unattr.before" "#208: preview leaves unattributed mismatch target unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#208: real rollback fails on attributed first-owner mismatch (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox_b/etc/own.conf")" "#208: real rollback restores valid own sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/own.conf")" "#208: real rollback drops valid own record"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox_b/etc/shared.conf")" "#208: real rollback keeps shared file for remaining owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/shared.conf")" "#208: real rollback releases demo from valid shared record"
+    assert_eq "CUSTOM-BADATTR" "$(cat "$sandbox_b/etc/bad-attr.conf")" "#208: real rollback leaves attributed mismatch target untouched"
+    assert_eq "CUSTOM-BADUNATTR" "$(cat "$sandbox_b/etc/bad-unattr.conf")" "#208: real rollback leaves unattributed mismatch target untouched"
+    assert_eq "3" "$(manifest_record_count "$sandbox_b")" "#208: real rollback keeps shared and both mismatch records"
+    assert_eq '["power"]|demo|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-attr.conf")" "#208: attributed mismatch owner fields preserved (no quarantine/owner rewrite)"
+    assert_eq '["demo"]|other|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-unattr.conf")" "#208: unattributed mismatch owner fields preserved (no quarantine/owner rewrite)"
+    assert_eq "0" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if isinstance(x,dict) and "_rollback_quarantine" in x))' "$sandbox_b/manifest/install-manifest.json")" "#208: mismatch records are not quarantined"
+
+    # Destructive shared regression: contradictory components ["power"] on
+    # a legacy component audio record must not let power release/remove or
+    # select the record; audio fails as malformed and keeps file/record.
+    make_sandbox sandbox_a
+    local target="$sandbox_a/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+    mkdir -p "$(dirname "$target")" "$sandbox_a/backups" "$sandbox_a/manifest"
+    printf 'CUSTOM-SHARED\n' > "$target"
+    python3 - "$sandbox_a/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "component": "audio", "components": ["power"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    rc="$(run_legacy_shared_rollback "$sandbox_a" "power" "$sandbox_a/power.txt" "0")"
+    assert_eq "0" "$rc" "#208: contradictory record is not selected/released by components[0] request"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#208: contradictory record request leaves shared file present"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: unselected contradictory record leaves manifest byte-identical"
+    rc="$(run_legacy_shared_rollback "$sandbox_a" "audio" "$sandbox_a/audio.txt" "0")"
+    assert_eq "1" "$rc" "#208: legacy owner rollback fails on contradictory owner fields"
+    assert_contains "components first owner does not match legacy component" "$(cat "$sandbox_a/audio.txt")" "#208: real rollback reports contradictory owner fields"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#208: legacy owner rollback leaves contradictory shared file intact"
+    assert_eq "1" "$(manifest_record_count "$sandbox_a")" "#208: legacy owner rollback keeps contradictory record"
+    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox_a" "$target")" "#208: contradictory owner fields preserved"
+    assert_eq "0" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if isinstance(x,dict) and "_rollback_quarantine" in x))' "$sandbox_a/manifest/install-manifest.json")" "#208: contradictory shared record not quarantined"
+
+    # Unattributed-only mismatch: no match, rc0, byte-identical manifest.
+    make_sandbox sandbox_a
+    mkdir -p "$sandbox_a/etc" "$sandbox_a/backups" "$sandbox_a/manifest"
+    printf 'CUSTOM-ONLY\n' > "$sandbox_a/etc/only.conf"
+    python3 - "$sandbox_a/manifest/install-manifest.json" "$sandbox_a" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/only.conf", "component": "other", "components": ["demo"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#208: unattributed-only mismatch rollback is rc0"
+    assert_contains "no manifest records matched component demo" "$(cat "$sandbox_a/out.txt")" "#208: unattributed-only mismatch has no match"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: unattributed-only mismatch leaves manifest byte-identical"
+    assert_eq "CUSTOM-ONLY" "$(cat "$sandbox_a/etc/only.conf")" "#208: unattributed-only mismatch leaves target untouched"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox_a" "$sandbox_a/etc/only.conf" "_canonical_key")" "#208: unattributed-only mismatch does not freeze baseline"
+
+    # Evidence fallback parity: contradictory evidence record component
+    # audio, components ["power"] must be treated as legacy audio evidence
+    # by both preview and real rollback, materializing audio for a legacy
+    # power-owned shared record.
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    local target_a target_b
+    target_a="$(seed_legacy_shared_case "$sandbox_a" "wp" "power" "false" "audio" "$sandbox_a/etc/audio-exclusive.conf" "record")"
+    target_b="$(seed_legacy_shared_case "$sandbox_b" "wp" "power" "false" "audio" "$sandbox_b/etc/audio-exclusive.conf" "record")"
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        python3 - "$sb/manifest/install-manifest.json" "$sb/etc/audio-exclusive.conf" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["component"] = "audio"
+        r["components"] = ["power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    rc="$(run_legacy_shared_rollback "$sandbox_a" "power" "$sandbox_a/dry.txt" "1")"
+    assert_eq "0" "$rc" "#208: preview contradictory-evidence fallback rc0"
+    assert_contains "legacy shared record $target_a would be KEPT via materialized co-owner audio" "$(cat "$sandbox_a/dry.txt")" "#208: preview evidence fallback trusts legacy audio component"
+    assert_contains "owned by audio" "$(cat "$sandbox_a/dry.txt")" "#208: preview materialization evidence names audio"
+    assert_not_contains "materialized co-owner power" "$(cat "$sandbox_a/dry.txt")" "#208: preview evidence fallback does not trust contradictory power list"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: preview evidence fallback leaves manifest byte-identical"
+    rc="$(run_legacy_shared_rollback "$sandbox_b" "power" "$sandbox_b/real.txt" "0")"
+    assert_eq "0" "$rc" "#208: real contradictory-evidence fallback rc0"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox_b/real.txt")" "#208: real evidence fallback materializes"
+    assert_contains "counterpart audio" "$(cat "$sandbox_b/real.txt")" "#208: real evidence fallback names legacy audio counterpart"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target_b")" "#208: real evidence fallback keeps shared file for materialized audio"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox_b" "$target_b")" "#208: real evidence fallback persists audio owner"
+    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/audio-exclusive.conf")" "#208: contradictory evidence record owner fields preserved"
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -18100,6 +18464,8 @@ run_test test_preview_mixed_malformed_service_partial_rollback_parity
 run_test test_preview_service_attribution_precedence_matrix
 run_test test_preview_mixed_malformed_groups_partial_parity
 run_test test_preview_service_group_nul_safety
+run_test test_owner_field_consistency_validation_and_writers
+run_test test_owner_field_consistency_rollback_preview
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"

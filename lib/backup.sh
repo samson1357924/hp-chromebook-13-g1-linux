@@ -166,19 +166,62 @@ def valid_components(comps):
     # (preview isolates unusable names), and duplicate owners are tolerated.
     return isinstance(comps, list) and all(isinstance(c, str) and c for c in comps)
 
+def components_problem(rec):
+    # None | "shape" | "mismatch". A non-empty components owner list must
+    # start with the legacy component field; absent/empty lists remain
+    # legacy-compatible fallbacks.
+    if not isinstance(rec, dict) or "components" not in rec:
+        return None
+    comps = rec["components"]
+    if not valid_components(comps):
+        return "shape"
+    if comps:
+        comp = rec.get("component")
+        if not (isinstance(comp, str) and comp and comps[0] == comp):
+            return "mismatch"
+    return None
+
+def components_problem_message(problem):
+    if problem == "shape":
+        return "components is not a list of non-empty strings"
+    if problem == "mismatch":
+        return "components first owner does not match legacy component"
+    return ""
+
+def components_owners(entry):
+    # Shared evidence owner extraction for preview and real rollback:
+    # trust a non-empty valid components list only when its first owner
+    # matches the legacy component; otherwise fall back to legacy component.
+    if not isinstance(entry, dict):
+        return []
+    if components_problem(entry) is None and entry.get("components"):
+        owners = []
+        for c in entry["components"]:
+            if c not in owners:
+                owners.append(c)
+        return owners
+    comp = entry.get("component")
+    return [comp] if isinstance(comp, str) and comp else []
+
 def validate_records_components_global(data, mp, code):
-    # Service/group writers have no single file target to scope record
-    # validation to, so any non-object record or present-but-malformed
-    # "components" owner list anywhere aborts byte-preserving. Container
-    # and non-object shape are also checked by load_for_write_or_exit;
+    # Service/group writers and the group-record remover have no single
+    # file target to scope record validation to, so any non-object record
+    # or invalid "components" owner list anywhere aborts byte-preserving.
+    # Invalid includes both shape errors and a non-empty list whose first
+    # owner contradicts the legacy component field. Container and
+    # non-object shape are also checked by load_for_write_or_exit;
     # unrelated malformed dict fields other than "components" remain
     # deliberately preserved.
     for rec in data.get("records", []):
         if not isinstance(rec, dict):
             print(f'Error: corrupt install manifest {mp}: "records" entry is not a JSON object', file=sys.stderr)
             sys.exit(code)
-        if "components" in rec and not valid_components(rec["components"]):
+        problem = components_problem(rec)
+        if problem == "shape":
             print(f'Error: corrupt install manifest {mp}: "components" is not a list of non-empty strings', file=sys.stderr)
+            sys.exit(code)
+        if problem == "mismatch":
+            print(f'Error: corrupt install manifest {mp}: components first owner does not match legacy component', file=sys.stderr)
             sys.exit(code)
 
 def valid_record(rec):
@@ -193,9 +236,10 @@ def valid_record(rec):
             and ("backup_path" not in rec or isinstance(rec["backup_path"], str))):
         return False
     # Optional "components" owner list: when present it must be a list of
-    # non-empty strings (empty list allowed for legacy fallback). Absent is
-    # fine; unknown keys stay accepted.
-    if "components" in rec and not valid_components(rec["components"]):
+    # non-empty strings (empty list allowed for legacy fallback) and, when
+    # non-empty, its first owner must match the legacy component field.
+    # Absent is fine; unknown keys stay accepted.
+    if components_problem(rec) is not None:
         return False
     # A quarantined record (written by rollback when a duplicate/drift
     # refusal persisted "_rollback_quarantine") is invalid for every
@@ -353,10 +397,11 @@ def _baseline_key(rec):
 
 def _selected_for_baseline(rec, requested):
     # Owner-aware selection for the protective baseline freeze: a valid
-    # non-empty "components" list wins, otherwise (absent, empty, or
-    # malformed) fall back to the legacy "component" field. Malformed
-    # lists still match via the legacy component so the protective
-    # baseline behavior is preserved for attributed records.
+    # non-empty "components" list whose first owner matches the legacy
+    # component wins; otherwise (absent, empty, malformed, or contradictory
+    # owner fields) fall back to the legacy "component" field. Invalid
+    # lists still match via the legacy component so the protective baseline
+    # behavior is preserved for attributed records.
     if not isinstance(rec, dict):
         return False
     comp = rec.get("component")
@@ -367,7 +412,8 @@ def _selected_for_baseline(rec, requested):
         comps = rec["components"]
         if (isinstance(comps, list)
                 and all(isinstance(c, str) and c for c in comps)
-                and comps):
+                and comps
+                and comp_ok and comps[0] == comp):
             return requested in comps
     return comp_ok and comp == requested
 
@@ -1179,12 +1225,13 @@ sys.exit(state)
 }
 
 manifest_records_components_preflight() {
-    # Read-only global "components" preflight for the service/group writers:
-    # a manifest whose records carry malformed ownership anywhere (or a
-    # non-object record) must be refused BEFORE the first-wins probes and
-    # live systemctl/id queries below, so a matching record cannot
-    # short-circuit the corrupt-manifest refusal and a query failure cannot
-    # mask it. Returns 0 for a clean/absent manifest, 1 for untrustworthy.
+    # Read-only global "components" preflight for the service/group writers
+    # and the group-record remover: a manifest whose records carry malformed
+    # or contradictory ownership anywhere (or a non-object record) must be
+    # refused BEFORE the first-wins probes and live systemctl/id queries
+    # below, so a matching record cannot short-circuit the corrupt-manifest
+    # refusal and a query failure cannot mask it. Returns 0 for a
+    # clean/absent manifest, 1 for untrustworthy.
     local rc=0
     manifest_python "$_MANIFEST_PY_HELPERS"'
 data, kind, detail = load_manifest(sys.argv[1])
@@ -1431,10 +1478,15 @@ manifest_remove_group_record() {
         log_warn "python3 not found; cannot remove group record for $2@$1."
         return 1
     fi
+    if ! manifest_records_components_preflight; then
+        log_error "Install manifest for $2@$1 is corrupt/unreadable; refusing to remove group record."
+        return 1
+    fi
     sudo mkdir -p "$MANIFEST_DIR" || return 1
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp = sys.argv[1:5]
 data = load_for_write_or_exit(mp)
+validate_records_components_global(data, mp, 1)
 groups = data.get("groups", [])
 matching = [g for g in groups if isinstance(g, dict) and g.get("group") == group and g.get("user") == user and g.get("component") == comp]
 if any(not valid_group(g) for g in matching):
@@ -2027,17 +2079,7 @@ def record_is_duplicate(rec_index):
 # counterpart_evidence/rec_owners below (evidence snapshot holds the
 # originals; the preview never mutates them).
 def entry_owners(entry):
-    if not isinstance(entry, dict):
-        return []
-    comps = entry.get("components")
-    if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
-        owners = []
-        for c in comps:
-            if c not in owners:
-                owners.append(c)
-        return owners
-    comp = entry.get("component")
-    return [comp] if isinstance(comp, str) and comp else []
+    return components_owners(entry)
 
 evidence_records = list(records)
 evidence_services = list(services)
@@ -2077,18 +2119,10 @@ for _shared_target, _shared_pair in (
             SHARED_TARGET_PAIRS[_shared_key] = _shared_pair
 
 def rec_owners(rec):
-    if "components" in rec:
-        comps = rec["components"]
-        if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
-            return None, True
-        if comps:
-            owners = []
-            for c in comps:
-                if c not in owners:
-                    owners.append(c)
-            return owners, False
-    comp = rec.get("component")
-    return ([comp] if isinstance(comp, str) and comp else []), False
+    problem = components_problem(rec)
+    if problem is not None:
+        return None, components_problem_message(problem)
+    return components_owners(rec), None
 
 safe_target_comp = safe_label(target_comp)
 
@@ -2143,7 +2177,6 @@ PROTECTED_DIRS = {"/", "/etc", "/usr", "/var", "/bin", "/sbin", "/lib", "/lib64"
 
 for rec_index, rec in enumerate(records):
     owners_list = []
-    owners_malformed = False
     comp = ""
     attributed = False
     try:
@@ -2158,13 +2191,13 @@ for rec_index, rec in enumerate(records):
         if not isinstance(comp, str) or not comp:
             print(f"Dry-run rollback preview: malformed record {rec!r} (component is not a non-empty string) would fail a real rollback for every component and be kept; services may already have been restored before the failure and valid sibling records may still be processed and persisted (partial rollback).")
             continue
-        owners_list, owners_malformed = rec_owners(rec)
-        if owners_malformed:
+        owners_list, owners_problem = rec_owners(rec)
+        if owners_problem is not None:
             attributed = target_comp == "all" or comp == target_comp
             if attributed:
-                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
+                print(f"Dry-run rollback preview: malformed record {rec!r} ({owners_problem}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
             else:
-                print(f"Dry-run rollback preview: malformed record {rec!r} (components is not a list of non-empty strings) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
+                print(f"Dry-run rollback preview: malformed record {rec!r} ({owners_problem}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
             continue
         attributed = target_comp == "all" or target_comp in owners_list
         problem = record_problem(rec)
@@ -2616,21 +2649,12 @@ for _shared_target, _shared_pair in (
 
 def entry_owners(entry):
     # Owners of any manifest entry (record, service, or group): a
-    # non-empty valid "components" list wins; otherwise (absent, empty,
-    # or malformed "components") fall back to the legacy "component"
-    # field when it is a non-empty string. Never raises on malformed
-    # entries, so evidence attribution cannot crash rollback.
-    if not isinstance(entry, dict):
-        return []
-    comps = entry.get("components")
-    if isinstance(comps, list) and comps and all(isinstance(c, str) and c for c in comps):
-        owners = []
-        for c in comps:
-            if c not in owners:
-                owners.append(c)
-        return owners
-    comp = entry.get("component")
-    return [comp] if isinstance(comp, str) and comp else []
+    # non-empty valid "components" list wins only when its first owner
+    # matches the legacy "component" field; otherwise (absent, empty,
+    # malformed, or contradictory "components") fall back to the legacy
+    # "component" field when it is a non-empty string. Never raises on
+    # malformed entries, so evidence attribution cannot crash rollback.
+    return components_owners(entry)
 
 
 # Snapshot the entry lists before the services-first pass below mutates
@@ -2858,36 +2882,23 @@ for rec_index, rec in enumerate(records):
         remaining_records.append(rec)
         failures += 1
         continue
-    # Strict owner parsing from "components": a valid list of non-empty
-    # strings (deduplicated in encounter order, empty/absent falls back
-    # to the legacy "component" field). A present-but-malformed list
-    # cannot be trusted for ownership: an attributed record (legacy
-    # component or "all") is an isolated failure kept for retry, while an
-    # unattributed one is left untouched without failing the run.
-    owners = []
-    owners_malformed = False
-    if "components" in rec:
-        raw_components = rec["components"]
-        if not isinstance(raw_components, list) or any(
-                not isinstance(c, str) or not c for c in raw_components):
-            owners_malformed = True
-        elif raw_components:
-            for owner in raw_components:
-                if owner not in owners:
-                    owners.append(owner)
-        else:
-            owners = [comp]
-    else:
-        owners = [comp]
-    if owners_malformed:
+    # Strict owner parsing from "components": a valid non-empty list must
+    # start with the legacy component field; absent/empty falls back to
+    # the legacy "component". A malformed or contradictory list cannot be
+    # trusted for ownership: an attributed record (legacy component or
+    # "all") is an isolated failure kept for retry, while an unattributed
+    # one is left untouched without failing the run.
+    owner_problem = components_problem(rec)
+    if owner_problem is not None:
         if target_comp == "all" or comp == target_comp:
-            print(f"  [FAILED] malformed record (components is not a list of non-empty strings): {rec!r}", file=sys.stderr)
+            print(f"  [FAILED] malformed record ({components_problem_message(owner_problem)}): {rec!r}", file=sys.stderr)
             remaining_records.append(rec)
             failures += 1
             attributable_failures += 1
         else:
             remaining_records.append(rec)
         continue
+    owners = components_owners(rec)
     if target_comp != "all" and target_comp not in owners:
         remaining_records.append(rec)
         continue
