@@ -258,6 +258,18 @@ fi
 
      `c640-ec-control status` 不會印出充電電流，不要在那裡找。接上 AC 且電量達上限時，`charge_behaviour` 應顯示 `[inhibit-charge]`（使用電池時它會重置為 `auto`／`normal`）。執行為盡力而為，且兩個通道各自獨立、失敗時靜默略過：`charge_behaviour` 檔案不存在、sysfs 寫入失敗，或 `ectool` 缺失／失敗時都會被靜默略過——一個通道不可用時，另一通道可能仍有效。若檔案不存在，或在 AC 且達上限時未顯示 `[inhibit-charge]`，請勿假定上限已執行。另注意 `battery-limit`／`battery-eval` 只是一次性評估目前的 AC／電量狀態，不會持續監控，且執行中的守護程式會在下一輪覆寫其結果。
 
+#### 變更充電上限失敗
+
+若啟用或驗證失敗，安裝器會嘗試還原本次操作前的設定與服務狀態。
+若其他程序也修改了 `/etc/default/c640-battery-limit`，安裝器可能無法安全還原。
+如果錯誤訊息列出救援副本，請先與現有設定檔比對，再決定要保留哪些修改。
+`BATTERY_LIMIT` 的有效範圍是 20–95。
+
+請分別執行 `systemctl is-enabled c640-battery-limit.service` 和
+`systemctl is-active c640-battery-limit.service`。只有前者回傳 `enabled`
+才表示已設定為持續開機啟動。若服務原本正在執行，還原所需設定後請重新啟動服務以載入上限。
+喚醒鉤子若無法取得服務鎖，會跳過這次評估。執行中的守護程式會在下一次輪詢時重新檢查。
+
 ### 9. 闔上上蓋睡眠一整夜耗電過多 (超過 5~8%)
 
 * **背景**：Chell 暴露 `[s2idle] deep`（s2idle 為預設、deep 可用），但**沒有硬體 S0ix** Modern Standby——詳見 [power-and-suspend.md](deep-dive/power-and-suspend.md)。不要假設根因保證是 Package C10 (SLP_S0#)，也不要假設 ASPM 就是故障：先量測，再逐項更改。

@@ -525,8 +525,8 @@ eval_battery_limit() {
     local cap="" cap_known=0 cap_raw=""
     if [ -f "$BAT0_DIR/capacity" ]; then
         if cap_raw=$(cat "$BAT0_DIR/capacity" 2> /dev/null); then
-            cap=$(printf '%s' "$cap_raw" | tr -d ' \r\n\t')
-            if [[ "$cap" =~ ^[0-9]{1,3}$ ]]; then
+            cap=$(printf '%s' "$cap_raw" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+            if [[ "$cap" =~ ^[0-9]{1,3}$ ]] && [ "$((10#$cap))" -le 100 ]; then
                 cap=$((10#$cap))
                 cap_known=1
             else
@@ -769,7 +769,15 @@ set_battery_limit() {
     return 0
 }
 
-set_battery_full() {
+set_battery_full() (
+    # Serialize service stop restoration with the resume hook. RuntimeDirectory
+    # is supplied by systemd, so ordinary interactive calls remain unchanged.
+    if [ "${RUNTIME_DIRECTORY:-}" = "/run/c640-battery-limit" ]; then
+        if ! exec 9< "$RUNTIME_DIRECTORY" || ! flock -x -w 15 9; then
+            log_error "Cannot acquire battery resume lock; auto restoration is unconfirmed."
+            return 1
+        fi
+    fi
     log_info "Restoring standard 100% full charging mode..."
     if ! _apply_charge_state "auto" "normal"; then
         log_error "Failed to restore full charging: no backend confirmed requested auto — $(_charge_failure_reason)"
@@ -779,7 +787,7 @@ set_battery_full() {
     log_success "Battery charge control restored to 100% standard mode (requested auto confirmed by $CHARGE_CONFIRMED_BY)."
     _warn_daemon_will_reapply
     return 0
-}
+)
 
 set_battery_idle() {
     log_info "Pausing battery charging (battery idle)..."

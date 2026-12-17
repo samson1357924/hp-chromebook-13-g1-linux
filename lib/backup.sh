@@ -480,41 +480,59 @@ manifest_python() {
     return "$rc"
 }
 
+# Both staging paths use the same bottom-up sync, including empty
+# directories. Never open a special file to sync it. O_NONBLOCK and
+# the descriptor type check also cover a FIFO swapped in after lstat.
+read -r -d '' _BACKUP_SYNC_PY << 'PY' || true
+import os, stat, sys
+
+def _fsync_tree(path, parent_fd=None):
+    before = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
+    if stat.S_ISLNK(before.st_mode):
+        return  # its directory entry is synced by the parent
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    if stat.S_ISDIR(before.st_mode):
+        flags |= os.O_DIRECTORY
+    elif not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"unsupported backup entry: {path!r}")
+    fd = os.open(path, flags, dir_fd=parent_fd)
+    try:
+        after = os.fstat(fd)
+        if not os.path.samestat(before, after):
+            raise ValueError(f"backup entry changed during sync: {path!r}")
+        if stat.S_ISDIR(after.st_mode):
+            for name in os.listdir(fd):
+                _fsync_tree(name, fd)
+        elif not stat.S_ISREG(after.st_mode):
+            raise ValueError(f"unsupported backup entry: {path!r}")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+PY
+
 backup_fsync_file() {
-    # $1=path — fsync a staged backup file (or directory) before it is
-    # published, via sudo python3 (mirrors the EnvFile fsync in
-    # ec/install-ec.sh). A symlink cannot be fsynced itself; its parent
-    # directory is synced after publish instead. Failure is a hard
-    # failure for the caller: an unsynced backup must not be treated as
-    # durable enough to overwrite the original with.
-    sudo python3 -c '
-import os, sys
-p = sys.argv[1]
-if os.path.islink(p):
-    raise SystemExit(0)
-fd = os.open(p, os.O_RDONLY)
-try:
-    os.fsync(fd)
-finally:
-    os.close(fd)
+    sudo python3 -c "$_BACKUP_SYNC_PY"'
+_fsync_tree(sys.argv[1])
 ' "$1"
 }
 
-backup_fsync_dir_best_effort() {
-    # $1=dir — best-effort fsync of a directory after a publish/replace
-    # so the rename itself is durable; filesystems without directory
-    # fsync must not fail a completed backup/install step.
+backup_fsync_parents() {
+    # mkdir -p may have created any number of ancestors (including the
+    # backup base). Persist every link in the published path up to root.
     sudo python3 -c '
 import os, sys
-try:
-    fd = os.open(sys.argv[1], os.O_RDONLY)
+directory = os.path.realpath(os.path.dirname(sys.argv[1]))
+while True:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
-except OSError:
-    pass
-' "$1" 2> /dev/null || true
+    parent = os.path.dirname(directory)
+    if parent == directory:
+        break
+    directory = parent
+' "$1"
 }
 
 path_absent() {
@@ -998,12 +1016,8 @@ systemctl_query_state_ex() {
         case "$rc:$out" in
             0:active) state=active ;;
             3:inactive) state=inactive ;;
-            # Transitional states are documented is-active output
-            # vocabulary at rc 3: the unit is definitively not active
-            # at capture time, so was_active=false is exact, not a
-            # guess (the EC installer's enable --now start path and
-            # its N5 activating/deactivating handling rely on this).
-            3:activating | 3:deactivating) state=inactive ;;
+            # A transition cannot establish a stable pre-install policy.
+            3:activating | 3:deactivating) state=unknown ;;
             4:inactive) state=absent ;;
             *) state=unknown ;;
         esac
@@ -1538,15 +1552,14 @@ manifest_ec_ownership() {
     # for the EC battery service and the installed c640-ec-control
     # utility, determined from the manifest BEFORE any mutation:
     #   svc_owned: an ec service record for c640-battery-limit.service
-    #     or an ec file record whose target ends with
-    #     /c640-battery-limit.service (suffix match so
-    #     sandbox-substituted targets count). Pending modes NEVER imply
+    #     or an ec file record for the configured unit path ($2).
+    #     Pending modes NEVER imply
     #     svc ownership: when a retry has no service record left, the
     #     prior policy was already restored (or there never was a
     #     service), so disabling on pending alone would undo an
     #     intentional restored service.
-    #   util_owned: an ec file record whose target ends with
-    #     /c640-ec-control, or a pending battery/fan mode (pending
+    #   util_owned: an ec file record for the configured controller
+    #     path ($1), or a pending battery/fan mode (pending
     #     battery/fan still implies the utility may be needed to
     #     finish the restoration).
     #   util_file_owned: ONLY the ec file record for
@@ -1592,18 +1605,21 @@ if pending is not None:
     if not isinstance(pending, dict):
         sys.exit(2)
     pending_battery_fan = any(pending.get(m) for m in ("battery", "fan"))
-def ec_target_endswith(suffix):
-    return any(isinstance(r, dict) and r.get("component") == "ec"
-               and isinstance(r.get("target"), str)
-               and r["target"].endswith(suffix) for r in records)
-svc_owned = ec_target_endswith("/c640-battery-limit.service") or any(
-    isinstance(s, dict) and s.get("component") == "ec"
-    and s.get("name") == "c640-battery-limit.service" for s in services)
-util_file_owned = ec_target_endswith("/c640-ec-control")
+def ec_target(path):
+    key = _target_key_safe(path)
+    if key is None or not os.path.isabs(path):
+        return False
+    return any(valid_record(r) and r["component"] == "ec"
+               and os.path.isabs(r["target"]) and not _record_drifted(r)
+               and _target_key_safe(r["target"]) == key for r in records)
+svc_owned = ec_target(sys.argv[3]) or any(
+    valid_service(s) and s["component"] == "ec"
+    and s["name"] == "c640-battery-limit.service" for s in services)
+util_file_owned = ec_target(sys.argv[2])
 util_owned = pending_battery_fan or util_file_owned
 print("%d %d %d" % (1 if svc_owned else 0, 1 if util_owned else 0,
                     1 if util_file_owned else 0))
-' "$MANIFEST_FILE")" || rc=$?
+' "$MANIFEST_FILE" "${1:-/usr/local/bin/c640-ec-control}" "${2:-/etc/systemd/system/c640-battery-limit.service}")" || rc=$?
     case "$rc" in
         0)
             printf '%s\n' "$out"
@@ -1720,7 +1736,12 @@ backup_file() {
             return 1
         fi
         sudo rm -rf -- "$staging_root"
-        backup_fsync_dir_best_effort "$(dirname "$backup_path")"
+        if ! backup_fsync_parents "$backup_path"; then
+            sudo rm -rf -- "$BACKUP_BASE_DIR/$backup_root"
+            log_error "Failed to sync backup directories for $target; refusing to overwrite the original."
+            BACKUP_LAST_PATH=""
+            return 1
+        fi
         log_info "Backed up existing file: $target -> $backup_path"
         BACKUP_LAST_PATH="$backup_path"
     fi
@@ -1886,7 +1907,7 @@ sys.exit(0)
         local allowed_prefixes
         allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
         local py_rc=0
-        sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
+        sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"$'\n'"$_BACKUP_SYNC_PY"'
 import copy, glob, fnmatch, shutil, tempfile, subprocess
 
 manifest_path = sys.argv[1]
@@ -2007,15 +2028,15 @@ def _restore_tree_metadata(src_root, dst_root):
     for rel in sorted(entries, key=lambda p: p.count(os.sep), reverse=True):
         _copystat_entry(*entry_paths(rel))
 
-def _fsync_path(p):
-    # Hard fsync of a staged restore (file or directory) before the
-    # swap publishes it, mirroring save_or_exit: failure raises so the
-    # record is kept and the current target stays untouched.
-    fd = os.open(p, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def _copy_regular_file(src, dst):
+    # Do not block on a FIFO substituted after the tree preflight.
+    fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"not a regular backup file: {src!r}")
+        with open(dst, "wb") as output:
+            shutil.copyfileobj(source, output)
+    return dst
 
 def _fsync_dir_best_effort(d):
     # Best-effort directory fsync after a replace so the rename itself
@@ -2071,23 +2092,17 @@ def restore_backup(original_backup, target):
             tmp = tempfile.mkdtemp(dir=parent_dir, prefix=".rollback-")
             # symlinks=True: inner links (even broken ones) are recreated
             # as links instead of failing or being dereferenced.
-            shutil.copytree(original_backup, tmp, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(original_backup, tmp, symlinks=True, dirs_exist_ok=True,
+                            copy_function=_copy_regular_file)
             _restore_tree_metadata(original_backup, tmp)
-            # Fsync every staged regular file, then the tree root,
-            # before the swap publishes any of it.
-            for _root, _dirs, _files in os.walk(tmp):
-                for _name in _files:
-                    _entry = os.path.join(_root, _name)
-                    if os.path.isfile(_entry) and not os.path.islink(_entry):
-                        _fsync_path(_entry)
-            _fsync_path(tmp)
+            _fsync_tree(tmp)
         else:
             fd, tmp = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-")
             os.close(fd)
-            shutil.copyfile(original_backup, tmp)
+            _copy_regular_file(original_backup, tmp)
             _chown_entry(original_backup, tmp)
             _copystat_entry(original_backup, tmp)
-            _fsync_path(tmp)
+            _fsync_tree(tmp)
         # Swap into place. Files/symlinks replace atomically. For a
         # directory target, rename the old dir aside first (rename
         # cannot replace a non-empty dir), swap the new dir in, then
@@ -2316,6 +2331,15 @@ def report_systemctl_failure(action, name, result):
 def _token(result):
     lines = (result.stdout or "").splitlines()
     return lines[0].strip() if lines else ""
+
+
+def _valid_invocation_id(value):
+    # Mirrors the installer valid_invocation_id: exactly 32 lowercase
+    # hex chars and not all zero (an all-zero/empty id never identifies
+    # a real invocation).
+    return (isinstance(value, str) and len(value) == 32
+            and all(c in "0123456789abcdef" for c in value)
+            and value.strip("0") != "")
 
 
 def classify_is_enabled(result):
@@ -2751,6 +2775,38 @@ if deferred_unit:
         else:
             for svc in restorables:
                 try:
+                    # New-invocation backstop (was_active only): capture
+                    # the InvocationID and active state BEFORE any
+                    # enable/start/restart below. Files have already
+                    # been restored, so a unit that is still active here
+                    # is running its pre-restore invocation: `start`
+                    # would be a no-op for it, so it must be restarted
+                    # and the post-restore InvocationID must change
+                    # before the record may be consumed. An inactive
+                    # unit keeps the plain `start` below (which trivially
+                    # creates a new invocation). This deliberately
+                    # extends to was_active-only baselines; an
+                    # enabled-only baseline takes no start/restart and
+                    # is still verified inactive by the final show.
+                    # The #54 generic deferred path above is untouched.
+                    pre_invocation_id = ""
+                    pre_active_at_restore = False
+                    if svc["was_active"]:
+                        pre_result = systemctl("show", "--all", deferred_unit, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState", "-p", "InvocationID")
+                        if pre_result.returncode != 0:
+                            report_systemctl_failure("show", deferred_unit, pre_result)
+                            raise RuntimeError((pre_result.stderr or "").strip() or f"systemctl show exited {pre_result.returncode}")
+                        pre_state = {}
+                        for pre_line in (pre_result.stdout or "").splitlines():
+                            if "=" in pre_line:
+                                pre_key, pre_value = pre_line.split("=", 1)
+                                pre_state[pre_key] = pre_value
+                        if not all(key in pre_state for key in ("LoadState", "ActiveState", "UnitFileState", "InvocationID")):
+                            raise ValueError("incomplete systemctl show report before deferred restore")
+                        pre_invocation_id = pre_state["InvocationID"].strip()
+                        pre_active_at_restore = pre_state["ActiveState"] in ("active", "activating", "deactivating")
+                        if pre_active_at_restore and not _valid_invocation_id(pre_invocation_id):
+                            raise ValueError("active unit has no valid InvocationID before deferred restore")
                     # Prior-policy enablement: the persisted exact
                     # UnitFileState decides runtime vs persistent
                     # enable for the known systemd vocabulary
@@ -2787,13 +2843,18 @@ if deferred_unit:
                             report_systemctl_failure("enable", deferred_unit, result)
                             failed_detail = (result.stderr or "").strip() or f"systemctl enable exited {result.returncode}"
                     if failed_detail is None and svc["was_active"]:
-                        result = systemctl("start", deferred_unit)
+                        # Already active at restore time: restart, not
+                        # start (start is a no-op on an active unit and
+                        # would leave the pre-restore invocation running
+                        # the restored files). Inactive: start as before.
+                        action = "restart" if pre_active_at_restore else "start"
+                        result = systemctl(action, deferred_unit)
                         if result.returncode != 0:
-                            report_systemctl_failure("start", deferred_unit, result)
-                            failed_detail = (result.stderr or "").strip() or f"systemctl start exited {result.returncode}"
+                            report_systemctl_failure(action, deferred_unit, result)
+                            failed_detail = (result.stderr or "").strip() or f"systemctl {action} exited {result.returncode}"
                     if failed_detail is not None:
                         raise RuntimeError(failed_detail)
-                    result = systemctl("show", "--all", deferred_unit, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState")
+                    result = systemctl("show", "--all", deferred_unit, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState", "-p", "InvocationID")
                     if result.returncode != 0:
                         report_systemctl_failure("show", deferred_unit, result)
                         raise RuntimeError((result.stderr or "").strip() or f"systemctl show exited {result.returncode}")
@@ -2837,9 +2898,24 @@ if deferred_unit:
                             or not unit_file_state_ok \
                             or state["ActiveState"] != ("active" if svc["was_active"] else "inactive"):
                         raise ValueError("systemd state does not match the recorded state")
+                    if svc["was_active"]:
+                        # The restored active unit must be a NEW
+                        # invocation running the restored files: a
+                        # valid post-restore InvocationID, different
+                        # from a non-empty pre-restore one (an inactive
+                        # unit pre-restore id is empty here, or the
+                        # retained last id on a real manager, which a
+                        # genuine start supersedes). Unchanged, missing,
+                        # or invalid ids retain the record below.
+                        post_invocation_id = state.get("InvocationID", "").strip()
+                        if not _valid_invocation_id(post_invocation_id):
+                            raise ValueError("restored active unit has no valid InvocationID")
+                        if pre_invocation_id and post_invocation_id == pre_invocation_id:
+                            raise ValueError("restored active unit did not start a new invocation")
                     restored_ids.add(id(svc))
                 except Exception as e:
                     service_failures += 1
+                    deferred_partial = True
                     print(f"Could not restore {deferred_unit}: {e}. Record retained; run sudo systemctl daemon-reload and restore the recorded service state, then retry uninstall.", file=sys.stderr)
 remaining_services = [s for s in remaining_services if id(s) not in restored_ids]
 data["services"] = remaining_services

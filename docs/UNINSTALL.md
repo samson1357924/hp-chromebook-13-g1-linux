@@ -399,18 +399,29 @@ by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
     still-pending battery/fan mode whose utility record was already
     consumed — via the checkout script (`./scripts/c640-ec-control.sh`,
     never a restored pre-install binary at the installed path), and is
-    skipped while an untracked restored daemon is active. An untracked pre-existing
-    service or utility is not stopped or overridden automatically; remove it
-    manually with `sudo systemctl disable --now c640-battery-limit.service`
-    and restore hardware modes with
-    `sudo ./scripts/c640-ec-control.sh battery-full` and
-    `sudo ./scripts/c640-ec-control.sh fan-auto` if you want it gone. A successful stop or restoration command does not guarantee the
-    final hardware mode: stop-time restoration is best effort. Rollback
-    restores backed-up files before reloading and re-establishing the battery
-    service's prior enabled/active state; if that service is re-established,
-    it may apply its own policy. If service disable, either hardware
-    restoration, or service re-establishment fails, cleanup continues but
-    uninstall reports a partial-removal error. When service re-establishment
+    skipped while an untracked restored daemon is active.
+
+    If disabling the managed service fails, uninstall checks whether the
+    service stopped. If it is still running or its state is uncertain,
+    uninstall keeps the files and pending battery and fan records. Run
+    `sudo systemctl stop c640-battery-limit.service` and retry uninstall.
+    A previously pending daemon reload may already have completed.
+    If the service stopped, cleanup can continue. If uninstall cannot
+    save an outstanding restoration request, it keeps the files and
+    ownership records. Repair the manifest storage before retrying.
+
+    Uninstall leaves untracked services and tools alone. To disable an
+    untracked battery service yourself, run
+    `sudo systemctl disable --now c640-battery-limit.service`. To restore
+    the hardware modes, use `sudo ./scripts/c640-ec-control.sh battery-full`
+    and `sudo ./scripts/c640-ec-control.sh fan-auto`.
+
+    Stop-time restoration is best effort. Rollback restores the files,
+    reloads systemd and reinstates the prior service policy. A previously
+    active service can apply its own policy again. If still running, it is
+    restarted so that it reads the restored files. Uninstall verifies a
+    new invocation before dropping that record. Hardware or service
+    restoration failures are reported as partial removal. If service restoration
     fails, its manifest record is retained for retry. If the utility is absent
     (for example, on a repeated uninstall) with no restoration pending,
     hardware restoration is skipped; failures recorded from an earlier

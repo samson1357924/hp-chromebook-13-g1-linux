@@ -420,6 +420,21 @@ the baseline and reconcile by hand.
   one-shot evaluations of the current AC/capacity only — they do not
   monitor, and an active daemon overrides them on its next loop.
 
+#### A charge-limit change failed
+
+If enablement or verification fails, the installer tries to restore the
+configuration and service state from immediately before this attempt.
+A concurrent change to `/etc/default/c640-battery-limit` can prevent this.
+If the error lists a recovery copy, compare it with the current file before
+replacing anything. Keep the chosen `BATTERY_LIMIT` between 20 and 95.
+
+Check `systemctl is-enabled c640-battery-limit.service` and
+`systemctl is-active c640-battery-limit.service` separately. Only `enabled`
+confirms persistent enablement. If the unit was running and you have
+recovered the intended file, restart it to load the chosen limit.
+A resume hook that cannot obtain the service lock skips that evaluation.
+A running daemon checks again on its next poll.
+
 ### 9. Lid closed overnight drains more than 5–8% in sleep
 
 * **Context**: Chell exposes `[s2idle] deep` (s2idle is the default, deep

@@ -57,6 +57,7 @@ export FAKE_SYSTEMCTL_DAEMON_RELOAD_FAIL_ON=""
 export FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=""
 export FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
 export FAKE_SYSTEMCTL_CRASH_AFTER_START=0
+export FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=0
 export FAKE_SYSTEMCTL_EFFECTIVE_PCT=""
 export FAKE_SYSTEMCTL_INVOCATION_SHOW_MODE=normal
 export FAKE_SYSTEMCTL_INVOCATION_CHANGE_AFTER=""
@@ -402,6 +403,7 @@ if [ "$user_manager" -eq 1 ] || { [ -n "$unit" ] && [ "$is_battery_unit" -ne 1 ]
                         LoadState) generic_val="not-found" ;;
                         ActiveState) generic_val="inactive" ;;
                         UnitFileState) generic_val="" ;;
+                        SubState) generic_val="dead" ;;
                         InvocationID) generic_val="" ;;
                         *) continue ;;
                     esac
@@ -482,12 +484,16 @@ case "$cmd" in
             unit_file_state=enabled-runtime
         fi
         shown_active_state="inactive"
+        shown_sub_state="dead"
         if [ -e "$state/active" ]; then
             shown_active_state="active"
+            shown_sub_state="running"
         elif [ -e "$state/activating" ]; then
             shown_active_state="activating"
+            shown_sub_state="activating"
         elif [ -e "$state/deactivating" ]; then
             shown_active_state="deactivating"
+            shown_sub_state="deactivating"
         fi
         if [ -e "$state/present" ]; then
             shown_load_state="loaded"
@@ -535,7 +541,7 @@ case "$cmd" in
                 ;;
         esac
         if [ "${FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE:-0}" = "1" ]; then
-            printf 'ActiveState=inactive\nLoadState=not-found\n'
+            printf 'ActiveState=inactive\nLoadState=not-found\nSubState=dead\n'
             exit 0
         fi
         if [ -z "$show_props" ]; then
@@ -549,6 +555,7 @@ case "$cmd" in
                     LoadState) prop_val="$shown_load_state" ;;
                     ActiveState) prop_val="$shown_active_state" ;;
                     UnitFileState) prop_val="$unit_file_state" ;;
+                    SubState) prop_val="$shown_sub_state" ;;
                     InvocationID) prop_val="$shown_invocation_id" ;;
                     *) continue ;;
                 esac
@@ -563,7 +570,7 @@ case "$cmd" in
         ;;
     enable)
         touch "$state/present"
-        if [ "$runtime" -eq 1 ]; then
+        if [ "$runtime" -eq 1 ] || [ "${FAKE_SYSTEMCTL_RUNTIME_ONLY:-0}" = 1 ]; then
             touch "$state/runtime-enabled"
         else
             touch "$state/enabled"
@@ -596,6 +603,14 @@ case "$cmd" in
         ;;
     disable)
         [ -e "$state/present" ] || exit 5
+        # Partial-failure knob: disable --now stops the unit but then
+        # fails before clearing enablement (inactive-but-still-enabled
+        # final state). Default off; other cases see faithful behavior.
+        if [ "${FAKE_SYSTEMCTL_DISABLE_AFTER_STOP:-0}" = "1" ] && [ "$now" -eq 1 ]; then
+            rm -f "$state/active"
+            echo "fake systemctl disable failure after stop" >&2
+            exit 1
+        fi
         # Faithful systemd: disable always clears enabled, but
         # only stops (clears active) with --now.
         rm -f "$state/enabled" "$state/runtime-enabled"
@@ -955,10 +970,6 @@ case "$cmd" in
     mv)
         # Remap EVERY fakeroot-prefixed arg (atomic temp src and dst
         # alike), then exec the real mv on the remapped paths.
-        if [ "${FAKE_SUDO_RESTORE_FAIL:-0}" = "1" ] \
-            && [[ "${2:-}" == "${FAKE_SYSTEMCTL_ROOT:-}"/etc/default/*.c640-backup.*/original ]]; then
-            exit 1
-        fi
         args=()
         for a in "$@"; do
             case "$a" in
@@ -1046,6 +1057,11 @@ case "$cmd" in
             esac
         done
         case "${args[*]}" in
+            *"os.replace(backup, path)"*)
+                if [ "${FAKE_SUDO_RESTORE_FAIL:-0}" = "1" ]; then
+                    exit 1
+                fi
+                ;;
             *"ERROR:read failed"*)
                 if [ "${FAKE_SUDO_READ_FAIL:-0}" = "1" ]; then
                     echo "fake privileged file read failure" >&2
@@ -1142,6 +1158,9 @@ printf 'c640-ec-control %s\n' "$*" >> "${FAKE_EC_CONTROL_LOG:?}"
 "${FAKE_EC_CONTROL_BIN:?}" "$@"
 rc=$?
 if [ "${1:-}" = "battery-eval" ]; then
+    if [ "${FAKE_ADVISORY_EDIT_ENVFILE:-0}" = "1" ]; then
+        printf 'BATTERY_LIMIT=79\n' > "${FAKE_SYSTEMCTL_ROOT:?}/etc/default/c640-battery-limit"
+    fi
     if [ "${FAKE_ADVISORY_CHANGE_INVOCATION:-0}" = "1" ]; then
         g=$(cat "${FAKE_SYSTEMCTL_STATE_DIR:?}/gen" 2> /dev/null || echo 0)
         printf '%s\n' "$((g + 1))" > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
@@ -1397,6 +1416,7 @@ reset_systemctl() {
     FAKE_SYSTEMCTL_UNIT_FILE_STATE_OVERRIDE=""
     FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=0
     FAKE_SYSTEMCTL_CRASH_AFTER_START=0
+    FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=0
     if [ "$seeded_active" = "1" ]; then
         printf '1\n' > "$FAKE_SYSTEMCTL_STATE_DIR/gen"
         touch "$FAKE_SYSTEMCTL_STATE_DIR/active"
@@ -1804,7 +1824,7 @@ exit "${rc}"
 EOF
 chmod +x "$HOOK_FIX_DIR/systemctl"
 
-sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/run/c640-battery-limit/limit|${HOOK_FAKE_LIMIT}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/systemctl|g" "$HOOK_FILE" > "$HOOK_COPY"
+sed -e "s|/etc/default/c640-battery-limit|${HOOK_FAKE_DEFAULT}|g" -e "s|/run/c640-battery-limit/limit|${HOOK_FAKE_LIMIT}|g" -e "s|/run/c640-battery-limit|${HOOK_FAKE_RUNTIME}|g" -e "s|/usr/local/bin/c640-ec-control|${HOOK_FIX_DIR}/c640-ec-control|g" -e "s|/usr/bin/systemctl|${HOOK_FIX_DIR}/systemctl|g" "$HOOK_FILE" > "$HOOK_COPY"
 HOOK_COPY_CONTENT="$(cat "$HOOK_COPY")"
 assert_contains "${HOOK_FAKE_DEFAULT}" "$HOOK_COPY_CONTENT" "hook copy: default-file path substituted into sandbox"
 assert_contains "${HOOK_FAKE_LIMIT}" "$HOOK_COPY_CONTENT" "hook copy: captured-limit path substituted into sandbox"
@@ -2112,6 +2132,29 @@ assert_rc_eq 0 "$HOOK_RC" "hook live-edit invalid limit: rc0"
 assert_eq "" "$(hook_log)" "hook live-edit invalid limit: no evaluation while daemon retains 85"
 assert_contains "invalid BATTERY_LIMIT '100'" "$HOOK_ERR" "hook live-edit invalid limit: warning names value"
 assert_eq "systemctl is-active --quiet c640-battery-limit.service" "$(hook_systemctl_log)" "hook live-edit invalid limit: daemon still active, no stop/restart"
+
+# A concurrently stopping service owns the lock and must win.
+printf 'BATTERY_LIMIT=85\n' > "$HOOK_FAKE_DEFAULT"
+printf '85\n' > "$HOOK_FAKE_LIMIT"
+rm -f "$HOOK_FIX_DIR/lock-ready"
+(
+    flock -x 9
+    touch "$HOOK_FIX_DIR/lock-ready"
+    sleep 2
+) 9< "$HOOK_FAKE_RUNTIME" &
+hook_lock_pid=$!
+for _hook_wait in 1 2 3 4 5 6 7 8 9 10; do
+    [ -e "$HOOK_FIX_DIR/lock-ready" ] && break
+    sleep 0.1
+done
+if [ ! -e "$HOOK_FIX_DIR/lock-ready" ]; then
+    fail "hook lock test could not acquire the fixture lock"
+fi
+run_hook post
+assert_rc_eq 0 "$HOOK_RC" "hook lock contention does not fail resume"
+assert_eq "" "$(hook_log)" "hook skips while stop owns the lock"
+assert_contains "resume lock unavailable" "$HOOK_ERR" "hook reports lock contention"
+wait "$hook_lock_pid"
 
 # The resume hook only evaluates when the active daemon's published
 # normalized startup limit matches the current parsed setting.
@@ -2917,8 +2960,8 @@ assert_contains "AC presence unknown" "$RUN_OUT" "eval mixed ectool-only: degrad
 # Tier3 #1/#2/#3/#5: capacity garbage, AC garbage, ectool rc42/noise,
 # AC-known-off above pct. Production truth pins: non-numeric/empty
 # capacity is unknown (auto + degraded, never a bypass claim);
-# numeric 105 and whitespace-padded numerics parse as known values
-# (the 1-3 digit regex after whitespace stripping); garbage/empty/
+# numeric values outside 0–100 and embedded whitespace are unknown;
+# surrounding whitespace is allowed. Garbage/empty/
 # directory AC online is unknown; ectool rc42 is an ordinary ectool
 # failure (reason names chargecontrol failed; the numeric rc is
 # NOT surfaced -- neither the fake's `failure42` stderr marker nor
@@ -2950,26 +2993,17 @@ assert_contains "cap=unknown" "$RUN_OUT" "capacity garbage + both backends fail:
 assert_not_contains "Battery limit set to" "$RUN_OUT" "capacity garbage + both backends fail: no limit success claim"
 assert_not_contains "(AC bypass active)" "$RUN_OUT" "capacity garbage + both backends fail: no AC bypass claim"
 
-# Numeric-but-out-of-physical-range 105 parses as known 105 (pinned
-# actual behavior): on AC at/above pct it engages inhibit-charge.
-reset_bat
-set_cap 105
-set_behaviour "[auto] inhibit-charge force-discharge"
-FAKE_ECTOOL_MODE=ok
-run_control battery-eval 85
-assert_rc_eq 0 "$RUN_RC" "capacity 105 numeric: eval rc0"
-assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "capacity 105 numeric: known >=85, inhibit-charge applied (pinned actual)"
-assert_not_contains "capacity unknown" "$RUN_OUT" "capacity 105 numeric: not degraded for capacity"
-
-# Whitespace-padded capacity parses as the known numeric value.
-reset_bat
-printf ' 95 \n' > "$BAT_DIR/capacity"
-set_behaviour "[auto] inhibit-charge force-discharge"
-FAKE_ECTOOL_MODE=ok
-run_control battery-eval 85
-assert_rc_eq 0 "$RUN_RC" "capacity whitespace-padded 95: eval rc0"
-assert_contains "auto [inhibit-charge] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "capacity whitespace-padded 95: known >=85, inhibit-charge applied"
-assert_not_contains "capacity unknown" "$RUN_OUT" "capacity whitespace-padded 95: not degraded for capacity"
+# Values outside 0–100 and embedded whitespace are unknown.
+for cap_invalid in 105 '9 5'; do
+    reset_bat
+    printf '%s\n' "$cap_invalid" > "$BAT_DIR/capacity"
+    set_behaviour "[inhibit-charge] auto force-discharge"
+    FAKE_ECTOOL_MODE=ok
+    run_control battery-eval 85
+    assert_rc_eq 0 "$RUN_RC" "invalid capacity returns degraded success"
+    assert_contains "capacity unknown" "$RUN_OUT" "invalid capacity reported unknown"
+    assert_contains "inhibit-charge [auto] force-discharge" "$(cat "$BAT_DIR/charge_behaviour")" "invalid capacity requests auto"
+done
 
 # #2 AC online garbage: unknown tri-state, eval falls back to auto
 # with AC-presence-unknown degraded reason (never online/bypass).
@@ -4182,24 +4216,16 @@ assert_eq 3 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)
 assert_eq "00000000000000000000000000000003" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer same-limit 85->85: fresh runtime invocation marker"
 assert_eq 85 "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer same-limit 85->85: runtime limit"
 
-# Tier3 #6 (installer): an activating (or deactivating) unit is not
-# active (is-active rc 3), so the installer takes the enable --now
-# start path, never restart; the fake clears the transitional state
-# on bump_gen as the real unit settles to active.
+# Ambiguous transitional activity cannot be captured for rollback.
 for transitional_state in activating deactivating; do
     reset_installer_bat_ok
     reset_systemctl 1 0
     touch "$FAKE_SYSTEMCTL_STATE_DIR/$transitional_state"
     run_installer_battery 85
-    assert_rc_eq 0 "$RUN_RC" "installer $transitional_state daemon: rc (start path)"
-    assert_eq 0 "$(restart_count)" "installer $transitional_state daemon: no restart issued (enable --now start)"
-    assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer $transitional_state daemon: generation 1 from enable --now"
-    if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/$transitional_state" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
-        ok
-    else
-        fail "installer $transitional_state daemon: transitional state must settle to active"
-    fi
-    assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer $transitional_state daemon: success claim"
+    assert_rc_nonzero "$RUN_RC" "installer $transitional_state daemon: refused"
+    assert_eq 0 "$(restart_count)" "installer $transitional_state daemon: no restart"
+    assert_not_contains "systemctl enable " "$(cat "$FAKE_SYSTEMCTL_LOG")" "installer $transitional_state daemon: no enable"
+    assert_envfile_exact "BATTERY_LIMIT=90" "installer $transitional_state daemon: config restored"
 done
 
 reset_installer_bat_ok
@@ -4284,7 +4310,7 @@ assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer effective limit mismatch: advisory not invoked"
 assert_eq 3 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer effective limit mismatch: manager generation advanced again by restore-restart"
 assert_eq 2 "$(restart_count)" "installer effective limit mismatch: initial restart + best-effort restore-restart"
-assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer effective limit mismatch: restore-restart disclosed"
+assert_contains "restart issued best-effort so the restored limit can be recaptured; verify with sudo systemctl status c640-battery-limit.service or ./scripts/c640-ec-control.sh status" "$RUN_OUT" "installer effective limit mismatch: restore-restart disclosed"
 assert_envfile_exact "BATTERY_LIMIT=90" "installer effective limit mismatch: previous EnvFile restored (new limit not left behind)"
 assert_no_envfile_leftovers "installer effective limit mismatch"
 assert_eq 90 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "installer effective limit mismatch: manager actual limit"
@@ -4307,7 +4333,7 @@ assert_eq 90 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "inst
 assert_eq 2 "$(restart_count)" "installer missing publication: initial restart + restore-restart"
 assert_eq "" "$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)" "installer missing publication: no runtime invocation"
 assert_eq "" "$(cat "$FAKE_RUNTIME_ROOT/limit" 2> /dev/null || true)" "installer missing publication: old matching limit removed"
-assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer missing publication: restore-restart disclosed"
+assert_contains "restart issued best-effort so the restored limit can be recaptured; verify with sudo systemctl status c640-battery-limit.service or ./scripts/c640-ec-control.sh status" "$RUN_OUT" "installer missing publication: restore-restart disclosed"
 assert_envfile_exact "BATTERY_LIMIT=90" "installer missing publication: previous EnvFile restored"
 
 # The prior generation's marker cannot establish success merely because
@@ -4342,7 +4368,7 @@ for advisory_race in invocation service-stop; do
     assert_contains "effective limit" "$RUN_OUT" "installer post-advisory $advisory_race: actionable diagnostic"
     assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer post-advisory $advisory_race: no success claim"
     assert_contains "c640-ec-control battery-eval 85" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer post-advisory $advisory_race: advisory was intercepted"
-    assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer post-advisory $advisory_race: restore-restart disclosed (recovery retained through post-advisory verify)"
+    assert_contains "restart issued best-effort so the restored limit can be recaptured; verify with sudo systemctl status c640-battery-limit.service or ./scripts/c640-ec-control.sh status" "$RUN_OUT" "installer post-advisory $advisory_race: restore-restart disclosed (recovery retained through post-advisory verify)"
     assert_envfile_exact "BATTERY_LIMIT=90" "installer post-advisory $advisory_race: previous EnvFile restored"
     assert_eq 2 "$(restart_count)" "installer post-advisory $advisory_race: initial restart + restore-restart"
 done
@@ -4562,7 +4588,7 @@ run_installer_battery 85
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "installer absent-prev daemon-reload-fail: rc"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer absent-prev daemon-reload-fail: no success claim"
-assert_contains "original bytes and mode restored" "$RUN_OUT" "installer absent-prev daemon-reload-fail: absence restoration disclosed"
+assert_contains "previous absence restored" "$RUN_OUT" "installer absent-prev daemon-reload-fail: absence restoration disclosed"
 if [ ! -e "$env_file" ]; then
     ok
 else
@@ -4584,7 +4610,7 @@ run_installer_battery 85
 FAKE_SYSTEMCTL_EFFECTIVE_PCT=""
 assert_rc_nonzero "$RUN_RC" "installer absent-prev effective mismatch: rc"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer absent-prev effective mismatch: no success claim"
-assert_contains "daemon restarted best-effort so it recaptures the restored limit" "$RUN_OUT" "installer absent-prev effective mismatch: restore-restart disclosed"
+assert_contains "restart issued best-effort so the restored limit can be recaptured; verify with sudo systemctl status c640-battery-limit.service or ./scripts/c640-ec-control.sh status" "$RUN_OUT" "installer absent-prev effective mismatch: restore-restart disclosed"
 if [ ! -e "$env_file" ]; then
     ok
 else
@@ -5111,7 +5137,7 @@ FAKE_SUDO_READBACK_FAIL=1
 run_installer_battery 85
 FAKE_SUDO_READBACK_FAIL=0
 assert_rc_nonzero "$RUN_RC" "installer F2 readback failure absent: rc"
-assert_contains "original bytes and mode restored" "$RUN_OUT" "installer F2 readback failure absent: absence restored"
+assert_contains "previous absence restored" "$RUN_OUT" "installer F2 readback failure absent: absence restored"
 if [ ! -e "$env_file" ]; then ok; else fail "installer F2 readback failure absent: newly created file removed"; fi
 if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 readback failure absent: systemctl log empty"; fi
 assert_no_envfile_temps "installer F2 readback failure absent"
@@ -5185,16 +5211,58 @@ run_installer_battery 85
 FAKE_SYSTEMCTL_CRASH_AFTER_START=0
 assert_rc_nonzero "$RUN_RC" "installer crash-after-start: rc"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer crash-after-start: no success claim"
-assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RUN_OUT" "installer crash-after-start: manual enable guidance"
-assert_contains "restart manually: sudo systemctl restart c640-battery-limit" "$RUN_OUT" "installer crash-after-start: manual restart guidance"
-assert_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer crash-after-start: start bumped generation before dying, restore-restart bumped again"
-assert_eq 1 "$(restart_count)" "installer crash-after-start: best-effort restore-restart attempted"
+assert_contains "Check systemctl status" "$RUN_OUT" "installer crash-after-start: manual guidance"
+assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")" "installer crash-after-start: no new daemon generation"
+assert_eq 0 "$(restart_count)" "installer crash-after-start: originally inactive daemon not restarted"
 assert_envfile_exact "BATTERY_LIMIT=90" "installer crash-after-start: previous EnvFile restored"
-if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
     ok
 else
-    fail "installer crash-after-start: unit enabled but not active"
+    fail "installer crash-after-start: unit must remain disabled and inactive"
 fi
+
+# Failed verification restores this run's service policy, including runtime
+# enablement. A stopped daemon must stay stopped after rollback.
+for prior_enabled in disabled enabled enabled-runtime; do
+    reset_installer_bat_ok
+    reset_systemctl 0
+    case "$prior_enabled" in
+        enabled) touch "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ;;
+        enabled-runtime) touch "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled" ;;
+    esac
+    FAKE_SYSTEMCTL_EFFECTIVE_PCT=80 run_installer_battery 85
+    assert_rc_nonzero "$RUN_RC" "installer initially $prior_enabled: mismatched snapshot refused"
+    assert_envfile_exact "BATTERY_LIMIT=90" "installer initially $prior_enabled: restored config"
+    assert_eq 0 "$(restart_count)" "installer initially $prior_enabled: no restore restart"
+    assert_eq "$prior_enabled" "$("$STUB_BIN/systemctl" is-enabled c640-battery-limit.service)" "installer initially $prior_enabled: enablement restored"
+    assert_eq inactive "$("$STUB_BIN/systemctl" is-active c640-battery-limit.service)" "installer initially $prior_enabled: stopped"
+done
+
+reset_installer_bat_ok
+reset_systemctl 0
+FAKE_SYSTEMCTL_RUNTIME_ONLY=1 run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer refuses runtime-only enablement"
+assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "runtime-only enablement has no success banner"
+assert_eq disabled "$("$STUB_BIN/systemctl" is-enabled c640-battery-limit.service)" "runtime-only attempt undone"
+
+# The administrator rewrites the published file during the advisory check.
+# Neither restoration by replacement nor removal may destroy that edit.
+for prior_file in existing absent; do
+    reset_installer_bat_ok
+    reset_systemctl 0
+    env_file="$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+    if [ "$prior_file" = absent ]; then rm -f "$env_file"; fi
+    FAKE_ADVISORY_EDIT_ENVFILE=1 FAKE_ADVISORY_STOP_SERVICE=1 run_installer_battery 85
+    assert_rc_nonzero "$RUN_RC" "installer concurrent edit $prior_file: rejected"
+    assert_envfile_exact "BATTERY_LIMIT=79" "installer concurrent edit $prior_file: administrator edit preserved"
+    assert_contains "could not safely restore" "$RUN_OUT" "installer concurrent edit $prior_file: conflict reported"
+    if [ "$prior_file" = existing ]; then
+        recovery_path="$(sed -n 's/.*RECOVERY COPY retained at \([^;]*\);.*/\1/p' <<< "$RUN_OUT" | head -n 1)"
+        assert_eq "BATTERY_LIMIT=90" "$(cat "$recovery_path" 2> /dev/null)" "installer concurrent edit: named recovery copy intact"
+    else
+        assert_no_envfile_leftovers "installer concurrent edit without original"
+    fi
+done
 
 # Huge digit strings are rejected by length before arithmetic and
 # must not fall through to Unknown option; config stays untouched.
@@ -5415,20 +5483,57 @@ else
     fail "uninstall enabled-runtime rollback: runtime-only enablement restored"
 fi
 
-# A present service that fails disable still rolls back files and attempts
-# daemon-reload; both failures are reported honestly.
+# Disable-fail gate, false/false baseline: disable --now fails before
+# any state change and the daemon is still active, so the first
+# uninstall aborts BEFORE hardware restoration and rollback (no
+# executor invocation, no rollback reload/enable/start/restart,
+# records retained and (here) still no pending marker, generation
+# unchanged; generally a preceding pending daemon-reload may already
+# have cleared its own marker before the gate). Clearing the
+# failure lets a second uninstall complete and consume the records.
 reset_installer_bat_ok
 reset_systemctl 1
 seed_owned_ec_manifest
-FAKE_SYSTEMCTL_FAIL=disable
 : > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+gate_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")"
+FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
-assert_rc_nonzero "$RUN_RC" "uninstall disable-fail: rc"
-assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail: honest partial-removal error"
-assert_contains "unless rollback intentionally restored the prior service state, disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail: manual disable command named"
-assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail: no clean removed claim"
-assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-fail: fan restoration still attempted"
+assert_rc_nonzero "$RUN_RC" "uninstall disable-fail gate false/false: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail gate false/false: honest partial-removal error"
+assert_contains "could not be proven inactive" "$RUN_OUT" "uninstall disable-fail gate false/false: unproven-inactive state disclosed"
+assert_contains "sudo systemctl stop c640-battery-limit.service (stop only), then rerun uninstall" "$RUN_OUT" "uninstall disable-fail gate false/false: stop-then-rerun guidance"
+assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail gate false/false: manual disable command named"
+assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail gate false/false: no clean removed claim"
+assert_eq "" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-fail gate false/false: no executor invocation logged"
+assert_not_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail gate false/false: no rollback daemon-reload"
+assert_not_contains "systemctl enable" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail gate false/false: no enable argv"
+assert_not_contains "systemctl restart" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail gate false/false: no restart argv"
+assert_not_contains "systemctl start" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail gate false/false: no start argv"
+assert_eq "$gate_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")" "uninstall disable-fail gate false/false: daemon generation unchanged"
+assert_contains "c640-battery-limit.service" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall disable-fail gate false/false: service record retained"
+assert_contains "$UNINSTALL_TARGET" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall disable-fail gate false/false: utility file record retained"
+assert_not_contains "pending_ec_restoration" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall disable-fail gate false/false: pending marker unchanged (still absent)"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/present" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -f "$UNINSTALL_TARGET" ]; then
+    ok
+else
+    fail "uninstall disable-fail gate false/false: unit/utility state must be intact after gate abort"
+fi
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall disable-fail gate false/false retry: rc"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail gate false/false retry: clean removed claim"
+assert_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-fail gate false/false retry: battery restoration attempted"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-fail gate false/false retry: fan restoration attempted"
+assert_not_contains "c640-battery-limit.service" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall disable-fail gate false/false retry: service record consumed"
+assert_not_contains "$UNINSTALL_TARGET" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall disable-fail gate false/false retry: utility record consumed"
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall disable-fail gate false/false retry: disable --now must clear enabled and active"
+fi
 
 # daemon-reload failure on uninstall is captured too (not a bare
 # set -e exit): the honest partial-removal guidance still prints.
@@ -5490,33 +5595,49 @@ assert_rc_eq 0 "$RUN_RC" "uninstall T3 present-disabled: rc"
 assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T3 present-disabled: disable attempted"
 
 # T4: not-found is not enough when the manager reports active; attempt the
-# operation, preserve its failure and still reload.
+# operation, preserve its failure, and let the gate abort before any
+# restoration/rollback/reload (active state can never be proven inactive).
 reset_installer_bat_ok
 reset_systemctl 0 1 0
 seed_owned_ec_manifest
+: > "$UNINSTALL_CONTROL_LOG"
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall T4 not-found active: rc"
 assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4 not-found active: disable attempted"
-assert_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4 not-found active: reload attempted"
+assert_contains "could not be proven inactive" "$RUN_OUT" "uninstall T4 not-found active: gate abort disclosed"
+assert_not_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4 not-found active: no reload after gate abort"
+assert_eq "" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T4 not-found active: no executor invocation after gate abort"
 
 # The absent/inactive pair is still insufficient if systemd reports an
-# enabled unit-file state.
+# enabled unit-file state for the initial probe, so disable is attempted;
+# but the final state IS proven inactive (not-found + inactive + dead),
+# so the gate proceeds: restoration and rollback run, and the both-false
+# backstop then retains the service record because UFS=enabled cannot be
+# verified disabled+inactive.
 reset_installer_bat_ok
 reset_systemctl 1 0 0
 seed_owned_ec_manifest
+: > "$UNINSTALL_CONTROL_LOG"
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall T4b not-found enabled: rc"
 assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4b not-found enabled: disable attempted"
+assert_not_contains "could not be proven inactive" "$RUN_OUT" "uninstall T4b not-found enabled: proven inactive, gate proceeds"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T4b not-found enabled: restoration attempted after gate proceeds"
+assert_contains "c640-battery-limit.service" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall T4b not-found enabled: both-false backstop retains service record"
+assert_not_contains "$UNINSTALL_TARGET" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall T4b not-found enabled: utility record consumed by rollback"
 
 # A successful but incomplete report is unknown, not confirmation that
-# UnitFileState is empty. Even with not-found + inactive, attempt disable.
+# UnitFileState is empty. Even with not-found + inactive, attempt disable;
+# the gate then cannot prove inactivity from the incomplete report and
+# aborts before restoration/rollback, retaining the records.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
 seed_owned_ec_manifest
+: > "$UNINSTALL_CONTROL_LOG"
 FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=1
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
@@ -5525,12 +5646,18 @@ FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall T4c incomplete show: rc"
 assert_contains "systemctl show --all c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4c incomplete show: requests all properties"
 assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4c incomplete show: missing property triggers disable"
+assert_contains "could not be proven inactive" "$RUN_OUT" "uninstall T4c incomplete show: gate aborts on unprovable state"
+assert_not_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T4c incomplete show: no reload after gate abort"
+assert_eq "" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T4c incomplete show: no executor invocation after gate abort"
+assert_contains "c640-battery-limit.service" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall T4c incomplete show: service record retained"
 
 # T5: a failed probe is unknown, not proof of absence; try disable and
-# preserve a real disable failure.
+# preserve a real disable failure. The failed gate show likewise cannot
+# prove inactivity, so teardown aborts before restoration/rollback.
 reset_installer_bat_ok
 reset_systemctl 0 0 0
 seed_owned_ec_manifest
+: > "$UNINSTALL_CONTROL_LOG"
 FAKE_SYSTEMCTL_SHOW_FAIL=1
 FAKE_SYSTEMCTL_FAIL=disable
 run_uninstaller
@@ -5538,12 +5665,16 @@ FAKE_SYSTEMCTL_SHOW_FAIL=0
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall T5 show error: rc"
 assert_contains "systemctl disable --now c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T5 show error: conservative disable attempted"
+assert_contains "could not be proven inactive" "$RUN_OUT" "uninstall T5 show error: gate aborts on failed show"
+assert_not_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall T5 show error: no reload after gate abort"
+assert_eq "" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T5 show error: no executor invocation after gate abort"
 
 # Tier3 #12: systemctl binary absent (127) on the uninstall probe
 # path. A symlink farm of host tools WITHOUT systemctl (fake sudo/
 # getent shadowing) PATH-hides it exactly: the probe show fails,
-# disable conservatively attempted and fails, reload fails, and
-# the result is an honest partial (no clean claim), never a crash.
+# disable conservatively attempted and fails, and the gate show
+# fails too, so teardown aborts before restoration/rollback/reload
+# with an honest partial (no clean claim), never a crash.
 reset_installer_bat_ok
 reset_systemctl 1
 seed_owned_ec_manifest
@@ -5576,7 +5707,9 @@ assert_rc_nonzero "$RUN_RC" "uninstall systemctl absent (127 probe): rc nonzero 
 assert_contains "partially removed" "$RUN_OUT" "uninstall systemctl absent (127 probe): partial status"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall systemctl absent (127 probe): no clean status"
 assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall systemctl absent (127 probe): manual disable guidance"
-assert_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall systemctl absent (127 probe): daemon-reload guidance"
+assert_contains "sudo systemctl stop c640-battery-limit.service (stop only), then rerun uninstall" "$RUN_OUT" "uninstall systemctl absent (127 probe): stop-then-rerun guidance"
+assert_not_contains "sudo systemctl daemon-reload" "$RUN_OUT" "uninstall systemctl absent (127 probe): no reload guidance after gate abort"
+assert_eq "" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall systemctl absent (127 probe): no executor invocation after gate abort"
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 
 # T6/T7: conditional remediation reflects only failed operations.
@@ -5718,6 +5851,15 @@ for stop_fail in 1 0; do
 done
 
 prepare_live_policy_rollback() {
+    # Optional $1/$2 = was_enabled/was_active literals (default true/
+    # true, the historical enabled+active baseline), $3 = optional
+    # exact unit_file_state token (omitted when empty).
+    local svc_was_enabled="${1:-true}" svc_was_active="${2:-true}" svc_ufs="${3:-}"
+    local svc_json="{\"name\":\"c640-battery-limit.service\",\"component\":\"ec\",\"was_enabled\":$svc_was_enabled,\"was_active\":$svc_was_active"
+    if [ -n "$svc_ufs" ]; then
+        svc_json="$svc_json,\"unit_file_state\":\"$svc_ufs\""
+    fi
+    svc_json="$svc_json}"
     reset_installer_bat_ok
     reset_systemctl 1
     mkdir -p "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system"
@@ -5731,7 +5873,7 @@ prepare_live_policy_rollback() {
     # a restorable backup) so ownership probes see both resources owned.
     cp -p "$UNINSTALL_TARGET" "$backup_dir/utility-original"
     cat > "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" << EOF
-{"version":"2.0","records":[{"target":"$config","component":"ec","was_existing":true,"backup_path":"$backup_dir/original"},{"target":"$UNINSTALL_TARGET","component":"ec","was_existing":true,"backup_path":"$backup_dir/utility-original"}],"services":[{"name":"c640-battery-limit.service","component":"ec","was_enabled":true,"was_active":true}],"groups":[]}
+{"version":"2.0","records":[{"target":"$config","component":"ec","was_existing":true,"backup_path":"$backup_dir/original"},{"target":"$UNINSTALL_TARGET","component":"ec","was_existing":true,"backup_path":"$backup_dir/utility-original"}],"services":[$svc_json],"groups":[]}
 EOF
     # Restrict rollback to the sandbox fixture; no host path is in scope.
     export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/default/ $SANDBOX/installed/"
@@ -5800,31 +5942,107 @@ PY
     assert_rc_eq 0 "$rc" "$label"
 }
 
-# Tier3 #10: disable fails + rollback restores the prior service
-# (enabled+active, EnvFile 73 prior limit). Uninstall is partial,
-# the prior service is restored enabled+active by rollback, and
-# the conditional manual-disable caveat guidance is present.
+# Tier3 #10 (rewritten for the Phase 3 gate): disable fails before
+# any state change and the daemon is still active (enabled+active
+# baseline, EnvFile 85 installed / 73 prior). The first uninstall
+# aborts at the gate BEFORE restoration and rollback: partial rc, no
+# executor invocation, no reload/enable/start/restart argv, EnvFile
+# still 85, generation unchanged, records retained, here no pending
+# marker (generally battery/fan markers are retained but a preceding
+# pending daemon-reload may already have cleared its own marker), and
+# stop-then-rerun guidance (rollback did not run, so no
+# "unless rollback restored" caveat). Clearing the failure lets a
+# second uninstall complete: rollback restores EnvFile 73 before
+# reload/enable/start, the fake start snapshots 73 as a NEW
+# generation while restoring enabled+active, and the record is
+# consumed only then.
 unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL
 prepare_live_policy_rollback
 : > "$UNINSTALL_CONTROL_LOG"
 : > "$FAKE_SYSTEMCTL_LOG"
 export UNINSTALL_TIMELINE="$SANDBOX/uninstall-disable-fail.timeline"
 : > "$UNINSTALL_TIMELINE"
+gate_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")"
 FAKE_SYSTEMCTL_FAIL=disable run_uninstaller
 FAKE_SYSTEMCTL_FAIL=""
 assert_rc_nonzero "$RUN_RC" "uninstall disable-fail + prior restore: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall disable-fail + prior restore: partial status"
 assert_not_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail + prior restore: no clean status"
-assert_contains "unless rollback intentionally restored the prior service state, disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail + prior restore: caveat manual-disable guidance present"
-assert_contains "BATTERY_LIMIT=73" "$(cat "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit")" "uninstall disable-fail + prior restore: EnvFile restored by rollback"
-assert_reload_pct_lines 2 73 "uninstall disable-fail + prior restore: reload snapshots prove file-restore before rollback daemon-reload"
-assert_eq 73 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "uninstall disable-fail + prior restore: fake start snapshots restored prior limit"
+assert_contains "could not be proven inactive" "$RUN_OUT" "uninstall disable-fail + prior restore: gate abort disclosed"
+assert_contains "sudo systemctl stop c640-battery-limit.service (stop only), then rerun uninstall" "$RUN_OUT" "uninstall disable-fail + prior restore: stop-then-rerun guidance"
+assert_contains "disable manually: sudo systemctl disable --now c640-battery-limit.service" "$RUN_OUT" "uninstall disable-fail + prior restore: manual-disable guidance present"
+assert_not_contains "unless rollback intentionally restored" "$RUN_OUT" "uninstall disable-fail + prior restore: no rollback caveat (rollback never ran)"
+assert_envfile_exact "BATTERY_LIMIT=85" "uninstall disable-fail + prior restore: EnvFile untouched by gate abort (not restored)"
+assert_eq "" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-fail + prior restore: no executor invocation logged"
+assert_not_contains "systemctl daemon-reload" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail + prior restore: no rollback daemon-reload"
+assert_not_contains "systemctl enable" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail + prior restore: no enable argv"
+assert_not_contains "systemctl restart" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail + prior restore: no restart argv"
+assert_not_contains "systemctl start" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail + prior restore: no start argv"
+assert_eq "$gate_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")" "uninstall disable-fail + prior restore: daemon generation unchanged"
+assert_service_manifest_state present "uninstall disable-fail + prior restore: service record retained by gate abort"
+assert_contains "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall disable-fail + prior restore: EnvFile record retained"
+assert_not_contains "pending_ec_restoration" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "uninstall disable-fail + prior restore: pending marker unchanged (still absent)"
+if [ -e "$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service" ] && [ -f "$UNINSTALL_TARGET" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall disable-fail + prior restore: unit/executable/state must be intact after gate abort"
+fi
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall disable-fail + prior restore retry: rc"
+assert_contains "EC utilities removed." "$RUN_OUT" "uninstall disable-fail + prior restore retry: clean status"
+assert_envfile_exact "BATTERY_LIMIT=73" "uninstall disable-fail + prior restore retry: EnvFile restored by rollback"
+assert_reload_pct_lines 2 73 "uninstall disable-fail + prior restore retry: reload snapshots prove file-restore before rollback daemon-reload"
+assert_eq 73 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/pct" 2> /dev/null || true)" "uninstall disable-fail + prior restore retry: fake start snapshots restored prior limit"
+assert_eq "$((gate_gen_before + 1))" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")" "uninstall disable-fail + prior restore retry: new daemon generation from restored start"
+assert_contains "systemctl start c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail + prior restore retry: inactive unit started (new invocation)"
+assert_not_contains "systemctl restart" "$(cat "$FAKE_SYSTEMCTL_LOG")" "uninstall disable-fail + prior restore retry: no restart argv for inactive unit"
 if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
     ok
 else
-    fail "uninstall disable-fail + prior restore: service must be restored enabled+active"
+    fail "uninstall disable-fail + prior restore retry: service must be restored enabled+active"
 fi
-assert_service_manifest_state absent "uninstall disable-fail + prior restore: service record consumed by rollback"
+assert_service_manifest_state absent "uninstall disable-fail + prior restore retry: service record consumed only after successful restore"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# Phase 3 gate proceed pin: disable --now stops the unit but fails
+# before clearing enablement (FAKE_SYSTEMCTL_DISABLE_AFTER_STOP), so
+# the final state is proven inactive+dead yet still enabled. With a
+# false/false baseline the gate proceeds, restoration and rollback
+# run (EnvFile restored to the prior 73), and the both-false backstop
+# retains the service record because live UnitFileState=enabled is
+# not verified disabled+inactive. A retry with the failure cleared
+# disables fully and consumes the retained record.
+prepare_live_policy_rollback false false disabled
+: > "$UNINSTALL_CONTROL_LOG"
+: > "$FAKE_SYSTEMCTL_LOG"
+gate_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")"
+FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=1
+run_uninstaller
+FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=0
+assert_rc_nonzero "$RUN_RC" "uninstall disable-after-stop false/false: rc"
+assert_contains "partially removed" "$RUN_OUT" "uninstall disable-after-stop false/false: partial status"
+assert_not_contains "could not be proven inactive" "$RUN_OUT" "uninstall disable-after-stop false/false: proven inactive, gate proceeds"
+assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall disable-after-stop false/false: restoration attempted after gate proceeds"
+assert_envfile_exact "BATTERY_LIMIT=73" "uninstall disable-after-stop false/false: EnvFile restored by rollback despite partial disable failure"
+assert_service_manifest_state present "uninstall disable-after-stop false/false: both-false backstop retains record while still enabled"
+assert_eq "$gate_gen_before" "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen")" "uninstall disable-after-stop false/false: no new invocation (both-false takes no start)"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall disable-after-stop false/false: stop must succeed while enablement remains"
+fi
+: > "$UNINSTALL_CONTROL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "uninstall disable-after-stop false/false retry: rc"
+assert_service_manifest_state absent "uninstall disable-after-stop false/false retry: retained record consumed after full disable"
+assert_envfile_exact "BATTERY_LIMIT=73" "uninstall disable-after-stop false/false retry: restored EnvFile retained"
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "uninstall disable-after-stop false/false retry: unit fully disabled+inactive"
+fi
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 
 # Failed reload, enable, or start restoration is partial and retains a valid
