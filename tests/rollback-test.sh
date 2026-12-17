@@ -147,6 +147,97 @@ sys.exit(0 if any(isinstance(r, dict) and r.get("target") == sys.argv[2] for r i
     fi
 }
 
+manifest_tmp_leftover_count() {
+    # $1=sandbox; prints the count of leftover manifest temp files
+    # (unique mkstemp temps and legacy fixed .tmp paths).
+    find "$1/manifest" \( -name '.install-manifest-*' -o -name '*.tmp*' \) 2> /dev/null | wc -l | tr -d ' '
+}
+
+manifest_shared_summary() {
+    # $1=sandbox $2=target; prints "<components-json>|<component>|<was_existing>"
+    # for the first record for $2, or NORECORD/NOMANIFEST. Legacy records
+    # without "components" print "null" for the components field.
+    python3 -c '
+import json, os, sys
+mp, target = sys.argv[1], sys.argv[2]
+if not os.path.exists(mp):
+    print("NOMANIFEST")
+    raise SystemExit
+for r in json.load(open(mp)).get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        print("%s|%s|%s" % (json.dumps(r.get("components")), r.get("component"), r.get("was_existing")))
+        raise SystemExit
+print("NORECORD")
+' "$1/manifest/install-manifest.json" "$2"
+}
+
+manifest_record_count() {
+    # $1=sandbox; prints the number of records in the sandbox manifest
+    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$1/manifest/install-manifest.json"
+}
+
+manifest_record_field() {
+    # $1=sandbox $2=target $3=field; prints the field value, "<absent>"
+    # when the record has no such field, or NORECORD/NOMANIFEST
+    python3 -c '
+import json, os, sys
+mp, target, field = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.exists(mp):
+    print("NOMANIFEST")
+    raise SystemExit
+for r in json.load(open(mp)).get("records", []):
+    if isinstance(r, dict) and r.get("target") == target:
+        print(r[field] if field in r else "<absent>")
+        raise SystemExit
+print("NORECORD")
+' "$1/manifest/install-manifest.json" "$2" "$3"
+}
+
+manifest_service_state() {
+    # $1=sandbox $2=unit; prints "<was_enabled>|<was_active>" for the
+    # first service entry for $2, or NOSERVICE/NOMANIFEST.
+    python3 -c '
+import json, os, sys
+mp, name = sys.argv[1], sys.argv[2]
+if not os.path.exists(mp):
+    print("NOMANIFEST")
+    raise SystemExit
+for s in json.load(open(mp)).get("services", []):
+    if isinstance(s, dict) and s.get("name") == name:
+        print("%s|%s" % (s.get("was_enabled"), s.get("was_active")))
+        raise SystemExit
+print("NOSERVICE")
+' "$1/manifest/install-manifest.json" "$2"
+}
+
+manifest_service_entries_raw() {
+    # $1=manifest path $2=unit $3=component; prints a canonical JSON dump
+    # of every dict service entry matching the unit/component regardless
+    # of schema validity, so tests can assert malformed or duplicate
+    # records were preserved verbatim.
+    python3 -c '
+import json, sys
+mp, unit, comp = sys.argv[1:4]
+data = json.load(open(mp))
+matches = [
+    s for s in data.get("services", [])
+    if isinstance(s, dict)
+    and s.get("name") == unit
+    and s.get("component") == comp
+]
+print(json.dumps(matches, sort_keys=True))
+' "$1" "$2" "$3"
+}
+
+assert_not_contains() {
+    # $1=needle $2=haystack $3=message
+    if printf '%s' "$2" | grep -qF -- "$1"; then
+        fail "$3 (unexpected: '$1')"
+    else
+        ok
+    fi
+}
+
 install_sudo_shim() {
     # $1=sandbox: a sudo that just runs the command, so PATH-pinned stubs
     # (systemctl/gpasswd) are honored inside rollback's python subprocesses.
@@ -2118,20 +2209,21 @@ test_fast_path_malformed_record() {
 
 # ---------------------------------------------------------------------------
 # 33. remove_group_membership validates the FULL manifest (not only
-#     "groups"): corrupt records/services blocks gpasswd and the rewrite
+#     "groups"): corrupt records/services or invalid owner fields block
+#     gpasswd and the rewrite
 # ---------------------------------------------------------------------------
 test_remove_group_corrupt_manifest() {
-    local variant sandbox manifest rc
-    for variant in records_dict services_string records_malformed groups_dict group_malformed; do
+    local variant sandbox manifest rc sb
+    for variant in records_dict services_string records_malformed records_components_shape records_components_mismatch groups_dict group_malformed; do
         make_sandbox sandbox
         manifest="$sandbox/manifest/install-manifest.json"
         mkdir -p "$sandbox/backups" "$sandbox/manifest"
         install_sudo_shim "$sandbox"
         install_gpasswd_stub "$sandbox" 0
 
-        python3 - "$manifest" "$variant" << 'EOF'
+        python3 - "$manifest" "$variant" "$sandbox" << 'EOF'
 import json, sys
-mp, variant = sys.argv[1:3]
+mp, variant, sb = sys.argv[1:4]
 d = {"version": "2.0", "records": [], "services": [],
      "groups": [{"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False}]}
 if variant == "records_dict":
@@ -2140,6 +2232,12 @@ elif variant == "services_string":
     d["services"] = "bad"
 elif variant == "records_malformed":
     d["records"] = [{"target": 123, "component": "demo", "was_existing": True}]
+elif variant == "records_components_shape":
+    d["records"] = [{"target": f"{sb}/etc/demo.conf", "component": "audio",
+                     "components": "power", "was_existing": True, "backup_path": ""}]
+elif variant == "records_components_mismatch":
+    d["records"] = [{"target": f"{sb}/etc/demo.conf", "component": "audio",
+                     "components": ["power"], "was_existing": True, "backup_path": ""}]
 elif variant == "groups_dict":
     d["groups"] = {"bad": 1}
 elif variant == "group_malformed":
@@ -2522,8 +2620,10 @@ test_rollback_manifest_write() {
     # that wrote it
     assert_eq "0" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "successful rollback drops the record"
 
-    # 3. write error: a directory squatting on the .tmp path makes the
-    # write fail; rc must be 1 with a message, not an uncaught traceback
+    # 3. write error: inject a failure in the protective manifest replace
+    # (unique mkstemp temps no longer use the old fixed .tmp path, so the
+    # former directory squat no longer applies); rc must be 1 with a
+    # message, not an uncaught traceback
     make_sandbox sandbox
     manifest="$sandbox/manifest/install-manifest.json"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2536,18 +2636,21 @@ test_rollback_manifest_write() {
     # The aware path now mints a durable _canonical_key baseline, so
     # strip it to the legacy shape this protective-abort case targets:
     # with no baseline present rollback must persist one before any
-    # mutation, and that protective write is the one squatted on below.
+    # mutation, and that protective write is the one failed below.
     # (With a baseline already durable no protective write is needed
-    # and the squatted .tmp would only fail the final write, after a
+    # and the injected failure would only fail the final write, after a
     # legitimate restore.)
     as_root python3 -c 'import json,sys; mp=sys.argv[1]; d=json.load(open(mp)); [r.pop("_canonical_key", None) for r in d.get("records", []) if isinstance(r, dict)]; json.dump(d, open(mp, "w"), indent=2)' "$manifest"
-    mkdir "$manifest.tmp"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
         source "$1/lib/backup.sh"
         rollback_component "demo"
     ')"
     if [ "$rc" -ne 0 ]; then ok; else fail "manifest write error must fail the rollback (rc=$rc)"; fi
     assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "manifest write error is reported"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "manifest write error guard injected the failure"
     if grep -q "Traceback" "$sandbox/out.txt"; then
         fail "manifest write error must not produce a traceback"
     else
@@ -2555,6 +2658,7 @@ test_rollback_manifest_write() {
     fi
     assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "failed write keeps the record in the manifest"
     assert_eq "CUSTOM" "$(cat "$sandbox/etc/demo.conf")" "manifest write error leaves the target untouched (protective abort)"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "failed write leaves no manifest temp file"
 
     # 4. manifest writers preserve an existing manifest's mode too
     make_sandbox sandbox
@@ -5684,8 +5788,16 @@ bus_down|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT= STUB_IS_ENABLED_ERR="無法�
 absent|STUB_IS_ENABLED_RC=4 STUB_IS_ENABLED_OUT=not-found STUB_IS_ACTIVE_RC=4 STUB_IS_ACTIVE_OUT=inactive|0|False False
 enabled_active|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active|0|True True
 disabled_inactive||0|False False
-masked|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=masked|0|False False
-static|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=static|0|False False
+enabled-runtime|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled-runtime|1|none
+alias|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=alias|1|none
+generated|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=generated|1|none
+transient|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=transient|1|none
+static|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=static|1|none
+indirect|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=indirect|1|none
+masked|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=masked|1|none
+masked-runtime|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=masked-runtime|1|none
+linked|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=linked|1|none
+linked-runtime|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=linked-runtime|1|none
 cat_fail_known|STUB_CAT_RC=1 STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active|0|True True
 whitespace_token|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=" disabled " STUB_IS_ACTIVE_RC=3 STUB_IS_ACTIVE_OUT=" inactive "|0|False False
 CASES
@@ -6696,9 +6808,9 @@ EOF
 # ---------------------------------------------------------------------------
 # 84. reader rc protocol: python rc3 (unreadable) is mapped to the
 #     documented 2 by manifest_recorded_backup/manifest_group_recorded
-#     (rc1 stays 1); dry-run rollback also validates entries, so a
-#     structurally valid manifest with a malformed record warns in the
-#     preview (rc0, no mutation)
+#     (rc1 stays 1); dry-run rollback classifies a structurally valid
+#     manifest with a malformed per-record field as an attributed
+#     preview failure, not structural corruption (rc0, no mutation)
 # ---------------------------------------------------------------------------
 test_reader_rc_protocol_and_dryrun_entries() {
     local sandbox manifest target rc
@@ -6742,7 +6854,10 @@ EOF
         rollback_component "demo"
     ')"
     assert_eq "0" "$rc" "dry-run rollback preview succeeds despite a malformed record"
-    assert_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "dry-run rollback warns on a malformed record"
+    assert_contains "(was_existing is not a real boolean) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "dry-run rollback classifies the malformed record per-record"
+    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "dry-run rollback describes the malformed record as a partial rollback"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "malformed per-record field does not use structural corruption wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "malformed per-record field does not promise no files are modified"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "dry-run rollback with a malformed record leaves the manifest untouched"
     assert_eq "CUSTOM" "$(cat "$target")" "dry-run rollback with a malformed record does not touch the target"
 }
@@ -8009,9 +8124,9 @@ EOF
 
 # ---------------------------------------------------------------------------
 # 93. manifest_remove_group_record alignment: a single MATCHING but
-#     malformed group record is refused (rc1, manifest unchanged) like
-#     the writers, while a single valid record is still removed (the EC
-#     undo path for a just-written valid record is unaffected)
+#     malformed group record or an invalid records-level owner field is
+#     refused (rc1, manifest unchanged) like the writers, while a single
+#     valid record is still removed (the EC undo path is unaffected)
 # ---------------------------------------------------------------------------
 test_remove_group_malformed_record() {
     local sandbox manifest rc
@@ -8035,6 +8150,41 @@ EOF
     assert_eq "1" "$rc" "remove_group_record over a malformed matching record refuses (rc=1)"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "remove_group_record malformed refusal preserves the manifest"
     assert_contains "malformed" "$(cat "$sandbox/out.txt")" "remove_group_record malformed refusal is reported"
+
+    # Records-level global components preflight (shape and first-owner
+    # mismatch) also blocks the group-record remover before any rewrite.
+    for variant in shape mismatch; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+        install_sudo_shim "$sandbox"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+rec = {"target": f"{sb}/etc/demo.conf", "component": "audio",
+       "was_existing": True, "backup_path": ""}
+rec["components"] = "power" if variant == "shape" else ["power"]
+json.dump({
+    "version": "2.0", "records": [rec], "services": [],
+    "groups": [{"group": "cros-testgrp", "user": "testuser",
+                "component": "demo", "was_member": False}],
+}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_remove_group_record "cros-testgrp" "testuser" "demo"
+        ')"
+        assert_eq "1" "$rc" "remove_group_record refuses records components $variant (rc=1)"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "remove_group_record preserves manifest on records components $variant"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "remove_group_record reports records components $variant"
+        assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "remove_group_record keeps group record on records components $variant"
+    done
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
 
     python3 - "$manifest" << 'EOF'
 import json, sys
@@ -10464,6 +10614,8408 @@ EOF
 }
 
 # ---------------------------------------------------------------------------
+# 103. shared target constants: defaults, CROS_ENABLEMENT_* test seams,
+#      canonical-value precedence, and exported inheritance across re-source
+# ---------------------------------------------------------------------------
+test_shared_target_constants() {
+    local sandbox values
+    make_sandbox sandbox
+
+    values="$(run_sandboxed "$sandbox" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        unset CROS_ENABLEMENT_WP_SUSPEND_TARGET CROS_ENABLEMENT_MODPROBE_TARGET
+        source "$1/lib/backup.sh"
+        printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+    ')"
+    assert_eq "/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf|/etc/modprobe.d/99-hp-chell-power.conf" "$values" "shared target constants default to production paths"
+
+    values="$(run_sandboxed "$sandbox" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/wp-override.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/mp-override.conf"
+        source "$1/lib/backup.sh"
+        printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+    ')"
+    assert_eq "$sandbox/wp-override.conf|$sandbox/mp-override.conf" "$values" "shared target constants honor CROS_ENABLEMENT_* overrides"
+
+    values="$(run_sandboxed "$sandbox" '
+        export CHELL_SHARED_WP_SUSPEND_TARGET="$2/canonical-wp.conf" CHELL_SHARED_MODPROBE_TARGET="$2/canonical-mp.conf"
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/cros-wp.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/cros-mp.conf"
+        source "$1/lib/backup.sh"
+        printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+    ')"
+    assert_eq "$sandbox/canonical-wp.conf|$sandbox/canonical-mp.conf" "$values" "shared target constants: preset canonical vars beat CROS_ENABLEMENT_* overrides"
+
+    cat > "$sandbox/child-source.sh" << 'EOF'
+#!/usr/bin/env bash
+export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/child-cros-wp.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/child-cros-mp.conf"
+source "$1/lib/backup.sh"
+printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+EOF
+    values="$(run_sandboxed "$sandbox" '
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/parent-wp.conf" CROS_ENABLEMENT_MODPROBE_TARGET="$2/parent-mp.conf"
+        source "$1/lib/backup.sh"
+        bash "$2/child-source.sh" "$1" "$2"
+    ')"
+    assert_eq "$sandbox/parent-wp.conf|$sandbox/parent-mp.conf" "$values" "shared target constants: exported canonical values survive a child re-source despite different CROS_ENABLEMENT_*"
+}
+
+# ---------------------------------------------------------------------------
+# 104. "components" schema: valid non-empty/empty owner lists (plus unknown
+#      keys and duplicate owners) are accepted; malformed shapes are
+#      rejected by manifest_validate, both readers, and the file writer for
+#      a matching target; an unrelated malformed dict is tolerated by
+#      readers/writer and preserved value-for-value
+# ---------------------------------------------------------------------------
+test_components_schema_validation() {
+    local sandbox manifest target rc bad_value
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/multi.conf", "component": "audio",
+     "components": ["audio", "power"], "was_existing": True,
+     "backup_path": "", "future_key": {"extra": 1}},
+    {"target": f"{sb}/etc/empty-components.conf", "component": "audio",
+     "components": [], "was_existing": True, "backup_path": ""},
+    {"target": f"{sb}/etc/duplicate-owners.conf", "component": "power",
+     "components": ["power", "power"], "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/legacy-no-components.conf", "component": "demo",
+     "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": [], "future_top": True}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_validate
+    ')"
+    assert_eq "0" "$rc" "components schema: manifest_validate accepts non-empty, empty, duplicate owners, and unknown keys"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_has_target "$2/etc/multi.conf" || rc=$?
+        rc2=0
+        manifest_has_target "$2/etc/empty-components.conf" || rc2=$?
+        printf "%s|%s" "$rc" "$rc2" > "$2/valid-readers.out"
+    '
+    assert_eq "0|0" "$(cat "$sandbox/valid-readers.out")" "components schema: readers accept non-empty and empty components"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/multi.conf" "power" "1" ""
+        manifest_add_entry "$2/etc/empty-components.conf" "power" "1" ""
+    ')"
+    assert_eq "0" "$rc" "components schema: file writer accepts matching records with non-empty and empty components"
+
+    for bad_value in '"power"' '[1]' '[""]' '{}' 'null'; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        python3 - "$manifest" "$target" "$bad_value" << 'EOF'
+import json, sys
+mp, target, bad = sys.argv[1:4]
+rec = {"target": target, "component": "audio", "components": json.loads(bad),
+       "was_existing": True, "backup_path": ""}
+json.dump({"version": "2.0", "records": [rec], "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "malformed components ($bad_value): manifest_validate rejects (rc=2)"
+        assert_contains "malformed record" "$(cat "$sandbox/out.txt")" "malformed components ($bad_value): manifest_validate reports the record"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_has_target "$2/etc/shared.conf" 2> "$2/has.err" > "$2/has.out" || rc=$?
+            echo "$rc" > "$2/has.rc"
+            rc=0
+            manifest_recorded_backup "$2/etc/shared.conf" > "$2/recorded.out" 2> "$2/recorded.err" || rc=$?
+            echo "$rc" > "$2/recorded.rc"
+        '
+        assert_eq "2" "$(cat "$sandbox/has.rc")" "malformed components ($bad_value): manifest_has_target rejects matching record (rc=2)"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/has.err")" "malformed components ($bad_value): manifest_has_target reports corrupt manifest"
+        assert_eq "2" "$(cat "$sandbox/recorded.rc")" "malformed components ($bad_value): manifest_recorded_backup rejects matching record (rc=2)"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "power" "1" ""
+        ')"
+        assert_eq "1" "$rc" "malformed components ($bad_value): matching file write is refused (rc=1)"
+        assert_contains "is malformed; refusing to overwrite" "$(cat "$sandbox/out.txt")" "malformed components ($bad_value): writer refusal reports the malformed match"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "malformed components ($bad_value): writer refusal preserves the manifest"
+    done
+
+    # aware install aborts before taking a backup or rewriting the manifest
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+rec = {"target": target, "component": "audio", "components": [1],
+       "was_existing": True, "backup_path": ""}
+json.dump({"version": "2.0", "records": [rec], "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "malformed components: aware install must abort (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "malformed components: aware abort preserves the manifest"
+    assert_eq "0" "$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)" "malformed components: aware abort creates no backup"
+
+    # unrelated malformed "components" dict is tolerated by readers and
+    # preserved verbatim by the file writer
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/ts$sandbox/etc" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/ts$sandbox/etc/innocent.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/innocent.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True,
+     "backup_path": f"{sb}/backups/ts{sb}/etc/innocent.conf"},
+    {"target": f"{sb}/etc/unrelated.conf", "component": "audio",
+     "components": "power", "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_has_target "$2/etc/innocent.conf" || rc=$?
+        rr=0
+        out="$(manifest_recorded_backup "$2/etc/innocent.conf")" || rr=$?
+        absent=0
+        manifest_has_target "$2/etc/absent.conf" || absent=$?
+        printf "%s|%s|%s|%s" "$rc" "$rr" "$absent" "$out" > "$2/readers.out"
+    '
+    assert_eq "0|0|1|$sandbox/backups/ts$sandbox/etc/innocent.conf" "$(cat "$sandbox/readers.out")" "unrelated malformed components: readers tolerate it for an innocent target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/added.conf" "power" "0" ""
+    ')"
+    assert_eq "0" "$rc" "unrelated malformed components: file writer succeeds for an innocent target"
+    assert_eq "3" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "unrelated malformed components: writer keeps the unrelated record"
+    assert_eq "power" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(next(x["components"] for x in r if isinstance(x, dict) and x.get("target") == sys.argv[2]))' "$manifest" "$sandbox/etc/unrelated.conf")" "unrelated malformed components: writer preserves the malformed value verbatim"
+}
+
+# ---------------------------------------------------------------------------
+# 105. non-object "records" entry is globally corrupt: readers refuse
+#      rc2 with the corrupt-manifest message; every writer using
+#      load_for_write_or_exit aborts rc1 byte-preserving without a traceback
+# ---------------------------------------------------------------------------
+test_non_object_record_global_rejection() {
+    local sandbox manifest target rc variant
+    for variant in str_after int_before null_only; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups/ts$sandbox/etc" "$sandbox/manifest"
+        echo "CUSTOMIZED" > "$target"
+        echo "ORIGINAL" > "$sandbox/backups/ts$sandbox/etc/demo.conf"
+        python3 - "$manifest" "$target" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, target, sb, variant = sys.argv[1:5]
+valid = {"target": target, "component": "audio", "was_existing": True,
+         "backup_path": f"{sb}/backups/ts{sb}/etc/demo.conf"}
+bad = {"str_after": "junk", "int_before": 42, "null_only": None}[variant]
+if variant == "str_after":
+    records = [valid, bad]
+elif variant == "int_before":
+    records = [bad, valid]
+else:
+    records = [bad]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_has_target "$2/etc/demo.conf" 2> "$2/has.err" > "$2/has.out" || rc=$?
+            echo "$rc" > "$2/has.rc"
+            rc=0
+            manifest_recorded_backup "$2/etc/demo.conf" > "$2/recorded.out" 2> "$2/recorded.err" || rc=$?
+            echo "$rc" > "$2/recorded.rc"
+        '
+        assert_eq "2" "$(cat "$sandbox/has.rc")" "non-dict record ($variant): manifest_has_target returns rc2"
+        assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/has.err")" "non-dict record ($variant): manifest_has_target reports the non-object record"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/has.err")" "non-dict record ($variant): manifest_has_target uses the corrupt-manifest error"
+        assert_eq "2" "$(cat "$sandbox/recorded.rc")" "non-dict record ($variant): manifest_recorded_backup returns rc2"
+        assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/recorded.err")" "non-dict record ($variant): manifest_recorded_backup reports the non-object record"
+        assert_eq "" "$(cat "$sandbox/recorded.out")" "non-dict record ($variant): manifest_recorded_backup prints no backup path"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/new.conf" "demo" "0" ""
+        ')"
+        assert_eq "1" "$rc" "non-dict record ($variant): manifest_add_entry aborts rc1"
+        assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record ($variant): manifest_add_entry reports the non-object record"
+        assert_no_match_in_files 'Traceback' "non-dict record ($variant): manifest_add_entry prints no traceback" "$sandbox/out.txt"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record ($variant): manifest_add_entry preserves the manifest"
+    done
+
+    # Presence readers must also refuse an untrustworthy manifest before a
+    # matching-record short-circuit or a live systemctl/id query: seed BOTH
+    # a valid matching service/group record and a non-object record.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": ["junk"],
+           "services": [{"name": "demo.service", "component": "demo",
+                         "was_enabled": False, "was_active": False}],
+           "groups": [{"group": "plugdev", "user": "testuser",
+                       "component": "demo", "was_member": False}]},
+          open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rc=0
+        manifest_service_record_state "demo.service" "demo" > "$2/svc.out" 2> "$2/svc.err" || rc=$?
+        echo "$rc" > "$2/svc.rc"
+        rc=0
+        manifest_group_recorded "plugdev" "testuser" "demo" > "$2/grp.out" 2> "$2/grp.err" || rc=$?
+        echo "$rc" > "$2/grp.rc"
+    '
+    assert_eq "2" "$(cat "$sandbox/svc.rc")" "non-dict record with a matching service: presence query returns rc2"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/svc.err")" "non-dict record with a matching service: presence query reports the non-object record"
+    assert_eq "2" "$(cat "$sandbox/grp.rc")" "non-dict record with a matching group: presence query returns rc2"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/grp.err")" "non-dict record with a matching group: presence query reports the non-object record"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "non-dict record with a matching service: add_service still aborts rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record with a matching service: manifest preserved"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "non-dict record with a matching group: add_group still aborts rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record with a matching group: manifest preserved"
+
+    # Every other writer entry point also rejects the non-object record.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": ["junk"], "services": [],
+           "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "non-dict record: manifest_add_service aborts rc1"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record: manifest_add_service reports the non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record: manifest_add_service preserves the manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "non-dict record: manifest_add_group aborts rc1"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record: manifest_add_group reports the non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record: manifest_add_group preserves the manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_remove_group_record "plugdev" "testuser" "demo"
+    ')"
+    assert_eq "1" "$rc" "non-dict record: manifest_remove_group_record aborts rc1"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "non-dict record: manifest_remove_group_record reports the non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "non-dict record: manifest_remove_group_record preserves the manifest"
+}
+
+# ---------------------------------------------------------------------------
+# 106. unique manifest temp writes: save_or_exit and the rollback persist
+#      use mkstemp-style temp names (legacy .tmp squat ignored), clean up
+#      temps on success/failure, preserve mode/ownership, and create fresh
+#      manifests with mode 0644
+# ---------------------------------------------------------------------------
+test_manifest_unique_temp_and_mode() {
+    local sandbox manifest target rc
+
+    # 1. fresh manifest: legacy manifest.tmp squat is ignored, mkstemp temp
+    # is cleaned up, and the new manifest gets mode 0644 even under umask 077
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    mkdir "$manifest.tmp"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        umask 077
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "1" ""
+    ')"
+    assert_eq "0" "$rc" "unique temp: save_or_exit ignores a legacy manifest.tmp squat"
+    assert_eq "644" "$(stat -c '%a' "$manifest")" "unique temp: fresh manifest has mode 0644"
+    if [ -d "$manifest.tmp" ]; then ok; else fail "unique temp: legacy manifest.tmp squat left untouched"; fi
+    rmdir "$manifest.tmp"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: no temp leftovers after fresh save_or_exit"
+
+    # 2. existing manifest mode/ownership preserved by save_or_exit
+    as_root chown 12345:12345 "$manifest"
+    as_root chmod 640 "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/other.conf" "power" "0" ""
+    ')"
+    assert_eq "0" "$rc" "unique temp: rewrite via save_or_exit succeeds"
+    assert_eq "640" "$(stat -c '%a' "$manifest")" "mode preservation: save_or_exit keeps existing manifest mode"
+    assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "ownership preservation: save_or_exit keeps existing manifest owner"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: no temp leftovers after rewrite"
+
+    # 3. save_or_exit replace failure: rc1, message, no traceback, temp cleaned
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "demo" "0" ""
+    ')"
+    assert_eq "1" "$rc" "unique temp: save_or_exit replace failure returns rc1"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "unique temp: save_or_exit replace failure is reported"
+    assert_no_match_in_files 'Traceback' "unique temp: save_or_exit replace failure prints no traceback" "$sandbox/out.txt"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "unique temp: replace guard injected the save_or_exit failure"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "unique temp: save_or_exit failure preserves the manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: save_or_exit failure cleans up the temp"
+
+    # 4. rollback persist success preserves mode/owner and cleans temp
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/demo.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/demo.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [
+    {"target": target, "component": "demo", "was_existing": True,
+     "backup_path": backup}
+], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    as_root chown 12345:12345 "$manifest"
+    as_root chmod 640 "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "unique temp: rollback persist succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "unique temp: rollback restores the original"
+    assert_eq "0" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$manifest")" "unique temp: rollback persist drops the restored record"
+    assert_eq "640" "$(stat -c '%a' "$manifest")" "mode preservation: rollback persist keeps existing manifest mode"
+    assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "ownership preservation: rollback persist keeps existing manifest owner"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: rollback persist success leaves no temp"
+
+    # 5. rollback final persist failure: temp cleaned, manifest untouched
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/demo.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/demo.conf" << 'EOF'
+import json, os, sys
+mp, target, backup = sys.argv[1:4]
+canon = os.path.normpath(os.path.join(
+    os.path.realpath(os.path.dirname(target)), os.path.basename(target)))
+json.dump({"version": "2.0", "records": [
+    {"target": target, "component": "demo", "was_existing": True,
+     "backup_path": backup, "_canonical_key": canon}
+], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "unique temp: rollback final persist replace failure returns rc1"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "unique temp: rollback final persist failure is reported"
+    assert_no_match_in_files 'Traceback' "unique temp: rollback final persist failure prints no traceback" "$sandbox/out.txt"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "unique temp: replace guard injected the rollback final persist failure"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "unique temp: rollback final persist failure preserves the manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "unique temp: rollback final persist failure cleans up the temp"
+}
+
+# ---------------------------------------------------------------------------
+# 107. manifest_add_entry mode matrix and main compatibility: omitted $5
+#      keeps legacy replace/replace-baseline behaviour for direct 4-arg
+#      callers; explicit "0" merges owners while preserving the baseline;
+#      explicit "1" refreshes the baseline while preserving owners; new
+#      records write components + _canonical_key; ownership-neutral merge
+#      skips the save (byte/inode identical)
+# ---------------------------------------------------------------------------
+test_writer_modes_and_legacy_compat() {
+    local sandbox manifest target rc inode_before inode_after first_ts first_bp
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    echo "CURRENT" > "$target"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "$2/backups/manual/original.conf"
+    ')"
+    assert_eq "0" "$rc" "#107: default 4-arg add creates a new record"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: new record writes components [audio]"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#107: new record mints _canonical_key"
+    first_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "$sandbox/backups/manual/original.conf" "$first_bp" "#107: new record records backup_path"
+    first_ts="$(manifest_record_field "$sandbox" "$target" "installed_at")"
+    if [ -n "$first_ts" ] && [ "$first_ts" != "<absent>" ]; then ok; else fail "#107: new record records installed_at"; fi
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "power" "1" "$2/backups/manual/other.conf" "0"
+    ')"
+    assert_eq "0" "$rc" "#107: explicit merge mode appends co-owner"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: merge keeps first owner in component and appends power"
+    assert_eq "$first_bp" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#107: merge preserves baseline backup_path"
+    assert_eq "$first_ts" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#107: merge preserves baseline installed_at"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#107: merge pins canonical key"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$manifest")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "power" "1" "$2/backups/manual/other.conf" "0"
+    ')"
+    assert_eq "0" "$rc" "#107: repeated explicit merge succeeds"
+    inode_after="$(stat -c '%i' "$manifest")"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#107: ownership-neutral merge leaves manifest byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#107: ownership-neutral merge does not replace the manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#107: no-op merge leaves no temp files"
+
+    as_root python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r.get("target") == target:
+        r["was_existing"] = False
+        r["backup_path"] = ""
+        r["installed_at"] = "2000-01-01 00:00:00"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "$2/backups/manual/refreshed.conf" "1"
+    ')"
+    assert_eq "0" "$rc" "#107: explicit refresh succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: refresh preserves co-owners and updates was_existing"
+    assert_eq "$sandbox/backups/manual/refreshed.conf" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#107: refresh updates backup_path"
+    if [ "$(manifest_record_field "$sandbox" "$target" "installed_at")" != "2000-01-01 00:00:00" ]; then ok; else fail "#107: refresh updates installed_at"; fi
+
+    ln -s "$sandbox/etc" "$sandbox/alias"
+    as_root python3 - "$manifest" "$target" "$sandbox/alias/demo.conf" << 'EOF'
+import json, sys
+mp, target, alias_target = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r.get("target") == target:
+        r["target"] = alias_target
+        r["backup_path"] = "/old/backup"
+        r["installed_at"] = "2000-01-01 00:00:00"
+        r.pop("_canonical_key", None)
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "$2/backups/manual/replaced.conf"
+    ')"
+    assert_eq "0" "$rc" "#107: omitted-mode 4-arg replace succeeds"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#107: omitted-mode replace keeps one record"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "target")" "#107: omitted-mode replace writes requested target spelling"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#107: omitted-mode replace mints the live canonical key"
+    assert_eq "$sandbox/backups/manual/replaced.conf" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#107: omitted-mode replace updates backup_path"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#107: omitted-mode replace retains owner list"
+}
+
+# ---------------------------------------------------------------------------
+# 108. tracked aware reinstall: co-owner merge preserves the first baseline
+#      and one backup; same-owner reinstall is an ownership-neutral no-op
+#      (byte/inode identical, no save); legacy representation is retained
+#      on all targets; components=[] normalizes to absent on rewrite
+# ---------------------------------------------------------------------------
+test_writer_merge_retain_noop() {
+    local sandbox target rc inode_before inode_after bp1
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: first install writes components [audio]"
+    bp1="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#108: first install takes one baseline backup"
+
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: same-owner reinstall leaves the manifest byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#108: same-owner reinstall skips the manifest replace"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: same-owner reinstall keeps owners unchanged"
+    assert_eq "$bp1" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#108: same-owner reinstall keeps the baseline backup_path"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#108: same-owner reinstall creates no new backup"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#108: same-owner reinstall leaves no temp files"
+
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: tracked aware install appends the co-owner"
+    assert_eq "$bp1" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#108: co-owner merge preserves baseline backup_path"
+    assert_eq "CUSTOM-A" "$(cat "$target")" "#108: co-owner registration does not modify the file"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#108: co-owner registration creates no backup"
+
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: repeated co-owner aware reinstall is byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#108: repeated co-owner aware reinstall skips replace"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: repeated co-owner adds no duplicate owner"
+
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: first-owner reinstall with co-owners is byte-identical"
+    assert_eq "$inode_before" "$inode_after" "#108: first-owner reinstall skips replace"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: first-owner reinstall keeps both owners"
+
+    # Legacy representation (no components key) retained on a non-shared
+    # target too: ownership-neutral sole-owner merge skips the save.
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": True,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    inode_before="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/legacy.conf" "audio"
+    ')"
+    assert_eq "0" "$rc" "#108: legacy same-owner reinstall succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: legacy record stays without components"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "components")" "#108: components key stays absent"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#108: legacy baseline installed_at preserved"
+    assert_eq "CUSTOM" "$(cat "$target")" "#108: legacy reinstall leaves file content unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#108: legacy ownership-neutral reinstall is byte-identical"
+    inode_after="$(stat -c '%i' "$sandbox/manifest/install-manifest.json")"
+    assert_eq "$inode_before" "$inode_after" "#108: legacy ownership-neutral reinstall skips replace"
+
+    # components=[] normalizes to absent on an actual rewrite.
+    make_sandbox sandbox
+    target="$sandbox/etc/empty.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": [],
+    "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+    "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    assert_eq '[]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: seeded components=[] record"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/empty.conf" "audio"
+    ')"
+    assert_eq "0" "$rc" "#108: same-owner aware reinstall on components=[] succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#108: components=[] normalized to absent"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "components")" "#108: components key removed by normalization"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#108: [] normalization preserves installed_at"
+    if cmp -s "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"; then
+        fail "#108: components=[] normalization should rewrite the manifest"
+    else
+        ok
+    fi
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#108: normalization leaves no temp files"
+}
+
+# ---------------------------------------------------------------------------
+# 109. require-existing writer contract: absent manifest stays absent and
+#      untracked target returns rc3 before any write; tracked target merges
+#      rc0; other writer failures map to rc1 (not rc3)
+# ---------------------------------------------------------------------------
+test_writer_require_existing() {
+    local sandbox manifest target rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/target.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#109: require-existing on absent manifest returns rc3"
+    if [ ! -e "$manifest" ]; then ok; else fail "#109: require-existing absent manifest creates no manifest file"; fi
+    assert_contains "require-existing" "$(cat "$sandbox/out.txt")" "#109: require-existing refusal names the contract"
+
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/user.conf" "graphics" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#109: require-existing untracked target returns rc3"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: require-existing untracked refusal preserves the manifest"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#109: require-existing untracked refusal creates no record"
+
+    python3 - "$manifest" "$sandbox/etc/shared.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio"],
+    "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+    "backup_path": "/old/backup"
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0" "1"
+    ')"
+    assert_eq "0" "$rc" "#109: require-existing tracked target merges rc0"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "#109: require-existing tracked target appends owner"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$sandbox/etc/shared.conf" "installed_at")" "#109: require-existing merge preserves baseline installed_at"
+
+    printf '{bad json\n' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "1" "$rc" "#109: corrupt manifest with require-existing maps to rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: corrupt manifest refusal preserves bytes"
+
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","components":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox/etc/target.conf" > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "1" "$rc" "#109: malformed matching record with require-existing maps to rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: malformed matching refusal preserves bytes"
+
+    printf '{"version":"2.0","records":[{"target":"%s","component":"audio","was_existing":true,"backup_path":""},{"target":"%s","component":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox/etc/target.conf" "$sandbox/etc/target.conf" > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/target.conf" "demo" "0" "" "0" "1"
+    ')"
+    assert_eq "1" "$rc" "#109: duplicate valid records with require-existing map to rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#109: duplicate valid refusal preserves bytes"
+}
+
+# ---------------------------------------------------------------------------
+# 110. force refresh: aware force preserves co-owners and updates baseline;
+#      force by a non-owner appends the caller; legacy records stay legacy
+#      while the baseline is refreshed; force on untracked creates a fresh
+#      components-bearing record
+# ---------------------------------------------------------------------------
+test_writer_force_refresh_preserves_owners() {
+    local sandbox target rc bp1 bp2 bp3
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    bp1="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: co-owner install recorded"
+
+    as_root python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r.get("target") == target:
+        r["installed_at"] = "2000-01-01 00:00:00"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    echo "V2" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio" 1
+    ')"
+    assert_eq "0" "$rc" "#110: force refresh succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: force refresh preserves co-owners"
+    bp2="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ -f "$bp2" ]; then ok; else fail "#110: force refresh records a new backup path ($bp2)"; fi
+    assert_eq "V2" "$(cat "$bp2" 2> /dev/null || true)" "#110: force refresh baseline backup holds V2"
+    assert_eq "2" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#110: force refresh keeps both backups on disk"
+    if [ "$(manifest_record_field "$sandbox" "$target" "installed_at")" != "2000-01-01 00:00:00" ]; then ok; else fail "#110: force refresh updates installed_at"; fi
+
+    echo "V3" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "graphics" 1
+    ')"
+    assert_eq "0" "$rc" "#110: force refresh by non-owner succeeds"
+    assert_eq '["audio", "power", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: force refresh by non-owner appends caller and preserves owners"
+    bp3="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$bp3" ] && [ "$bp3" != "$bp2" ] && [ "$(cat "$bp3" 2> /dev/null || true)" = "V3" ]; then ok; else fail "#110: force refresh by non-owner updates baseline to V3"; fi
+    assert_eq "3" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#110: force refresh by non-owner keeps three backups"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#110: force refresh leaves no temp files"
+
+    # legacy record force refresh retains legacy representation, refreshes baseline
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-LEGACY" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": False,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/legacy.conf" "audio" 1
+    ')"
+    assert_eq "0" "$rc" "#110: legacy force refresh succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: legacy force refresh retains legacy components and refreshes was_existing"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "components")" "#110: legacy force refresh keeps components absent"
+    local legacy_bp
+    legacy_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$legacy_bp" ] && [ -f "$legacy_bp" ] && [ "$(cat "$legacy_bp")" = "CUSTOM-LEGACY" ]; then ok; else fail "#110: legacy force refresh records backup of current file"; fi
+    if [ "$(manifest_record_field "$sandbox" "$target" "installed_at")" != "2024-01-01 00:00:00" ]; then ok; else fail "#110: legacy force refresh updates installed_at"; fi
+
+    # force on an untracked target creates a fresh components-bearing record
+    make_sandbox sandbox
+    target="$sandbox/etc/fresh.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "FRESH" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/fresh.conf" "demo" 1
+    ')"
+    assert_eq "0" "$rc" "#110: force on untracked target succeeds"
+    assert_eq '["demo"]|demo|True' "$(manifest_shared_summary "$sandbox" "$target")" "#110: force on untracked writes components [demo]"
+    assert_eq "$target" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#110: force on untracked mints canonical key"
+    local fresh_bp
+    fresh_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    if [ -n "$fresh_bp" ] && [ -f "$fresh_bp" ] && [ "$(cat "$fresh_bp")" = "FRESH" ]; then ok; else fail "#110: force on untracked backs up current file"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 111. register_dependency_if_tracked contract: tracked rc0 merge,
+#      already-owner rc0 no-op skip, usage rc4, write failure rc3,
+#      untracked rc1 no record, vanish-in-window rc1 (require-existing
+#      rc3), matching malformed/non-dict rc2, unrelated malformed
+#      preserved, tracked-but-missing file pure manifest merge, dry-run
+#      preview semantics (tracked 0/untracked 1/corrupt 2, no mutation),
+#      and direct require-existing absent-manifest rc3 with no file
+# ---------------------------------------------------------------------------
+test_register_dependency_if_tracked_matrix() {
+    local sandbox manifest target rc baseline_bp bad
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM" > "$target"
+    baseline_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: helper tracked setup has one record"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: tracked registration returns rc0"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: tracked registration appends co-owner"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: tracked registration keeps one record"
+    assert_eq "CUSTOM" "$(cat "$target")" "#111: tracked registration leaves file content unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: tracked registration creates no backup"
+    assert_eq "$baseline_bp" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#111: tracked registration preserves baseline backup_path"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "audio"
+    ')"
+    assert_eq "0" "$rc" "#111: already-owner registration returns rc0"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: already-owner adds no duplicate"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: already-owner registration is a no-op byte-identical skip"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" ""
+    ')"
+    assert_eq "4" "$rc" "#111: empty component returns rc4"
+    assert_contains "Usage: register_dependency_if_tracked" "$(cat "$sandbox/out.txt")" "#111: empty component logs usage"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: empty component leaves manifest unchanged"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "" "graphics"
+    ')"
+    assert_eq "4" "$rc" "#111: empty target returns rc4"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: empty target leaves manifest unchanged"
+
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "python3" ]; then
+    echo "Error: corrupt install manifest: simulated manifest write failure" >&2
+    exit 1
+fi
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "power"
+    ')"
+    assert_eq "3" "$rc" "#111: tracked write failure returns rc3"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: write failure leaves owners unchanged"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: write failure leaves manifest byte-identical"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: write failure does not add a backup"
+    assert_eq "1" "$(grep -c 'simulated manifest write failure' "$sandbox/out.txt")" "#111: write failure logs the writer error once"
+    assert_eq "0" "$(grep -c 'Failed to register component' "$sandbox/out.txt" || true)" "#111: helper adds no duplicate log line"
+
+    echo "CUSTOM-USER" > "$sandbox/etc/user.conf"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/user.conf" "graphics" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#111: direct require-existing untracked returns rc3"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: direct require-existing untracked preserves manifest"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: direct require-existing untracked adds no record"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/user.conf")" "#111: direct require-existing untracked creates no target record"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0" "1"
+    ')"
+    assert_eq "0" "$rc" "#111: direct require-existing tracked returns rc0"
+    assert_eq '["audio", "graphics", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: direct require-existing tracked merges co-owner"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: direct require-existing tracked keeps one record"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-USER" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "graphics" "0" "" "0" "1"
+    ')"
+    assert_eq "3" "$rc" "#111: require-existing on absent manifest returns rc3"
+    if [ ! -f "$manifest" ]; then ok; else fail "#111: require-existing on absent manifest creates no manifest"; fi
+
+    # vanish-in-window: stub removes the record before the real writer runs
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM" > "$target"
+    as_root chmod 666 "$manifest"
+    cat > "$sandbox/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = "python3" ]; then
+    python3 -c '
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+d["records"] = [r for r in d.get("records", []) if not (isinstance(r, dict) and r.get("target") == target)]
+json.dump(d, open(mp, "w"), indent=2)
+' "${4:-}" "${5:-}"
+fi
+exec "$@"
+EOF
+    chmod +x "$sandbox/stub/sudo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "1" "$rc" "#111: vanish-in-window returns rc1"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#111: vanish-in-window creates no new record"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#111: vanish-in-window record count stays 0"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: vanish-in-window creates no new backup"
+    assert_eq "CUSTOM" "$(cat "$target")" "#111: vanish-in-window leaves file content unchanged"
+    assert_contains "require-existing" "$(cat "$sandbox/out.txt")" "#111: vanish-in-window logs the require-existing refusal"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-USER" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "1" "$rc" "#111: untracked target returns rc1"
+    assert_eq "CUSTOM-USER" "$(cat "$target")" "#111: untracked target file untouched"
+    if [ ! -f "$manifest" ]; then ok; else fail "#111: untracked target creates no manifest"; fi
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        set -e
+        rc=0
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics" || rc=$?
+        echo "survived-$rc"
+    ')"
+    assert_eq "0" "$rc" "#111: set -e caller capture survives untracked no-op"
+    assert_contains "survived-1" "$(cat "$sandbox/out.txt")" "#111: set -e caller captures rc1"
+
+    for bad in '"power"' '[""]'; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOMIZED" > "$target"
+        printf '{"version":"2.0","records":[{"target":"%s","component":"audio","components":%s,"was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$target" "$bad" > "$manifest"
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            register_dependency_if_tracked "$2/etc/shared.conf" "power"
+        ')"
+        assert_eq "2" "$rc" "#111: matching malformed components $bad returns rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: matching malformed components $bad preserves manifest"
+        assert_eq "1" "$(manifest_record_count "$sandbox")" "#111: matching malformed components $bad keeps record count"
+        assert_eq "0" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: matching malformed components $bad creates no backup"
+    done
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    as_root python3 - "$manifest" "$sandbox/etc/unrelated.conf" << 'EOF'
+import json, sys
+mp, unrelated = sys.argv[1:3]
+d = json.load(open(mp))
+d["records"].append({"target": unrelated, "component": "audio", "components": "power", "was_existing": True, "backup_path": ""})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    echo "CUSTOM" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: unrelated malformed components does not block registration"
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: unrelated malformed registration appends owner"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#111: unrelated malformed registration keeps record count"
+    assert_eq "CUSTOM" "$(cat "$target")" "#111: unrelated malformed registration leaves file unchanged"
+    assert_eq '"power"|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/unrelated.conf")" "#111: unrelated malformed record preserved"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    baseline_bp="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    rm "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: tracked-but-missing registration returns rc0"
+    if [ ! -e "$target" ]; then ok; else fail "#111: tracked-but-missing registration does not recreate target"; fi
+    assert_eq '["audio", "graphics"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: tracked-but-missing appends owner, preserves baseline"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: tracked-but-missing creates no backup"
+    assert_eq "$baseline_bp" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#111: tracked-but-missing preserves baseline backup_path"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": ["audio"], "was_existing": True, "backup_path": ""},
+    123,
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "2" "$rc" "#111: non-object record returns rc2"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: non-object record preserves manifest"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM" > "$target"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "0" "$rc" "#111: dry-run tracked returns rc0 preview"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: dry-run tracked leaves manifest byte-identical"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#111: dry-run tracked does not add owner"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: dry-run tracked creates no backup"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/other.conf" "graphics"
+    ')"
+    assert_eq "1" "$rc" "#111: dry-run untracked returns rc1"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: dry-run untracked leaves manifest byte-identical"
+
+    as_root python3 - "$manifest" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"][0]["components"] = "graphics"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+    ')"
+    assert_eq "2" "$rc" "#111: dry-run corrupt-for-target returns rc2"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#111: dry-run corrupt-for-target leaves manifest byte-identical"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#111: dry-run corrupt-for-target creates no backup"
+}
+
+# ---------------------------------------------------------------------------
+# 112. manifest_has_service presence query: matching name+component rc0,
+#      absent/no match/other component rc1, corrupt/unreadable/non-list
+#      services/non-object records rc2, non-dict service siblings skipped
+#      and tolerated, read-only byte-preserving, dry-run warns downgraded
+# ---------------------------------------------------------------------------
+test_manifest_has_service_presence() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: absent manifest has no service record (rc1)"
+
+    printf '{"version":"2.0","records":[],"services":[],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: untracked service is absent (rc1)"
+
+    printf '{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}],"groups":[]}' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "#112: matching name+component found (rc0)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#112: query leaves manifest byte-identical"
+
+    printf '{"version":"2.0","records":[],"services":[{"name":"demo.service","component":"graphics","was_enabled":false,"was_active":false}],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: same name with different component is absent (rc1)"
+
+    printf '{"version":"2.0","records":[],"services":["legacy",{"name":"demo.service","component":"demo"}],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "#112: non-dict service sibling skipped, matching dict found (rc0)"
+
+    printf '{"version":"2.0","records":[],"services":["legacy"],"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#112: non-dict service entries alone tolerated as absent (rc1)"
+
+    printf '{"version":"2.0","records":["junk"],"services":[{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false}],"groups":[]}' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: non-object record globally corrupts presence query (rc2)"
+    assert_contains '"records" entry is not a JSON object' "$(cat "$sandbox/out.txt")" "#112: non-object record reported by manifest_has_service"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#112: corrupt query leaves manifest unchanged"
+
+    printf '{invalid json\n' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: corrupt JSON is distinct from absent (rc2)"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#112: corrupt JSON reported on stderr"
+
+    printf '{"version":"2.0","records":[],"services":{},"groups":[]}' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: non-list services is corrupt (rc2)"
+
+    printf '[]\n' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: non-object top level is corrupt (rc2)"
+
+    printf '#!/usr/bin/env bash\nexit 3\n' > "$sandbox/stub/python3"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
+    chmod +x "$sandbox/stub/python3" "$sandbox/stub/sudo"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: python rc3 unreadable maps to rc2"
+    assert_contains "Unreadable install manifest" "$(cat "$sandbox/out.txt")" "#112: unreadable manifest reported as permission problem"
+
+    printf '{invalid json\n' > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        manifest_has_service "demo.service" "demo"
+    ')"
+    assert_eq "2" "$rc" "#112: dry-run corrupt manifest still returns rc2"
+    assert_contains "dry-run preview only" "$(cat "$sandbox/out.txt")" "#112: dry-run corrupt warning is downgraded"
+}
+
+# ---------------------------------------------------------------------------
+# 113. service/group writers globally validate record components shape and
+#      first-owner consistency: invalid components anywhere (or non-object
+#      records) abort both writers rc1 byte-preserving; a valid manifest
+#      with an unrelated malformed dict lacking components still records
+#      service and group
+# ---------------------------------------------------------------------------
+test_service_group_global_components_validation() {
+    local sandbox manifest rc bad
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+
+    for bad in '"power"' '[""]' '["power"]'; do
+        printf '{"version":"2.0","records":[{"target":"%s/etc/demo.conf","component":"audio","components":%s,"was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox" "$bad" > "$manifest"
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_add_service "demo.service" "demo"
+        ')"
+        assert_eq "1" "$rc" "#113: manifest_add_service aborts on invalid components $bad"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: service writer reports invalid components $bad"
+        if [ "$bad" = '["power"]' ]; then
+            assert_contains "first owner does not match legacy component" "$(cat "$sandbox/out.txt")" "#113: service writer reports first-owner mismatch $bad"
+        fi
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: service writer preserves manifest on invalid components $bad"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            manifest_add_group "plugdev" "testuser" "demo" "0"
+        ')"
+        assert_eq "1" "$rc" "#113: manifest_add_group aborts on invalid components $bad"
+        assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#113: group writer reports invalid components $bad"
+        if [ "$bad" = '["power"]' ]; then
+            assert_contains "first owner does not match legacy component" "$(cat "$sandbox/out.txt")" "#113: group writer reports first-owner mismatch $bad"
+        fi
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: group writer preserves manifest on invalid components $bad"
+    done
+
+    printf '{"version":"2.0","records":["bogus"],"services":[],"groups":[]}' > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#113: manifest_add_service aborts on non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: service writer preserves manifest on non-object record"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "#113: manifest_add_group aborts on non-object record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#113: group writer preserves manifest on non-object record"
+
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/demo.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True, "backup_path": ""},
+    {"target": 123, "component": "other", "was_existing": True},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []},
+          open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "0" "$rc" "#113: valid manifest still records the service"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$manifest")" "#113: service record written"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "testuser" "demo" "0"
+    ')"
+    assert_eq "0" "$rc" "#113: valid manifest still records the group"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "#113: group record written"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/demo.conf")" "#113: valid components-bearing record preserved"
+    assert_eq "123" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][1]["target"])' "$manifest")" "#113: unrelated malformed dict preserved by service/group writers"
+    assert_eq "False False" "$(python3 -c 'import json,sys; s=json.load(open(sys.argv[1]))["services"][0]; print(s["was_enabled"], s["was_active"])' "$manifest")" "#113: service writer recorded captured boolean state"
+}
+
+# ---------------------------------------------------------------------------
+# 114. scoped components validation for the file writer: an unrelated
+#      malformed record (including no-target/123-target dicts) is tolerated
+#      by readers and preserved verbatim by innocent writes; a matching
+#      malformed target or duplicate good+malformed target pair refuses
+#      byte-identically while innocent writes in the same manifest succeed
+# ---------------------------------------------------------------------------
+test_writer_scoped_validation_preservation() {
+    local sandbox manifest target rc order preserved expected
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL-A" > "$sandbox/etc/shared.conf"
+    echo "ORIGINAL-F" > "$sandbox/etc/fresh.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/unrelated.conf", "component": "audio",
+     "components": "power", "was_existing": True, "backup_path": ""},
+    {"target": f"{sb}/etc/shared.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True, "backup_path": ""},
+    {"target": 123, "component": "other", "was_existing": True},
+    {"component": "audio", "components": "power",
+     "was_existing": True, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records,
+           "services": ["bogus"], "groups": [123]}, open(mp, "w"), indent=2)
+EOF
+    expected="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_target "$2/etc/innocent.conf"
+    ')"
+    assert_eq "1" "$rc" "#114: innocent untracked target is absent despite unrelated malformed components"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_has_target "$2/etc/shared.conf"
+    ')"
+    assert_eq "0" "$rc" "#114: tracked innocent target found despite unrelated malformed components"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/added.conf" "demo" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#114: file writer adds innocent target despite unrelated malformed components"
+    assert_eq '["demo"]|demo|False' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/added.conf")" "#114: innocent untracked target recorded"
+    assert_eq "5" "$(manifest_record_count "$sandbox")" "#114: record count after innocent add"
+    preserved="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+    assert_eq "$expected" "$preserved" "#114: unrelated malformed records/services/groups preserved after innocent add"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    ')"
+    assert_eq "0" "$rc" "#114: aware install on innocent tracked target succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "#114: matching target gets co-owner appended"
+    assert_eq "5" "$(manifest_record_count "$sandbox")" "#114: record count unchanged after co-owner install"
+    preserved="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+    assert_eq "$expected" "$preserved" "#114: unrelated malformed preserved after innocent co-owner write"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/fresh.conf" "demo"
+    ')"
+    assert_eq "0" "$rc" "#114: aware install for innocent untracked target succeeds"
+    assert_eq '["demo"]|demo|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/fresh.conf")" "#114: innocent untracked target recorded by aware install"
+    assert_eq "6" "$(manifest_record_count "$sandbox")" "#114: record count after aware untracked install"
+    preserved="$(
+        python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+d = json.load(open(mp))
+recs = d.get("records", [])
+proj = {
+    "unrelated": [r for r in recs if isinstance(r, dict) and r.get("target") == f"{sb}/etc/unrelated.conf"],
+    "no_target": [r for r in recs if isinstance(r, dict) and "target" not in r],
+    "int_target": [r for r in recs if isinstance(r, dict) and r.get("target") == 123],
+    "services": d.get("services"),
+    "groups": d.get("groups"),
+}
+print(json.dumps(proj, sort_keys=True))
+EOF
+    )"
+    assert_eq "$expected" "$preserved" "#114: unrelated malformed preserved after aware untracked install"
+
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOMIZED" > "$sandbox/etc/shared.conf"
+    printf '{"version":"2.0","records":[{"target":"%s/etc/shared.conf","component":"audio","components":"power","was_existing":true,"backup_path":""}],"services":[],"groups":[]}' "$sandbox" > "$manifest"
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0"
+    ')"
+    assert_eq "1" "$rc" "#114: matching malformed components writer refuses rc1"
+    assert_contains "is malformed; refusing to overwrite" "$(cat "$sandbox/out.txt")" "#114: matching malformed refusal reports malformed match"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: matching malformed refusal preserves manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#114: aware install aborts on matching malformed components (rc=$rc)"; fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: aware abort preserves manifest"
+    assert_eq "0" "$(find "$sandbox/backups" \( -type f -o -type l \) 2> /dev/null | wc -l)" "#114: aware abort creates no backup"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        register_dependency_if_tracked "$2/etc/shared.conf" "power"
+    ')"
+    assert_eq "2" "$rc" "#114: helper returns rc2 on matching malformed components"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: helper refusal preserves manifest"
+
+    for order in good-first malformed-first; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOMIZED" > "$target"
+        python3 - "$manifest" "$target" "$order" << 'EOF'
+import json, sys
+mp, shared, order = sys.argv[1:4]
+good = {"target": shared, "component": "audio", "components": ["audio"],
+        "was_existing": True, "backup_path": ""}
+bad = {"target": shared, "component": "audio", "components": "power",
+       "was_existing": True, "backup_path": ""}
+records = [good, bad] if order == "good-first" else [bad, good]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_has_target "$2/etc/shared.conf"
+        ')"
+        assert_eq "2" "$rc" "#114: duplicate good+malformed ($order) manifest_has_target is corrupt"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "power" "0" "" "0"
+        ')"
+        assert_eq "1" "$rc" "#114: duplicate good+malformed ($order) writer refuses"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: duplicate good+malformed ($order) writer preserves manifest"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            register_dependency_if_tracked "$2/etc/shared.conf" "power"
+        ')"
+        assert_eq "2" "$rc" "#114: duplicate good+malformed ($order) helper returns rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#114: duplicate good+malformed ($order) helper preserves manifest"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/innocent.conf" "demo" "0" "" "0"
+        ')"
+        assert_eq "0" "$rc" "#114: duplicate good+malformed ($order) innocent writer succeeds"
+        assert_eq "3" "$(manifest_record_count "$sandbox")" "#114: duplicate good+malformed ($order) record count after innocent add"
+        local state
+        state="$(
+            python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, shared = sys.argv[1:3]
+d = json.load(open(mp))
+recs = [r for r in d["records"] if isinstance(r, dict) and r.get("target") == shared]
+print(len(d["records"]), len(recs), json.dumps([r.get("components") for r in recs]))
+EOF
+        )"
+        if [ "$order" = "good-first" ]; then
+            assert_eq '3 2 [["audio"], "power"]' "$state" "#114: good-first duplicate records preserved verbatim after innocent add"
+        else
+            assert_eq '3 2 ["power", ["audio"]]' "$state" "#114: malformed-first duplicate records preserved verbatim after innocent add"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 115. legacy writer shapes: duplicate owner lists normalize on merge,
+#      empty-caller explicit merge retains legacy byte-identically, new
+#      owner materializes explicit components preserving baseline, [] shape
+#      normalizes to absent, canonical alias merge pins target/_canonical_key
+# ---------------------------------------------------------------------------
+test_writer_legacy_shapes_dedup_and_alias() {
+    local sandbox manifest rc target
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    ln -s "$sandbox/etc" "$sandbox/alias"
+    echo "CUSTOM" > "$sandbox/etc/shared.conf"
+    local dup_target="$sandbox/etc/dup.conf"
+    local legacy_target="$sandbox/etc/legacy.conf"
+    local empty_target="$sandbox/etc/empty.conf"
+    local alias_target="$sandbox/alias/shared.conf"
+    local real_target="$sandbox/etc/shared.conf"
+    local legacy2_target="$sandbox/etc/legacy2.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/dup.conf", "component": "audio",
+     "components": ["audio", "audio", "power", "audio"],
+     "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": f"{sb}/etc/legacy.conf", "component": "audio",
+     "was_existing": False, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": f"{sb}/etc/empty.conf", "component": "audio", "components": [],
+     "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": f"{sb}/alias/shared.conf", "component": "audio",
+     "components": ["audio"], "was_existing": True,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": "/old/backup"},
+    {"target": f"{sb}/etc/legacy2.conf", "component": "audio",
+     "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": "/old/backup2"},
+]
+json.dump({"version": "2.0", "records": records, "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/dup.conf" "audio" "1" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: duplicate-owner merge succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$dup_target")" "#115: duplicate owners normalized on rewrite"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$dup_target" "installed_at")" "#115: dedup rewrite preserves baseline installed_at"
+
+    cp "$manifest" "$sandbox/manifest.before"
+    local inode_before inode_after
+    inode_before="$(stat -c '%i' "$manifest")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/legacy.conf" "" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: empty-caller explicit merge succeeds"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$legacy_target")" "#115: empty-caller merge retains legacy representation"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#115: empty-caller merge skip leaves manifest byte-identical"
+    inode_after="$(stat -c '%i' "$manifest")"
+    assert_eq "$inode_before" "$inode_after" "#115: empty-caller merge skip does not replace manifest"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/legacy.conf" "power" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: legacy record accepts new co-owner"
+    assert_eq '["audio", "power"]|audio|False' "$(manifest_shared_summary "$sandbox" "$legacy_target")" "#115: legacy co-owner materializes explicit list"
+    assert_eq "$legacy_target" "$(manifest_record_field "$sandbox" "$legacy_target" "_canonical_key")" "#115: legacy co-owner append pins canonical key"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$legacy_target" "installed_at")" "#115: legacy co-owner append preserves installed_at"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$legacy_target" "backup_path")" "#115: legacy co-owner append preserves backup_path"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/empty.conf" "audio" "1" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: empty components explicit merge succeeds"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$empty_target")" "#115: components=[] normalizes to absent on merge"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$empty_target" "components")" "#115: components key absent after [] normalization"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$empty_target" "_canonical_key")" "#115: ownership-neutral [] normalization does not mint baseline"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/shared.conf" "power" "1" "/new/backup" "0"
+    ')"
+    assert_eq "0" "$rc" "#115: canonical alias merge succeeds"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$real_target")" "#115: alias merge appends owner on matched record"
+    assert_eq "$real_target" "$(manifest_record_field "$sandbox" "$real_target" "_canonical_key")" "#115: alias merge pins live canonical key"
+    assert_eq "/old/backup" "$(manifest_record_field "$sandbox" "$real_target" "backup_path")" "#115: alias merge preserves baseline backup_path"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$real_target" "installed_at")" "#115: alias merge preserves baseline installed_at"
+    assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(1 for r in d.get("records",[]) if isinstance(r,dict) and r.get("target")==sys.argv[2]))' "$manifest" "$alias_target")" "#115: alias spelling replaced by pinned target"
+    assert_eq "5" "$(manifest_record_count "$sandbox")" "#115: alias merge keeps record count"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/legacy2.conf" "audio" "0" ""
+    ')"
+    assert_eq "0" "$rc" "#115: omitted-mode 4-arg rewrite of legacy record succeeds"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$legacy2_target")" "#115: omitted-mode rewrite retains legacy components absent"
+    assert_eq "$legacy2_target" "$(manifest_record_field "$sandbox" "$legacy2_target" "_canonical_key")" "#115: omitted-mode rewrite mints canonical key"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$legacy2_target" "backup_path")" "#115: omitted-mode rewrite updates backup_path"
+}
+
+# ---------------------------------------------------------------------------
+# 116. duplicate valid records for one target (same spelling or alias pair)
+#      are corrupt state: readers rc2, writer modes refuse rc1
+#      byte-identically without dedup/collapse, helper rc2, validate rc2;
+#      an unrelated innocent write still succeeds and preserves both
+# ---------------------------------------------------------------------------
+test_duplicate_valid_records_refusal() {
+    local sandbox manifest target rc variant
+    for variant in same alias; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/shared.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        if [ "$variant" = "alias" ]; then
+            ln -s "$sandbox/etc" "$sandbox/alias"
+        fi
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+first = {"target": f"{sb}/etc/shared.conf", "component": "audio",
+         "components": ["audio"], "was_existing": True,
+         "backup_path": f"{sb}/backups/first/shared.conf"}
+second_target = (f"{sb}/alias/shared.conf" if variant == "alias"
+                 else f"{sb}/etc/shared.conf")
+second = {"target": second_target, "component": "power",
+          "components": ["power"], "was_existing": True,
+          "backup_path": f"{sb}/backups/second/shared.conf"}
+json.dump({"version": "2.0", "records": [first, second], "services": [],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_has_target "$2/etc/shared.conf"
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) manifest_has_target rc2"
+        assert_contains "duplicate valid records" "$(cat "$sandbox/out.txt")" "#116: duplicate valid records ($variant) reader reports duplicate"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_recorded_backup "$2/etc/shared.conf"
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) manifest_recorded_backup rc2"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "graphics" "1" "" "0"
+        ')"
+        assert_eq "1" "$rc" "#116: duplicate valid records ($variant) merge writer refuses rc1"
+        assert_contains "duplicate valid records" "$(cat "$sandbox/out.txt")" "#116: duplicate valid records ($variant) writer reports duplicate"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) merge refusal byte-identical"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "graphics" "1" "" "1"
+        ')"
+        assert_eq "1" "$rc" "#116: duplicate valid records ($variant) refresh writer refuses rc1"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) refresh refusal byte-identical"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/shared.conf" "graphics" "1" ""
+        ')"
+        assert_eq "1" "$rc" "#116: duplicate valid records ($variant) legacy 4-arg writer refuses rc1"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) legacy refusal byte-identical"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            register_dependency_if_tracked "$2/etc/shared.conf" "graphics"
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) helper returns rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) helper preserves manifest"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_validate
+        ')"
+        assert_eq "2" "$rc" "#116: duplicate valid records ($variant) validate rc2"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#116: duplicate valid records ($variant) validate leaves manifest unchanged"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#116: duplicate valid records ($variant) not deduplicated by refusals"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_entry "$2/etc/innocent.conf" "demo" "0" "" "0"
+        ')"
+        assert_eq "0" "$rc" "#116: duplicate valid records ($variant) unrelated writer succeeds"
+        assert_eq "3" "$(manifest_record_count "$sandbox")" "#116: duplicate valid records ($variant) unrelated add keeps both duplicates"
+        local state
+        state="$(
+            python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+recs = [r for r in d["records"] if isinstance(r, dict)
+        and r.get("target") in (target, mp.split("/manifest/")[0] + "/alias/shared.conf")]
+print(len(recs), json.dumps([r.get("component") for r in recs]),
+      json.dumps([r.get("components") for r in recs]),
+      json.dumps([r.get("backup_path") for r in recs]))
+EOF
+        )"
+        if [ "$variant" = "same" ]; then
+            assert_eq "2 [\"audio\", \"power\"] [[\"audio\"], [\"power\"]] [\"$sandbox/backups/first/shared.conf\", \"$sandbox/backups/second/shared.conf\"]" "$state" "#116: same-spelling duplicate records preserved verbatim"
+        else
+            assert_eq "2 [\"audio\", \"power\"] [[\"audio\"], [\"power\"]] [\"$sandbox/backups/first/shared.conf\", \"$sandbox/backups/second/shared.conf\"]" "$state" "#116: alias duplicate records preserved verbatim"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 117. Service/group writer global ownership preflight: a manifest with a
+#      valid matching record AND an unrelated malformed or contradictory
+#      components record must abort rc1 byte-preserving BEFORE the
+#      first-wins probe returns 0 and before any live systemctl/id query.
+# ---------------------------------------------------------------------------
+test_service_group_global_preflight_before_queries() {
+    local sandbox manifest rc bad
+    for bad in '"power"' '["power"]'; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/manifest" "$sandbox/stub"
+        install_systemctl_state_stub "$sandbox"
+        python3 - "$manifest" "$sandbox" "$bad" << 'EOF'
+import json, sys
+mp, sb, bad = sys.argv[1:4]
+json.dump({
+    "version": "2.0",
+    "records": [{"target": f"{sb}/etc/unrelated.conf", "component": "audio",
+                 "components": json.loads(bad), "was_existing": True, "backup_path": ""}],
+    "services": [{"name": "demo.service", "component": "demo",
+                  "was_enabled": False, "was_active": False}],
+    "groups": [{"group": "plugdev", "user": "testuser",
+                "component": "demo", "was_member": False}],
+}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        : > "$sandbox/stub/calls.log"
+
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            export STUB_SYSTEMCTL_LOG="$2/stub/calls.log"
+            source "$1/lib/backup.sh"
+            manifest_add_service "demo.service" "demo"
+        ')"
+        assert_eq "1" "$rc" "#117: add_service refuses rc1 for invalid components $bad"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_service preserves the manifest ($bad)"
+        if ! grep -qE '^(is-enabled|is-active|cat)( |$)' "$sandbox/stub/calls.log" 2> /dev/null; then ok; else fail "#117: add_service performs no live systemctl query before the preflight abort ($bad)"; fi
+
+        : > "$sandbox/stub/calls.log"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            manifest_add_group "plugdev" "testuser" "demo" "0"
+        ')"
+        assert_eq "1" "$rc" "#117: add_group refuses rc1 for invalid components $bad"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#117: add_group preserves the manifest ($bad)"
+        if [ ! -s "$sandbox/stub/calls.log" ]; then ok; else fail "#117: add_group performs no live queries before the preflight abort ($bad)"; fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# Shared-ownership rollback / legacy materialization test helpers (#118+)
+# ---------------------------------------------------------------------------
+manifest_entry_count() {
+    # $1=sandbox $2=entry list key (records|services|groups)
+    python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get(sys.argv[2], [])))' \
+        "$1/manifest/install-manifest.json" "$2"
+}
+
+canonical_target_key() {
+    python3 -c 'import os,sys
+s = sys.argv[1].rstrip("/") or "/"
+base = os.path.basename(s)
+print(os.path.normpath(os.path.join(os.path.realpath(os.path.dirname(s) or "."), base)))' "$1"
+}
+
+legacy_shared_target_path() {
+    # $1=sandbox $2=kind (wp|modprobe); prints the sandbox shared target
+    if [ "$2" = "modprobe" ]; then
+        printf '%s/etc/modprobe.d/99-hp-chell-power.conf' "$1"
+    else
+        printf '%s/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf' "$1"
+    fi
+}
+
+legacy_shared_backup_path() {
+    # $1=sandbox $2=kind (wp|modprobe); prints the manual baseline backup
+    if [ "$2" = "modprobe" ]; then
+        printf '%s/backups/manual/99-hp-chell-power.conf' "$1"
+    else
+        printf '%s/backups/manual/50-disable-suspend.conf' "$1"
+    fi
+}
+
+seed_legacy_shared_case() {
+    # $1=sandbox $2=kind (wp|modprobe) $3=legacy_owner $4=was_existing
+    # (true|false) $5=evidence_component ("" = no evidence) $6=evidence_target
+    # [$7=evidence_mode: record|service|group, default record]. Writes the
+    # current shared file, a manual ORIGINAL backup when was_existing is
+    # true, and a hand-written legacy manifest (no "components" key).
+    local sandbox="$1" kind="$2" owner="$3" was_existing="$4"
+    local evidence_comp="${5:-}" evidence_target="${6:-}" evidence_mode="${7:-record}"
+    local target backup_path backup_record
+    target="$(legacy_shared_target_path "$sandbox" "$kind")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "$kind")"
+    mkdir -p "$(dirname "$target")" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'CUSTOM-SHARED\n' > "$target"
+    backup_record=""
+    if [ "$was_existing" = "true" ]; then
+        printf 'ORIGINAL\n' > "$backup_path"
+        backup_record="$backup_path"
+    fi
+    if [ "$evidence_mode" = "record" ] && [ -n "$evidence_comp" ] && [ -n "$evidence_target" ]; then
+        mkdir -p "$(dirname "$evidence_target")"
+        printf 'CUSTOM-EVIDENCE\n' > "$evidence_target"
+    fi
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$owner" "$was_existing" "$backup_record" "$evidence_comp" "$evidence_target" "$evidence_mode" << 'EOF'
+import json, sys
+mp, target, owner, was_existing, backup_path, evidence_comp, evidence_target, evidence_mode = sys.argv[1:9]
+installed_at = "2024-01-01 00:00:00"
+records = [{
+    "target": target, "component": owner,
+    "was_existing": was_existing == "true",
+    "installed_at": installed_at, "backup_path": backup_path
+}]
+services = []
+groups = []
+if evidence_comp:
+    if evidence_mode == "service":
+        services.append({
+            "name": evidence_target or "demo-evidence.service",
+            "component": evidence_comp, "was_enabled": True, "was_active": False
+        })
+    elif evidence_mode == "group":
+        groups.append({
+            "group": evidence_target or "plugdev", "user": "testuser",
+            "component": evidence_comp, "was_member": False
+        })
+    elif evidence_target:
+        records.append({
+            "target": evidence_target, "component": evidence_comp,
+            "was_existing": False, "installed_at": installed_at, "backup_path": ""
+        })
+data = {"version": "2.0", "records": records, "services": services, "groups": groups}
+json.dump(data, open(mp, "w"), indent=2)
+EOF
+    printf '%s' "$target"
+}
+
+run_legacy_shared_rollback() {
+    # $1=sandbox $2=component $3=outfile [$4=dry-run flag 1/0]; echoes rc.
+    run_sandboxed_capture "$1" "$3" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        if [ "${4:-0}" = "1" ]; then
+            export DRY_RUN=1
+        fi
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$2" "${4:-0}"
+}
+
+# Shared-ownership scenario helper: install $2 then $3 as co-owners of the
+# same target (mode $1: "existing" restores ORIGINAL at the end, "new"
+# removes the created file), then roll back $4 then $5, asserting the file
+# content and the manifest owners list at every stage.
+run_shared_scenario() {
+    local mode="$1" first="$2" second="$3" un_first="$4" un_second="$5"
+    local slug="${mode}-${first}-${second}-${un_first}-${un_second}"
+    local sandbox target was_existing="False" remaining rc
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    if [ "$mode" = "existing" ]; then
+        echo "ORIGINAL" > "$target"
+        was_existing="True"
+    fi
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "$3"
+    ' "$first"
+    printf 'CUSTOM-%s\n' "$first" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "$3"
+    ' "$second"
+    printf 'CUSTOM-%s\n' "$second" > "$target"
+
+    assert_eq "[\"$first\", \"$second\"]|$first|$was_existing" "$(manifest_shared_summary "$sandbox" "$target")" "shared ($slug): owners after both installs"
+    local backup_count=0
+    if [ "$mode" = "existing" ]; then
+        backup_count=1
+    fi
+    assert_eq "$backup_count" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "shared ($slug): baseline backup count after both installs"
+    assert_eq "CUSTOM-$second" "$(cat "$target")" "shared ($slug): content after both installs"
+
+    remaining="$second"
+    if [ "$un_first" = "$second" ]; then
+        remaining="$first"
+    fi
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$un_first")"
+    assert_eq "0" "$rc" "shared ($slug): first uninstall succeeds"
+    assert_contains "still owned by $remaining" "$(cat "$sandbox/out.txt")" "shared ($slug): first uninstall logs the remaining owner"
+    assert_eq "CUSTOM-$second" "$(cat "$target")" "shared ($slug): file persists after first uninstall"
+    assert_eq "[\"$remaining\"]|$remaining|$was_existing" "$(manifest_shared_summary "$sandbox" "$target")" "shared ($slug): owners after first uninstall"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "$3"
+    ' "$un_second")"
+    assert_eq "0" "$rc" "shared ($slug): last-owner uninstall succeeds"
+    if [ "$mode" = "existing" ]; then
+        assert_eq "ORIGINAL" "$(cat "$target")" "shared ($slug): last owner restores the original"
+    else
+        if [ ! -e "$target" ]; then ok; else fail "shared ($slug): last owner removes the created file"; fi
+    fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "shared ($slug): record dropped after last owner"
+}
+
+# ---------------------------------------------------------------------------
+# 118. shared existing file: all four install-order x uninstall-order
+#      permutations keep the file until the last owner restores ORIGINAL
+# ---------------------------------------------------------------------------
+test_rollback_shared_existing_matrix() {
+    run_shared_scenario "existing" "audio" "power" "audio" "power"
+    run_shared_scenario "existing" "audio" "power" "power" "audio"
+    run_shared_scenario "existing" "power" "audio" "power" "audio"
+    run_shared_scenario "existing" "power" "audio" "audio" "power"
+}
+
+# ---------------------------------------------------------------------------
+# 119. shared newly-created file: first owner release keeps the file, last
+#      owner removes it (four order permutations)
+# ---------------------------------------------------------------------------
+test_rollback_shared_new_file_first_last() {
+    run_shared_scenario "new" "audio" "power" "power" "audio"
+    run_shared_scenario "new" "power" "audio" "audio" "power"
+    run_shared_scenario "new" "audio" "power" "audio" "power"
+    run_shared_scenario "new" "power" "audio" "power" "audio"
+}
+
+# ---------------------------------------------------------------------------
+# 120. same-component reinstall idempotency: single baseline backup, owners
+#      unchanged (solo and as one of two co-owners), rollback still works
+# ---------------------------------------------------------------------------
+test_rollback_shared_same_component_idempotent() {
+    local sandbox target i
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    for i in 1 2 3; do
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+        '
+        printf 'CUSTOM-%s\n' "$i" > "$target"
+    done
+
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#120: solo reinstall keeps owners unchanged, no duplicate"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#120: solo reinstall keeps a single baseline backup"
+    assert_eq "CUSTOM-3" "$(cat "$target")" "#120: solo reinstall leaves latest content in place"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#120: solo reinstall rollback restores the original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#120: solo reinstall rollback drops the record"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A2" > "$target"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#120: co-owner reinstall keeps owners unchanged"
+    assert_eq "1" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#120: co-owner reinstall keeps a single baseline backup"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-A2" "$(cat "$target")" "#120: co-owner reinstall keeps file after non-first owner rollback"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#120: co-owner reinstall records remaining owner"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#120: co-owner reinstall last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#120: co-owner reinstall drops record after last owner"
+}
+
+# ---------------------------------------------------------------------------
+# 121. force refresh preserves co-owners (by an existing owner and by a new
+#      owner), updates the baseline backup, and last-owner rollback restores
+#      the refreshed baseline rather than the first-install original
+# ---------------------------------------------------------------------------
+test_rollback_shared_force_refresh_preserves_owners() {
+    local sandbox target v2backup
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "V2" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio" 1
+    '
+    echo "CUSTOM-FINAL" > "$target"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: owner force refresh preserves co-owners"
+    v2backup="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "V2" "$(cat "$v2backup" 2> /dev/null || true)" "#121: owner force refresh baseline backup holds V2"
+    assert_eq "2" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "#121: owner force refresh keeps both backups"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-FINAL" "$(cat "$target")" "#121: file persists after first owner rollback"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: remaining owner recorded after rollback"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "V2" "$(cat "$target")" "#121: last owner restores the refreshed V2 baseline"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#121: record dropped after last owner"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "V2" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power" 1
+    '
+    echo "CUSTOM-FINAL" > "$target"
+
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: non-owner force refresh preserves existing owner and appends caller"
+    v2backup="$(manifest_record_field "$sandbox" "$target" "backup_path")"
+    assert_eq "V2" "$(cat "$v2backup" 2> /dev/null || true)" "#121: non-owner force refresh baseline backup holds V2"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-FINAL" "$(cat "$target")" "#121: non-owner refusal keeps file after original owner rollback"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#121: non-owner force refresh leaves remaining owner power"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "V2" "$(cat "$target")" "#121: last owner restores V2 after non-owner force refresh"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#121: record dropped after non-owner force refresh rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 122. legacy manifest records (no "components"): non-owner rollback no-op,
+#      owner restores/removes, a second component installing over a legacy
+#      record gains co-ownership, and components=[] falls back to legacy
+# ---------------------------------------------------------------------------
+test_rollback_shared_legacy_manifest_controls() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/legacy.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/legacy.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": True,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": backup
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#122: legacy existing non-owner rollback is a no-op"
+    assert_eq "CUSTOM" "$(cat "$target")" "#122: legacy existing non-owner keeps file"
+    assert_eq "null|audio|True" "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy existing non-owner keeps record"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#122: legacy existing owner rollback restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: legacy existing owner drops record"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy-new.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "power", "was_existing": False,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#122: legacy new non-owner rollback is a no-op"
+    assert_eq "CUSTOM" "$(cat "$target")" "#122: legacy new non-owner keeps file"
+    assert_eq "null|power|False" "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy new non-owner keeps record"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    if [ ! -e "$target" ]; then ok; else fail "#122: legacy new owner rollback removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: legacy new owner drops record"
+
+    make_sandbox sandbox
+    target="$sandbox/etc/legacy-co.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/legacy-co.conf"
+    echo "CUSTOM-A" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/legacy-co.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "was_existing": True,
+    "installed_at": "2024-01-01 00:00:00", "backup_path": backup
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/legacy-co.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy co-owner install materializes owners and keeps first owner"
+    assert_eq "1" "$(find "$sandbox/backups" -name legacy-co.conf 2> /dev/null | wc -l)" "#122: legacy co-owner install creates no re-backup"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-P" "$(cat "$target")" "#122: legacy co-owner first owner rollback keeps file"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#122: legacy co-owner first owner rollback leaves power"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#122: legacy co-owner last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: legacy co-owner last owner drops record"
+
+    # components=[] is legacy-readable: non-owner no-op, owner restores.
+    make_sandbox sandbox
+    target="$sandbox/etc/empty-components.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/empty-components.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/backups/manual/empty-components.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": [],
+    "was_existing": True, "installed_at": "2024-01-01 00:00:00",
+    "backup_path": backup
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#122: empty components non-owner rollback is a no-op"
+    assert_eq "CUSTOM" "$(cat "$target")" "#122: empty components non-owner keeps file"
+    assert_eq '[]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#122: empty components record kept as-is"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "ORIGINAL" "$(cat "$target")" "#122: empty components legacy owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#122: empty components legacy owner drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 123. legacy WP materialization matrix: audio-first and power-first in
+#      both new/existing modes, with record evidence; materialized release
+#      preserves baseline fields and canonical key, last owner removes or
+#      restores, and the materialization log names evidence/remedy
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_wp_dual() {
+    local sandbox target evidence_target backup_path rc out
+    local canonical
+
+    # Audio-first, created file, power record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    out="$(cat "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first new rollback succeeds with materialization"
+    assert_contains "MATERIALIZED CO-OWNER" "$out" "#123: WP audio-first new logs materialization"
+    assert_contains "$target" "$out" "#123: WP audio-first new log names shared target"
+    assert_contains "counterpart power" "$out" "#123: WP audio-first new log names counterpart power"
+    assert_contains "$evidence_target" "$out" "#123: WP audio-first new log names evidence basis"
+    assert_contains "Re-run the power installer to confirm ownership" "$out" "#123: WP audio-first new log states remedy"
+    assert_contains "full uninstall needs no reconciliation" "$out" "#123: WP audio-first new log notes full uninstall exemption"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP audio-first new keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP audio-first new persists components [power]"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#123: WP audio-first new preserves empty backup_path"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#123: WP audio-first new preserves installed_at"
+    canonical="$(canonical_target_key "$target")"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#123: WP audio-first new keeps canonical baseline on released record"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#123: WP audio-first new leaves power evidence record unchanged"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first new power rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#123: WP audio-first new no materialization on new-format record"
+    if [ ! -e "$target" ]; then ok; else fail "#123: WP audio-first new last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP audio-first new drops all records"
+
+    # Audio-first, existing file, power record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "wp")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first existing rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#123: WP audio-first existing logs materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP audio-first existing keeps file byte-identical"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP audio-first existing persists components [power]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#123: WP audio-first existing preserves backup_path"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#123: WP audio-first existing preserves installed_at"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP audio-first existing power rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#123: WP audio-first existing last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP audio-first existing drops all records"
+
+    # Power-first, existing file, audio record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "true" "audio" "$sandbox/etc/audio-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/audio-exclusive.conf"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "wp")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    out="$(cat "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first existing rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$out" "#123: WP power-first existing logs materialization"
+    assert_contains "counterpart audio" "$out" "#123: WP power-first existing log names counterpart audio"
+    assert_contains "$evidence_target" "$out" "#123: WP power-first existing log names audio evidence"
+    assert_contains "Re-run the audio installer to confirm ownership" "$out" "#123: WP power-first existing log states audio remedy"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP power-first existing keeps file byte-identical"
+    assert_eq '["audio"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP power-first existing persists components [audio]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#123: WP power-first existing preserves backup_path"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first existing audio rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#123: WP power-first existing last owner restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP power-first existing drops all records"
+
+    # Power-first, created file, audio record evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "false" "audio" "$sandbox/etc/audio-exclusive.conf" "record")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first new rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#123: WP power-first new logs materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#123: WP power-first new keeps file byte-identical"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#123: WP power-first new persists components [audio]"
+    assert_eq "2024-01-01 00:00:00" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#123: WP power-first new preserves installed_at"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#123: WP power-first new audio rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#123: WP power-first new last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#123: WP power-first new drops all records"
+}
+
+# ---------------------------------------------------------------------------
+# 124. legacy modprobe materialization matrix: power-first/new via graphics
+#      GRUB-style evidence and graphics-first/existing via power WP evidence
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_modprobe_dual() {
+    local sandbox target evidence_target backup_path rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "power" "false" "graphics" "$sandbox/etc/default/grub" "record")"
+    evidence_target="$sandbox/etc/default/grub"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe power-first new rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new logs materialization"
+    assert_contains "$target" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log names shared target"
+    assert_contains "counterpart graphics" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log names counterpart graphics"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log names GRUB evidence"
+    assert_contains "Re-run the graphics installer to confirm ownership" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new log states graphics remedy"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#124: modprobe power-first new keeps file byte-identical"
+    assert_eq '["graphics"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$target")" "#124: modprobe power-first new persists components [graphics]"
+    assert_eq 'null|graphics|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#124: modprobe power-first new leaves graphics evidence unchanged"
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe power-first new graphics rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#124: modprobe power-first new no materialization on new-format record"
+    if [ ! -e "$target" ]; then ok; else fail "#124: modprobe power-first new last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#124: modprobe power-first new drops all records"
+
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "graphics" "true" "power" "$(legacy_shared_target_path "$sandbox" "wp")" "record")"
+    evidence_target="$(legacy_shared_target_path "$sandbox" "wp")"
+    backup_path="$(legacy_shared_backup_path "$sandbox" "modprobe")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe graphics-first existing rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#124: modprobe graphics-first existing logs materialization"
+    assert_contains "counterpart power" "$(cat "$sandbox/out.txt")" "#124: modprobe graphics-first existing log names counterpart power"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#124: modprobe graphics-first existing log names WP evidence"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#124: modprobe graphics-first existing keeps file byte-identical"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#124: modprobe graphics-first existing persists components [power]"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#124: modprobe graphics-first existing preserves backup_path"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#124: modprobe graphics-first existing WP evidence unchanged"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#124: modprobe graphics-first existing power rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#124: modprobe graphics-first existing last owner restores original"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#124: modprobe graphics-first existing WP evidence dropped by its owner"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#124: modprobe graphics-first existing drops all records"
+}
+
+# ---------------------------------------------------------------------------
+# 125. genuine single owner controls for both shared pairs: no counterpart
+#      evidence means no materialization and normal restore/remove behavior
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_single_controls() {
+    local sandbox target rc
+    # WP audio-only new: removes created file
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: WP audio-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: WP audio-only no materialization without evidence"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#125: WP audio-only no shared keep without evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#125: WP audio-only removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: WP audio-only drops record"
+
+    # WP power-only existing: restores original
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "true" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: WP power-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: WP power-only no materialization without evidence"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#125: WP power-only restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: WP power-only drops record"
+
+    # Modprobe power-only new: removes created file
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "power" "false" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: modprobe power-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: modprobe power-only no materialization without evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#125: modprobe power-only removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: modprobe power-only drops record"
+
+    # Modprobe graphics-only existing: restores original
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "modprobe" "graphics" "true" "" "" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "graphics" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#125: modprobe graphics-only rollback succeeds"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#125: modprobe graphics-only no materialization without evidence"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#125: modprobe graphics-only restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#125: modprobe graphics-only drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 126. counterpart-first legacy sequence: rolling back the non-owner
+#      evidence holder first is a no-op on the shared record; the later
+#      owner rollback treats it as genuine single once evidence is gone
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_counterpart_first() {
+    local sandbox target evidence_target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#126: counterpart-first power rollback succeeds as WP no-op"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#126: counterpart-first no materialization on non-owner rollback"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#126: counterpart-first keeps WP file untouched"
+    assert_eq 'null|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#126: counterpart-first leaves legacy WP record without components"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#126: counterpart-first drops power evidence record"
+    if [ ! -e "$evidence_target" ]; then ok; else fail "#126: counterpart-first removes power evidence file"; fi
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#126: counterpart-first leaves only legacy WP record"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#126: later audio rollback succeeds once evidence is gone"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#126: later audio rollback does not materialize without evidence"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#126: later audio rollback restores original"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#126: later audio rollback drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 127. rollback all exempts legacy materialization: restores once and drops
+#      all records regardless of counterpart evidence
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_all_exempt() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    rc="$(run_legacy_shared_rollback "$sandbox" "all" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#127: rollback all succeeds on legacy WP record"
+    assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#127: rollback all never materializes"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#127: rollback all never keeps shared file"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#127: rollback all restores original once"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#127: rollback all drops shared record"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#127: rollback all drops all records"
+}
+
+# ---------------------------------------------------------------------------
+# 128. counterpart evidence via records, services, and groups: each
+#      materializes the counterpart and preserves the evidence entry
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_evidence_modes() {
+    local sandbox target evidence_target rc
+    # Record evidence
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: record-evidence rollback succeeds"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#128: record evidence basis names record target"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#128: record evidence materializes power"
+
+    # Service evidence (power service); audio rollback must not touch it,
+    # then power rollback with a systemctl stub consumes it and removes file.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "chell-power-evidence.service" "service")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: service-evidence audio rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#128: service-evidence materialization logged"
+    assert_contains "chell-power-evidence.service" "$(cat "$sandbox/out.txt")" "#128: service-evidence log names service basis"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#128: service-evidence keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#128: service-evidence persists components [power]"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "services")" "#128: service-evidence keeps power service after audio rollback"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#128: service-evidence power rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#128: service-evidence last owner removes created file"; fi
+    assert_eq "0" "$(manifest_entry_count "$sandbox" "services")" "#128: service-evidence power rollback drops service"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#128: service-evidence drops shared record"
+
+    # Group evidence (audio group); power rollback materializes audio,
+    # then audio removes the file while the group entry stays untouched.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "power" "false" "audio" "plugdev" "group")"
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: group-evidence power rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#128: group-evidence materialization logged"
+    assert_contains "plugdev" "$(cat "$sandbox/out.txt")" "#128: group-evidence log names group basis"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#128: group-evidence keeps file byte-identical"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#128: group-evidence persists components [audio]"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "groups")" "#128: group-evidence keeps audio group"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#128: group-evidence audio rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#128: group-evidence last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#128: group-evidence drops shared record"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "groups")" "#128: group-evidence group record survives (groups never mutated)"
+}
+
+# ---------------------------------------------------------------------------
+# 129. out-of-scope legacy shared record with evidence: owner rollback is a
+#      no-op leaving owners, record count, and file untouched, with no
+#      materialization
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_out_of_scope() {
+    local sandbox target evidence_target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    cp "$target" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#129: out-of-scope legacy rollback succeeds as no-op"
+    assert_contains "[SKIPPED OUT-OF-SCOPE TARGET]" "$(cat "$sandbox/out.txt")" "#129: out-of-scope skip is reported"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#129: out-of-scope legacy does not materialize"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#129: out-of-scope file unchanged"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#129: out-of-scope legacy record stays without components"
+    assert_eq 'null|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#129: out-of-scope evidence record unchanged"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#129: out-of-scope record count unchanged"
+    if grep -q '_rollback_quarantine' "$sandbox/manifest/install-manifest.json"; then
+        fail "#129: out-of-scope record must not be quarantined"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 130. malformed "components" on legacy shared rollback: falsy/truthy shapes
+#      are isolated failures (attributed) with no materialization; an
+#      unattributed malformed record is untouched without failure;
+#      components=[] is legacy-readable and materializes; evidence entries
+#      use valid components first, then legacy component fallback
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_malformed_components() {
+    local sandbox target evidence_target rc shape_json shape_label expected_components
+    for shape_json in 'null' '""' '0' 'false' '{}' '"power"' '[123]' '[""]'; do
+        case "$shape_json" in
+            'null')
+                shape_label="null"
+                expected_components="null"
+                ;;
+            '""')
+                shape_label="empty-string"
+                expected_components='""'
+                ;;
+            '0')
+                shape_label="zero"
+                expected_components="0"
+                ;;
+            'false')
+                shape_label="false"
+                expected_components="false"
+                ;;
+            '{}')
+                shape_label="empty-object"
+                expected_components="{}"
+                ;;
+            '"power"')
+                shape_label="string"
+                expected_components='"power"'
+                ;;
+            '[123]')
+                shape_label="non-string-element"
+                expected_components="[123]"
+                ;;
+            '[""]')
+                shape_label="empty-string-element"
+                expected_components='[""]'
+                ;;
+        esac
+        make_sandbox sandbox
+        target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+        python3 - "$sandbox/manifest/install-manifest.json" "$target" "$shape_json" << 'EOF'
+import json, sys
+mp, target, shape_json = sys.argv[1:4]
+shape_value = json.loads(shape_json)
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = shape_value
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        cp "$target" "$sandbox/shared.before"
+        assert_eq "$expected_components|audio|False" "$(manifest_shared_summary "$sandbox" "$target")" "#130: seeded malformed components=$shape_label"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#130: seeded record count with components=$shape_label"
+        rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+        assert_eq "1" "$rc" "#130: malformed components=$shape_label fails isolated on audio rollback"
+        assert_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#130: malformed components=$shape_label reported"
+        assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#130: no materialization for malformed components=$shape_label"
+        assert_file_unchanged "$target" "$sandbox/shared.before" "#130: file unchanged for malformed components=$shape_label"
+        assert_eq "$expected_components|audio|False" "$(manifest_shared_summary "$sandbox" "$target")" "#130: record unchanged for malformed components=$shape_label"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#130: record count unchanged for malformed components=$shape_label"
+    done
+
+    # Unattributed malformed record: untouched, no failure, no baseline write.
+    make_sandbox sandbox
+    target="$sandbox/etc/malformed-unattributed.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": [123],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/target.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#130: unattributed malformed components rollback succeeds"
+    assert_not_contains "components is not a list" "$(cat "$sandbox/out.txt")" "#130: unattributed malformed components not reported as failure"
+    assert_contains "no manifest records matched component power" "$(cat "$sandbox/out.txt")" "#130: unattributed malformed rollback warns no match"
+    assert_file_unchanged "$target" "$sandbox/target.before" "#130: unattributed malformed target untouched"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#130: unattributed malformed manifest byte-identical"
+    assert_eq "[123]|audio|True" "$(manifest_shared_summary "$sandbox" "$target")" "#130: unattributed malformed record kept unchanged"
+
+    # Evidence record with malformed components="power" and component="power"
+    # falls back to the legacy component for attribution.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$evidence_target" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["components"] = "power"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#130: malformed evidence fallback rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#130: malformed evidence fallback materializes"
+    assert_contains "$evidence_target" "$(cat "$sandbox/out.txt")" "#130: malformed evidence log names record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#130: malformed evidence keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: malformed evidence materializes power"
+    assert_eq '"power"|power|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#130: malformed evidence record unchanged"
+
+    # Valid non-empty components list whose first owner matches legacy
+    # component is trusted for evidence attribution: evidence record
+    # component graphics, components ["graphics", "power"].
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$evidence_target" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["component"] = "graphics"
+        r["components"] = ["graphics", "power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#130: valid-components evidence rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#130: valid-components evidence materializes"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: valid-components evidence materializes power"
+    assert_eq '["graphics", "power"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#130: valid consistency-preserving evidence record owner fields preserved"
+
+    # components=[] is legacy-readable and materializes with evidence.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["components"] = []
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#130: components=[] materialization rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#130: components=[] materialization logged"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#130: components=[] keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#130: components=[] persists components [power]"
+}
+
+# ---------------------------------------------------------------------------
+# 131. service-skip evidence rule: a service whose legacy component is the
+#      requesting component is not counterpart evidence even when its
+#      consistent components list also names the counterpart
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_service_skip_evidence() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "chell-power-skip-evidence.service" "service")"
+    python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+for s in d["services"]:
+    s["component"] = "audio"
+    s["components"] = ["audio", "power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "services")" "#131: seeded requesting-component service"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#131: requesting-component service skip rollback succeeds"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#131: requesting-component service is not counterpart evidence"
+    if [ ! -e "$target" ]; then ok; else fail "#131: created WP file removed when service evidence is skipped"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "#131: shared record dropped when service evidence is skipped"
+    assert_eq "0" "$(manifest_entry_count "$sandbox" "services")" "#131: requesting-component service dropped by service pass"
+}
+
+# ---------------------------------------------------------------------------
+# 132. canonical alias shared target materialization: both an alias spelling
+#      of the configured shared target constant and an alias record target
+#      canonicalize to the same shared pair key and materialize
+# ---------------------------------------------------------------------------
+test_rollback_legacy_shared_canonical_alias() {
+    local sandbox target evidence_target rc alias
+    # Shared constant spelled as an alias; record target is canonical.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    cp "$target" "$sandbox/shared.before"
+    alias="$sandbox/etc/./wireplumber//wireplumber.conf.d/50-disable-suspend.conf"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/./wireplumber//wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#132: alias shared constant rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#132: alias shared constant materializes"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#132: alias shared constant keeps file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#132: alias shared constant persists components [power]"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#132: alias shared constant power rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#132: alias shared constant last owner removes file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#132: alias shared constant drops record"
+
+    # Record target spelled as an alias; shared constant is canonical.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    alias="$sandbox/etc/./wireplumber//wireplumber.conf.d/50-disable-suspend.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$alias" << 'EOF'
+import json, sys
+mp, target, alias = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["target"] = alias
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#132: alias record target rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#132: alias record target materializes"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#132: alias record target keeps canonical file byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$alias")" "#132: alias record target persists components [power]"
+    assert_eq "$(canonical_target_key "$target")" "$(manifest_record_field "$sandbox" "$alias" "_canonical_key")" "#132: alias record target baseline canonicalized"
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#132: alias record target power rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#132: alias record target last owner removes canonical file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#132: alias record target drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 133. malformed attributed components count as a file failure and gate
+#      deferred service actions; the record keeps the protective baseline
+# ---------------------------------------------------------------------------
+test_rollback_malformed_components_gates_deferred_services() {
+    local sandbox manifest target rc canonical
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/malformed.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_sudo_shim "$sandbox"
+    install_systemctl_state_stub "$sandbox"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/malformed.conf", "component": "demo",
+    "components": [123], "was_existing": True, "backup_path": ""
+}], "services": [{
+    "name": "demo.service", "component": "demo",
+    "was_enabled": True, "was_active": True
+}], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#133: malformed attributed rollback fails rc1"
+    assert_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#133: malformed attributed failure reported"
+    assert_contains "not applying deferred service actions" "$(cat "$sandbox/out.txt")" "#133: malformed failure gates deferred service actions"
+    if grep -qE "^(daemon-reload|enable|start) " "$sandbox/systemctl.log" 2> /dev/null; then
+        fail "#133: no deferred actions after malformed attributed failure"
+    else
+        ok
+    fi
+    assert_eq "CUSTOM" "$(cat "$target")" "#133: malformed record target untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#133: malformed record kept"
+    assert_eq "1" "$(manifest_entry_count "$sandbox" "services")" "#133: service record kept when deferred gated"
+    canonical="$(canonical_target_key "$target")"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#133: attributed malformed record gets protective baseline"
+}
+
+# ---------------------------------------------------------------------------
+# 134. materialization and shared release preserve baseline fields:
+#      was_existing, backup_path, installed_at, and _canonical_key
+# ---------------------------------------------------------------------------
+test_rollback_shared_release_preserves_baseline_fields() {
+    local sandbox target backup_path rc canonical
+    # Shared components release preserves all baseline fields.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    backup_path="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup_path"
+    echo "CUSTOM" > "$target"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$backup_path" "$canonical" << 'EOF'
+import json, sys
+mp, target, backup, canonical = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "installed_at": "2023-05-06 07:08:09",
+    "backup_path": backup, "_canonical_key": canonical
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#134: shared release rollback succeeds"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#134: shared release keeps remaining owner"
+    assert_eq "$backup_path" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#134: shared release preserves backup_path"
+    assert_eq "2023-05-06 07:08:09" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#134: shared release preserves installed_at"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#134: shared release preserves canonical baseline"
+    assert_eq "CUSTOM" "$(cat "$target")" "#134: shared release leaves file untouched"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#134: last owner rollback succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#134: last owner restores backup"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#134: last owner drops record"
+
+    # Legacy materialization preserves baseline fields and canonical key.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$canonical" << 'EOF'
+import json, sys
+mp, target, canonical = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["installed_at"] = "2021-12-31 23:59:58"
+        r["_canonical_key"] = canonical
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#134: legacy materialization rollback succeeds"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#134: legacy materialization logged"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#134: legacy materialization persists remaining owner"
+    assert_eq "" "$(manifest_record_field "$sandbox" "$target" "backup_path")" "#134: legacy materialization preserves empty backup_path"
+    assert_eq "2021-12-31 23:59:58" "$(manifest_record_field "$sandbox" "$target" "installed_at")" "#134: legacy materialization preserves installed_at"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#134: legacy materialization preserves canonical baseline"
+}
+
+# ---------------------------------------------------------------------------
+# 135. rollback all removes shared files regardless of owner count; partial
+#      release then repeat rollback is a no-op warning; all then restores
+#      or removes once
+# ---------------------------------------------------------------------------
+test_rollback_shared_all_and_partial_sequence() {
+    local sandbox target rc
+    # All on existing shared file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all existing shared succeeds"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#135: rollback all existing never keeps shared file"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#135: rollback all existing restores original once"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all existing drops record"
+
+    # All on newly-created shared file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all new shared succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#135: rollback all new removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all new drops record"
+
+    # Partial release then repeat no-op then all on existing file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "ORIGINAL" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    '
+    assert_eq "CUSTOM-P" "$(cat "$target")" "#135: partial release keeps file"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#135: partial release leaves power"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#135: repeat rollback after release is a no-op"
+    assert_contains "no manifest records matched component audio" "$(cat "$sandbox/out.txt")" "#135: repeat rollback warns no match"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#135: repeat rollback leaves owners unchanged"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all after partial succeeds"
+    assert_eq "ORIGINAL" "$(cat "$target")" "#135: rollback all after partial restores original once"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all after partial drops record"
+
+    # Partial release then repeat no-op then all on new file.
+    make_sandbox sandbox
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "audio"
+    '
+    echo "CUSTOM-A" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-P" > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#135: partial release leaves audio for new file"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#135: repeat new-file release is a no-op"
+    assert_contains "no manifest records matched component power" "$(cat "$sandbox/out.txt")" "#135: repeat new-file release warns no match"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#135: rollback all after partial new succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#135: rollback all after partial new removes file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#135: rollback all after partial new drops record"
+}
+
+# ---------------------------------------------------------------------------
+# 136. duplicate records with components are quarantined, never grouped or
+#      released; legacy shared duplicates also quarantine before
+#      materialization
+# ---------------------------------------------------------------------------
+test_rollback_duplicate_shared_records_quarantined() {
+    local sandbox manifest target backup rc counts
+    # Both duplicate copies selected for the component: both quarantined.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "components": ["audio", "power"],
+     "was_existing": True, "backup_path": backup},
+    {"target": target, "component": "power", "components": ["power", "audio"],
+     "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#136: duplicate shared records rollback fails"
+    assert_contains "duplicate record for target" "$(cat "$sandbox/out.txt")" "#136: duplicate shared records reported"
+    assert_contains "record quarantined for manual review" "$(cat "$sandbox/out.txt")" "#136: duplicate quarantine reported"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#136: duplicates not released as shared keep"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#136: duplicates not materialized"
+    assert_eq "CUSTOM" "$(cat "$target")" "#136: duplicate shared target untouched"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+    assert_eq "2 2" "$counts" "#136: both duplicate component records kept and quarantined (not grouped)"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#136: quarantined duplicate keeps original components"
+
+    # Same target under distinct components: audio rollback quarantines its
+    # selected copy and leaves the other component's copy untouched.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "components": ["audio"],
+     "was_existing": True, "backup_path": backup},
+    {"target": target, "component": "power", "components": ["power"],
+     "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#136: cross-component duplicate audio rollback fails"
+    assert_eq "CUSTOM" "$(cat "$target")" "#136: cross-component duplicate target untouched"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if "_rollback_quarantine" in x))' "$manifest")"
+    assert_eq "2 1" "$counts" "#136: cross-component duplicate quarantines only selected copy"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#136: cross-component duplicate not released"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "1" "$rc" "#136: cross-component duplicate power rollback fails"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+    assert_eq "2 2" "$counts" "#136: cross-component duplicate quarantines both copies after second rollback"
+    assert_eq "CUSTOM" "$(cat "$target")" "#136: cross-component duplicate target still untouched"
+
+    # Legacy shared duplicates quarantine before materialization.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$(legacy_shared_target_path "$sandbox" "wp")"
+    mkdir -p "$(dirname "$target")" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'CUSTOM-SHARED\n' > "$target"
+    python3 - "$manifest" "$target" "$sandbox/etc/power-exclusive.conf" << 'EOF'
+import json, sys
+mp, target, evidence = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "was_existing": False,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": ""},
+    {"target": target, "component": "audio", "was_existing": False,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": ""},
+    {"target": evidence, "component": "power", "was_existing": False,
+     "installed_at": "2024-01-01 00:00:00", "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "1" "$rc" "#136: legacy shared duplicates rollback fails"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#136: legacy shared duplicates not materialized"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#136: legacy shared duplicates not released"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#136: legacy shared duplicate file untouched"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "duplicate"))' "$manifest")"
+    assert_eq "3 2" "$counts" "#136: legacy shared duplicates both kept quarantined (not grouped)"
+}
+
+# ---------------------------------------------------------------------------
+# 137. quarantine marker and baseline drift preempt shared release and
+#      legacy materialization; records are kept for manual repair
+# ---------------------------------------------------------------------------
+test_rollback_shared_quarantine_and_drift_preempt_release() {
+    local sandbox manifest target backup rc
+    # Existing quarantine marker preempts release.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup,
+    "_rollback_quarantine": {"reason": "duplicate", "key": target}
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#137: quarantined shared record rollback fails"
+    assert_contains "quarantined record for target" "$(cat "$sandbox/out.txt")" "#137: quarantine refusal reported"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#137: quarantine preempts shared release"
+    assert_eq "CUSTOM" "$(cat "$target")" "#137: quarantined shared target untouched"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#137: quarantined record components unchanged"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#137: quarantined record kept"
+
+    # Drifted shared record preempts release and gains drift quarantine.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$backup" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup, stale = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup, "_canonical_key": stale
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#137: drifted shared record rollback fails"
+    assert_contains "changed during rollback" "$(cat "$sandbox/out.txt")" "#137: drift refusal reported"
+    assert_not_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#137: drift preempts shared release"
+    assert_eq "CUSTOM" "$(cat "$target")" "#137: drifted shared target untouched"
+    assert_eq '["audio", "power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$target")" "#137: drifted record components unchanged"
+    local reason
+    reason="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"][0]; print(r.get("_rollback_quarantine", {}).get("reason"))' "$manifest")"
+    assert_eq "drift" "$reason" "#137: drifted shared record quarantined for drift"
+
+    # Drifted legacy shared record preempts materialization.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    python3 - "$manifest" "$target" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, stale = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["_canonical_key"] = stale
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt")"
+    assert_eq "1" "$rc" "#137: drifted legacy shared rollback fails"
+    assert_contains "changed during rollback" "$(cat "$sandbox/out.txt")" "#137: drifted legacy drift refusal reported"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#137: drift preempts legacy materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#137: drifted legacy file untouched"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#137: drifted legacy components unchanged"
+    reason="$(python3 -c 'import json,sys
+for r in json.load(open(sys.argv[1]))["records"]:
+    if r.get("target") == sys.argv[2]:
+        print(r.get("_rollback_quarantine", {}).get("reason"))' "$manifest" "$target")"
+    assert_eq "drift" "$reason" "#137: drifted legacy shared record quarantined for drift"
+}
+
+# ---------------------------------------------------------------------------
+# 138. shared release persist preserves manifest mode and ownership, leaves
+#      no temp files, and cleans up on injected final replace failure
+# ---------------------------------------------------------------------------
+test_rollback_shared_release_persists_mode_owner_no_temp() {
+    local sandbox manifest target backup canonical rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$manifest" "$target" "$backup" "$canonical" << 'EOF'
+import json, sys
+mp, target, backup, canonical = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "installed_at": "2023-05-06 07:08:09",
+    "backup_path": backup, "_canonical_key": canonical
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    as_root chown 12345:12345 "$manifest"
+    as_root chmod 640 "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#138: shared release persist succeeds"
+    assert_eq "640" "$(stat -c '%a' "$manifest")" "#138: shared release keeps manifest mode"
+    assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "#138: shared release keeps manifest owner"
+    mkdir -p "$sandbox/summary-snapshot/manifest"
+    as_root cat "$manifest" > "$sandbox/summary-snapshot/manifest/install-manifest.json"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox/summary-snapshot" "$target")" "#138: shared release persisted remaining owner"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#138: shared release leaves no temp files"
+
+    # Injected final replace failure on release: rc1, error, no traceback,
+    # manifest untouched, temp cleaned.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    backup="$sandbox/backups/manual/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$backup"
+    echo "CUSTOM" > "$target"
+    canonical="$(canonical_target_key "$target")"
+    python3 - "$manifest" "$target" "$backup" "$canonical" << 'EOF'
+import json, sys
+mp, target, backup, canonical = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup, "_canonical_key": canonical
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    install_manifest_replace_guard "$sandbox"
+    : > "$sandbox/replace-guard.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" FAIL_GUARD_LOG="$2/replace-guard.log" FAIL_MANIFEST_REPLACE_N=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "1" "$rc" "#138: release persist replace failure returns rc1"
+    assert_contains "cannot write install manifest" "$(cat "$sandbox/out.txt")" "#138: release persist replace failure reported"
+    assert_no_match_in_files 'Traceback' "#138: release persist replace failure prints no traceback" "$sandbox/out.txt"
+    assert_contains "result=injected-failure" "$(cat "$sandbox/replace-guard.log")" "#138: release replace failure was injected"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#138: release persist failure preserves manifest"
+    assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#138: release persist failure cleans up temp"
+}
+
+# ---------------------------------------------------------------------------
+# 139. owner-aware baseline selection: a non-first owner listed in valid
+#      components selects the record and freezes the protective baseline; a
+#      consistency-preserving valid components list excluding the requested
+#      component is not selected for baseline freeze
+# ---------------------------------------------------------------------------
+test_rollback_owner_aware_baseline_selection() {
+    local sandbox manifest target canonical rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    canonical="$(canonical_target_key "$target")"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    ')"
+    assert_eq "0" "$rc" "#139: selected-by-components non-first owner rollback succeeds"
+    assert_contains "KEPT SHARED FILE" "$(cat "$sandbox/out.txt")" "#139: non-first owner releases shared file"
+    assert_contains "still owned by audio" "$(cat "$sandbox/out.txt")" "#139: non-first owner logs remaining audio"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#139: non-first owner persists remaining owner"
+    assert_eq "$canonical" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#139: owner-aware selection freezes canonical baseline"
+    assert_eq "CUSTOM" "$(cat "$target")" "#139: non-first owner leaves file untouched"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#139: last owner rollback succeeds"
+    if [ ! -e "$target" ]; then ok; else fail "#139: last owner removes created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#139: last owner drops record"
+
+    # Valid components list whose first owner matches legacy component
+    # excludes audio: rollback is a no-op with no baseline freeze/write.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "power", "components": ["power", "graphics"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/target.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#139: valid components exclusion rollback succeeds as no-op"
+    assert_contains "no manifest records matched component audio" "$(cat "$sandbox/out.txt")" "#139: valid components exclusion warns no match"
+    assert_not_contains "Processing rollback" "$(cat "$sandbox/out.txt")" "#139: valid components exclusion does not process record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#139: valid components exclusion performs no baseline write"
+    assert_file_unchanged "$target" "$sandbox/target.before" "#139: valid components exclusion leaves file untouched"
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "#139: valid components exclusion keeps record unchanged"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox" "$target" "_canonical_key")" "#139: valid components exclusion does not freeze baseline"
+}
+
+# ---------------------------------------------------------------------------
+# 140. dry-run preview classification on a mixed fixture, cloned A/B:
+#      (i) valid own record, (ii) valid shared record rolled back by its
+#      non-first owner, (iii) malformed-components record attributed to
+#      the target, (iv) malformed-components record unattributed. The
+#      preview on A distinguishes kept/partial/untouched, mutates
+#      nothing, and never uses the fatal corrupt wording; the real
+#      rollback on B matches it (rc=1, (i) restored/dropped, (ii)
+#      released only, (iii)/(iv) kept) and names the requesting owner.
+# ---------------------------------------------------------------------------
+seed_preview_mixed_sandbox() {
+    local sandbox="$1"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    printf 'ORIGINAL-BADATTR\n' > "$sandbox/backups/manual/bad-attributed.conf"
+    printf 'CUSTOM-BADATTR\n' > "$sandbox/etc/bad-attributed.conf"
+    printf 'ORIGINAL-BADUNATTR\n' > "$sandbox/backups/manual/bad-unattributed.conf"
+    printf 'CUSTOM-BADUNATTR\n' > "$sandbox/etc/bad-unattributed.conf"
+    python3 - "$sandbox/manifest/install-manifest.json" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+def record(name, component, components):
+    return {
+        "target": f"{sandbox}/etc/{name}",
+        "component": component,
+        "components": components,
+        "was_existing": True,
+        "backup_path": f"{sandbox}/backups/manual/{name}",
+    }
+records = [
+    record("own.conf", "demo", ["demo"]),
+    record("shared.conf", "other", ["other", "demo"]),
+    record("bad-attributed.conf", "demo", [123]),
+    record("bad-unattributed.conf", "othercomp", [123]),
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+}
+
+test_preview_mixed_fixture_parity() {
+    local sandbox_a sandbox_b rc
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    seed_preview_mixed_sandbox "$sandbox_a"
+    seed_preview_mixed_sandbox "$sandbox_b"
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/own.conf" "$sandbox_a/own.before"
+    cp "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before"
+    cp "$sandbox_a/etc/bad-attributed.conf" "$sandbox_a/bad-attributed.before"
+    cp "$sandbox_a/etc/bad-unattributed.conf" "$sandbox_a/bad-unattributed.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#140: dry-run mixed preview succeeds (rc=0)"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#140: dry-run leaves the mixed manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/own.conf" "$sandbox_a/own.before" "#140: dry-run leaves own file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before" "#140: dry-run leaves shared file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-attributed.conf" "$sandbox_a/bad-attributed.before" "#140: dry-run leaves attributed-malformed file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-unattributed.conf" "$sandbox_a/bad-unattributed.before" "#140: dry-run leaves unattributed-malformed file unchanged"
+    assert_contains "Dry-run rollback preview: shared record $sandbox_a/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews shared record kept for other owners with exact wording"
+    assert_contains "bad-attributed.conf" "$(cat "$sandbox_a/out.txt")" "#140: dry-run names the attributed malformed record"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews attributed malformed record as a per-record failure"
+    assert_contains "services may already have been restored before the failure" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews services-first partial rollback for the attributed failure"
+    assert_contains "partial rollback" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews a partial rollback, not a blanket failure"
+    assert_contains "bad-unattributed.conf" "$(cat "$sandbox_a/out.txt")" "#140: dry-run names the unattributed malformed record"
+    assert_contains "is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox_a/out.txt")" "#140: dry-run previews unattributed malformed record as untouched/no-fail"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#140: mixed preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#140: mixed preview does not use the fatal corrupt wording"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#140: real mixed rollback fails on the attributed malformed record (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox_b/etc/own.conf")" "#140: real rollback restores the valid own record"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/own.conf")" "#140: real rollback drops the valid own record"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox_b/etc/shared.conf")" "#140: real rollback keeps the shared file for the other owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/shared.conf")" "#140: real rollback releases only demo from the shared record"
+    assert_contains "Processing rollback for: $sandbox_b/etc/shared.conf (component: demo)" "$(cat "$sandbox_b/out.txt")" "#140: Processing line names the requesting (non-first) owner"
+    assert_not_contains "Processing rollback for: $sandbox_b/etc/shared.conf (component: other)" "$(cat "$sandbox_b/out.txt")" "#140: Processing line does not name the legacy first owner for a non-first rollback"
+    assert_eq "CUSTOM-BADATTR" "$(cat "$sandbox_b/etc/bad-attributed.conf")" "#140: real rollback leaves the attributed malformed file intact"
+    assert_eq "[123]|demo|True" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-attributed.conf")" "#140: real rollback keeps the attributed malformed record unchanged"
+    assert_eq "CUSTOM-BADUNATTR" "$(cat "$sandbox_b/etc/bad-unattributed.conf")" "#140: real rollback leaves the unattributed malformed file untouched"
+    assert_eq "[123]|othercomp|True" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-unattributed.conf")" "#140: real rollback keeps the unattributed malformed record untouched"
+    assert_eq "3" "$(manifest_record_count "$sandbox_b")" "#140: real rollback keeps shared+malformed records, drops only own"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "1" "$rc" "#140: rollback all after demo still fails on the malformed records (rc=1)"
+    assert_contains "Processing rollback for: $sandbox_b/etc/shared.conf (component: other)" "$(cat "$sandbox_b/out.txt")" "#140: Processing line for all keeps the per-record component"
+}
+
+# ---------------------------------------------------------------------------
+# 141. unattributed-only malformed record: preview warns untouched/no-fail
+#      (not partial rollback), and the real rollback succeeds (rc=0) with
+#      the own record processed and the malformed record kept untouched
+# ---------------------------------------------------------------------------
+test_preview_unattributed_only_real_rc0() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    printf 'ORIGINAL-OTHER\n' > "$sandbox/backups/manual/other-bad.conf"
+    printf 'CUSTOM-OTHER\n' > "$sandbox/etc/other-bad.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/own.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/own.conf"},
+    {"target": f"{sandbox}/etc/other-bad.conf", "component": "othercomp", "components": [123], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/other-bad.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/own.conf" "$sandbox/own.before"
+    cp "$sandbox/etc/other-bad.conf" "$sandbox/other.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#141: dry-run unattributed-only preview succeeds (rc=0)"
+    assert_contains "$sandbox/etc/other-bad.conf" "$(cat "$sandbox/out.txt")" "#141: dry-run names the unattributed malformed record"
+    assert_contains "is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox/out.txt")" "#141: dry-run previews unattributed malformed record as untouched/no-fail"
+    assert_not_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#141: dry-run does not preview a partial rollback for an unattributed record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#141: unattributed-only preview does not use the fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#141: unattributed-only preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#141: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/own.conf" "$sandbox/own.before" "#141: dry-run leaves own file unchanged"
+    assert_file_unchanged "$sandbox/etc/other-bad.conf" "$sandbox/other.before" "#141: dry-run leaves unattributed file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#141: real rollback succeeds despite the unattributed malformed record (rc=0)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox/etc/own.conf")" "#141: real rollback restores the own record"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/own.conf")" "#141: real rollback drops the own record"
+    assert_eq "CUSTOM-OTHER" "$(cat "$sandbox/etc/other-bad.conf")" "#141: real rollback leaves the unattributed file untouched"
+    assert_eq "[123]|othercomp|True" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/other-bad.conf")" "#141: real rollback keeps the unattributed malformed record untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#141: only the unattributed malformed record remains"
+}
+
+# ---------------------------------------------------------------------------
+# 142. non-object record preview: per-record failure for every component
+#      (kept, partial rollback), not fatal-before-modifying; real rollback
+#      fails rc=1 while still restoring the valid sibling
+# ---------------------------------------------------------------------------
+test_preview_nondict_record_isolated() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/own.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/own.conf"},
+    "bogus-record",
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/own.conf" "$sandbox/own.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#142: dry-run non-object preview succeeds (rc=0)"
+    assert_contains "malformed record (not an object)" "$(cat "$sandbox/out.txt")" "#142: dry-run names the non-object record"
+    assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#142: dry-run previews non-object record as a failure for every component"
+    assert_contains "services may already have been restored before the failure" "$(cat "$sandbox/out.txt")" "#142: dry-run previews services-first partial rollback for the non-object record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#142: non-object preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#142: non-object preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#142: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/own.conf" "$sandbox/own.before" "#142: dry-run leaves own file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#142: real rollback fails on the non-object record (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox/etc/own.conf")" "#142: real rollback still restores the valid sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/own.conf")" "#142: real rollback drops the valid sibling record"
+    assert_eq '["bogus-record"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#142: real rollback keeps only the non-object record"
+}
+
+# ---------------------------------------------------------------------------
+# 143. non-string target/backup_path preview: attribution follows the
+#      real records loop (owners from valid components, else legacy
+#      component). Attributed target fails per-record; unattributed
+#      backup_path is kept untouched and does not fail the rollback
+# ---------------------------------------------------------------------------
+test_preview_bad_target_backup_path() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-OWN\n' > "$sandbox/backups/manual/own.conf"
+    printf 'CUSTOM-OWN\n' > "$sandbox/etc/own.conf"
+    printf 'CUSTOM-OTHER\n' > "$sandbox/etc/other.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/own.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/own.conf"},
+    {"target": 123, "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": ""},
+    {"target": f"{sandbox}/etc/other.conf", "component": "othercomp", "was_existing": True, "backup_path": 123},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/own.conf" "$sandbox/own.before"
+    cp "$sandbox/etc/other.conf" "$sandbox/other.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#143: dry-run bad-type preview succeeds (rc=0)"
+    assert_contains "(target is not a non-empty string) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#143: dry-run previews attributed non-string target as a per-record failure"
+    assert_contains "(backup_path is not a string) is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox/out.txt")" "#143: dry-run previews unattributed non-string backup_path as untouched/no-fail"
+    assert_contains "services may already have been restored before the failure" "$(cat "$sandbox/out.txt")" "#143: dry-run previews services-first partial rollback for the attributed type failure"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#143: bad-type preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#143: bad-type preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#143: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/own.conf" "$sandbox/own.before" "#143: dry-run leaves own file unchanged"
+    assert_file_unchanged "$sandbox/etc/other.conf" "$sandbox/other.before" "#143: dry-run leaves other file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#143: real rollback fails on the attributed non-string target (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox/etc/own.conf")" "#143: real rollback still restores the valid sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/own.conf")" "#143: real rollback drops the valid sibling record"
+    assert_eq "CUSTOM-OTHER" "$(cat "$sandbox/etc/other.conf")" "#143: real rollback leaves the unattributed bad-backup_path file untouched"
+    assert_eq "123" "$(manifest_record_field "$sandbox" "$sandbox/etc/other.conf" "backup_path")" "#143: real rollback keeps the unattributed record (backup_path still 123)"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and r.get("target") == 123 for r in json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#143: real rollback keeps the attributed bad-target record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#143: real rollback keeps both bad-type records"
+}
+
+# ---------------------------------------------------------------------------
+# 144. preview per-record isolation: an attributed NUL-byte target is
+#      classified as an attributed malformed record (path unusable) with
+#      partial-rollback wording, still previews the valid shared sibling,
+#      mutates nothing, and avoids the fatal corrupt wording. The real
+#      rollback isolates it too.
+# ---------------------------------------------------------------------------
+test_preview_nul_target_isolation() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    printf 'ORIGINAL-BAD\n' > "$sandbox/backups/manual/bad.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/bad\x00.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/bad.conf"},
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#144: dry-run NUL-target preview succeeds (rc=0)"
+    assert_contains "(path contains NUL or unencodable characters) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#144: dry-run previews the NUL record as an attributed malformed per-record failure"
+    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#144: dry-run previews the NUL record as a partial rollback"
+    assert_contains "Dry-run rollback preview: shared record $sandbox/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#144: dry-run still previews the valid shared sibling after the NUL record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#144: NUL preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#144: NUL preview does not use the fatal corrupt wording"
+    assert_not_contains "could not complete" "$(cat "$sandbox/out.txt")" "#144: NUL preview completes per-record instead of a generic preview error"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#144: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/shared.conf" "$sandbox/shared.before" "#144: dry-run leaves the shared file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#144: real rollback fails on the NUL record (rc=1)"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox/etc/shared.conf")" "#144: real rollback keeps the shared file for the other owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "#144: real rollback releases only demo from the shared sibling"
+    assert_eq "True" "$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and isinstance(r.get("target"), str) and chr(0) in r["target"] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#144: real rollback keeps the NUL-target record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#144: real rollback keeps the NUL and shared records"
+}
+
+# ---------------------------------------------------------------------------
+# 145. preview per-record isolation: an attributed high-surrogate target
+#      (\ud800 JSON escape) is rejected by the early _path_unusable check
+#      (like the real rollback, before quarantine/duplicate/drift) and
+#      classified as an attributed malformed record; it still previews the
+#      shared sibling, mutates nothing, and avoids fatal wording. The real
+#      side pins only the record-kept outcome (environment-dependent
+#      persist/crash path, matching PR61).
+# ---------------------------------------------------------------------------
+test_preview_high_surrogate_target_isolation() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    printf 'ORIGINAL-BAD\n' > "$sandbox/backups/manual/bad.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/bad\ud800.conf", "component": "demo", "components": ["demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/bad.conf"},
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#145: dry-run surrogate-target preview succeeds (rc=0)"
+    assert_contains "(path contains NUL or unencodable characters) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#145: dry-run previews the surrogate record as an attributed malformed per-record failure"
+    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#145: dry-run previews the surrogate record as a partial rollback"
+    assert_contains "Dry-run rollback preview: shared record $sandbox/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#145: dry-run still previews the valid shared sibling after the surrogate record"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#145: surrogate preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#145: surrogate preview does not use the fatal corrupt wording"
+    assert_not_contains "could not complete" "$(cat "$sandbox/out.txt")" "#145: surrogate preview completes per-record instead of a generic preview error"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#145: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/shared.conf" "$sandbox/shared.before" "#145: dry-run leaves the shared file unchanged"
+
+    run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ' > /dev/null
+    assert_eq "True" "$(python3 -c 'import json,sys; print(any(isinstance(r, dict) and isinstance(r.get("target"), str) and "\ud800" in r["target"] for r in json.load(open(sys.argv[1]))["records"]))' "$manifest")" "#145: real rollback keeps the surrogate-target record (either outcome)"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#145: real rollback keeps both records (either outcome)"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox/etc/shared.conf")" "#145: shared file content is untouched either way"
+}
+
+# ---------------------------------------------------------------------------
+# 146. A surrogate owner is escaped in both preview and release logs.
+#      Logging cannot make the real rollback append a duplicate record.
+# ---------------------------------------------------------------------------
+test_preview_high_surrogate_coowner_isolation() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SURROGATE\n' > "$sandbox/backups/manual/surrogate-shared.conf"
+    printf 'CUSTOM-SURROGATE\n' > "$sandbox/etc/surrogate-shared.conf"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/surrogate-shared.conf", "component": "demo", "components": ["demo", "\ud800x"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/surrogate-shared.conf"},
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/surrogate-shared.conf" "$sandbox/surrogate.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#146: dry-run surrogate-co-owner preview succeeds (rc=0)"
+    assert_contains '\ud800x' "$(cat "$sandbox/out.txt")" "#146: dry-run safely escapes owner"
+    assert_contains "Dry-run rollback preview: shared record $sandbox/etc/shared.conf would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#146: dry-run still previews the valid shared sibling"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview does not use the fatal corrupt wording"
+    assert_not_contains "could not complete" "$(cat "$sandbox/out.txt")" "#146: surrogate-co-owner preview completes per-record instead of a generic preview error"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#146: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$sandbox/etc/surrogate-shared.conf" "$sandbox/surrogate.before" "#146: dry-run leaves the surrogate-shared file unchanged"
+    assert_file_unchanged "$sandbox/etc/shared.conf" "$sandbox/shared.before" "#146: dry-run leaves the shared file unchanged"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq "0" "$rc" "#146: real owner release succeeds"
+    assert_contains '\ud800x' "$(cat "$sandbox/real.txt")" "#146: real release safely escapes owner"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#146: logging did not duplicate a record"
+    assert_eq '["\ud800x"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["records"][0]["components"]))' "$manifest")" "#146: real rollback releases only demo"
+    assert_file_unchanged "$sandbox/etc/surrogate-shared.conf" "$sandbox/surrogate.before" "#146: real release does not touch file"
+}
+
+# ---------------------------------------------------------------------------
+# 147. absent-manifest dry-run pin: nothing-to-rollback path returns rc0,
+#      warns "Nothing to rollback automatically", creates no manifest and
+#      never reports corruption
+# ---------------------------------------------------------------------------
+test_preview_absent_manifest() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#147: dry-run rollback with no manifest succeeds (rc=0)"
+    assert_contains "Nothing to rollback automatically" "$(cat "$sandbox/out.txt")" "#147: absent-manifest dry-run reports nothing to roll back"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#147: absent manifest is not reported as corrupt"
+    if [ ! -e "$sandbox/manifest/install-manifest.json" ]; then
+        ok
+    else
+        fail "#147: absent-manifest dry-run creates no manifest"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 148. structural corruption keeps the exact main fatal warning wording
+#      (invalid JSON and non-list containers) with rc0 and no mutation
+# ---------------------------------------------------------------------------
+test_preview_structural_fatal_wording() {
+    local variant sandbox manifest target rc
+    for variant in invalid_json records_dict services_dict; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        case "$variant" in
+            invalid_json) printf '{invalid json\n' > "$manifest" ;;
+            records_dict) printf '{"records":{}}\n' > "$manifest" ;;
+            services_dict) printf '{"records":[],"services":{},"groups":[]}\n' > "$manifest" ;;
+        esac
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "#148: dry-run structural corrupt ($variant) returns rc0"
+        assert_contains "Dry-run rollback: install manifest $manifest is corrupt or unreadable; a real rollback would fail without modifying any files. Fix or remove it manually." "$(cat "$sandbox/out.txt")" "#148: structural corrupt ($variant) keeps the exact main fatal warning"
+        assert_contains "without modifying any files" "$(cat "$sandbox/out.txt")" "#148: structural corrupt ($variant) includes fatal-no-mutation wording"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#148: structural corrupt ($variant) manifest untouched"
+        assert_eq "CUSTOM" "$(cat "$target")" "#148: structural corrupt ($variant) target untouched"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 149. schema-category classification: malformed was_existing, invalid
+#      baseline, contradictory false+backup_path, malformed service/group
+#      fields are previewed per-record (or neutrally for groups) instead of
+#      using the structural corrupt/no-files-modified warning
+# ---------------------------------------------------------------------------
+test_preview_schema_category_classification() {
+    local variant sandbox manifest target rc
+    for variant in was_existing_null invalid_baseline contradictory service_flags group_flags; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/demo.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        python3 - "$manifest" "$target" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, target, sb, variant = sys.argv[1:5]
+data = {"version": "2.0", "records": [], "services": [], "groups": []}
+if variant == "was_existing_null":
+    data["records"] = [{"target": target, "component": "demo", "was_existing": None, "backup_path": ""}]
+elif variant == "invalid_baseline":
+    data["records"] = [{"target": target, "component": "demo", "was_existing": True, "backup_path": "", "_canonical_key": 123}]
+elif variant == "contradictory":
+    data["records"] = [{"target": target, "component": "demo", "was_existing": False, "backup_path": f"{sb}/backups/bad"}]
+elif variant == "service_flags":
+    data["services"] = [{"name": "demo.service", "component": "demo", "was_enabled": 1, "was_active": False}]
+else:
+    data["groups"] = [{"group": "plugdev", "user": "testuser", "component": "demo", "was_member": "false"}]
+json.dump(data, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        cp "$target" "$sandbox/target.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "#149: dry-run category ($variant) returns rc0"
+        case "$variant" in
+            was_existing_null)
+                assert_contains "(was_existing is not a real boolean) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#149: invalid was_existing is an attributed per-record failure"
+                assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#149: invalid was_existing previews partial rollback"
+                ;;
+            invalid_baseline)
+                assert_contains "(_canonical_key is not a non-empty usable string) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#149: invalid baseline is an attributed per-record failure"
+                assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#149: invalid baseline previews partial rollback"
+                ;;
+            contradictory)
+                assert_contains "(was_existing is false but backup_path is set) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#149: contradictory created+backup record is an attributed per-record failure"
+                assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#149: contradictory record previews partial rollback"
+                ;;
+            service_flags)
+                assert_contains "malformed service record" "$(cat "$sandbox/out.txt")" "#149: malformed service flags are classified as a service record"
+                assert_contains "(was_enabled is not a real boolean) attributed to demo: a real rollback would fail this service record and keep it" "$(cat "$sandbox/out.txt")" "#149: malformed service flags are an attributed per-service failure"
+                assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#149: malformed service previews partial rollback"
+                ;;
+            group_flags)
+                assert_contains "malformed group record" "$(cat "$sandbox/out.txt")" "#149: malformed group is classified neutrally"
+                assert_contains "rollback does not process groups and would leave it untouched" "$(cat "$sandbox/out.txt")" "#149: malformed group note states rollback leaves groups untouched"
+                assert_not_contains "would fail this" "$(cat "$sandbox/out.txt")" "#149: malformed group does not claim a rollback failure"
+                assert_not_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#149: malformed group does not preview partial rollback"
+                ;;
+        esac
+        assert_contains "Dry-run rollback preview:" "$(cat "$sandbox/out.txt")" "#149: category ($variant) emits preview classification"
+        assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#149: category ($variant) avoids fatal corrupt wording"
+        assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#149: category ($variant) avoids fatal-before-modifying wording"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#149: category ($variant) manifest untouched"
+        assert_file_unchanged "$target" "$sandbox/target.before" "#149: category ($variant) target untouched"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 150. duplicate preview: duplicates are classified as would-be
+#      quarantine/refusal, never grouped or KEPT; main compatibility
+#      substrings ("duplicate record", "Dry-run rollback") preserved;
+#      duplicate services likewise preview without fatal wording
+# ---------------------------------------------------------------------------
+test_preview_duplicate_refusal_not_kept() {
+    local sandbox manifest target rc
+    # Main compatibility fixture: individually valid duplicate file records.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/tsA$sandbox/etc" "$sandbox/backups/tsB$sandbox/etc" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$sandbox/backups/tsA$sandbox/etc/demo.conf"
+    echo "ORIGINAL-B" > "$sandbox/backups/tsB$sandbox/etc/demo.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+tgt = f"{sb}/etc/demo.conf"
+records = [
+    {"target": tgt, "component": "demo", "was_existing": True,
+     "backup_path": f"{sb}/backups/tsA{sb}/etc/demo.conf"},
+    {"target": tgt, "component": "demo", "was_existing": False, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#150: dry-run duplicate preview succeeds (rc=0)"
+    assert_contains "duplicate record" "$(cat "$sandbox/out.txt")" "#150: duplicate preview reports duplicate record"
+    assert_contains "Dry-run rollback" "$(cat "$sandbox/out.txt")" "#150: duplicate preview carries Dry-run rollback wording"
+    assert_contains "record quarantined for manual review" "$(cat "$sandbox/out.txt")" "#150: duplicate preview classifies as would-be quarantine/refusal"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#150: duplicate preview never classifies as KEPT"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#150: duplicate preview leaves manifest byte-identical"
+    assert_eq "CUSTOM" "$(cat "$target")" "#150: duplicate preview leaves target untouched"
+
+    # Component-bearing shared duplicates would otherwise KEPT for the other
+    # owner; refusal must preempt the shared KEPT note.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+records = [
+    {"target": target, "component": "audio", "components": ["audio", "power"],
+     "was_existing": True, "backup_path": backup},
+    {"target": target, "component": "power", "components": ["power", "audio"],
+     "was_existing": True, "backup_path": backup},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#150: dry-run shared-duplicate preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate record for target $target" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview names duplicate target"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview never KEPT"
+    assert_not_contains "KEPT SHARED" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview never uses real KEPT wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#150: shared-duplicate preview avoids fatal wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#150: shared-duplicate preview leaves manifest byte-identical"
+
+    # Duplicate services preview as refusal lines rather than fatal corruption.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+services = [
+    {"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False},
+    {"name": "dup.service", "component": "demo", "was_enabled": True, "was_active": True},
+]
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#150: dry-run duplicate-service preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate service record for component demo name dup.service" "$(cat "$sandbox/out.txt")" "#150: duplicate service preview names the duplicate"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#150: duplicate service preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#150: duplicate service preview leaves manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
+# 151. quarantined and drifted records preview refusal/quarantine, never
+#      KEPT, including a drifted legacy shared record with evidence
+# ---------------------------------------------------------------------------
+test_preview_quarantine_and_drift_refusal() {
+    local sandbox manifest target rc
+    # Existing quarantine marker preempts shared release.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup = sys.argv[1:4]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup,
+    "_rollback_quarantine": {"reason": "duplicate", "key": target}
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#151: dry-run quarantined preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: quarantined record for target $target" "$(cat "$sandbox/out.txt")" "#151: quarantined record preview reports refusal"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#151: quarantined record is not previewed as KEPT"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#151: quarantined preview avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#151: quarantined preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#151: quarantined preview leaves manifest byte-identical"
+    assert_eq "CUSTOM" "$(cat "$target")" "#151: quarantined preview leaves target untouched"
+
+    # Drifted shared record preempts release and previews quarantine.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "ORIGINAL" > "$sandbox/backups/manual/shared.conf"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" "$sandbox/backups/manual/shared.conf" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, backup, stale = sys.argv[1:5]
+json.dump({"version": "2.0", "records": [{
+    "target": target, "component": "audio", "components": ["audio", "power"],
+    "was_existing": True, "backup_path": backup, "_canonical_key": stale
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#151: dry-run drifted preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: target $target changed from its _canonical_key baseline" "$(cat "$sandbox/out.txt")" "#151: drifted record preview reports refusal"
+    assert_contains "quarantined for manual review for drift" "$(cat "$sandbox/out.txt")" "#151: drifted record preview says would-be quarantine"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#151: drifted record is not previewed as KEPT"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#151: drifted preview avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#151: drifted preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#151: drifted preview leaves manifest byte-identical"
+
+    # Drifted legacy shared record preempts materialization preview.
+    make_sandbox sandbox
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$sandbox/etc/power-exclusive.conf" "record")"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" "$sandbox/etc/elsewhere/shared.conf" << 'EOF'
+import json, sys
+mp, target, stale = sys.argv[1:4]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == target:
+        r["_canonical_key"] = stale
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$target" "$sandbox/shared.before"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_legacy_shared_rollback "$sandbox" "audio" "$sandbox/out.txt" "1")"
+    assert_eq "0" "$rc" "#151: dry-run drifted legacy preview succeeds (rc=0)"
+    assert_contains "changed from its _canonical_key baseline" "$(cat "$sandbox/out.txt")" "#151: drifted legacy preview reports drift refusal"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#151: drifted legacy record is not previewed as KEPT"
+    assert_not_contains "legacy shared record" "$(cat "$sandbox/out.txt")" "#151: drift preempts legacy materialization preview"
+    assert_not_contains "MATERIALIZED" "$(cat "$sandbox/out.txt")" "#151: drift does not log real materialization"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#151: drifted legacy file untouched"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#151: drifted legacy manifest byte-identical"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#151: drifted legacy record remains legacy"
+}
+
+# ---------------------------------------------------------------------------
+# 152. legacy materialization preview on a singleton legacy shared record
+#      with counterpart evidence (both shared target pairs): exact wording,
+#      no mutation, no grouping
+# ---------------------------------------------------------------------------
+test_preview_legacy_materialization() {
+    local kind owner counterpart sandbox target evidence_target rc expected
+    for spec in "wp audio power" "modprobe power graphics"; do
+        read -r kind owner counterpart <<< "$spec"
+        make_sandbox sandbox
+        evidence_target="$sandbox/etc/evidence-only.conf"
+        target="$(seed_legacy_shared_case "$sandbox" "$kind" "$owner" "false" "$counterpart" "$evidence_target" "record")"
+        cp "$target" "$sandbox/shared.before"
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        rc="$(run_legacy_shared_rollback "$sandbox" "$owner" "$sandbox/out.txt" "1")"
+        assert_eq "0" "$rc" "#152: dry-run legacy materialization preview ($kind) succeeds (rc=0)"
+        expected="Dry-run rollback preview: legacy shared record $target would be KEPT via materialized co-owner $counterpart (evidence: record '$evidence_target' owned by $counterpart); a real rollback would release $owner without touching the file."
+        assert_contains "$expected" "$(cat "$sandbox/out.txt")" "#152: legacy materialization preview ($kind) uses exact wording"
+        assert_not_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox/out.txt")" "#152: legacy materialization preview ($kind) does not use real log wording"
+        assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#152: legacy materialization preview ($kind) avoids fatal wording"
+        assert_file_unchanged "$target" "$sandbox/shared.before" "#152: legacy materialization preview ($kind) leaves file unchanged"
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#152: legacy materialization preview ($kind) leaves manifest byte-identical"
+        assert_eq 'null|'"$owner"'|False' "$(manifest_shared_summary "$sandbox" "$target")" "#152: legacy materialization preview ($kind) keeps record legacy"
+        assert_eq 'null|'"$counterpart"'|False' "$(manifest_shared_summary "$sandbox" "$evidence_target")" "#152: legacy materialization preview ($kind) keeps evidence record unchanged"
+        assert_eq "2" "$(manifest_record_count "$sandbox")" "#152: legacy materialization preview ($kind) keeps record count"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 153. out-of-scope preview note: a legacy shared record with evidence
+#      outside ALLOWED_PREFIXES previews as skipped and kept untouched;
+#      out-of-scope preempts materialization, no mutation
+# ---------------------------------------------------------------------------
+test_preview_out_of_scope_note() {
+    local sandbox target evidence_target rc
+    make_sandbox sandbox
+    evidence_target="$sandbox/etc/power-exclusive.conf"
+    target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "false" "power" "$evidence_target" "record")"
+    cp "$target" "$sandbox/shared.before"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_MODPROBE_TARGET="$2/etc/modprobe.d/99-hp-chell-power.conf"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/"
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "audio"
+    ')"
+    assert_eq "0" "$rc" "#153: out-of-scope dry-run preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: record $target would be skipped as out-of-scope and kept untouched." "$(cat "$sandbox/out.txt")" "#153: out-of-scope preview uses exact note"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/out.txt")" "#153: out-of-scope record is not previewed as KEPT"
+    assert_not_contains "legacy shared record" "$(cat "$sandbox/out.txt")" "#153: out-of-scope preempts materialization preview"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#153: out-of-scope preview avoids fatal wording"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#153: out-of-scope preview leaves file unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#153: out-of-scope preview leaves manifest byte-identical"
+    assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$target")" "#153: out-of-scope preview leaves legacy record unchanged"
+}
+
+# ---------------------------------------------------------------------------
+# 154. non-object service preview: per-record service failure note once
+#      (partial rollback), not fatal-before-modifying; valid shared
+#      sibling still previews; real rollback fails rc=1, keeps the
+#      malformed service entry, and still releases the sibling
+# ---------------------------------------------------------------------------
+test_preview_nondict_service() {
+    local sandbox manifest target rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    printf 'ORIGINAL-SHARED\n' > "$sandbox/backups/manual/shared.conf"
+    printf 'CUSTOM-SHARED\n' > "$sandbox/etc/shared.conf"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sandbox = sys.argv[1], sys.argv[2]
+records = [
+    {"target": f"{sandbox}/etc/shared.conf", "component": "other", "components": ["other", "demo"], "was_existing": True, "backup_path": f"{sandbox}/backups/manual/shared.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": ["bogus-service"], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$sandbox/etc/shared.conf" "$sandbox/shared.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#154: dry-run non-object service preview succeeds (rc=0)"
+    assert_contains "malformed service entry (not an object) would fail a real rollback (service failure counted, malformed service record kept)" "$(cat "$sandbox/out.txt")" "#154: dry-run previews the non-object service as a counted, kept service failure"
+    assert_contains "valid services and sibling records may still be processed and persisted (partial rollback)" "$(cat "$sandbox/out.txt")" "#154: dry-run previews the non-object service as partial, not fatal"
+    assert_contains "Dry-run rollback preview: shared record $target would be KEPT for other owners (other) after releasing demo; the file would be left in place." "$(cat "$sandbox/out.txt")" "#154: dry-run still previews the valid shared sibling"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#154: non-object service preview does not use the fatal-before-modifying wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#154: non-object service preview does not use the fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#154: dry-run leaves the manifest byte-identical"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#154: dry-run leaves the shared file unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#154: real rollback fails on the non-object service (rc=1)"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#154: real rollback keeps the shared file for the other owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox" "$target")" "#154: real rollback still releases demo from the shared sibling"
+    assert_eq '["bogus-service"]' "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["services"]))' "$manifest")" "#154: real rollback keeps the malformed service entry"
+}
+
+# ---------------------------------------------------------------------------
+# 155. malformed-components preview attribution edge cases: component
+#      validation runs before owner-list parsing (real loop order), so an
+#      invalid/missing/empty legacy component fails every component even
+#      when "components" is malformed; a valid component keeps
+#      attributed/unattributed malformed-components semantics; all
+#      previewable without the fatal corrupt warning. Includes one real
+#      rollback parity check (rc=1, record kept untouched).
+# ---------------------------------------------------------------------------
+test_preview_malformed_components_attribution_edge() {
+    local edge sandbox manifest target rc
+    # Normal attributed malformed components.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/shared.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "component": "demo", "components": [123],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#155: attributed malformed-components preview succeeds (rc=0)"
+    assert_contains "attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/out.txt")" "#155: attributed malformed components preview as per-record failure"
+    assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#155: attributed malformed components preview partial rollback"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#155: attributed malformed preview avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: attributed malformed preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: attributed malformed preview leaves manifest byte-identical"
+
+    # Edge: missing/empty/numeric legacy component with malformed components
+    for edge in missing empty numeric; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        target="$sandbox/etc/${edge}.conf"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        echo "CUSTOM" > "$target"
+        python3 - "$manifest" "$target" "$edge" << 'EOF'
+import json, sys
+mp, target, edge = sys.argv[1:4]
+rec = {"target": target, "components": [123], "was_existing": True, "backup_path": ""}
+if edge == "empty":
+    rec["component"] = ""
+elif edge == "numeric":
+    rec["component"] = 123
+json.dump({"version": "2.0", "records": [rec], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "#155: malformed components edge ($edge) preview succeeds (rc=0)"
+        assert_contains "component is not a non-empty string" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) previews component validation failure first"
+        assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) previews as failure for every component"
+        assert_contains "partial rollback" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) previews partial rollback"
+        assert_not_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) does not reach components parsing after invalid legacy component"
+        assert_not_contains "is not attributed to demo" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) is not previewed as unattributed/no-fail"
+        assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) avoids fatal wording"
+        assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: malformed components edge ($edge) avoids fatal corrupt wording"
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: malformed components edge ($edge) leaves manifest byte-identical"
+    done
+
+    # Real rollback parity for one edge (last loop case: numeric component
+    # plus malformed components): fails every component and keeps the record.
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#155: real rollback fails on invalid legacy component + malformed components (rc=1)"
+    assert_eq "CUSTOM" "$(cat "$target")" "#155: real rollback keeps the invalid-component record's target untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#155: real rollback keeps the invalid-component record"
+    assert_eq "[123]|123|True" "$(manifest_shared_summary "$sandbox" "$target")" "#155: real rollback keeps the malformed record unchanged"
+    assert_contains "malformed record (component is not a non-empty string)" "$(cat "$sandbox/real.txt")" "#155: real rollback reports component validation before components parsing"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: real rollback leaves the malformed manifest byte-identical"
+
+    # target_comp "all" also validates the legacy component first: missing
+    # legacy component still fails every component before "components"
+    # parsing, so it is not attributed as a components-malformed failure.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/all.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "components": [123],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#155: invalid legacy component all-rollback preview succeeds (rc=0)"
+    assert_contains "component is not a non-empty string" "$(cat "$sandbox/out.txt")" "#155: all previews invalid legacy component failure"
+    assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#155: all invalid legacy component fails every component"
+    assert_not_contains "components is not a list of non-empty strings" "$(cat "$sandbox/out.txt")" "#155: all does not reach malformed components after invalid legacy component"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: all invalid-component preview avoids fatal corrupt wording"
+
+    # Standalone invalid/missing legacy component with valid components:
+    # previewable per-record failure for every component, not fatal corrupt.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/nocomp.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    python3 - "$manifest" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "components": ["demo"],
+    "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#155: missing legacy component preview succeeds (rc=0)"
+    assert_contains "component is not a non-empty string" "$(cat "$sandbox/out.txt")" "#155: missing legacy component preview names the malformed field"
+    assert_contains "would fail a real rollback for every component and be kept" "$(cat "$sandbox/out.txt")" "#155: missing legacy component previews as failure for every component"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/out.txt")" "#155: missing legacy component avoids fatal wording"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#155: missing legacy component avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#155: missing legacy component preview leaves manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
+# 156. preview effective-key duplicate parity: a drifted baseline (old key)
+#      plus a live-collision record without a baseline are NOT duplicate
+#      targets in real rollback after protective baseline fill in memory;
+#      preview mirrors that (drift refusal for A, no duplicate label for B),
+#      mutates nothing, and real rollback drifts A, restores/drops B, rc=1
+# ---------------------------------------------------------------------------
+test_preview_effective_key_duplicate_parity() {
+    local sandbox manifest target backup_a backup_b stale rc counts
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    target="$sandbox/etc/demo.conf"
+    backup_a="$sandbox/backups/manual/a-demo.conf"
+    backup_b="$sandbox/backups/manual/b-demo.conf"
+    stale="$sandbox/etc/old-demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/backups/manual" "$sandbox/manifest"
+    echo "CUSTOM" > "$target"
+    echo "ORIGINAL-A" > "$backup_a"
+    echo "ORIGINAL-B" > "$backup_b"
+    python3 - "$manifest" "$target" "$backup_a" "$backup_b" "$stale" << 'EOF'
+import json, sys
+mp, target, backup_a, backup_b, stale = sys.argv[1:6]
+records = [
+    {"target": target, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": backup_a, "_canonical_key": stale},
+    {"target": target, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": backup_b},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    cp "$target" "$sandbox/target.before"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#156: dry-run effective-key collision preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: target $target changed from its _canonical_key baseline" "$(cat "$sandbox/dry.txt")" "#156: drifted-baseline record previews drift refusal"
+    assert_contains "quarantined for manual review for drift" "$(cat "$sandbox/dry.txt")" "#156: drifted-baseline preview names would-be quarantine"
+    assert_not_contains "duplicate record" "$(cat "$sandbox/dry.txt")" "#156: live-collision record with distinct effective keys is not previewed as duplicate"
+    assert_not_contains "would be KEPT" "$(cat "$sandbox/dry.txt")" "#156: preview does not falsely classify the collision as kept"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#156: effective-key preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/dry.txt")" "#156: effective-key preview avoids fatal-before-modifying wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#156: dry-run leaves manifest byte-identical (no baseline fill persisted)"
+    assert_file_unchanged "$target" "$sandbox/target.before" "#156: dry-run leaves target untouched"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#156: real rollback fails on the drifted record (rc=1)"
+    assert_eq "ORIGINAL-B" "$(cat "$target")" "#156: real rollback restores the effective-key-distinct record's backup"
+    assert_contains "changed during rollback" "$(cat "$sandbox/real.txt")" "#156: real rollback reports drift refusal"
+    assert_not_contains "duplicate record for target" "$(cat "$sandbox/real.txt")" "#156: real rollback does not classify the effective-key-distinct pair as duplicates"
+    counts="$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(len(r), sum(1 for x in r if isinstance(x, dict) and isinstance(x.get("_rollback_quarantine"), dict) and x["_rollback_quarantine"].get("reason") == "drift"), sum(1 for x in r if isinstance(x, dict) and x.get("backup_path") == sys.argv[2]))' "$manifest" "$backup_a")"
+    assert_eq "1 1 1" "$counts" "#156: real rollback keeps only the drifted record quarantined"
+}
+
+# ---------------------------------------------------------------------------
+# 157. preview duplicate service/group scope: duplicate services for
+#      another component are skipped by real rollback and stay silent in
+#      preview (all still reports them); duplicate groups are never
+#      processed by rollback_component, so preview emits only a neutral
+#      manifest-validation note without claiming rollback refusal/failure,
+#      and real rollback succeeds leaving groups untouched
+# ---------------------------------------------------------------------------
+test_preview_service_group_duplicate_scope() {
+    local sandbox manifest rc
+    # Cross-component duplicate services: target demo, duplicates under other.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+services = [
+    {"name": "dup.service", "component": "other", "was_enabled": False, "was_active": False},
+    {"name": "dup.service", "component": "other", "was_enabled": True, "was_active": True},
+]
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: cross-component duplicate service preview succeeds (rc=0)"
+    assert_not_contains "duplicate service record" "$(cat "$sandbox/dry.txt")" "#157: duplicate service for another component is not previewed as this component's refusal"
+    assert_not_contains "fail the rollback" "$(cat "$sandbox/dry.txt")" "#157: cross-component duplicate service preview does not claim rollback failure"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: cross-component duplicate service preview leaves manifest byte-identical"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/all.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "all"
+    ')"
+    assert_eq "0" "$rc" "#157: duplicate service all-component preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate service record for component other name dup.service" "$(cat "$sandbox/all.txt")" "#157: duplicate service preview still reports when target_comp is all"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: duplicate service all-component preview leaves manifest byte-identical"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: real rollback ignores duplicate services for another component (rc=0)"
+    assert_not_contains "duplicate service record" "$(cat "$sandbox/real.txt")" "#157: real rollback does not report the other-component duplicate"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: real rollback leaves the other-component duplicate services untouched"
+
+    # Duplicate group records: rollback never processes groups; preview note
+    # is neutral and real rollback succeeds leaving both copies untouched.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+groups = [
+    {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": False},
+    {"group": "cros-testgrp", "user": "testuser", "component": "demo", "was_member": True},
+]
+json.dump({"version": "2.0", "records": [], "services": [], "groups": groups}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: duplicate group preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate group record for component demo group cros-testgrp user testuser" "$(cat "$sandbox/dry.txt")" "#157: duplicate group preview emits the neutral note"
+    assert_contains "rollback does not process groups" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note states rollback does not process groups"
+    assert_not_contains "a real rollback would refuse" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note does not claim rollback refusal"
+    assert_not_contains "fail the rollback" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note does not claim rollback failure"
+    assert_not_contains "manual repair" "$(cat "$sandbox/dry.txt")" "#157: duplicate group note does not claim rollback quarantine/manual repair"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#157: duplicate group preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: duplicate group preview leaves manifest byte-identical"
+
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/real.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#157: real rollback ignores duplicate groups (rc=0)"
+    assert_not_contains "duplicate group record" "$(cat "$sandbox/real.txt")" "#157: real rollback never reports duplicate groups as rollback failures"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#157: real rollback leaves duplicate group records untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 158. preview path-unusable preemption: _path_unusable targets/backup_paths
+#      are classified as attributed malformed records before quarantine,
+#      duplicate and drift classification (no raw NUL stdout, no false
+#      refusal lines); records with malformed schema fields are likewise
+#      classified as malformed before quarantine too
+# ---------------------------------------------------------------------------
+test_preview_path_unusable_preemption() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+target_dup = f"{sb}/etc/dup\x00.conf"
+target_quarantine = f"{sb}/etc/q\x00.conf"
+target_drift = f"{sb}/etc/drift\x00.conf"
+records = [
+    {"target": target_dup, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": ""},
+    {"target": target_dup, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": ""},
+    {"target": target_quarantine, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": "",
+     "_rollback_quarantine": {"reason": "duplicate", "key": target_quarantine}},
+    {"target": target_drift, "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": "",
+     "_canonical_key": f"{sb}/etc/old-drift.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#158: NUL-target preview succeeds (rc=0)"
+    assert_contains "(path contains NUL or unencodable characters) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/dry.txt")" "#158: NUL targets are classified as attributed malformed per-record failures"
+    assert_not_contains "duplicate record for target" "$(cat "$sandbox/dry.txt")" "#158: NUL duplicate targets are not classified as duplicates"
+    assert_not_contains "quarantined record for target" "$(cat "$sandbox/dry.txt")" "#158: NUL quarantined targets are not classified as quarantine refusals"
+    assert_not_contains "changed from its _canonical_key baseline" "$(cat "$sandbox/dry.txt")" "#158: NUL drifted targets are not classified as drift refusals"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#158: NUL-target preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox/dry.txt")" "#158: NUL-target preview avoids fatal-before-modifying wording"
+    if python3 -c 'import sys; sys.exit(0 if b"\x00" not in open(sys.argv[1], "rb").read() else 1)' "$sandbox/dry.txt"; then
+        ok
+    else
+        fail "#158: NUL-target preview stdout contains no raw NUL bytes"
+    fi
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#158: NUL-target preview leaves manifest byte-identical"
+
+    # Quarantined record with non-boolean was_existing: real loop validates
+    # was_existing before the quarantine marker, so preview isolates it as
+    # unpreviewable rather than claiming a quarantine refusal.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+target = f"{sb}/etc/qbad.conf"
+record = {
+    "target": target, "component": "demo", "components": ["demo"],
+    "was_existing": 1, "backup_path": "",
+    "_rollback_quarantine": {"reason": "duplicate", "key": target},
+    "_canonical_key": target,
+}
+json.dump({"version": "2.0", "records": [record], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/dry.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#158: quarantined malformed-was_existing preview succeeds (rc=0)"
+    assert_contains "(was_existing is not a real boolean) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox/dry.txt")" "#158: quarantined malformed was_existing is classified as malformed first"
+    assert_not_contains "quarantined record for target" "$(cat "$sandbox/dry.txt")" "#158: quarantined malformed was_existing is not previewed as quarantine refusal"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/dry.txt")" "#158: quarantined malformed was_existing preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#158: quarantined malformed was_existing preview leaves manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
+# Graphics/audio installer real-flow test helpers: sandbox sudo/systemctl
+# stubs, strict systemctl query tokens (enabled/disabled with rc0/rc1,
+# active/inactive with rc0/rc3, absent with rc4 not-found/inactive), and a
+# runner for the real scripts/fix-graphics.sh with CROS_ENABLEMENT_* seams
+# and the #42 mutation gate explicitly opted in.
+# ---------------------------------------------------------------------------
+write_generic_sudo_stub() {
+    # $1=sandbox — sudo passthrough that really executes the command
+    # (option parsing mirrors tests/audio-ucm-pcm-index-test.sh).
+    cat > "$1/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
+exec "$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+write_failing_python_sudo_stub() {
+    # $1=sandbox — sudo python3 (the manifest writer) fails; everything
+    # else passes through. Simulates a transient registration write
+    # failure without touching the read path (plain python3).
+    cat > "$1/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "${1:-}" = "python3" ]; then
+    echo "stub sudo: simulated manifest write failure" >&2
+    exit 1
+fi
+exec "$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+write_noop_service_writer_sudo_stub() {
+    # $1=sandbox — sudo python3 succeeds without running only the
+    # manifest_add_service append writer (a rc0/no-record helper bug or
+    # broken wrapper), simulating a capture that reports success without
+    # persisting a service record. All other commands pass through.
+    cat > "$1/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "${1:-}" = "python3" ]; then
+    case "$*" in
+        *'data["services"].append'*)
+            exit 0
+            ;;
+    esac
+fi
+exec "$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+write_failing_marker_cat_sudo_stub() {
+    # $1=sandbox $2=pending marker path — sudo fails only
+    # `cat <pending-marker>` (the durable pending-uninstall state read);
+    # everything else passes through. Simulates a marker that exists as
+    # a regular file but cannot be read.
+    cat > "$1/stub/sudo" << EOF
+#!/usr/bin/env bash
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "\$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "\${1:-}" = "cat" ] && [ "\${2:-}" = "$2" ]; then
+    echo "stub sudo: simulated pending-marker read failure" >&2
+    exit 1
+fi
+exec "\$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+write_partial_marker_tee_sudo_stub() {
+    # $1=sandbox — sudo passthrough except `tee`: opens the target, writes
+    # partial bytes, then fails. With the old in-place marker write this
+    # corrupts the marker; with the atomic temp write the previous marker
+    # stays intact and the temp is cleaned up.
+    cat > "$1/stub/sudo" << 'EOF'
+#!/usr/bin/env bash
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "${1:-}" = "tee" ]; then
+    shift
+    [ "${1:-}" = "--" ] && shift
+    target="${1:-}"
+    if [ -n "$target" ]; then
+        printf 'PARTIAL\n' > "$target" 2> /dev/null || true
+    fi
+    echo "stub sudo: simulated marker write failure after open" >&2
+    exit 1
+fi
+exec "$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+write_failing_marker_mv_sudo_stub() {
+    # $1=sandbox $2=pending marker path — sudo passthrough except `mv`
+    # whose arguments name the marker destination: simulates a rename
+    # failure after the temp was written (cleanup must preserve the old
+    # marker and remove the temp).
+    cat > "$1/stub/sudo" << EOF
+#!/usr/bin/env bash
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "\$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "\${1:-}" = "mv" ]; then
+    case "\$*" in
+        *"$2"*)
+            echo "stub sudo: simulated marker rename failure" >&2
+            exit 1
+            ;;
+    esac
+fi
+exec "\$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+write_root_escalating_sudo_stub() {
+    # $1=sandbox — sudo façade for unprivileged permission-hidden tests:
+    # non-systemctl commands run through real sudo -n (so path_absent /
+    # manifest_python sudo probes really run as root), while systemctl is
+    # routed to the sandbox stateful stub as the invoking user.
+    cat > "$1/stub/sudo" << EOF
+#!/usr/bin/env bash
+while [ \$# -gt 0 ]; do
+    case "\$1" in
+        -n | -E | -H) shift ;;
+        -u | --user) shift 2 ;;
+        --) shift; break ;;
+        [A-Za-z_]*=*) export "\$1"; shift ;;
+        *) break ;;
+    esac
+done
+if [ "\${1:-}" = "systemctl" ]; then
+    shift
+    exec "$1/stub/systemctl" "\$@"
+fi
+exec /usr/bin/sudo -n "\$@"
+EOF
+    chmod +x "$1/stub/sudo"
+}
+
+setup_graphics_harness() {
+    # $1=sandbox — dirs, a nomodeset GRUB file, an empty cmdline, and PATH
+    # stubs for every privileged/display helper the real configure flow
+    # can reach (sudo passthrough, systemctl/update-grub/initramfs and
+    # the DPMS-cycle helpers).
+    local sandbox="$1"
+    mkdir -p "$sandbox/etc/modprobe.d" "$sandbox/etc/default" \
+        "$sandbox/etc/systemd/system" "$sandbox/etc/wireplumber/wireplumber.conf.d" \
+        "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    printf 'GRUB_CMDLINE_LINUX_DEFAULT="quiet nomodeset"\n' > "$sandbox/etc/default/grub"
+    : > "$sandbox/cmdline"
+    local stub
+    for stub in update-grub grub-mkconfig update-initramfs chvt gdbus sleep; do
+        printf '#!/usr/bin/env bash\nexit 0\n' > "$sandbox/stub/$stub"
+        chmod +x "$sandbox/stub/$stub"
+    done
+    # Query-aware systemctl stub with documented strict-query tokens: the
+    # unit "exists" (cat succeeds) but is disabled (rc1 + token) and
+    # inactive (rc3 + token), so strict manifest_add_service capture records
+    # False|False; mutations (enable/disable/start/stop/daemon-reload)
+    # succeed.
+    cat > "$sandbox/stub/systemctl" << 'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+    cat) exit 0 ;;
+    show)
+        if [ "$2" = "--property=UnitPath" ]; then
+            echo "${CROS_ENABLEMENT_CDCLK_SERVICE_FILE%/*}"
+        else
+            echo "FragmentPath=$CROS_ENABLEMENT_CDCLK_SERVICE_FILE"
+        fi
+        ;;
+    is-enabled)
+        echo disabled
+        exit 1
+        ;;
+    is-active)
+        echo inactive
+        exit 3
+        ;;
+    is-failed | status) exit 1 ;;
+    *) exit 0 ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+    printf '#!/usr/bin/env bash\necho 1\n' > "$sandbox/stub/fgconsole"
+    chmod +x "$sandbox/stub/fgconsole"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/pgrep"
+    chmod +x "$sandbox/stub/pgrep"
+    write_generic_sudo_stub "$sandbox"
+}
+
+set_graphics_systemd_state() {
+    # $1=sandbox $2=exists $3=enabled $4=active — presence flags for the
+    # stateful systemctl stub (all three are plain files under systemd/).
+    local sandbox="$1" exists="$2" enabled="$3" active="$4" name
+    mkdir -p "$sandbox/systemd"
+    for name in exists enabled active; do
+        rm -f "$sandbox/systemd/$name"
+    done
+    if [ "$exists" -eq 1 ]; then : > "$sandbox/systemd/exists"; fi
+    if [ "$enabled" -eq 1 ]; then : > "$sandbox/systemd/enabled"; fi
+    if [ "$active" -eq 1 ]; then : > "$sandbox/systemd/active"; fi
+}
+
+graphics_systemd_flags() {
+    # $1=sandbox; prints "exists/enabled/active" as 0/1 flags.
+    local sandbox="$1" flags="" name flag
+    for name in exists enabled active; do
+        if [ -f "$sandbox/systemd/$name" ]; then
+            flag=1
+        else
+            flag=0
+        fi
+        flags="${flags:+$flags/}$flag"
+    done
+    printf '%s\n' "$flags"
+}
+
+assert_graphics_systemd_state() {
+    # $1=sandbox $2=exists $3=enabled $4=active $5=message
+    assert_eq "$2/$3/$4" "$(graphics_systemd_flags "$1")" "$5"
+}
+
+graphics_service_mutations() {
+    # $1=sandbox; prints the unit-state mutation calls from the stateful
+    # systemctl stub log (queries and daemon-reload are not mutations).
+    grep -E '^(enable|disable|start|stop)( |$)' "$1/systemd/calls.log" 2> /dev/null || true
+}
+
+setup_graphics_harness_stateful() {
+    # $1=sandbox — setup_graphics_harness plus a stateful systemctl stub.
+    # Unit state lives in $sandbox/systemd/{exists,enabled,active}
+    # (presence = true) and every call is appended to
+    # $sandbox/systemd/calls.log. Defaults: unit exists, disabled,
+    # inactive. Query verbs emit the documented rc+stdout tokens main's
+    # systemctl_query_state requires (absent is rc4 not-found / rc4
+    # inactive). The stub is reached through the sudo passthrough
+    # (write_generic_sudo_stub) via PATH, so state mutations performed by
+    # rollback and by the legacy cleanup are both observed. Optional
+    # markers under $sandbox/systemd/: query_unknown makes both query
+    # verbs return mismatched rc/token pairs that classify unknown while
+    # leaving enable independent; daemon_reload_fail fails daemon-reload
+    # with stderr; enable_fail fails enable with a conflicting-wants error;
+    # disable_fail/stop_fail fail those verbs before mutating state.
+    local sandbox="$1"
+    setup_graphics_harness "$sandbox"
+    mkdir -p "$sandbox/systemd"
+    : > "$sandbox/systemd/calls.log"
+    set_graphics_systemd_state "$sandbox" 1 0 0
+    cat > "$sandbox/stub/systemctl" << EOF
+#!/usr/bin/env bash
+state_dir="$sandbox/systemd"
+printf '%s\n' "\$*" >> "\$state_dir/calls.log"
+case "\${1:-}" in
+    cat)
+        if [ -f "\$state_dir/exists" ]; then
+            printf '[Unit]\nDescription=stateful systemctl stub\n'
+            exit 0
+        fi
+        exit 1
+        ;;
+    show)
+        if [ "\$2" = "--property=LoadState" ]; then
+            if [ -f "\$state_dir/load_error" ]; then echo not-found; exit 1; fi
+            if [ -f "\$state_dir/exists" ]; then echo loaded; else echo not-found; fi
+        elif [ "\$2" = "--property=UnitPath" ]; then
+            echo "$sandbox/etc/systemd/system $sandbox/custom"
+        elif [ -f "\$state_dir/foreign" ]; then
+            echo "FragmentPath=/other/chell-cdclk-fix.service"
+        else
+            echo "FragmentPath=\$CROS_ENABLEMENT_CDCLK_SERVICE_FILE"
+        fi
+        ;;
+    is-enabled)
+        if [ -f "\$state_dir/runtime" ]; then echo enabled-runtime; exit 0; fi
+        if [ -f "\$state_dir/legacy_blank" ]; then exit 1; fi
+        if [ -f "\$state_dir/query_unknown" ]; then
+            printf 'not-found\n'
+            exit 0
+        fi
+        if [ ! -f "\$state_dir/exists" ]; then
+            printf 'not-found\n'
+            exit 4
+        fi
+        if [ -f "\$state_dir/enabled" ]; then
+            printf 'enabled\n'
+            exit 0
+        fi
+        printf 'disabled\n'
+        exit 1
+        ;;
+    is-active)
+        if [ -f "\$state_dir/query_unknown" ]; then
+            printf 'inactive\n'
+            exit 0
+        fi
+        if [ ! -f "\$state_dir/exists" ]; then
+            printf 'inactive\n'
+            exit 4
+        fi
+        if [ -f "\$state_dir/active" ]; then
+            printf 'active\n'
+            exit 0
+        fi
+        printf 'inactive\n'
+        exit 3
+        ;;
+    is-failed)
+        exit 1
+        ;;
+    status)
+        if [ -f "\$state_dir/active" ]; then exit 0; fi
+        exit 1
+        ;;
+    enable)
+        # Model real systemd: enabling a unit systemd cannot see fails.
+        if [ ! -f "\$state_dir/exists" ]; then
+            echo "Failed to enable unit: Unit file chell-cdclk-fix.service does not exist." >&2
+            exit 1
+        fi
+        # Optional failure injection (e.g. a conflicting wants symlink).
+        if [ -f "\$state_dir/enable_fail" ]; then
+            echo "Failed to enable unit: simulated wants-symlink conflict" >&2
+            exit 1
+        fi
+        : > "\$state_dir/enabled"
+        ;;
+    disable)
+        if [ -f "\$state_dir/disable_fail" ]; then
+            echo "Failed to disable unit: simulated disable failure" >&2
+            exit 1
+        fi
+        if [ "\${2:-}" = "--now" ]; then
+            rm -f "\$state_dir/enabled" "\$state_dir/active"
+        else
+            rm -f "\$state_dir/enabled"
+        fi
+        ;;
+    start)
+        : > "\$state_dir/active"
+        ;;
+    stop)
+        if [ -f "\$state_dir/stop_fail" ]; then
+            echo "Failed to stop unit: simulated stop failure" >&2
+            exit 1
+        fi
+        rm -f "\$state_dir/active"
+        ;;
+    daemon-reload)
+        if [ -f "\$state_dir/legacy_blank" ] && [ -f "\$CROS_ENABLEMENT_CDCLK_SERVICE_FILE" ]; then
+            rm -f "\$state_dir/legacy_blank"
+            : > "\$state_dir/exists"
+        fi
+        if [ -f "\$state_dir/daemon_reload_fail" ]; then
+            echo "Failed to reload systemd: simulated reload failure" >&2
+            exit 1
+        fi
+        :
+        ;;
+    *)
+        :
+        ;;
+esac
+EOF
+    chmod +x "$sandbox/stub/systemctl"
+}
+
+run_real_graphics_capture() {
+    # $1=sandbox $2=outfile, remaining args go to fix-graphics.sh; echoes
+    # its exit code. The CHELL vars are unset so the CROS_ENABLEMENT_*
+    # seams drive the shared targets (canonical vars win by design).
+    local sandbox="$1" outfile="$2"
+    shift 2
+    local rc=0
+    set +e
+    env -u CHELL_SHARED_MODPROBE_TARGET -u CHELL_SHARED_WP_SUSPEND_TARGET -u DRY_RUN \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 \
+        CROS_ENABLEMENT_ALLOWED_PREFIXES="$sandbox/" \
+        CROS_ENABLEMENT_MODPROBE_TARGET="$sandbox/etc/modprobe.d/99-hp-chell-power.conf" \
+        CROS_ENABLEMENT_WP_SUSPEND_TARGET="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" \
+        CROS_ENABLEMENT_GRUB_FILE="$sandbox/etc/default/grub" \
+        CROS_ENABLEMENT_CMDLINE_FILE="$sandbox/cmdline" \
+        CROS_GRAPHICS_VENDOR_UNIT_DIRS="$sandbox/vendor" \
+        CROS_ENABLEMENT_CDCLK_SERVICE_FILE="$sandbox/etc/systemd/system/chell-cdclk-fix.service" \
+        CROS_ENABLEMENT_CDCLK_SCRIPT_FILE="$sandbox/usr-local-bin/chell-cdclk-fix.sh" \
+        LOG_FILE="$sandbox/log.txt" \
+        PATH="$sandbox/stub:$PATH" \
+        bash "$REPO_ROOT/scripts/fix-graphics.sh" "$@" > "$outfile" 2>&1 || rc=$?
+    set -e
+    echo "$rc"
+}
+
+run_real_graphics_capture_bounded() {
+    # $1=sandbox $2=outfile $3=seconds, remaining args go to
+    # fix-graphics.sh; bounded variant for FIFO/non-regular marker tests.
+    local sandbox="$1" outfile="$2" seconds="$3"
+    shift 3
+    local rc=0
+    set +e
+    env -u CHELL_SHARED_MODPROBE_TARGET -u CHELL_SHARED_WP_SUSPEND_TARGET -u DRY_RUN \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 \
+        CROS_ENABLEMENT_ALLOWED_PREFIXES="$sandbox/" \
+        CROS_ENABLEMENT_MODPROBE_TARGET="$sandbox/etc/modprobe.d/99-hp-chell-power.conf" \
+        CROS_ENABLEMENT_WP_SUSPEND_TARGET="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" \
+        CROS_ENABLEMENT_GRUB_FILE="$sandbox/etc/default/grub" \
+        CROS_ENABLEMENT_CMDLINE_FILE="$sandbox/cmdline" \
+        CROS_GRAPHICS_VENDOR_UNIT_DIRS="$sandbox/vendor" \
+        CROS_ENABLEMENT_CDCLK_SERVICE_FILE="$sandbox/etc/systemd/system/chell-cdclk-fix.service" \
+        CROS_ENABLEMENT_CDCLK_SCRIPT_FILE="$sandbox/usr-local-bin/chell-cdclk-fix.sh" \
+        LOG_FILE="$sandbox/log.txt" \
+        PATH="$sandbox/stub:$PATH" \
+        timeout "$seconds" bash "$REPO_ROOT/scripts/fix-graphics.sh" "$@" > "$outfile" 2>&1 || rc=$?
+    set -e
+    echo "$rc"
+}
+
+seed_power_modprobe() {
+    # $1=sandbox — power sole-owner seed for the shared modprobe target:
+    # an aware record taken while the file was absent (was_existing=false),
+    # then the real power modprobe.d content deployed, as
+    # install-power.sh would leave it.
+    local sandbox="$1"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/modprobe.d/99-hp-chell-power.conf" "power"
+    '
+    cp "$REPO_ROOT/power/modprobe.d/99-hp-chell-power.conf" "$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+}
+
+seed_older_graphics_created_manifest() {
+    # $1=sandbox — older base-style manifest with tracked installer-created
+    # unit/script file records (component graphics, legacy shape without
+    # components/_canonical_key, was_existing=false) and NO service record.
+    local sandbox="$1"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$sandbox/manifest/install-manifest.json" "$service_file" "$script_file" << 'EOF'
+import json, sys
+mp, service, script = sys.argv[1:4]
+records = [
+    {"target": service, "component": "graphics",
+     "was_existing": False, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+    {"target": script, "component": "graphics",
+     "was_existing": False, "installed_at": "2024-01-01 00:00:00",
+     "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []},
+          open(mp, "w"), indent=2)
+EOF
+}
+
+seed_graphics_corrupt_unrelated_record() {
+    # $1=sandbox — seed a manifest whose only file record has a malformed
+    # "components" value (a string) for an unrelated target. Scoped file
+    # writers tolerate it; the global service-state validation rejects it.
+    local sandbox="$1"
+    sudo mkdir -p "$sandbox/manifest"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/unrelated.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+data = {"version": "2.0", "records": [
+    {"target": target, "component": "audio", "components": "power", "was_existing": True, "backup_path": ""}
+], "services": [], "groups": []}
+json.dump(data, open(mp, "w"), indent=2)
+EOF
+}
+
+repair_graphics_unrelated_record() {
+    # $1=sandbox — turn the seeded unrelated malformed record's
+    # "components" into a valid owner list.
+    local sandbox="$1"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/unrelated.conf" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+data = json.load(open(mp))
+for r in data["records"]:
+    if isinstance(r, dict) and r.get("target") == target:
+        r["components"] = ["audio"]
+json.dump(data, open(mp, "w"), indent=2)
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# 159. graphics skip-path dependency registration (fix-graphics.sh else
+#     branch sequence): power deployed the modprobe file first, graphics
+#     finds correct content and registers as dependency co-owner only
+#     because the file is already tracked; a power-only uninstall then
+#     keeps the file. An untracked correct file stays unclaimed.
+# ---------------------------------------------------------------------------
+test_shared_graphics_skip_registration() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+
+    # Power deploys first (file absent at backup time).
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/shared.conf" "power"
+    '
+    echo "CUSTOM-POWER" > "$sandbox/etc/shared.conf"
+
+    # Graphics skip-path sequence, mirroring fix-graphics.sh: content is
+    # already correct, so no deploy — register dependency ownership only
+    # if the target is already tracked (register_dependency_if_tracked
+    # returns rc0 when registered; rc1 untracked stays unclaimed).
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        register_rc=0
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics" || register_rc=$?
+        [ "$register_rc" -eq 0 ]
+    '
+
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "graphics skip: dependency co-owner registered on tracked file"
+    assert_eq "0" "$(find "$sandbox/backups" -name shared.conf 2> /dev/null | wc -l)" "graphics skip: registration creates no backup"
+    assert_eq "CUSTOM-POWER" "$(cat "$sandbox/etc/shared.conf")" "graphics skip: registration does not redeploy the file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_eq "CUSTOM-POWER" "$(cat "$sandbox/etc/shared.conf")" "graphics skip: power-only uninstall keeps the file graphics depends on"
+    assert_eq '["graphics"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/shared.conf")" "graphics skip: graphics remains sole owner"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "graphics"
+    '
+    if [ ! -e "$sandbox/etc/shared.conf" ]; then ok; else fail "graphics skip: graphics rollback removes the power-created file"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "graphics skip: record dropped"
+
+    # Untracked file with correct content: the same sequence must not
+    # claim it (no manifest record created, file untouched).
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    echo "CUSTOM-USER" > "$sandbox/etc/shared.conf"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        register_rc=0
+        register_dependency_if_tracked "$2/etc/shared.conf" "graphics" || register_rc=$?
+        [ "$register_rc" -eq 1 ]
+    '
+
+    assert_eq "CUSTOM-USER" "$(cat "$sandbox/etc/shared.conf")" "graphics skip untracked: user file untouched"
+    if [ ! -f "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "graphics skip untracked: no manifest record must be created"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 160. real graphics skip branch with an unrelated malformed record:
+#     power sole owner + unrelated malformed "components" must not block
+#     graphics dependency registration; a power-only rollback then keeps
+#     the file
+# ---------------------------------------------------------------------------
+test_graphics_real_skip_unrelated_malformed() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    # Pre-create the service file AND a matching service-state record, and
+    # report the unit as enabled, so the default flow skips
+    # install_autofix_service (step 4 re-enters when the file/record is
+    # missing OR the unit is not enabled). This test proves scoped dependency
+    # registration with an unrelated malformed owners record; service-state
+    # capture intentionally aborts on globally untrusted ownership (covered
+    # by #184), and a missing record or disabled unit now triggers that
+    # re-capture (covered by #190/#192), which would otherwise end the run
+    # before the assertions.
+    : > "$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    set_graphics_systemd_state "$sandbox" 1 1 0
+    local target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    seed_power_modprobe "$sandbox"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics skip setup: power sole owner"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$sandbox/etc/unrelated.conf" "$sandbox/etc/systemd/system/chell-cdclk-fix.service" << 'EOF'
+import json, sys
+mp, unrelated, service = sys.argv[1], sys.argv[2], sys.argv[3]
+d = json.load(open(mp))
+d["records"].append({"target": unrelated, "component": "audio", "components": "power", "was_existing": True, "backup_path": ""})
+d.setdefault("services", []).append({
+    "name": "chell-cdclk-fix.service", "component": "graphics",
+    "was_enabled": False, "was_active": False,
+})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "real graphics skip, unrelated malformed: rc=0"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "real graphics skip, unrelated malformed: success line present"
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics skip, unrelated malformed: owners [power, graphics]"
+    assert_eq '"power"|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/unrelated.conf")" "real graphics skip, unrelated malformed: unrelated record preserved unchanged"
+    assert_file_unchanged "$target" "$REPO_ROOT/power/modprobe.d/99-hp-chell-power.conf" "real graphics skip: content is power's deployed file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        rollback_component "power"
+    '
+    assert_file_unchanged "$target" "$REPO_ROOT/power/modprobe.d/99-hp-chell-power.conf" "real graphics skip: power rollback keeps the file graphics depends on"
+    assert_eq '["graphics"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics skip: graphics sole owner after power rollback"
+}
+
+# ---------------------------------------------------------------------------
+# 161. real graphics skip branch corrupt-for-target (matching malformed
+#     "components", and a non-object record): registration is fatal
+#     BEFORE the GRUB edit (modprobe block runs first) — rc!=0, no
+#     success line, GRUB and manifest byte-identical, owners unchanged
+# ---------------------------------------------------------------------------
+test_graphics_real_corrupt_for_target_preflight() {
+    local sandbox target rc mode
+    for mode in malformed nondict; do
+        make_sandbox sandbox
+        setup_graphics_harness "$sandbox"
+        target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+        seed_power_modprobe "$sandbox"
+
+        if [ "$mode" = "malformed" ]; then
+            sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"][0]["components"] = "power"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        else
+            sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"].append(123)
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        fi
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        cp "$sandbox/etc/default/grub" "$sandbox/grub.before"
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+        if [ "$rc" -ne 0 ]; then ok; else fail "real graphics corrupt-for-target ($mode): rc must be nonzero (rc=$rc)"; fi
+        assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "real graphics corrupt-for-target ($mode): no success line"
+        assert_contains "Could not register graphics dependency ownership" "$(cat "$sandbox/out.txt")" "real graphics corrupt-for-target ($mode): fatal registration error is logged"
+        assert_file_unchanged "$sandbox/etc/default/grub" "$sandbox/grub.before" "real graphics corrupt-for-target ($mode): GRUB sandbox file byte-identical (preflight)"
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "real graphics corrupt-for-target ($mode): manifest byte-identical"
+        if [ "$mode" = "malformed" ]; then
+            assert_eq '"power"|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics corrupt-for-target ($mode): owners unchanged"
+        else
+            assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics corrupt-for-target ($mode): owners unchanged"
+        fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 162. real graphics skip branch, untracked correct-content file: rc=0,
+#     no record created for the shared target, file stays user-owned
+# ---------------------------------------------------------------------------
+test_graphics_real_untracked_correct_unclaimed() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    cp "$REPO_ROOT/power/modprobe.d/99-hp-chell-power.conf" "$target"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "real graphics untracked correct file: rc=0"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "real graphics untracked correct file: success line present"
+    assert_contains "leaving it unclaimed" "$(cat "$sandbox/out.txt")" "real graphics untracked correct file: unclaimed log line"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$target")" "real graphics untracked correct file: no record created for the shared target"
+    assert_file_unchanged "$target" "$REPO_ROOT/power/modprobe.d/99-hp-chell-power.conf" "real graphics untracked correct file: user file untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 163. real graphics deploy branch: shared target absent — deployed
+#     content equals power's modprobe.d file, sole-owner graphics record
+# ---------------------------------------------------------------------------
+test_graphics_real_deploy_branch() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "real graphics deploy branch: rc=0"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "real graphics deploy branch: success line present"
+    assert_contains "Removed nomodeset from GRUB" "$(cat "$sandbox/out.txt")" "real graphics deploy branch: GRUB edit logged"
+    assert_eq 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' "$(cat "$sandbox/etc/default/grub")" "real graphics deploy branch: GRUB stripped of nomodeset"
+    assert_eq "False" "$(python3 -c 'import json,sys; print(next((s.get("was_enabled") for s in json.load(open(sys.argv[1])).get("services", []) if s.get("name") == "chell-cdclk-fix.service"), "NOSERVICE"))' "$sandbox/manifest/install-manifest.json")" "real graphics deploy branch: service recorded was_enabled=false (query-aware systemctl stub)"
+    assert_file_unchanged "$target" "$REPO_ROOT/power/modprobe.d/99-hp-chell-power.conf" "real graphics deploy branch: deployed content equals power's modprobe file"
+    assert_eq '["graphics"]|graphics|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics deploy branch: sole-owner graphics record created"
+}
+
+# ---------------------------------------------------------------------------
+# 164. real graphics transient registration write failure: stub sudo
+#     fails the manifest writer (python3) for the registration call —
+#     rc!=0, no success, GRUB/manifest untouched; stub removed, rerun
+#     succeeds and appends graphics as co-owner (retry proof)
+# ---------------------------------------------------------------------------
+test_graphics_real_transient_write_failure_retry() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    seed_power_modprobe "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$sandbox/etc/default/grub" "$sandbox/grub.before"
+
+    write_failing_python_sudo_stub "$sandbox"
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "real graphics transient write failure: rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "real graphics transient write failure: no success line"
+    assert_contains "simulated manifest write failure" "$(cat "$sandbox/out.txt")" "real graphics transient write failure: writer error is logged"
+    assert_file_unchanged "$sandbox/etc/default/grub" "$sandbox/grub.before" "real graphics transient write failure: GRUB byte-identical (preflight)"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "real graphics transient write failure: manifest byte-identical"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics transient write failure: owners unchanged"
+
+    write_generic_sudo_stub "$sandbox"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "real graphics transient write failure retry: rc=0 after stub removal"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "real graphics retry: success line present"
+    assert_contains "Removed nomodeset from GRUB" "$(cat "$sandbox/out.txt")" "real graphics retry: GRUB edit logged"
+    assert_eq 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' "$(cat "$sandbox/etc/default/grub")" "real graphics retry: GRUB stripped of nomodeset"
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "real graphics retry: graphics appended as co-owner"
+}
+
+# ---------------------------------------------------------------------------
+# 165. real graphics uninstall failure: tracked service/script records
+#     with missing backups — rc!=0, no success line, neither file is
+#     deleted by the fallback, records retained for retry
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_failure_keeps_files() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'PREEXISTING SERVICE\n' > "$service_file"
+    printf 'PREEXISTING SCRIPT\n' > "$script_file"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$service_file" "$script_file" "$sandbox" << 'EOF'
+import json, sys
+mp, service, script, sandbox = sys.argv[1:5]
+d = {"version": "2.0", "records": [
+    {"target": service, "component": "graphics", "components": ["graphics"], "was_existing": True, "backup_path": sandbox + "/backups/missing-service-backup"},
+    {"target": script, "component": "graphics", "components": ["graphics"], "was_existing": True, "backup_path": sandbox + "/backups/missing-script-backup"},
+], "services": [], "groups": []}
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "real graphics uninstall with missing backups: rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "real graphics uninstall failure: no success line"
+    assert_contains "Graphics rollback failed" "$(cat "$sandbox/out.txt")" "real graphics uninstall failure: rollback error is logged"
+    assert_eq "PREEXISTING SERVICE" "$(cat "$service_file")" "real graphics uninstall failure: pre-existing service file NOT deleted"
+    assert_eq "PREEXISTING SCRIPT" "$(cat "$script_file")" "real graphics uninstall failure: pre-existing script file NOT deleted"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$service_file")" "real graphics uninstall failure: service record retained"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$script_file")" "real graphics uninstall failure: script record retained"
+}
+
+# ---------------------------------------------------------------------------
+# 166. real graphics uninstall success: tracked service (was_existing)
+#     restored from backup, tracked script (new) removed, rc=0; and the
+#     untracked fallback still removes files no manifest records
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_success() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/systemd/system/chell-cdclk-fix.service" "graphics"
+        backup_file_manifest_aware "$2/usr-local-bin/chell-cdclk-fix.sh" "graphics"
+    '
+    mkdir -p "$(dirname "$script_file")"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "real graphics uninstall success: rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "real graphics uninstall success: success line present"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "real graphics uninstall success: was_existing service restored from backup (not fallback-deleted)"
+    if [ ! -e "$script_file" ]; then ok; else fail "real graphics uninstall success: newly-created script removed"; fi
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$service_file")" "real graphics uninstall success: service record dropped"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$script_file")" "real graphics uninstall success: script record dropped"
+
+    # Untracked fallback: no manifest at all, files are removed by the
+    # fallback cleanup (the only files it may remove).
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "real graphics uninstall untracked fallback: rc=0"
+    if [ ! -e "$service_file" ]; then ok; else fail "real graphics uninstall untracked fallback: untracked service removed"; fi
+    if [ ! -e "$script_file" ]; then ok; else fail "real graphics uninstall untracked fallback: untracked script removed"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 167. audio deploy_wireplumber (sourced, real function): a manifest-write
+#     failure in the aware/back-up step makes it return nonzero; with the
+#     stub removed it deploys both configs (the suspend config to the
+#     CHELL_SHARED_WP_SUSPEND_TARGET sandbox path) and returns 0
+# ---------------------------------------------------------------------------
+test_audio_deploy_wireplumber_failure() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/etc/wireplumber/wireplumber.conf.d" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+
+    local snippet='
+        export PATH="$2/stub:$PATH"
+        export CHELL_SHARED_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        export CROS_ENABLEMENT_WP_SUSPEND_TARGET="$2/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+        source "$1/audio/install-audio.sh"
+        get_real_user() { printf "root\n"; }
+        get_real_user_uid() { id -u; }
+        deploy_wireplumber
+    '
+
+    write_failing_python_sudo_stub "$sandbox"
+    local rc
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "audio deploy_wireplumber with failing manifest write: rc must be nonzero (rc=$rc)"; fi
+    assert_contains "Failed to back up" "$(cat "$sandbox/out.txt")" "audio deploy_wireplumber failure: aware failure is reported"
+    assert_eq "2" "$(grep -c 'Failed to back up' "$sandbox/out.txt")" "audio deploy_wireplumber failure mid-state: exactly 2 backup failures (AVS + suspend)"
+    if [ ! -e "$sandbox/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then ok; else fail "audio deploy_wireplumber failure mid-state: AVS dst must be absent"; fi
+    if [ ! -e "$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" ]; then ok; else fail "audio deploy_wireplumber failure mid-state: suspend dst must be absent"; fi
+    assert_eq "NOMANIFEST" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf")" "audio deploy_wireplumber failure mid-state: no manifest created (AVS target has no record)"
+    assert_eq "NOMANIFEST" "$(manifest_shared_summary "$sandbox" "$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf")" "audio deploy_wireplumber failure mid-state: no manifest created (suspend target has no record)"
+
+    write_generic_sudo_stub "$sandbox"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet")"
+    assert_eq "0" "$rc" "audio deploy_wireplumber success: rc=0 after stub removal"
+    assert_file_unchanged "$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" "$REPO_ROOT/power/wireplumber/50-disable-suspend.conf" "audio deploy_wireplumber success: suspend config deployed to the shared target"
+    assert_file_unchanged "$sandbox/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf" "$REPO_ROOT/audio/wireplumber/50-avs-chell.conf" "audio deploy_wireplumber success: AVS config deployed beside it"
+}
+
+# ---------------------------------------------------------------------------
+# 168. drift guard: runtime-derived (lib defaults, no hardcoded paths in
+#     the guard) — each installer must deploy the shared targets via the
+#     CHELL_SHARED_* constants, and no installer may carry a literal
+#     shared-target path: a one-sided edit that changes a lib default
+#     (or reintroduces a literal) makes the literal reappear here
+# ---------------------------------------------------------------------------
+test_shared_target_drift_guard() {
+    local sandbox
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+
+    local shared_targets wp_default mp_default
+    shared_targets="$(run_sandboxed "$sandbox" '
+        unset CHELL_SHARED_WP_SUSPEND_TARGET CHELL_SHARED_MODPROBE_TARGET
+        unset CROS_ENABLEMENT_WP_SUSPEND_TARGET CROS_ENABLEMENT_MODPROBE_TARGET
+        source "$1/lib/backup.sh"
+        printf "%s|%s" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET"
+    ')"
+    wp_default="${shared_targets%%|*}"
+    mp_default="${shared_targets#*|}"
+    if [ -n "$wp_default" ] && [ -n "$mp_default" ]; then ok; else fail "drift guard: shared defaults derived from lib/backup.sh (got: '$shared_targets')"; fi
+
+    local f
+    for f in "$REPO_ROOT/power/install-power.sh" "$REPO_ROOT/scripts/fix-graphics.sh"; do
+        if grep -Fq 'CHELL_SHARED_MODPROBE_TARGET' "$f"; then ok; else fail "drift guard: $f must deploy the shared modprobe target via CHELL_SHARED_MODPROBE_TARGET"; fi
+    done
+    for f in "$REPO_ROOT/power/install-power.sh" "$REPO_ROOT/audio/install-audio.sh"; do
+        if grep -Fq 'CHELL_SHARED_WP_SUSPEND_TARGET' "$f"; then ok; else fail "drift guard: $f must deploy the shared WirePlumber target via CHELL_SHARED_WP_SUSPEND_TARGET"; fi
+    done
+    if grep -Fq 'dirname "$CHELL_SHARED_WP_SUSPEND_TARGET"' "$REPO_ROOT/audio/install-audio.sh"; then ok; else fail "drift guard: audio WP_DST must derive from CHELL_SHARED_WP_SUSPEND_TARGET"; fi
+
+    if grep -Fq "$mp_default" "$REPO_ROOT/power/install-power.sh" "$REPO_ROOT/scripts/fix-graphics.sh" "$REPO_ROOT/audio/install-audio.sh"; then
+        fail "drift guard: shared modprobe target literal reintroduced in an installer"
+    else
+        ok
+    fi
+    if grep -Fq "$wp_default" "$REPO_ROOT/power/install-power.sh" "$REPO_ROOT/scripts/fix-graphics.sh" "$REPO_ROOT/audio/install-audio.sh"; then
+        fail "drift guard: shared WirePlumber target literal reintroduced in an installer"
+    else
+        ok
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 169. real graphics uninstall retry after partial rollback failure: the
+#     GRUB record's backup is missing on run 1 (its rollback fails) while
+#     the service/script rollbacks succeed and their records are dropped
+#     (rollback persists successes). On run 1 the pending-uninstall
+#     marker retains the then-tracked targets, so run 2 must not
+#     fallback-rm the restored service/script originals.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_retry_partial_failure() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local grub_file="$sandbox/etc/default/grub"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL GRUB\n' > "$grub_file"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/default/grub" "graphics"
+        backup_file_manifest_aware "$2/etc/systemd/system/chell-cdclk-fix.service" "graphics"
+        backup_file_manifest_aware "$2/usr-local-bin/chell-cdclk-fix.sh" "graphics"
+    '
+    local grub_backup_path
+    grub_backup_path="$(python3 -c 'import json,sys; print(next(r["backup_path"] for r in json.load(open(sys.argv[1]))["records"] if r.get("target") == sys.argv[2]))' "$sandbox/manifest/install-manifest.json" "$grub_file")"
+    rm "$grub_backup_path"
+    printf 'CUSTOM GRUB\n' > "$grub_file"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "uninstall retry run 1 (GRUB backup missing): rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "uninstall retry run 1: no success line"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "uninstall retry run 1: service restored to original"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "uninstall retry run 1: script restored to original"
+    assert_eq "CUSTOM GRUB" "$(cat "$grub_file")" "uninstall retry run 1: GRUB left intact by failed rollback"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$service_file")" "uninstall retry run 1: service record dropped by persisted rollback"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$script_file")" "uninstall retry run 1: script record dropped by persisted rollback"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$grub_file")" "uninstall retry run 1: GRUB record retained for retry"
+    if [ -f "$marker" ]; then ok; else fail "uninstall retry run 1: pending-uninstall marker retained"; fi
+    local marker_body
+    marker_body="$(cat "$marker")"
+    assert_contains "$service_file" "$marker_body" "uninstall retry run 1: marker records the service target"
+    assert_contains "$script_file" "$marker_body" "uninstall retry run 1: marker records the script target"
+
+    mkdir -p "$(dirname "$grub_backup_path")"
+    printf 'ORIGINAL GRUB\n' > "$grub_backup_path"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "uninstall retry run 2: rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "uninstall retry run 2: success line present"
+    assert_eq "ORIGINAL GRUB" "$(cat "$grub_file")" "uninstall retry run 2: GRUB restored from backup"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "uninstall retry run 2: restored service original still present (not fallback-removed)"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "uninstall retry run 2: restored script original still present (not fallback-removed)"
+    assert_contains "was tracked when a previous uninstall attempt started (pending marker)" "$(cat "$sandbox/out.txt")" "uninstall retry run 2: pre-existing marker branch protects the restored originals"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$grub_file")" "uninstall retry run 2: GRUB record dropped"
+    if [ ! -e "$marker" ]; then ok; else fail "uninstall retry run 2: pending-uninstall marker cleared on success"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 170. real graphics uninstall with a missing lib/backup.sh (logger only):
+#     rc!=0, no success line, pre-existing service/script files intact
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_missing_lib() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local tree="$sandbox/tree"
+    mkdir -p "$tree/scripts" "$tree/lib"
+    cp "$REPO_ROOT/scripts/fix-graphics.sh" "$tree/scripts/fix-graphics.sh"
+    cp "$REPO_ROOT/lib/logger.sh" "$tree/lib/logger.sh"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'PREEXISTING SERVICE\n' > "$service_file"
+    printf 'PREEXISTING SCRIPT\n' > "$script_file"
+
+    local rc=0
+    set +e
+    env -u CHELL_SHARED_MODPROBE_TARGET -u CHELL_SHARED_WP_SUSPEND_TARGET -u DRY_RUN \
+        CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups" \
+        CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest" \
+        CROS_ENABLEMENT_ALLOWED_PREFIXES="$sandbox/" \
+        CROS_ENABLEMENT_MODPROBE_TARGET="$sandbox/etc/modprobe.d/99-hp-chell-power.conf" \
+        CROS_ENABLEMENT_WP_SUSPEND_TARGET="$sandbox/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf" \
+        CROS_ENABLEMENT_GRUB_FILE="$sandbox/etc/default/grub" \
+        CROS_ENABLEMENT_CMDLINE_FILE="$sandbox/cmdline" \
+        CROS_ENABLEMENT_CDCLK_SERVICE_FILE="$service_file" \
+        CROS_ENABLEMENT_CDCLK_SCRIPT_FILE="$script_file" \
+        LOG_FILE="$sandbox/log.txt" \
+        PATH="$sandbox/stub:$PATH" \
+        bash "$tree/scripts/fix-graphics.sh" --uninstall > "$sandbox/out.txt" 2>&1 || rc=$?
+    set -e
+    if [ "$rc" -ne 0 ]; then ok; else fail "missing-lib uninstall: rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "missing-lib uninstall: no success line"
+    assert_contains "lib/backup.sh failed to load or is incomplete" "$(cat "$sandbox/out.txt")" "missing-lib uninstall: missing-lib error is logged"
+    assert_eq "PREEXISTING SERVICE" "$(cat "$service_file")" "missing-lib uninstall: service file intact"
+    assert_eq "PREEXISTING SCRIPT" "$(cat "$script_file")" "missing-lib uninstall: script file intact"
+}
+
+# ---------------------------------------------------------------------------
+# 171. real graphics --dry-run previews: (a) skip-branch corrupt-for-target
+#     previews with a warning instead of aborting (rc=0, GRUB/manifest
+#     byte-identical); (b) deploy-branch absent target previews without
+#     deploying anything
+# ---------------------------------------------------------------------------
+test_graphics_real_dry_run_previews() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    seed_power_modprobe "$sandbox"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"][0]["components"] = "power"
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$sandbox/etc/default/grub" "$sandbox/grub.before"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --dry-run)"
+    assert_eq "0" "$rc" "dry-run corrupt-for-target: rc=0 (preview does not abort)"
+    assert_contains "dry-run preview only; a real run would abort here" "$(cat "$sandbox/out.txt")" "dry-run corrupt-for-target: preview warning present"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "dry-run corrupt-for-target: success/preview line present"
+    assert_file_unchanged "$sandbox/etc/default/grub" "$sandbox/grub.before" "dry-run corrupt-for-target: GRUB byte-identical"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "dry-run corrupt-for-target: manifest byte-identical"
+
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    cp "$sandbox/etc/default/grub" "$sandbox/grub.before"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --dry-run)"
+    assert_eq "0" "$rc" "dry-run deploy branch: rc=0"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "dry-run deploy branch: success/preview line present"
+    assert_contains "Would backup file: $target" "$(cat "$sandbox/out.txt")" "dry-run deploy branch: deploy preview present"
+    if [ ! -e "$target" ]; then ok; else fail "dry-run deploy branch: shared target must not be deployed"; fi
+    assert_file_unchanged "$sandbox/etc/default/grub" "$sandbox/grub.before" "dry-run deploy branch: GRUB byte-identical"
+    if [ ! -e "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "dry-run deploy branch: manifest must not be created"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 172. real graphics deploy branch with a failing manifest writer (stub
+#     sudo python3): the aware failure aborts BEFORE the GRUB edit —
+#     rc!=0, no success, GRUB byte-identical, target absent, no record
+# ---------------------------------------------------------------------------
+test_graphics_real_deploy_aware_failure_pre_grub() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    write_failing_python_sudo_stub "$sandbox"
+    cp "$sandbox/etc/default/grub" "$sandbox/grub.before"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "deploy-branch aware failure: rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "deploy-branch aware failure: no success line"
+    assert_contains "simulated manifest write failure" "$(cat "$sandbox/out.txt")" "deploy-branch aware failure: writer error (abort reason) is logged"
+    assert_not_contains "Removed nomodeset from GRUB" "$(cat "$sandbox/out.txt")" "deploy-branch aware failure: GRUB edit not reached"
+    assert_file_unchanged "$sandbox/etc/default/grub" "$sandbox/grub.before" "deploy-branch aware failure: GRUB byte-identical (pre-GRUB abort)"
+    if [ ! -e "$target" ]; then ok; else fail "deploy-branch aware failure: shared target must stay absent"; fi
+    assert_eq "NOMANIFEST" "$(manifest_shared_summary "$sandbox" "$target")" "deploy-branch aware failure: no manifest/record created for the shared target"
+}
+
+# ---------------------------------------------------------------------------
+# 173. real graphics with a corrupt GRUB record (malformed "components"):
+#     the modprobe skip branch registers graphics first (owners become
+#     [power, graphics] — a pinned side effect), then the GRUB aware
+#     backup aborts before the sed (rc!=0, GRUB byte-identical). After
+#     fixing the GRUB record, a rerun succeeds and strips GRUB with
+#     owners unchanged.
+# ---------------------------------------------------------------------------
+test_graphics_real_grub_corrupt_post_modprobe_retry() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local target="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    local grub_file="$sandbox/etc/default/grub"
+    seed_power_modprobe "$sandbox"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$grub_file" << 'EOF'
+import json, sys
+mp, grub = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+d["records"].append({"target": grub, "component": "graphics", "components": "graphics", "was_existing": True, "backup_path": ""})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    cp "$grub_file" "$sandbox/grub.before"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "GRUB-corrupt run: rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "GRUB-corrupt run: no success line"
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "GRUB-corrupt run: pinned side effect, owners now [power, graphics]"
+    assert_file_unchanged "$grub_file" "$sandbox/grub.before" "GRUB-corrupt run: GRUB byte-identical (abort before sed)"
+    assert_eq '"graphics"|graphics|True' "$(manifest_shared_summary "$sandbox" "$grub_file")" "GRUB-corrupt run: GRUB record still malformed (components is the string \"graphics\")"
+    if [ ! -e "$sandbox/etc/systemd/system/chell-cdclk-fix.service" ]; then ok; else fail "GRUB-corrupt run: service file must stay absent (abort before the install step)"; fi
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$grub_file" << 'EOF'
+import json, sys
+mp, grub = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+for r in d["records"]:
+    if isinstance(r, dict) and r.get("target") == grub:
+        r["components"] = ["graphics"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "GRUB-corrupt retry: rc=0 after record fix"
+    assert_contains "Removed nomodeset from GRUB" "$(cat "$sandbox/out.txt")" "GRUB-corrupt retry: GRUB edit logged"
+    assert_eq 'GRUB_CMDLINE_LINUX_DEFAULT="quiet"' "$(cat "$grub_file")" "GRUB-corrupt retry: GRUB stripped of nomodeset"
+    assert_eq '["power", "graphics"]|power|False' "$(manifest_shared_summary "$sandbox" "$target")" "GRUB-corrupt retry: owners unchanged"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$grub_file")" "GRUB-corrupt retry: GRUB record summary after fix"
+}
+
+# ---------------------------------------------------------------------------
+# 174. real graphics uninstall with the pending-uninstall marker path
+#     pre-created as a directory: non-regular marker preflight rejects it
+#     while tracked service/script targets are at stake, so the uninstall
+#     aborts BEFORE rollback — rc!=0, no success line, records and CUSTOM
+#     files untouched (rollback never ran). #209 covers actual write and
+#     rename failures with an atomically preserved previous marker.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_marker_write_failure_aborts() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/systemd/system/chell-cdclk-fix.service" "graphics"
+        backup_file_manifest_aware "$2/usr-local-bin/chell-cdclk-fix.sh" "graphics"
+    '
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    mkdir -p "$marker"
+
+    local before_count
+    before_count="$(manifest_record_count "$sandbox")"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "marker-is-a-directory uninstall: rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "marker-is-a-directory uninstall: no success line"
+    assert_contains "pending-uninstall marker" "$(cat "$sandbox/out.txt")" "marker-is-a-directory uninstall: error mentions the pending marker"
+    assert_eq "CUSTOM SERVICE" "$(cat "$service_file")" "marker-is-a-directory uninstall: service file untouched (rollback never ran)"
+    assert_eq "CUSTOM SCRIPT" "$(cat "$script_file")" "marker-is-a-directory uninstall: script file untouched (rollback never ran)"
+    assert_eq "$before_count" "$(manifest_record_count "$sandbox")" "marker-is-a-directory uninstall: record count unchanged (rollback never ran)"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$service_file")" "marker-is-a-directory uninstall: service record retained unchanged"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$script_file")" "marker-is-a-directory uninstall: script record retained unchanged"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "marker-is-a-directory uninstall: no service mutation before the abort"
+}
+
+# ---------------------------------------------------------------------------
+# 175. real graphics uninstall with a non-dict sibling record: every
+#      trackedness query returns rc>1 (corrupt-for-every-query), so BOTH
+#      script/service paths must still enter the pending marker. The
+#      partial rollback restores the tracked originals and drops their
+#      records, then fails on the non-dict record. After repairing the
+#      manifest, the retry's rc=1 queries must not fallback-delete the
+#      restored originals; success clears the marker.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_nondict_partial_repair_retry() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    cp "$service_file" "$sandbox/service.original"
+    cp "$script_file" "$sandbox/script.original"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/systemd/system/chell-cdclk-fix.service" "graphics"
+        backup_file_manifest_aware "$2/usr-local-bin/chell-cdclk-fix.sh" "graphics"
+    '
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"].append(None)
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#175: non-dict-sibling run 1 rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#175: run 1 no success line"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#175: run 1 service original restored byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#175: run 1 script original restored byte-identical"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$service_file")" "#175: run 1 service record dropped by persisted partial rollback"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$script_file")" "#175: run 1 script record dropped by persisted partial rollback"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "#175: run 1 only the non-dict record remains"
+    run_sandboxed "$sandbox" '
+        python3 -c "import json,sys; print(json.dumps(json.load(open(sys.argv[1]))[\"records\"]))" "$2/manifest/install-manifest.json"
+    ' > "$sandbox/records.txt"
+    assert_eq "[null]" "$(cat "$sandbox/records.txt")" "#175: run 1 manifest records are exactly [null]"
+    if [ -f "$marker" ]; then ok; else fail "#175: run 1 pending-uninstall marker retained"; fi
+    local marker_body
+    marker_body="$(cat "$marker")"
+    assert_contains "$service_file" "$marker_body" "#175: marker records the unknown-trackedness service path"
+    assert_contains "$script_file" "$marker_body" "#175: marker records the unknown-trackedness script path"
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" << 'EOF'
+import json, sys
+mp = sys.argv[1]
+d = json.load(open(mp))
+d["records"] = [r for r in d["records"] if isinstance(r, dict)]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#175: repaired retry rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#175: repaired retry success line present"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#175: repaired retry service original still byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#175: repaired retry script original still byte-identical"
+    assert_contains "it was tracked when a previous uninstall attempt started" "$(cat "$sandbox/out.txt")" "#175: repaired retry leaves originals via the pending marker"
+    if [ ! -e "$marker" ]; then ok; else fail "#175: repaired retry clears the pending-uninstall marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 176. real graphics double uninstall: a normal success drops the records,
+#      restores the originals and clears the marker; a second --uninstall
+#      then sees rc=1 untracked originals, but the manifest is still
+#      present, so the fallback must leave them intact (idempotence). The
+#      stateful systemctl stub proves the restored unit state (1/1)
+#      survives the repeat, which the previous unconditional pre-disable
+#      undid.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_double_idempotent() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    cp "$service_file" "$sandbox/service.original"
+    cp "$script_file" "$sandbox/script.original"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+
+    run_sandboxed "$sandbox" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_service "chell-cdclk-fix.service" "graphics"
+        backup_file_manifest_aware "$2/etc/systemd/system/chell-cdclk-fix.service" "graphics"
+        backup_file_manifest_aware "$2/usr-local-bin/chell-cdclk-fix.sh" "graphics"
+    '
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#176: first uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#176: first uninstall success line present"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#176: first uninstall service original restored byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#176: first uninstall script original restored byte-identical"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$service_file")" "#176: first uninstall service record dropped"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$script_file")" "#176: first uninstall script record dropped"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#176: first uninstall service state record dropped"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#176: first uninstall restores the recorded 1/1 unit state"
+    if [ ! -e "$marker" ]; then ok; else fail "#176: first uninstall clears the pending marker"; fi
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#176: second uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#176: second uninstall success line present"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#176: second uninstall service original still byte-identical (not fallback-deleted)"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#176: second uninstall script original still byte-identical (not fallback-deleted)"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#176: second uninstall leaves the restored 1/1 unit state unchanged"
+    assert_contains "untracked in a present install manifest" "$(cat "$sandbox/out.txt")" "#176: second uninstall logs the manifest-present leave-in-place reason"
+    if [ ! -e "$marker" ]; then ok; else fail "#176: second uninstall leaves no pending marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 177. real graphics uninstall with an existing pending marker that cannot
+#      be read: abort BEFORE rollback (a read failure must not be treated
+#      as empty state and overwritten) — rc!=0, no success line, CUSTOM
+#      files and records untouched, marker byte-identical.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_marker_read_failure_aborts() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/systemd/system/chell-cdclk-fix.service" "graphics"
+        backup_file_manifest_aware "$2/usr-local-bin/chell-cdclk-fix.sh" "graphics"
+    '
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    printf '%s\n%s\n' "$service_file" "$script_file" > "$marker"
+    cp "$marker" "$sandbox/marker.before"
+
+    local before_count
+    before_count="$(manifest_record_count "$sandbox")"
+    write_failing_marker_cat_sudo_stub "$sandbox" "$marker"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#177: marker-read-failure uninstall rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#177: no success line"
+    assert_contains "Could not read pending-uninstall marker" "$(cat "$sandbox/out.txt")" "#177: error names the unreadable pending marker"
+    assert_contains "aborting before rollback" "$(cat "$sandbox/out.txt")" "#177: error states the abort happens before rollback"
+    assert_eq "CUSTOM SERVICE" "$(cat "$service_file")" "#177: service file untouched (rollback never ran)"
+    assert_eq "CUSTOM SCRIPT" "$(cat "$script_file")" "#177: script file untouched (rollback never ran)"
+    assert_eq "$before_count" "$(manifest_record_count "$sandbox")" "#177: record count unchanged (rollback never ran)"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$service_file")" "#177: service record retained unchanged"
+    assert_eq '["graphics"]|graphics|True' "$(manifest_shared_summary "$sandbox" "$script_file")" "#177: script record retained unchanged"
+    assert_file_unchanged "$marker" "$sandbox/marker.before" "#177: pending marker byte-identical (not overwritten)"
+}
+
+# ---------------------------------------------------------------------------
+# 178. real graphics uninstall with a present manifest that has no
+#      script/service records and no marker: the untracked files must be
+#      left in place (they may be restored originals or of unknown
+#      ownership), rc=0, success line present, info line explains why.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_manifest_present_untracked_kept() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local unrelated_file="$sandbox/etc/unrelated.conf"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    python3 - "$sandbox/manifest/install-manifest.json" "$unrelated_file" << 'EOF'
+import json, sys
+mp, unrelated = sys.argv[1], sys.argv[2]
+records = [
+    {"target": unrelated, "component": "audio", "components": ["audio"], "was_existing": False, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#178: manifest-present untracked uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#178: success line present (unknown not set for manifest-present untracked)"
+    assert_contains "untracked in a present install manifest" "$(cat "$sandbox/out.txt")" "#178: info explains the leave-in-place reason"
+    assert_contains "not fallback-deleting" "$(cat "$sandbox/out.txt")" "#178: info states the fallback does not delete"
+    assert_eq "CUSTOM SERVICE" "$(cat "$service_file")" "#178: untracked service kept (not fallback-deleted)"
+    assert_eq "CUSTOM SCRIPT" "$(cat "$script_file")" "#178: untracked script kept (not fallback-deleted)"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$service_file")" "#178: no service record existed or was created"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$script_file")" "#178: no script record existed or was created"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox" "$unrelated_file")" "#178: unrelated record left untouched"
+}
+
+# ---------------------------------------------------------------------------
+# 179. real graphics repeat uninstall with a stateful systemctl stub: a
+#      pre-existing enabled+active unit is recorded 1/1 by --install-service
+#      and restored by the first --uninstall. The record is dropped and the
+#      marker cleared; a second --uninstall must not disable/stop the
+#      restored unit (no recorded state remains to restore again).
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_repeat_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    cp "$service_file" "$sandbox/service.original"
+    cp "$script_file" "$sandbox/script.original"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#179: install-service rc=0"
+    assert_eq "True|True" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#179: install captures the 1/1 unit baseline"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#179: first uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#179: first uninstall success line present"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#179: first uninstall service original restored byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#179: first uninstall script original restored byte-identical"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$service_file")" "#179: first uninstall service file record dropped"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox" "$script_file")" "#179: first uninstall script file record dropped"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#179: first uninstall service state record dropped"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#179: first uninstall restores the recorded 1/1 unit state"
+    if [ ! -e "$marker" ]; then ok; else fail "#179: first uninstall clears the pending marker"; fi
+
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#179: second uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#179: second uninstall success line present"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#179: second uninstall service original still byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#179: second uninstall script original still byte-identical"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#179: second uninstall leaves the restored 1/1 unit state unchanged"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#179: second uninstall performs no enable/disable/start/stop"
+    assert_contains "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#179: second uninstall still logs daemon-reload (stateful log active)"
+}
+
+# ---------------------------------------------------------------------------
+# 180. real graphics partial failure, then repair/retry, with a stateful
+#      systemctl stub: a missing-backup graphics record makes run 1 fail.
+#      Main's deferred service restore is gated by the file failure, so the
+#      True|True service state record is retained and the 1/1 unit is left
+#      untouched. The marker is retained. After repairing the manifest, run
+#      2 succeeds, applies the deferred enable/start, drops the record and
+#      leaves the 1/1 unit state intact. A still-broken retry (run 2 without
+#      repair) must fail while leaving the unit and record at 1/1 too.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_partial_repair_retry_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    local failing_target="$sandbox/etc/graphics-partial-fail.conf"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    cp "$service_file" "$sandbox/service.original"
+    cp "$script_file" "$sandbox/script.original"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#180: install-service rc=0"
+    assert_eq "True|True" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#180: install captures the 1/1 unit baseline"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$failing_target" "$sandbox" << 'EOF'
+import json, sys
+mp, target, sandbox = sys.argv[1:4]
+d = json.load(open(mp))
+d["records"].append({"target": target, "component": "graphics", "components": ["graphics"],
+                     "was_existing": True, "backup_path": sandbox + "/backups/missing-graphics-partial"})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#180: partial-failure run 1 rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#180: partial-failure run 1 no success line"
+    assert_contains "Graphics rollback failed" "$(cat "$sandbox/out.txt")" "#180: partial-failure run 1 logs the rollback error"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#180: partial-failure run 1 service original restored byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#180: partial-failure run 1 script original restored byte-identical"
+    assert_contains "not applying deferred service actions" "$(cat "$sandbox/out.txt")" "#180: partial-failure run 1 gates deferred service restore on file failure"
+    assert_eq "True|True" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#180: partial-failure run 1 retains the service state record while deferred restore is gated"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#180: partial-failure run 1 leaves the recorded 1/1 unit state intact"
+    if [ -f "$marker" ]; then ok; else fail "#180: partial-failure run 1 retains the pending marker"; fi
+
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$failing_target" << 'EOF'
+import json, sys
+mp, target = sys.argv[1], sys.argv[2]
+d = json.load(open(mp))
+d["records"] = [r for r in d["records"] if not (isinstance(r, dict) and r.get("target") == target)]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#180: repaired retry run 2 rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#180: repaired retry run 2 success line present"
+    assert_file_unchanged "$service_file" "$sandbox/service.original" "#180: repaired retry run 2 service original still byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.original" "#180: repaired retry run 2 script original still byte-identical"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#180: repaired retry run 2 drops the service state record after deferred restore"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#180: repaired retry run 2 leaves the restored 1/1 unit state unchanged"
+    assert_eq "enable chell-cdclk-fix.service
+start chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#180: repaired retry run 2 applies deferred restore enable/start"
+    if [ ! -e "$marker" ]; then ok; else fail "#180: repaired retry run 2 clears the pending marker"; fi
+
+    # Still-broken retry variant: run 2 keeps failing (missing backup not
+    # repaired) but the pre-rollback policy must still leave the restored
+    # 1/1 unit alone.
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    marker="$sandbox/manifest/graphics-uninstall-pending"
+    failing_target="$sandbox/etc/graphics-partial-fail.conf"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#180 still-broken: install-service rc=0"
+    sudo python3 - "$sandbox/manifest/install-manifest.json" "$failing_target" "$sandbox" << 'EOF'
+import json, sys
+mp, target, sandbox = sys.argv[1:4]
+d = json.load(open(mp))
+d["records"].append({"target": target, "component": "graphics", "components": ["graphics"],
+                     "was_existing": True, "backup_path": sandbox + "/backups/missing-graphics-partial"})
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#180 still-broken: run 1 rc must be nonzero (rc=$rc)"; fi
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#180 still-broken: run 1 restored 1/1 unit state"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#180 still-broken: run 2 rc must stay nonzero (rc=$rc)"; fi
+    assert_contains "Graphics rollback failed" "$(cat "$sandbox/out.txt")" "#180 still-broken: run 2 logs the rollback error"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#180 still-broken: failing run 2 leaves the restored 1/1 unit state unchanged"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#180 still-broken: failing run 2 performs no enable/disable/start/stop"
+    if [ -f "$marker" ]; then ok; else fail "#180 still-broken: failing run 2 retains the pending marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 181. real graphics marker-read abort with a stateful systemctl stub: an
+#      unreadable pending marker aborts before rollback, so the unit, its
+#      manifest service record, the files and the manifest bytes all stay
+#      untouched and no service mutation is attempted.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_marker_read_abort_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#181: install-service rc=0"
+    assert_eq "True|True" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#181: install captures the 1/1 unit baseline"
+
+    printf '%s\n%s\n' "$service_file" "$script_file" > "$marker"
+    cp "$marker" "$sandbox/marker.before"
+    cp "$service_file" "$sandbox/service.before"
+    cp "$script_file" "$sandbox/script.before"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    : > "$sandbox/systemd/calls.log"
+    write_failing_marker_cat_sudo_stub "$sandbox" "$marker"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#181: marker-read abort rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#181: marker-read abort no success line"
+    assert_contains "Could not read pending-uninstall marker" "$(cat "$sandbox/out.txt")" "#181: marker-read abort error names the unreadable marker"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#181: marker-read abort leaves the 1/1 unit state unchanged"
+    assert_eq "True|True" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#181: marker-read abort retains the service state record"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#181: marker-read abort leaves the manifest byte-identical"
+    assert_file_unchanged "$service_file" "$sandbox/service.before" "#181: marker-read abort leaves the service file byte-identical"
+    assert_file_unchanged "$script_file" "$sandbox/script.before" "#181: marker-read abort leaves the script file byte-identical"
+    assert_file_unchanged "$marker" "$sandbox/marker.before" "#181: marker-read abort leaves the pending marker byte-identical"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#181: marker-read abort performs no enable/disable/start/stop"
+}
+
+# ---------------------------------------------------------------------------
+# 182. real graphics baseline matrix with a stateful systemctl stub:
+#      enabled/active baselines 1/1, 1/0, 0/1, 0/0 with the unit existing
+#      (exists fixed 1). --install-service captures the baseline (then
+#      enables the unit); the first --uninstall restores it, and a second
+#      --uninstall leaves it unchanged without attempting any service
+#      mutation.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_baseline_matrix_stateful() {
+    local baseline enabled active sandbox service_file script_file rc
+    for baseline in "1/1" "1/0" "0/1" "0/0"; do
+        enabled="${baseline%/*}"
+        active="${baseline#*/}"
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        mkdir -p "$(dirname "$script_file")"
+        printf 'ORIGINAL SERVICE\n' > "$service_file"
+        printf 'ORIGINAL SCRIPT\n' > "$script_file"
+        cp "$service_file" "$sandbox/service.original"
+        cp "$script_file" "$sandbox/script.original"
+        set_graphics_systemd_state "$sandbox" 1 "$enabled" "$active"
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+        assert_eq "0" "$rc" "#182 ($baseline): install-service rc=0"
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        assert_eq "0" "$rc" "#182 ($baseline): first uninstall rc=0"
+        assert_file_unchanged "$service_file" "$sandbox/service.original" "#182 ($baseline): first uninstall service original restored"
+        assert_file_unchanged "$script_file" "$sandbox/script.original" "#182 ($baseline): first uninstall script original restored"
+        assert_graphics_systemd_state "$sandbox" 1 "$enabled" "$active" "#182 ($baseline): first uninstall restores the recorded baseline"
+
+        : > "$sandbox/systemd/calls.log"
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        assert_eq "0" "$rc" "#182 ($baseline): second uninstall rc=0"
+        assert_graphics_systemd_state "$sandbox" 1 "$enabled" "$active" "#182 ($baseline): second uninstall leaves the baseline unchanged"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#182 ($baseline): second uninstall performs no enable/disable/start/stop"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 183. real graphics legacy cleanup with a stateful systemctl stub: no
+#      manifest, untracked custom script/service files, unit enabled — the
+#      legacy-only path disables/stops the unit before fallback-removing
+#      the files, then reports success.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_legacy_service_cleanup_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    set_graphics_systemd_state "$sandbox" 1 1 0
+    if [ ! -e "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "#183: legacy cleanup starts without a manifest"; fi
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#183: legacy cleanup uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#183: legacy cleanup success line present"
+    if [ ! -e "$service_file" ]; then ok; else fail "#183: legacy cleanup removes the untracked service file"; fi
+    if [ ! -e "$script_file" ]; then ok; else fail "#183: legacy cleanup removes the untracked script file"; fi
+    assert_contains "disable chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#183: legacy cleanup disables through the stateful stub"
+    assert_contains "stop chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#183: legacy cleanup stops through the stateful stub"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#183: legacy cleanup runs separate disable/stop mutations"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#183: legacy cleanup clears enabled+active via checked disable/stop"
+}
+
+# ---------------------------------------------------------------------------
+# 184. --install-service with an unrelated malformed components record:
+#      the unit file is written and daemon-reload runs, then
+#      manifest_add_service fails global validation so the unit state
+#      cannot be captured. The install must abort before enabling.
+#      Only the policy preflight and reload run, leaving unit state
+#      unchanged, no service record, and the unrelated record preserved.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_corrupt_manifest_aborts() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    seed_graphics_corrupt_unrelated_record "$sandbox"
+    local unrelated="$sandbox/etc/unrelated.conf"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#184: install-service with a corrupt unrelated record rc must be nonzero (rc=$rc)"; fi
+    assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#184: error says it refuses to enable without a record"
+    assert_contains "install manifest" "$(cat "$sandbox/out.txt")" "#184: error names the install manifest"
+    assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#184: underlying lib validation error is visible"
+    assert_contains --install-service "$(cat "$sandbox/out.txt")" "#184: error tells the user how to retry"
+    assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#184: no false enable success line"
+    assert_eq $'is-enabled chell-cdclk-fix.service\ndaemon-reload' "$(cat "$sandbox/systemd/calls.log")" "#184: only the policy preflight and reload precede the failed capture"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#184: no unit-state mutation after a failed capture"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#184: unit state stays disabled/inactive"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#184: no service record captured"
+    assert_eq '"power"|audio|True' "$(manifest_shared_summary "$sandbox" "$unrelated")" "#184: unrelated malformed record preserved unchanged"
+}
+
+# ---------------------------------------------------------------------------
+# 185. --install-service control with a valid manifest and a pre-existing
+#      disabled/inactive unit: rc=0, the record captures false/false, and
+#      only enable runs. --uninstall restores disabled/inactive, drops the
+#      record and removes the installed files.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_control_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#185: install-service with a valid manifest rc=0"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#185: service record captures disabled/inactive"
+    assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#185: install only enables the unit"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "#185: unit becomes enabled but stays inactive"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#185: uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#185: uninstall success line present"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#185: uninstall restores disabled/inactive"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#185: uninstall drops the service record"
+    if [ ! -e "$service_file" ]; then ok; else fail "#185: uninstall removes the installed service file"; fi
+    if [ ! -e "$script_file" ]; then ok; else fail "#185: uninstall removes the installed script file"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 186. repair/retry: the corrupt-manifest install run fails with the unit
+#      untouched; after repairing the unrelated record, --install-service
+#      captures the true disabled/inactive state (not a poisoned "enabled"
+#      from the failed run) and enables the unit. --uninstall restores the
+#      recorded baseline.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_repair_retry_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    seed_graphics_corrupt_unrelated_record "$sandbox"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#186: corrupt install run rc must be nonzero (rc=$rc)"; fi
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#186: failed run leaves the unit disabled/inactive"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#186: failed run records no service state"
+
+    repair_graphics_unrelated_record "$sandbox"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#186: repaired retry rc=0"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#186: repaired retry records the true disabled/inactive state"
+    assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#186: repaired retry enables the unit exactly once"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "#186: repaired retry enables the unit"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#186: uninstall after repair rc=0"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#186: uninstall restores disabled/inactive"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#186: uninstall drops the service record"
+}
+
+# ---------------------------------------------------------------------------
+# 187. unit invisible to systemd (stateful stub: exists=0, is-enabled
+#      rc4 not-found, is-active rc4 inactive; enable fails) with a valid
+#      manifest: main strict capture records the documented absent state
+#      as False|False, then the checked enable fails loudly. No false
+#      success, unit unchanged.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_unit_invisible_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 0 0 0
+    printf '{"version": "2.0", "records": [], "services": [], "groups": []}\n' > "$sandbox/manifest/install-manifest.json"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#187: unit-invisible install rc must be nonzero (rc=$rc)"; fi
+    assert_contains "Failed to enable chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#187: error names the failed enable"
+    assert_contains "unavailable to systemd" "$(cat "$sandbox/out.txt")" "#187: error explains the unit is unavailable"
+    assert_contains "Unit file chell-cdclk-fix.service does not exist" "$(cat "$sandbox/out.txt")" "#187: enable stderr is preserved"
+    assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#187: no false enable success line"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#187: invisible unit records the documented absent baseline (not-found/inactive tokens)"
+    assert_graphics_systemd_state "$sandbox" 0 0 0 "#187: unit state stays invisible/disabled/inactive"
+    assert_contains "enable chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#187: checked enable was attempted through systemd"
+}
+
+# ---------------------------------------------------------------------------
+# 188. --dry-run --install-service with a corrupt manifest: the dry-run
+#      early return makes this a pure preview — rc=0, no systemctl calls at
+#      all, and the manifest stays byte-identical.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_dry_run_corrupt() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    seed_graphics_corrupt_unrelated_record "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --dry-run --install-service)"
+    assert_eq "0" "$rc" "#188: dry-run install-service rc=0 despite the corrupt manifest"
+    assert_contains "Would install" "$(cat "$sandbox/out.txt")" "#188: dry-run preview is logged"
+    assert_eq "" "$(cat "$sandbox/systemd/calls.log")" "#188: dry-run performs no systemctl calls"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#188: dry-run leaves the manifest byte-identical"
+}
+
+# ---------------------------------------------------------------------------
+# 189. Default configure flow with an unrelated malformed components record
+#      and an absent service file: the service-state capture step must abort
+#      the flow (rc!=0, no completion line, no enable). The repair/retry
+#      behavior after this abort is covered by #190.
+# ---------------------------------------------------------------------------
+test_graphics_real_default_flow_corrupt_capture_aborts() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    seed_graphics_corrupt_unrelated_record "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+
+    if [ ! -e "$service_file" ]; then ok; else fail "#189: service file must be absent before the run"; fi
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#189: default flow with a corrupt unrelated record rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "#189: no completion line after the capture abort"
+    assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#189: capture abort message present"
+    assert_eq "" "$(grep -E '^(enable|start)( |$)' "$sandbox/systemd/calls.log" || true)" "#189: unit never enabled/started after the capture abort"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#189: no service record captured"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#189: unit state unchanged disabled/inactive"
+}
+
+# ---------------------------------------------------------------------------
+# 190. Default-flow repair/retry after a capture failure: run 1 writes the
+#      unit file, then aborts on the corrupt unrelated record (no service
+#      record, no enable). After repairing the manifest, a plain default
+#      rerun must re-enter the service step because the file exists but has
+#      no matching service record: capture False|False, enable, and reach
+#      the completion line. Uninstall restores disabled/inactive and
+#      removes the installer-created files, proving the re-entry preserved
+#      the first-install baseline instead of re-backing-up the installed
+#      unit as an "original".
+# ---------------------------------------------------------------------------
+test_graphics_real_default_flow_repair_retry_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    seed_graphics_corrupt_unrelated_record "$sandbox"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+
+    if [ ! -e "$service_file" ]; then ok; else fail "#190: service file must be absent before run 1"; fi
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#190: run 1 default flow rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "#190: run 1 has no completion line"
+    assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#190: run 1 capture abort message present"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#190: run 1 records no service state"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#190: run 1 leaves the unit disabled/inactive"
+    if [ -f "$service_file" ]; then ok; else fail "#190: run 1 leaves the written unit file behind (the recovery gap)"; fi
+
+    repair_graphics_unrelated_record "$sandbox"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#190: repaired default rerun rc=0"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "#190: repaired rerun reaches the completion line"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#190: repaired rerun captures disabled/inactive"
+    assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#190: repaired rerun enables the unit exactly once"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "#190: repaired rerun enables the unit"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#190: uninstall after repair rc=0"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#190: uninstall restores disabled/inactive"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#190: uninstall drops the service record"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#190: uninstall removes the installer-created files (baseline was absent)"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 191. Default-flow retry after an enable failure: --install-service with a
+#      valid manifest and a unit systemd cannot see writes the unit file,
+#      captures the documented absent query state as False|False (main
+#      strict capture), and then fails the checked enable. Once systemd
+#      can see the unit, a plain default rerun re-enters because the unit
+#      is not enabled, keeps the first captured False|False baseline
+#      (manifest_add_service first record wins), enables, and completes.
+#      Uninstall restores disabled/inactive and drops the record.
+# ---------------------------------------------------------------------------
+test_graphics_real_default_flow_enable_retry_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 0 0 0
+    printf '{"version": "2.0", "records": [], "services": [], "groups": []}\n' > "$sandbox/manifest/install-manifest.json"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#191: invisible-unit install-service rc must be nonzero (rc=$rc)"; fi
+    assert_contains "Failed to enable chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#191: first run reports the failed enable"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#191: first run records the absent-unit baseline (not-found/inactive tokens)"
+    assert_graphics_systemd_state "$sandbox" 0 0 0 "#191: first run leaves the unit invisible"
+    if [ -f "$service_file" ]; then ok; else fail "#191: first run leaves the written unit file behind"; fi
+
+    # systemd can now see the unit (still disabled/inactive)
+    set_graphics_systemd_state "$sandbox" 1 0 0
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#191: default rerun after the unit becomes visible rc=0"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "#191: rerun reaches the completion line"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#191: rerun keeps the first captured disabled/inactive baseline"
+    assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#191: rerun enables the unit exactly once"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "#191: rerun enables the unit"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#191: uninstall rc=0"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#191: uninstall restores disabled/inactive"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#191: uninstall drops the service record"
+}
+
+# ---------------------------------------------------------------------------
+# 192. Default-flow retry after a successful capture but a failed enable
+#      (N2): --install-service with a visible disabled unit records
+#      False|False, then enable fails (simulated conflicting wants
+#      symlink). File and record now exist, so a plain default rerun must
+#      still re-enter because the unit is not enabled; it retries the
+#      enable, keeps the original False|False baseline (manifest_add_service
+#      first record wins, tracked files are not re-backed-up) and reaches
+#      the completion line. Uninstall restores that baseline.
+# ---------------------------------------------------------------------------
+test_graphics_real_default_flow_enable_failure_retry_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 0 0
+    printf '{"version": "2.0", "records": [], "services": [], "groups": []}\n' > "$sandbox/manifest/install-manifest.json"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+
+    : > "$sandbox/systemd/enable_fail"
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#192: enable-failure install-service rc must be nonzero (rc=$rc)"; fi
+    assert_contains "Failed to enable chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#192: first run reports the failed enable"
+    assert_contains "simulated wants-symlink conflict" "$(cat "$sandbox/out.txt")" "#192: enable stderr is preserved"
+    assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#192: first run has no false enable success line"
+    assert_contains "enable chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#192: first run attempts the checked enable"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#192: first run retains the captured service record"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#192: first run leaves the unit disabled"
+    if [ -f "$service_file" ]; then ok; else fail "#192: first run leaves the written unit file behind"; fi
+
+    rm -f "$sandbox/systemd/enable_fail"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+    assert_eq "0" "$rc" "#192: default rerun after clearing the enable failure rc=0"
+    assert_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "#192: rerun reaches the completion line"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#192: rerun preserves the original service baseline (first record wins)"
+    assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#192: rerun retries the enable exactly once"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "#192: rerun enables the unit"
+    assert_eq "0" "$(find "$sandbox/backups" -type f -name 'chell-cdclk-fix.service' 2> /dev/null | wc -l)" "#192: rerun does not re-back-up the installer-created unit file"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#192: uninstall rc=0"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#192: uninstall restores the captured disabled/inactive baseline"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#192: uninstall drops the service record"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#192: uninstall removes the installer-created files (baseline was absent)"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 193. Default configure flow dry-run with an unrelated malformed components
+#      record: the step-4 preview must not abort or mutate, and no service
+#      mutation may be attempted despite the corrupt manifest.
+# ---------------------------------------------------------------------------
+test_graphics_real_default_flow_dry_run_corrupt() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    seed_graphics_corrupt_unrelated_record "$sandbox"
+    local grub_file="$sandbox/etc/default/grub"
+    local modprobe_file="$sandbox/etc/modprobe.d/99-hp-chell-power.conf"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    # Pre-create the unit file so step 4 must consult
+    # manifest_service_record_state on the corrupt manifest (no matching
+    # service record -> rc1 -> the ! clause enters the dry-run preview
+    # branch) instead of short-circuiting on the missing-file test.
+    printf 'PREEXISTING SERVICE\n' > "$service_file"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    cp "$grub_file" "$sandbox/grub.before"
+    cp "$service_file" "$sandbox/service.before"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --dry-run)"
+    assert_eq "0" "$rc" "#193: default dry-run rc=0 despite the corrupt manifest"
+    assert_contains "Would install chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#193: service re-entry is previewed"
+    assert_eq "" "$(grep -E '^(daemon-reload|enable|disable|start|stop)( |$)' "$sandbox/systemd/calls.log" || true)" "#193: no mutating systemctl calls in dry-run"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#193: manifest byte-identical"
+    assert_file_unchanged "$grub_file" "$sandbox/grub.before" "#193: GRUB file unchanged by dry-run"
+    if [ ! -e "$modprobe_file" ]; then ok; else fail "#193: modprobe target not created by dry-run"; fi
+    assert_file_unchanged "$service_file" "$sandbox/service.before" "#193: service file byte-identical"
+    if [ ! -e "$script_file" ]; then ok; else fail "#193: script file not created by dry-run"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 194. Permission-hidden manifest dir (root-owned 0700) hides the manifest
+#      and pending marker from raw unprivileged [ -f ], while the manifest
+#      layer reads them via sudo -n. Repeat and marker-protected uninstalls
+#      must still use the sudo-aware presence checks: restored originals
+#      stay byte-identical, unit state is untouched, and no legacy
+#      disable/stop mutation happens.
+# ---------------------------------------------------------------------------
+test_graphics_uninstall_permission_hidden_manifest_dir() {
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "permission-hidden manifest dir (root bypasses DAC)"
+        return 0
+    fi
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    write_root_escalating_sudo_stub "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out-install.txt" --install-service)"
+    assert_eq "0" "$rc" "#194: install-service succeeds with the root-escalating sudo shim"
+    assert_eq "True|True" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#194: install-service captures enabled/active baseline"
+    cp "$service_file" "$sandbox/service.after-install"
+    cp "$script_file" "$sandbox/script.after-install"
+
+    # Hide the manifest directory (and root-owned manifest inside) from the
+    # unprivileged caller.
+    as_root chown root:root "$sandbox/manifest"
+    as_root chmod 700 "$sandbox/manifest"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out1.txt" --uninstall)"
+    assert_eq "0" "$rc" "#194: first uninstall succeeds under a permission-hidden manifest dir"
+    assert_eq "1/1/1" "$(graphics_systemd_flags "$sandbox")" "#194: first uninstall restores the recorded unit state"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#194: first uninstall restores the original service file"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#194: first uninstall restores the original script file"
+
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out2.txt" --uninstall)"
+    assert_eq "0" "$rc" "#194: repeat uninstall succeeds under a permission-hidden manifest dir"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#194: repeat uninstall keeps the restored service original"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#194: repeat uninstall keeps the restored script original"
+    assert_eq "1/1/1" "$(graphics_systemd_flags "$sandbox")" "#194: repeat uninstall leaves the restored unit state untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#194: repeat uninstall performs no legacy disable/stop mutation"
+
+    # Hidden pending marker: files restored by a previous (broken) attempt
+    # are untracked and the manifest is absent, but the root-owned marker
+    # inside the 0700 dir must still be found via the sudo-aware probe and
+    # keep the originals from being fallback-deleted or the unit disabled.
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    write_root_escalating_sudo_stub "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'ORIGINAL SERVICE\n' > "$service_file"
+    printf 'ORIGINAL SCRIPT\n' > "$script_file"
+    as_root chown root:root "$sandbox/manifest"
+    as_root chmod 700 "$sandbox/manifest"
+    as_root bash -c "printf '%s\n' '$service_file' '$script_file' > '$sandbox/manifest/graphics-uninstall-pending'"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out3.txt" --uninstall)"
+    assert_eq "0" "$rc" "#194: uninstall with a hidden marker succeeds"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#194: hidden marker protects the restored service original"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#194: hidden marker protects the restored script original"
+    assert_eq "1/1/1" "$(graphics_systemd_flags "$sandbox")" "#194: hidden marker keeps the restored unit state untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#194: hidden marker uninstall performs no service mutation"
+}
+
+# ---------------------------------------------------------------------------
+# 195. --install-service with strict state queries unknown while enable
+#      would independently succeed (stateful stub exists=1 plus
+#      query_unknown: rc/token mismatches classify unknown, enable itself
+#      is unaffected). Run 1 must fail at capture without calling enable:
+#      rc!=0, no success line, no mutation, no service record, baseline
+#      state unchanged. After clearing query_unknown, rerun captures the
+#      true baseline, enables once, and uninstall restores that baseline.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_query_unknown_enable_independent_stateful() {
+    local baseline enabled active sandbox rc expected_enabled expected_active
+    for baseline in "0/1" "1/1"; do
+        enabled="${baseline%/*}"
+        active="${baseline#*/}"
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 "$enabled" "$active"
+        printf '{"version": "2.0", "records": [], "services": [], "groups": []}\n' > "$sandbox/manifest/install-manifest.json"
+        local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        : > "$sandbox/systemd/query_unknown"
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#195 ($baseline): query-unknown install-service rc must be nonzero (rc=$rc)"; fi
+        assert_contains "Cannot determine enable/active state of chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#195 ($baseline): capture reports the unclassifiable query"
+        assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#195 ($baseline): capture abort refuses enable"
+        assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#195 ($baseline): no false enable success line"
+        assert_not_contains "service-state record is missing or unusable" "$(cat "$sandbox/out.txt")" "#195 ($baseline): abort comes from capture rc!=0, not the postcondition"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#195 ($baseline): enable would succeed independently but is never called"
+        assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#195 ($baseline): no poisoned service record captured"
+        assert_graphics_systemd_state "$sandbox" 1 "$enabled" "$active" "#195 ($baseline): unit state stays at the original baseline"
+        assert_not_contains "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#195 ($baseline): preflight stops before reload"
+        assert_contains "is-enabled chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#195 ($baseline): is-enabled query was attempted"
+        assert_not_contains "is-active" "$(cat "$sandbox/systemd/calls.log")" "#195 ($baseline): preflight stops before capture"
+
+        rm -f "$sandbox/systemd/query_unknown"
+        : > "$sandbox/systemd/calls.log"
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+        assert_eq "0" "$rc" "#195 ($baseline): rerun with classifiable queries rc=0"
+        assert_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#195 ($baseline): rerun reports success"
+        expected_enabled=False
+        expected_active=False
+        [ "$enabled" -eq 1 ] && expected_enabled=True
+        [ "$active" -eq 1 ] && expected_active=True
+        assert_eq "$expected_enabled|$expected_active" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#195 ($baseline): rerun records the true baseline"
+        assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#195 ($baseline): rerun enables the unit exactly once"
+        assert_graphics_systemd_state "$sandbox" 1 1 "$active" "#195 ($baseline): rerun enables the unit without starting it"
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        assert_eq "0" "$rc" "#195 ($baseline): uninstall rc=0"
+        assert_graphics_systemd_state "$sandbox" 1 "$enabled" "$active" "#195 ($baseline): uninstall restores the recorded baseline"
+        assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#195 ($baseline): uninstall drops the service record"
+        if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#195 ($baseline): uninstall removes the installer-created files"; fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 196. Caller-side required-record postcondition: manifest_add_service
+#      reports rc=0 without persisting a service record (noop writer sudo
+#      stub). install_autofix_service must detect the missing record and
+#      abort before enable: rc!=0, no success line, no mutation, state
+#      unchanged, no service record. Restoring the real writer and rerunning
+#      captures False|False, enables once, and uninstall restores 1/0/0.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_postcondition_missing_record_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 0 0
+    printf '{"version": "2.0", "records": [], "services": [], "groups": []}\n' > "$sandbox/manifest/install-manifest.json"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    write_noop_service_writer_sudo_stub "$sandbox"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#196: noop service writer install-service rc must be nonzero (rc=$rc)"; fi
+    assert_contains "service-state record is missing or unusable after capture" "$(cat "$sandbox/out.txt")" "#196: caller postcondition detects the missing record"
+    assert_not_contains "Could not record chell-cdclk-fix.service state" "$(cat "$sandbox/out.txt")" "#196: manifest_add_service itself returned rc=0; the caller postcondition caught it"
+    assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#196: postcondition refusal names enable"
+    assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#196: no false enable success line"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#196: enable is never called without a persisted baseline"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#196: no service record exists"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#196: unit state stays disabled/inactive"
+    assert_eq "daemon-reload" "$(sed -n '2p' "$sandbox/systemd/calls.log")" "#196: reload happened before the capture"
+    assert_contains "is-enabled chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#196: capture queried is-enabled before the writer no-op"
+    if [ -f "$service_file" ] && [ -f "$script_file" ]; then ok; else fail "#196: written unit/script files remain tracked for the repair rerun"; fi
+
+    write_generic_sudo_stub "$sandbox"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#196: rerun with the real writer rc=0"
+    assert_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#196: rerun reports success"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#196: rerun records the true baseline"
+    assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#196: rerun enables the unit exactly once"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "#196: rerun enables the unit"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#196: uninstall rc=0"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#196: uninstall restores the original disabled/inactive baseline"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#196: uninstall drops the service record"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#196: uninstall removes the installer-created files"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 197. Matching malformed or duplicate service records for the graphics
+#      unit are never accepted as a baseline: --install-service aborts at
+#      capture before any state query or enable, reports the untrusted
+#      record, leaves unit state and the raw matching service entries
+#      untouched, and never prints success.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_malformed_matching_record_aborts() {
+    local variant sandbox rc before_entries after_entries
+    for variant in string_enabled null_enabled missing_active duplicate_valid; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 0 0
+        python3 - "$sandbox/manifest/install-manifest.json" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+base = {
+    "name": "chell-cdclk-fix.service",
+    "component": "graphics",
+    "was_enabled": False,
+    "was_active": False,
+}
+if variant == "string_enabled":
+    services = [dict(base, was_enabled="false")]
+elif variant == "null_enabled":
+    services = [dict(base, was_enabled=None)]
+elif variant == "missing_active":
+    services = [{k: v for k, v in base.items() if k != "was_active"}]
+elif variant == "duplicate_valid":
+    services = [base, dict(base, was_enabled=True, was_active=True)]
+else:
+    raise SystemExit("unknown variant")
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+        before_entries="$(manifest_service_entries_raw "$sandbox/manifest/install-manifest.json" "chell-cdclk-fix.service" "graphics")"
+        if [ "$before_entries" != "[]" ]; then ok; else fail "#197 ($variant): seeded matching service entries must be present before the run"; fi
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#197 ($variant): install-service with an untrusted matching service record rc must be nonzero (rc=$rc)"; fi
+        assert_contains "Cannot trust the recorded service state" "$(cat "$sandbox/out.txt")" "#197 ($variant): capture reports the untrusted matching record"
+        assert_contains "Could not record chell-cdclk-fix.service state" "$(cat "$sandbox/out.txt")" "#197 ($variant): capture abort names the service record"
+        assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#197 ($variant): capture abort refuses enable"
+        assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#197 ($variant): no false enable success line"
+        assert_eq "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#197 ($variant): reload precedes capture; no state query or enable runs"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#197 ($variant): no unit-state mutation"
+        assert_graphics_systemd_state "$sandbox" 1 0 0 "#197 ($variant): unit state stays unchanged"
+        after_entries="$(manifest_service_entries_raw "$sandbox/manifest/install-manifest.json" "chell-cdclk-fix.service" "graphics")"
+        assert_eq "$before_entries" "$after_entries" "#197 ($variant): matching malformed/duplicate entries are preserved unchanged"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 198. Checked daemon-reload: a failed reload after writing the unit aborts
+#      before any state query or enable, preserves the reload stderr, prints
+#      no success line, leaves state untouched and records no service state.
+#      Clearing the reload failure and rerunning captures False|False,
+#      enables once, and uninstall restores 1/0/0.
+# ---------------------------------------------------------------------------
+test_graphics_real_install_service_reload_failure_aborts_stateful() {
+    local sandbox
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 0 0
+    printf '{"version": "2.0", "records": [], "services": [], "groups": []}\n' > "$sandbox/manifest/install-manifest.json"
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    : > "$sandbox/systemd/daemon_reload_fail"
+
+    local rc
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#198: failed daemon-reload install-service rc must be nonzero (rc=$rc)"; fi
+    assert_contains "Failed to reload systemd" "$(cat "$sandbox/out.txt")" "#198: installer reports the failed reload"
+    assert_contains "refusing to capture its state or enable it" "$(cat "$sandbox/out.txt")" "#198: reload failure refuses capture and enable"
+    assert_contains "simulated reload failure" "$(cat "$sandbox/out.txt")" "#198: daemon-reload stderr is preserved"
+    assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#198: no false enable success line"
+    assert_eq $'is-enabled chell-cdclk-fix.service\ndaemon-reload' "$(cat "$sandbox/systemd/calls.log")" "#198: failed reload stops before capture and enable"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#198: unit state stays disabled/inactive"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#198: no service record captured"
+    if [ -f "$service_file" ] && [ -f "$script_file" ]; then ok; else fail "#198: written unit/script files remain tracked after the failed reload"; fi
+
+    rm -f "$sandbox/systemd/daemon_reload_fail"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "0" "$rc" "#198: rerun after fixing daemon-reload rc=0"
+    assert_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#198: rerun reports success"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#198: rerun records the true baseline"
+    assert_eq "enable chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#198: rerun enables the unit exactly once"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "#198: rerun enables the unit"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#198: uninstall rc=0"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#198: uninstall restores the original baseline"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#198: uninstall drops the service record"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#198: uninstall removes the installer-created files"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 199. Default-flow step-4 skip gate must validate the matching service
+#      record, not merely its presence: with an existing unit file and an
+#      already-enabled unit, malformed or duplicate matching graphics
+#      service records must not be treated as an already-configured
+#      service. The flow re-enters install_autofix_service and fails fast
+#      (rc!=0, no completion line, no enable/disable/start/stop mutation,
+#      raw service entries and unit state preserved).
+# ---------------------------------------------------------------------------
+test_graphics_real_default_flow_untrusted_service_record_stateful() {
+    local variant sandbox rc before_entries after_entries
+    for variant in string_enabled null_enabled missing_active duplicate_valid; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 0
+        local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        printf 'EXISTING SERVICE\n' > "$service_file"
+        python3 - "$sandbox/manifest/install-manifest.json" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+base = {
+    "name": "chell-cdclk-fix.service",
+    "component": "graphics",
+    "was_enabled": False,
+    "was_active": False,
+}
+if variant == "string_enabled":
+    services = [dict(base, was_enabled="false")]
+elif variant == "null_enabled":
+    services = [dict(base, was_enabled=None)]
+elif variant == "missing_active":
+    services = [{k: v for k, v in base.items() if k != "was_active"}]
+elif variant == "duplicate_valid":
+    services = [base, dict(base, was_enabled=True, was_active=True)]
+else:
+    raise SystemExit("unknown variant")
+json.dump({"version": "2.0", "records": [], "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+        before_entries="$(manifest_service_entries_raw "$sandbox/manifest/install-manifest.json" "chell-cdclk-fix.service" "graphics")"
+        if [ "$before_entries" != "[]" ]; then ok; else fail "#199 ($variant): seeded matching service entries must be present before the run"; fi
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#199 ($variant): default flow with an already-enabled unit and untrusted service record rc must be nonzero (rc=$rc)"; fi
+        assert_not_contains "Graphics configuration and verification completed." "$(cat "$sandbox/out.txt")" "#199 ($variant): no completion line on the untrusted service record"
+        assert_contains "Cannot trust the recorded service state" "$(cat "$sandbox/out.txt")" "#199 ($variant): capture reports the untrusted matching record"
+        assert_contains "Could not record chell-cdclk-fix.service state" "$(cat "$sandbox/out.txt")" "#199 ($variant): capture abort names the service record"
+        assert_contains "refusing to enable" "$(cat "$sandbox/out.txt")" "#199 ($variant): capture abort refuses enable"
+        assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#199 ($variant): no false enable success line"
+        assert_eq "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#199 ($variant): step 4 re-enters and reload runs; no state query or enable"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#199 ($variant): no unit-state mutation"
+        assert_graphics_systemd_state "$sandbox" 1 1 0 "#199 ($variant): unit state stays unchanged enabled/inactive"
+        after_entries="$(manifest_service_entries_raw "$sandbox/manifest/install-manifest.json" "chell-cdclk-fix.service" "graphics")"
+        assert_eq "$before_entries" "$after_entries" "#199 ($variant): matching malformed/duplicate entries are preserved unchanged"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 200. mixed malformed was_existing + valid created-file sibling, cloned A/B:
+#      preview classifies the malformed record as an attributed per-record
+#      failure with partial-rollback wording (never fatal/no-file-changes)
+#      and predicts the valid sibling removal; real rollback removes/drops
+#      the sibling, keeps the malformed target/record, and exits nonzero.
+# ---------------------------------------------------------------------------
+test_preview_mixed_was_existing_partial_rollback_parity() {
+    local sandbox_a sandbox_b rc
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    local sb
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups" "$sb/manifest"
+        printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+        printf 'CUSTOM-BAD\n' > "$sb/etc/bad.conf"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"],
+     "was_existing": False, "backup_path": ""},
+    {"target": f"{sb}/etc/bad.conf", "component": "demo", "components": ["demo"],
+     "was_existing": None, "backup_path": ""},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/good.conf" "$sandbox_a/good.before"
+    cp "$sandbox_a/etc/bad.conf" "$sandbox_a/bad.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#200: dry-run mixed malformed-flag preview succeeds (rc=0)"
+    assert_contains "(was_existing is not a real boolean) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox_a/out.txt")" "#200: preview classifies malformed was_existing as an attributed per-record failure"
+    assert_contains "would be REMOVED (created by install) and its record dropped" "$(cat "$sandbox_a/out.txt")" "#200: preview predicts the valid created-file sibling removal"
+    assert_contains "partial rollback" "$(cat "$sandbox_a/out.txt")" "#200: preview reports partial rollback for the mixed manifest"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#200: preview does not use fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#200: preview does not promise no files are modified"
+    assert_not_contains "Traceback" "$(cat "$sandbox_a/out.txt")" "#200: preview completes without a traceback"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#200: preview leaves manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/good.conf" "$sandbox_a/good.before" "#200: preview leaves valid created file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad.conf" "$sandbox_a/bad.before" "#200: preview leaves malformed target unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#200: real rollback fails on the malformed record (rc=1)"
+    if [ ! -e "$sandbox_b/etc/good.conf" ]; then ok; else fail "#200: real rollback removes the valid created-file sibling"; fi
+    assert_eq "CUSTOM-BAD" "$(cat "$sandbox_b/etc/bad.conf")" "#200: real rollback leaves the malformed target untouched"
+    assert_eq "1" "$(manifest_record_count "$sandbox_b")" "#200: real rollback keeps only the malformed record"
+    assert_eq "None" "$(manifest_record_field "$sandbox_b" "$sandbox_b/etc/bad.conf" "was_existing")" "#200: malformed was_existing is preserved"
+    assert_contains "[REMOVED FILE]" "$(cat "$sandbox_b/out.txt")" "#200: real rollback logged valid sibling removal before failing"
+}
+
+# ---------------------------------------------------------------------------
+# 201. invalid _canonical_key baselines (non-string, empty, NUL) with a valid
+#      created-file sibling, cloned A/B: preview classifies each as an
+#      attributed malformed failure (no fatal wording) and predicts sibling
+#      removal; real rollback removes/drops the valid sibling while keeping
+#      the malformed target/record and exiting nonzero.
+# ---------------------------------------------------------------------------
+test_preview_mixed_invalid_baseline_partial_rollback_parity() {
+    local variant sandbox_a sandbox_b rc sb
+    for variant in nonstring empty nul; do
+        make_sandbox sandbox_a
+        make_sandbox sandbox_b
+        for sb in "$sandbox_a" "$sandbox_b"; do
+            mkdir -p "$sb/etc" "$sb/backups" "$sb/manifest"
+            printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+            printf 'CUSTOM-BAD\n' > "$sb/etc/bad.conf"
+            python3 - "$sb/manifest/install-manifest.json" "$sb" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+bad = {"target": f"{sb}/etc/bad.conf", "component": "demo",
+       "components": ["demo"], "was_existing": True, "backup_path": ""}
+if variant == "nonstring":
+    bad["_canonical_key"] = 123
+elif variant == "empty":
+    bad["_canonical_key"] = ""
+else:
+    bad["_canonical_key"] = "\x00"
+records = [
+    {"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"],
+     "was_existing": False, "backup_path": ""},
+    bad,
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        done
+        cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+        cp "$sandbox_a/etc/good.conf" "$sandbox_a/good.before"
+        cp "$sandbox_a/etc/bad.conf" "$sandbox_a/bad.before"
+
+        rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "0" "$rc" "#201 ($variant): dry-run invalid-baseline preview succeeds (rc=0)"
+        assert_contains "(_canonical_key is not a non-empty usable string) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox_a/out.txt")" "#201 ($variant): preview classifies the invalid baseline as attributed malformed"
+        assert_contains "would be REMOVED (created by install) and its record dropped" "$(cat "$sandbox_a/out.txt")" "#201 ($variant): preview predicts the valid sibling removal"
+        assert_contains "partial rollback" "$(cat "$sandbox_a/out.txt")" "#201 ($variant): preview reports partial rollback"
+        assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#201 ($variant): preview avoids fatal corrupt wording"
+        assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#201 ($variant): preview avoids fatal-before-modifying wording"
+        if python3 -c 'import sys; sys.exit(0 if b"\x00" not in open(sys.argv[1], "rb").read() else 1)' "$sandbox_a/out.txt"; then
+            ok
+        else
+            fail "#201 ($variant): preview stdout contains no raw NUL bytes"
+        fi
+        assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#201 ($variant): preview leaves manifest byte-identical"
+        assert_file_unchanged "$sandbox_a/etc/good.conf" "$sandbox_a/good.before" "#201 ($variant): preview leaves valid sibling unchanged"
+        assert_file_unchanged "$sandbox_a/etc/bad.conf" "$sandbox_a/bad.before" "#201 ($variant): preview leaves malformed target unchanged"
+
+        rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component "demo"
+        ')"
+        assert_eq "1" "$rc" "#201 ($variant): real rollback fails on the invalid baseline (rc=1)"
+        if [ ! -e "$sandbox_b/etc/good.conf" ]; then ok; else fail "#201 ($variant): real rollback removes the valid sibling"; fi
+        assert_eq "CUSTOM-BAD" "$(cat "$sandbox_b/etc/bad.conf")" "#201 ($variant): real rollback leaves malformed target untouched"
+        assert_eq "1" "$(manifest_record_count "$sandbox_b")" "#201 ($variant): real rollback keeps only the malformed record"
+        assert_contains "[REMOVED FILE]" "$(cat "$sandbox_b/out.txt")" "#201 ($variant): real rollback logged valid sibling removal before failing"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 202. contradictory created-file-with-backup record + valid existing-file
+#      sibling, cloned A/B: preview classifies the contradiction as an
+#      attributed malformed failure and predicts sibling restore; real
+#      rollback restores/drops the valid sibling and must NOT delete the
+#      contradictory target (keeps record, exits nonzero).
+# ---------------------------------------------------------------------------
+test_preview_mixed_contradictory_partial_rollback_parity() {
+    local sandbox_a sandbox_b rc
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    local sb
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups/manual" "$sb/manifest"
+        printf 'ORIGINAL-GOOD\n' > "$sb/backups/manual/good.conf"
+        printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+        printf 'ORIGINAL-BAD\n' > "$sb/backups/manual/bad-original.conf"
+        printf 'CUSTOM-BAD\n' > "$sb/etc/bad.conf"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/good.conf"},
+    {"target": f"{sb}/etc/bad.conf", "component": "demo", "components": ["demo"],
+     "was_existing": False, "backup_path": f"{sb}/backups/manual/bad-original.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/good.conf" "$sandbox_a/good.before"
+    cp "$sandbox_a/etc/bad.conf" "$sandbox_a/bad.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#202: dry-run contradictory preview succeeds (rc=0)"
+    assert_contains "(was_existing is false but backup_path is set) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox_a/out.txt")" "#202: preview classifies the contradictory record as attributed malformed"
+    assert_contains "record $sandbox_a/etc/good.conf would be RESTORED from $sandbox_a/backups/manual/good.conf and its record dropped" "$(cat "$sandbox_a/out.txt")" "#202: preview predicts valid sibling restore"
+    assert_contains "partial rollback" "$(cat "$sandbox_a/out.txt")" "#202: preview reports partial rollback"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#202: preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#202: preview avoids fatal-before-modifying wording"
+    assert_not_contains "record $sandbox_a/etc/bad.conf would be REMOVED" "$(cat "$sandbox_a/out.txt")" "#202: preview never predicts deletion of the contradictory target"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#202: preview leaves manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/good.conf" "$sandbox_a/good.before" "#202: preview leaves valid sibling unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad.conf" "$sandbox_a/bad.before" "#202: preview leaves contradictory target unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#202: real rollback fails on the contradictory record (rc=1)"
+    assert_eq "ORIGINAL-GOOD" "$(cat "$sandbox_b/etc/good.conf")" "#202: real rollback restores the valid sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/good.conf")" "#202: real rollback drops the valid sibling record"
+    assert_eq "CUSTOM-BAD" "$(cat "$sandbox_b/etc/bad.conf")" "#202: real rollback does NOT delete the contradictory target"
+    assert_eq "1" "$(manifest_record_count "$sandbox_b")" "#202: real rollback keeps the contradictory record"
+    assert_eq "False" "$(manifest_record_field "$sandbox_b" "$sandbox_b/etc/bad.conf" "was_existing")" "#202: contradictory record's was_existing preserved"
+}
+
+# ---------------------------------------------------------------------------
+# 203. malformed service dict + valid created-file record, cloned A/B:
+#      preview classifies the malformed service per-entry (partial) and
+#      predicts sibling removal; real rollback removes/drops the sibling,
+#      keeps the malformed service, makes no systemctl call, exits nonzero.
+# ---------------------------------------------------------------------------
+test_preview_mixed_malformed_service_partial_rollback_parity() {
+    local sandbox_a sandbox_b rc sb
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups" "$sb/manifest"
+        printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+        install_systemctl_state_stub "$sb"
+        install_sudo_shim "$sb"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"],
+     "was_existing": False, "backup_path": ""},
+]
+services = [
+    {"name": "bad.service", "component": "demo", "was_enabled": 1, "was_active": False},
+]
+json.dump({"version": "2.0", "records": records, "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/good.conf" "$sandbox_a/good.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#203: dry-run malformed-service preview succeeds (rc=0)"
+    assert_contains "malformed service record" "$(cat "$sandbox_a/out.txt")" "#203: preview classifies the malformed service"
+    assert_contains "(was_enabled is not a real boolean) attributed to demo: a real rollback would fail this service record and keep it" "$(cat "$sandbox_a/out.txt")" "#203: preview reports malformed service as an attributed per-service failure"
+    assert_contains "would be REMOVED (created by install) and its record dropped" "$(cat "$sandbox_a/out.txt")" "#203: preview predicts the valid file sibling removal"
+    assert_contains "partial rollback" "$(cat "$sandbox_a/out.txt")" "#203: preview reports partial rollback"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#203: preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#203: preview avoids fatal-before-modifying wording"
+    assert_not_contains "could not complete" "$(cat "$sandbox_a/out.txt")" "#203: preview completes per-entry"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#203: preview leaves manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/good.conf" "$sandbox_a/good.before" "#203: preview leaves valid sibling unchanged"
+    assert_eq "" "$(cat "$sandbox_a/systemctl.log" 2> /dev/null || true)" "#203: preview never calls systemctl"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#203: real rollback fails on the malformed service (rc=1)"
+    if [ ! -e "$sandbox_b/etc/good.conf" ]; then ok; else fail "#203: real rollback removes the valid created-file sibling"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox_b")" "#203: real rollback drops the valid file record"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox_b/manifest/install-manifest.json")" "#203: real rollback keeps the malformed service entry"
+    assert_eq "" "$(cat "$sandbox_b/systemctl.log" 2> /dev/null || true)" "#203: real rollback makes no systemctl call for the malformed service"
+}
+
+# ---------------------------------------------------------------------------
+# 204. service attribution/precedence matrix: other-component malformed
+#      service is untouched/no-fail; invalid component fails every component;
+#      duplicate selected service (even with malformed flags) is refused
+#      before field validation and no systemctl call occurs.
+# ---------------------------------------------------------------------------
+test_preview_service_attribution_precedence_matrix() {
+    local sandbox_a sandbox_b rc sb
+
+    # (a) malformed service under another component + valid demo file
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups" "$sb/manifest"
+        printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+        install_systemctl_state_stub "$sb"
+        install_sudo_shim "$sb"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0",
+           "records": [{"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"], "was_existing": False, "backup_path": ""}],
+           "services": [{"name": "other.service", "component": "other", "was_enabled": 1, "was_active": False}],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#204a: dry-run preview succeeds (rc=0)"
+    assert_contains "malformed service record" "$(cat "$sandbox_a/out.txt")" "#204a: preview notes other-component malformed service"
+    assert_contains "is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox_a/out.txt")" "#204a: other-component malformed service is unattributed/no-fail"
+    assert_contains "would be REMOVED (created by install) and its record dropped" "$(cat "$sandbox_a/out.txt")" "#204a: preview predicts valid file sibling removal"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#204a: preview avoids fatal wording"
+    assert_eq "" "$(cat "$sandbox_a/systemctl.log" 2> /dev/null || true)" "#204a: preview never calls systemctl"
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#204a: real rollback succeeds despite other-component malformed service (rc=0)"
+    if [ ! -e "$sandbox_b/etc/good.conf" ]; then ok; else fail "#204a: real rollback removes valid demo file"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox_b/manifest/install-manifest.json")" "#204a: real rollback leaves other-component malformed service untouched"
+    assert_eq "" "$(cat "$sandbox_b/systemctl.log" 2> /dev/null || true)" "#204a: real rollback never calls systemctl for the other component"
+
+    # (b) invalid service component fails every component + valid demo file
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups" "$sb/manifest"
+        printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+        install_systemctl_state_stub "$sb"
+        install_sudo_shim "$sb"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0",
+           "records": [{"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"], "was_existing": False, "backup_path": ""}],
+           "services": [{"name": "bad.service", "component": 123, "was_enabled": False, "was_active": False}],
+           "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#204b: dry-run preview succeeds (rc=0)"
+    assert_contains "(component is not a non-empty string) would fail a real rollback for every component (service failure counted, malformed service record kept)" "$(cat "$sandbox_a/out.txt")" "#204b: invalid service component fails every component in preview"
+    assert_contains "would be REMOVED (created by install) and its record dropped" "$(cat "$sandbox_a/out.txt")" "#204b: preview still predicts valid sibling removal"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#204b: preview avoids fatal wording"
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#204b: real rollback fails on invalid service component (rc=1)"
+    if [ ! -e "$sandbox_b/etc/good.conf" ]; then ok; else fail "#204b: real rollback still removes valid sibling"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox_b/manifest/install-manifest.json")" "#204b: real rollback keeps the invalid-component service entry"
+    assert_eq "" "$(cat "$sandbox_b/systemctl.log" 2> /dev/null || true)" "#204b: real rollback never calls systemctl for invalid component"
+
+    # (c) duplicate selected services with malformed flags: duplicate refusal
+    # preempts malformed detail and no systemctl call occurs
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups" "$sb/manifest"
+        printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+        install_systemctl_state_stub "$sb"
+        install_sudo_shim "$sb"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+services = [
+    {"name": "dup.service", "component": "demo", "was_enabled": False, "was_active": False},
+    {"name": "dup.service", "component": "demo", "was_enabled": 1, "was_active": False},
+]
+json.dump({"version": "2.0",
+           "records": [{"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"], "was_existing": False, "backup_path": ""}],
+           "services": services, "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#204c: dry-run preview succeeds (rc=0)"
+    assert_contains "Dry-run rollback preview: duplicate service record for component demo name dup.service" "$(cat "$sandbox_a/out.txt")" "#204c: duplicate service refusal is previewed"
+    assert_not_contains "was_enabled is not a real boolean" "$(cat "$sandbox_a/out.txt")" "#204c: duplicate refusal preempts malformed service detail"
+    assert_contains "would be REMOVED (created by install) and its record dropped" "$(cat "$sandbox_a/out.txt")" "#204c: preview still predicts valid sibling removal"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#204c: preview avoids fatal wording"
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#204c: real rollback fails on duplicate services (rc=1)"
+    if [ ! -e "$sandbox_b/etc/good.conf" ]; then ok; else fail "#204c: real rollback still removes valid sibling"; fi
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox_b/manifest/install-manifest.json")" "#204c: real rollback keeps both duplicate service records"
+    assert_eq "" "$(cat "$sandbox_b/systemctl.log" 2> /dev/null || true)" "#204c: real rollback never calls systemctl for duplicate services"
+}
+
+# ---------------------------------------------------------------------------
+# 205. malformed group records (dict + non-dict) + valid existing-file
+#      sibling, cloned A/B: preview emits neutral group notes (no rollback
+#      failure/fatal claim) and predicts sibling restore; real rollback
+#      restores/drops the valid sibling, leaves all groups untouched, rc=0.
+# ---------------------------------------------------------------------------
+test_preview_mixed_malformed_groups_partial_parity() {
+    local sandbox_a sandbox_b rc sb
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups/manual" "$sb/manifest"
+        printf 'ORIGINAL-GOOD\n' > "$sb/backups/manual/good.conf"
+        printf 'CUSTOM-GOOD\n' > "$sb/etc/good.conf"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/good.conf", "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/good.conf"},
+]
+groups = [
+    {"group": "plugdev", "user": "testuser", "component": "demo", "was_member": "false"},
+    "bogus-group",
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": groups}, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/good.conf" "$sandbox_a/good.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#205: dry-run malformed-groups preview succeeds (rc=0)"
+    assert_contains "malformed group record" "$(cat "$sandbox_a/out.txt")" "#205: preview classifies malformed groups"
+    assert_contains "rollback does not process groups and would leave it untouched" "$(cat "$sandbox_a/out.txt")" "#205: preview states groups are untouched"
+    assert_contains "record $sandbox_a/etc/good.conf would be RESTORED from $sandbox_a/backups/manual/good.conf and its record dropped" "$(cat "$sandbox_a/out.txt")" "#205: preview predicts valid sibling restore"
+    assert_not_contains "would fail" "$(cat "$sandbox_a/out.txt")" "#205: malformed groups do not claim rollback failure"
+    assert_not_contains "partial rollback" "$(cat "$sandbox_a/out.txt")" "#205: malformed groups do not claim partial rollback failure"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#205: preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#205: preview avoids fatal-before-modifying wording"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#205: preview leaves manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/good.conf" "$sandbox_a/good.before" "#205: preview leaves valid sibling unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#205: real rollback succeeds despite malformed groups (rc=0)"
+    assert_eq "ORIGINAL-GOOD" "$(cat "$sandbox_b/etc/good.conf")" "#205: real rollback restores valid sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/good.conf")" "#205: real rollback drops valid sibling record"
+    assert_eq "2" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["groups"]))' "$sandbox_b/manifest/install-manifest.json")" "#205: real rollback leaves malformed groups untouched"
+    python3 - "$sandbox_b/manifest/install-manifest.json" << 'EOF'
+import json, sys
+groups = json.load(open(sys.argv[1]))["groups"]
+assert isinstance(groups[0], dict) and groups[0].get("was_member") == "false"
+assert groups[1] == "bogus-group"
+EOF
+    ok
+}
+
+# ---------------------------------------------------------------------------
+# 206. preview NUL/surrogate safety for malformed service/group entries:
+#      diagnostics use repr/safe labels, never raw NUL bytes or tracebacks,
+#      and still complete per-entry with no fatal wording.
+# ---------------------------------------------------------------------------
+test_preview_service_group_nul_safety() {
+    local sandbox manifest rc
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/manifest"
+    python3 - "$manifest" << 'EOF'
+import json, sys
+services = [
+    {"name": "bad\x00.service", "component": "demo", "was_enabled": False, "was_active": False},
+]
+groups = [
+    {"group": "bad\ud800grp", "user": "testuser", "component": "demo", "was_member": False},
+]
+json.dump({"version": "2.0", "records": [], "services": services, "groups": groups}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#206: dry-run NUL/surrogate service/group preview succeeds (rc=0)"
+    assert_contains "malformed service record" "$(cat "$sandbox/out.txt")" "#206: preview reports the malformed service"
+    assert_contains "malformed group record" "$(cat "$sandbox/out.txt")" "#206: preview reports the malformed group neutrally"
+    assert_not_contains "Traceback" "$(cat "$sandbox/out.txt")" "#206: preview emits no traceback"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox/out.txt")" "#206: preview avoids fatal corrupt wording"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#206: preview leaves manifest byte-identical"
+    if python3 -c 'import sys; sys.exit(0 if b"\x00" not in open(sys.argv[1], "rb").read() else 1)' "$sandbox/out.txt"; then
+        ok
+    else
+        fail "#206: preview stdout contains no raw NUL bytes"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# 207. owner-field consistency validation and writers: non-empty components
+#      must start with the legacy component (absent/empty compatible);
+#      invalid records reject validation/readers/writers; unrelated
+#      mismatch is tolerated by innocent scoped file ops but blocked by
+#      service/group/remove global preflights.
+# ---------------------------------------------------------------------------
+test_owner_field_consistency_validation_and_writers() {
+    local variant sandbox manifest rc
+    for variant in valid_absent valid_empty valid_multi valid_duplicate invalid_mismatch_first invalid_mismatch_later invalid_missing_component invalid_shape; do
+        make_sandbox sandbox
+        manifest="$sandbox/manifest/install-manifest.json"
+        mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+        python3 - "$manifest" "$sandbox" "$variant" << 'EOF'
+import json, sys
+mp, sb, variant = sys.argv[1:4]
+rec = {"target": f"{sb}/etc/demo.conf", "component": "audio",
+       "was_existing": True, "backup_path": ""}
+if variant == "valid_absent":
+    pass
+elif variant == "valid_empty":
+    rec["components"] = []
+elif variant == "valid_multi":
+    rec["components"] = ["audio", "power"]
+elif variant == "valid_duplicate":
+    rec["components"] = ["audio", "audio"]
+elif variant == "invalid_mismatch_first":
+    rec["components"] = ["power"]
+elif variant == "invalid_mismatch_later":
+    rec["components"] = ["power", "audio"]
+elif variant == "invalid_missing_component":
+    del rec["component"]
+    rec["components"] = ["power"]
+else:
+    rec["components"] = "power"
+json.dump({"version": "2.0", "records": [rec], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+        cp "$manifest" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rc=0
+            manifest_validate || rc=$?
+            echo "$rc" > "$2/validate.rc"
+            h=0
+            manifest_has_target "$2/etc/demo.conf" || h=$?
+            echo "$h" > "$2/has.rc"
+            b=0
+            manifest_recorded_backup "$2/etc/demo.conf" > /dev/null 2>&1 || b=$?
+            echo "$b" > "$2/recorded.rc"
+        ')"
+        case "$variant" in
+            valid_*)
+                assert_eq "0" "$(cat "$sandbox/validate.rc")" "#207 ($variant): manifest_validate accepts $variant"
+                assert_eq "0" "$(cat "$sandbox/has.rc")" "#207 ($variant): manifest_has_target accepts $variant"
+                assert_eq "1" "$(cat "$sandbox/recorded.rc")" "#207 ($variant): manifest_recorded_backup accepts $variant as valid but has no recorded path"
+                ;;
+            *)
+                assert_eq "2" "$(cat "$sandbox/validate.rc")" "#207 ($variant): manifest_validate rejects $variant (rc=2)"
+                assert_eq "2" "$(cat "$sandbox/has.rc")" "#207 ($variant): manifest_has_target rejects $variant (rc=2)"
+                assert_eq "2" "$(cat "$sandbox/recorded.rc")" "#207 ($variant): manifest_recorded_backup rejects $variant (rc=2)"
+                assert_contains "malformed record" "$(cat "$sandbox/out.txt")" "#207 ($variant): manifest_validate reports the malformed record"
+                ;;
+        esac
+        assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207 ($variant): validation leaves manifest byte-identical"
+    done
+
+    # Writer refuses a matching first-owner mismatch byte-preserving.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/demo.conf", "component": "audio",
+    "components": ["power"], "was_existing": True, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$manifest" "$sandbox/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/demo.conf" "audio" "1" "" "0"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_add_entry refuses a matching first-owner mismatch"
+    assert_contains "matching record for $sandbox/etc/demo.conf is malformed" "$(cat "$sandbox/out.txt")" "#207: writer reports matching malformed mismatch record"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: writer preserves manifest byte-identical on mismatch"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        r=0
+        register_dependency_if_tracked "$2/etc/demo.conf" "audio" > /dev/null 2>&1 || r=$?
+        echo "$r"
+    ')"
+    assert_eq "0" "$rc" "#207: dependency registration probe snippet exits rc0"
+    assert_eq "2" "$(cat "$sandbox/out.txt")" "#207: register_dependency_if_tracked rejects a matching mismatch target (rc=2)"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: dependency registration leaves mismatch manifest byte-identical"
+
+    # Unrelated mismatch record: an innocent scoped file writer works and
+    # preserves it; service/group/remove global preflights refuse.
+    make_sandbox sandbox
+    manifest="$sandbox/manifest/install-manifest.json"
+    mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest" "$sandbox/stub"
+    install_systemctl_state_stub "$sandbox"
+    install_sudo_shim "$sandbox"
+    python3 - "$manifest" "$sandbox" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/bad.conf", "component": "audio",
+    "components": ["power"], "was_existing": True, "backup_path": ""
+}], "services": [{"name": "demo.service", "component": "demo", "was_enabled": False, "was_active": False}],
+   "groups": [{"group": "plugdev", "user": "testuser", "component": "demo", "was_member": False}]},
+   open(mp, "w"), indent=2)
+EOF
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        manifest_add_entry "$2/etc/good.conf" "demo" "0" "" "0"
+    ')"
+    assert_eq "0" "$rc" "#207: scoped file writer tolerates unrelated mismatch record"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "#207: scoped writer adds the innocent record"
+    assert_eq '["power"]|audio|True' "$(manifest_shared_summary "$sandbox" "$sandbox/etc/bad.conf")" "#207: unrelated mismatch record owner fields preserved"
+    cp "$manifest" "$sandbox/manifest.before"
+    : > "$sandbox/stub/calls.log"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        export STUB_SYSTEMCTL_LOG="$2/stub/calls.log"
+        source "$1/lib/backup.sh"
+        manifest_add_service "demo.service" "demo"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_add_service refuses global first-owner mismatch during write"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: service writer preserves manifest on global mismatch"
+    if ! grep -qE '^(is-enabled|is-active|cat)( |$)' "$sandbox/stub/calls.log" 2> /dev/null; then ok; else fail "#207: service writer performs no live query on global mismatch"; fi
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_add_group "plugdev" "security" "demo" "0"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_add_group refuses global first-owner mismatch during write"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: group writer preserves manifest on global mismatch"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        manifest_remove_group_record "plugdev" "testuser" "demo"
+    ')"
+    assert_eq "1" "$rc" "#207: manifest_remove_group_record refuses global first-owner mismatch"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#207: group-record remover preserves manifest on global mismatch"
+}
+
+# ---------------------------------------------------------------------------
+# 208. owner-field consistency rollback/preview: contradictory record is
+#      classified as malformed (attributed by legacy component or untouched
+#      when unattributed), keeps valid siblings rolling back, never selects
+#      or releases via a contradictory components list, and evidence
+#      extraction falls back to legacy component consistently in preview
+#      and real rollback.
+# ---------------------------------------------------------------------------
+test_owner_field_consistency_rollback_preview() {
+    local sandbox_a sandbox_b rc
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    local sb
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        mkdir -p "$sb/etc" "$sb/backups/manual" "$sb/manifest"
+        printf 'ORIGINAL-OWN\n' > "$sb/backups/manual/own.conf"
+        printf 'CUSTOM-OWN\n' > "$sb/etc/own.conf"
+        printf 'ORIGINAL-SHARED\n' > "$sb/backups/manual/shared.conf"
+        printf 'CUSTOM-SHARED\n' > "$sb/etc/shared.conf"
+        printf 'ORIGINAL-BADATTR\n' > "$sb/backups/manual/bad-attr.conf"
+        printf 'CUSTOM-BADATTR\n' > "$sb/etc/bad-attr.conf"
+        printf 'ORIGINAL-BADUNATTR\n' > "$sb/backups/manual/bad-unattr.conf"
+        printf 'CUSTOM-BADUNATTR\n' > "$sb/etc/bad-unattr.conf"
+        python3 - "$sb/manifest/install-manifest.json" "$sb" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+records = [
+    {"target": f"{sb}/etc/own.conf", "component": "demo", "components": ["demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/own.conf"},
+    {"target": f"{sb}/etc/shared.conf", "component": "other", "components": ["other", "demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/shared.conf"},
+    {"target": f"{sb}/etc/bad-attr.conf", "component": "demo", "components": ["power"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/bad-attr.conf"},
+    {"target": f"{sb}/etc/bad-unattr.conf", "component": "other", "components": ["demo"],
+     "was_existing": True, "backup_path": f"{sb}/backups/manual/bad-unattr.conf"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    cp "$sandbox_a/etc/own.conf" "$sandbox_a/own.before"
+    cp "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before"
+    cp "$sandbox_a/etc/bad-attr.conf" "$sandbox_a/bad-attr.before"
+    cp "$sandbox_a/etc/bad-unattr.conf" "$sandbox_a/bad-unattr.before"
+
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        export DRY_RUN=1
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#208: dry-run first-owner mismatch preview succeeds (rc=0)"
+    assert_contains "(components first owner does not match legacy component) attributed to demo: a real rollback would fail this record and keep it" "$(cat "$sandbox_a/out.txt")" "#208: preview classifies attributed first-owner mismatch as malformed"
+    assert_contains "(components first owner does not match legacy component) is not attributed to demo: a real rollback would keep it untouched and it would not fail the demo rollback" "$(cat "$sandbox_a/out.txt")" "#208: preview classifies unattributed first-owner mismatch as untouched/no-fail"
+    assert_contains "would be RESTORED from $sandbox_a/backups/manual/own.conf and its record dropped" "$(cat "$sandbox_a/out.txt")" "#208: preview still predicts valid own sibling restore"
+    assert_contains "shared record $sandbox_a/etc/shared.conf would be KEPT for other owners (other)" "$(cat "$sandbox_a/out.txt")" "#208: preview still predicts valid shared release"
+    assert_not_contains "corrupt or unreadable" "$(cat "$sandbox_a/out.txt")" "#208: preview avoids fatal corrupt wording"
+    assert_not_contains "before modifying any files" "$(cat "$sandbox_a/out.txt")" "#208: preview avoids fatal-before-modifying wording"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: preview leaves manifest byte-identical"
+    assert_file_unchanged "$sandbox_a/etc/own.conf" "$sandbox_a/own.before" "#208: preview leaves own file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/shared.conf" "$sandbox_a/shared.before" "#208: preview leaves shared file unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-attr.conf" "$sandbox_a/bad-attr.before" "#208: preview leaves attributed mismatch target unchanged"
+    assert_file_unchanged "$sandbox_a/etc/bad-unattr.conf" "$sandbox_a/bad-unattr.before" "#208: preview leaves unattributed mismatch target unchanged"
+
+    rc="$(run_sandboxed_capture "$sandbox_b" "$sandbox_b/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "1" "$rc" "#208: real rollback fails on attributed first-owner mismatch (rc=1)"
+    assert_eq "ORIGINAL-OWN" "$(cat "$sandbox_b/etc/own.conf")" "#208: real rollback restores valid own sibling"
+    assert_eq "NORECORD" "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/own.conf")" "#208: real rollback drops valid own record"
+    assert_eq "CUSTOM-SHARED" "$(cat "$sandbox_b/etc/shared.conf")" "#208: real rollback keeps shared file for remaining owner"
+    assert_eq '["other"]|other|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/shared.conf")" "#208: real rollback releases demo from valid shared record"
+    assert_eq "CUSTOM-BADATTR" "$(cat "$sandbox_b/etc/bad-attr.conf")" "#208: real rollback leaves attributed mismatch target untouched"
+    assert_eq "CUSTOM-BADUNATTR" "$(cat "$sandbox_b/etc/bad-unattr.conf")" "#208: real rollback leaves unattributed mismatch target untouched"
+    assert_eq "3" "$(manifest_record_count "$sandbox_b")" "#208: real rollback keeps shared and both mismatch records"
+    assert_eq '["power"]|demo|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-attr.conf")" "#208: attributed mismatch owner fields preserved (no quarantine/owner rewrite)"
+    assert_eq '["demo"]|other|True' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/bad-unattr.conf")" "#208: unattributed mismatch owner fields preserved (no quarantine/owner rewrite)"
+    assert_eq "0" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if isinstance(x,dict) and "_rollback_quarantine" in x))' "$sandbox_b/manifest/install-manifest.json")" "#208: mismatch records are not quarantined"
+
+    # Destructive shared regression: contradictory components ["power"] on
+    # a legacy component audio record must not let power release/remove or
+    # select the record; audio fails as malformed and keeps file/record.
+    make_sandbox sandbox_a
+    local target="$sandbox_a/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+    mkdir -p "$(dirname "$target")" "$sandbox_a/backups" "$sandbox_a/manifest"
+    printf 'CUSTOM-SHARED\n' > "$target"
+    python3 - "$sandbox_a/manifest/install-manifest.json" "$target" << 'EOF'
+import json, sys
+json.dump({"version": "2.0", "records": [{
+    "target": sys.argv[2], "component": "audio", "components": ["power"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(sys.argv[1], "w"), indent=2)
+EOF
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    rc="$(run_legacy_shared_rollback "$sandbox_a" "power" "$sandbox_a/power.txt" "0")"
+    assert_eq "0" "$rc" "#208: contradictory record is not selected/released by components[0] request"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#208: contradictory record request leaves shared file present"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: unselected contradictory record leaves manifest byte-identical"
+    rc="$(run_legacy_shared_rollback "$sandbox_a" "audio" "$sandbox_a/audio.txt" "0")"
+    assert_eq "1" "$rc" "#208: legacy owner rollback fails on contradictory owner fields"
+    assert_contains "components first owner does not match legacy component" "$(cat "$sandbox_a/audio.txt")" "#208: real rollback reports contradictory owner fields"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target")" "#208: legacy owner rollback leaves contradictory shared file intact"
+    assert_eq "1" "$(manifest_record_count "$sandbox_a")" "#208: legacy owner rollback keeps contradictory record"
+    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox_a" "$target")" "#208: contradictory owner fields preserved"
+    assert_eq "0" "$(python3 -c 'import json,sys; r=json.load(open(sys.argv[1]))["records"]; print(sum(1 for x in r if isinstance(x,dict) and "_rollback_quarantine" in x))' "$sandbox_a/manifest/install-manifest.json")" "#208: contradictory shared record not quarantined"
+
+    # Unattributed-only mismatch: no match, rc0, byte-identical manifest.
+    make_sandbox sandbox_a
+    mkdir -p "$sandbox_a/etc" "$sandbox_a/backups" "$sandbox_a/manifest"
+    printf 'CUSTOM-ONLY\n' > "$sandbox_a/etc/only.conf"
+    python3 - "$sandbox_a/manifest/install-manifest.json" "$sandbox_a" << 'EOF'
+import json, sys
+mp, sb = sys.argv[1:3]
+json.dump({"version": "2.0", "records": [{
+    "target": f"{sb}/etc/only.conf", "component": "other", "components": ["demo"],
+    "was_existing": False, "backup_path": ""
+}], "services": [], "groups": []}, open(mp, "w"), indent=2)
+EOF
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    rc="$(run_sandboxed_capture "$sandbox_a" "$sandbox_a/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component "demo"
+    ')"
+    assert_eq "0" "$rc" "#208: unattributed-only mismatch rollback is rc0"
+    assert_contains "no manifest records matched component demo" "$(cat "$sandbox_a/out.txt")" "#208: unattributed-only mismatch has no match"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: unattributed-only mismatch leaves manifest byte-identical"
+    assert_eq "CUSTOM-ONLY" "$(cat "$sandbox_a/etc/only.conf")" "#208: unattributed-only mismatch leaves target untouched"
+    assert_eq "<absent>" "$(manifest_record_field "$sandbox_a" "$sandbox_a/etc/only.conf" "_canonical_key")" "#208: unattributed-only mismatch does not freeze baseline"
+
+    # Evidence fallback parity: contradictory evidence record component
+    # audio, components ["power"] must be treated as legacy audio evidence
+    # by both preview and real rollback, materializing audio for a legacy
+    # power-owned shared record.
+    make_sandbox sandbox_a
+    make_sandbox sandbox_b
+    local target_a target_b
+    target_a="$(seed_legacy_shared_case "$sandbox_a" "wp" "power" "false" "audio" "$sandbox_a/etc/audio-exclusive.conf" "record")"
+    target_b="$(seed_legacy_shared_case "$sandbox_b" "wp" "power" "false" "audio" "$sandbox_b/etc/audio-exclusive.conf" "record")"
+    for sb in "$sandbox_a" "$sandbox_b"; do
+        python3 - "$sb/manifest/install-manifest.json" "$sb/etc/audio-exclusive.conf" << 'EOF'
+import json, sys
+mp, evidence_target = sys.argv[1:3]
+d = json.load(open(mp))
+for r in d["records"]:
+    if r["target"] == evidence_target:
+        r["component"] = "audio"
+        r["components"] = ["power"]
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+    done
+    cp "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before"
+    rc="$(run_legacy_shared_rollback "$sandbox_a" "power" "$sandbox_a/dry.txt" "1")"
+    assert_eq "0" "$rc" "#208: preview contradictory-evidence fallback rc0"
+    assert_contains "legacy shared record $target_a would be KEPT via materialized co-owner audio" "$(cat "$sandbox_a/dry.txt")" "#208: preview evidence fallback trusts legacy audio component"
+    assert_contains "owned by audio" "$(cat "$sandbox_a/dry.txt")" "#208: preview materialization evidence names audio"
+    assert_not_contains "materialized co-owner power" "$(cat "$sandbox_a/dry.txt")" "#208: preview evidence fallback does not trust contradictory power list"
+    assert_file_unchanged "$sandbox_a/manifest/install-manifest.json" "$sandbox_a/manifest.before" "#208: preview evidence fallback leaves manifest byte-identical"
+    rc="$(run_legacy_shared_rollback "$sandbox_b" "power" "$sandbox_b/real.txt" "0")"
+    assert_eq "0" "$rc" "#208: real contradictory-evidence fallback rc0"
+    assert_contains "MATERIALIZED CO-OWNER" "$(cat "$sandbox_b/real.txt")" "#208: real evidence fallback materializes"
+    assert_contains "counterpart audio" "$(cat "$sandbox_b/real.txt")" "#208: real evidence fallback names legacy audio counterpart"
+    assert_eq "CUSTOM-SHARED" "$(cat "$target_b")" "#208: real evidence fallback keeps shared file for materialized audio"
+    assert_eq '["audio"]|audio|False' "$(manifest_shared_summary "$sandbox_b" "$target_b")" "#208: real evidence fallback persists audio owner"
+    assert_eq '["power"]|audio|False' "$(manifest_shared_summary "$sandbox_b" "$sandbox_b/etc/audio-exclusive.conf")" "#208: contradictory evidence record owner fields preserved"
+}
+
+# ---------------------------------------------------------------------------
+# 209. atomic pending-marker write: a partial temp write or failed rename
+#      leaves the previous marker byte-identical, cleans the temp, and
+#      aborts before rollback/service mutation; restoring normal sudo and
+#      rerunning succeeds while preserving restored originals.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_marker_atomic_write_failure_retry() {
+    local mode sandbox rc service_file script_file marker
+    for mode in partial mv; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 1
+        service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        marker="$sandbox/manifest/graphics-uninstall-pending"
+        mkdir -p "$(dirname "$script_file")"
+        printf 'ORIGINAL SERVICE\n' > "$service_file"
+        printf 'ORIGINAL SCRIPT\n' > "$script_file"
+        printf '%s\n%s\n' "$service_file" "$script_file" > "$marker"
+        cp "$marker" "$sandbox/marker.before"
+        case "$mode" in
+            partial) write_partial_marker_tee_sudo_stub "$sandbox" ;;
+            mv) write_failing_marker_mv_sudo_stub "$sandbox" "$marker" ;;
+        esac
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#209 ($mode): failed marker atomic write rc must be nonzero (rc=$rc)"; fi
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#209 ($mode): no success line after failed marker write"
+        assert_contains "Could not write pending-uninstall marker" "$(cat "$sandbox/out.txt")" "#209 ($mode): marker write failure is reported"
+        assert_contains "previous marker (if any) was left intact" "$(cat "$sandbox/out.txt")" "#209 ($mode): error states previous marker was preserved"
+        assert_file_unchanged "$marker" "$sandbox/marker.before" "#209 ($mode): previous marker remains byte-identical"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): restored service original untouched"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): restored script original untouched"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#209 ($mode): unit state untouched after marker failure"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): no service mutation after marker failure"
+        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): failed marker write cleans up its temp file"
+
+        write_generic_sudo_stub "$sandbox"
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        assert_eq "1" "$rc" "#209 ($mode): retry cannot verify restoration"
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#209 ($mode): retry suppresses success"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): retry keeps restored service original"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): retry keeps restored script original"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#209 ($mode): retry keeps unit state unchanged"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): retry performs no service mutation"
+        assert_file_unchanged "$marker" "$sandbox/marker.before" "#209 ($mode): missing manifest requires durable protection"
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/repeat.txt" --uninstall)"
+        assert_eq "1" "$rc" "#209 ($mode): protected repeat remains incomplete"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): repeat keeps original service"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): repeat keeps original script"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): repeat does not mutate restored service"
+        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): retry leaves no marker temp"
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 210. non-regular/symlink marker preflight: directory, FIFO, and symlink
+#      marker paths are rejected before rollback/cat (FIFO bounded by
+#      timeout), keeping files, marker path, and unit state untouched.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_marker_nonregular_preflight() {
+    local kind sandbox rc service_file script_file marker
+    for kind in directory fifo symlink; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 1
+        service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        marker="$sandbox/manifest/graphics-uninstall-pending"
+        mkdir -p "$(dirname "$script_file")"
+        printf 'ORIGINAL SERVICE\n' > "$service_file"
+        printf 'ORIGINAL SCRIPT\n' > "$script_file"
+        case "$kind" in
+            directory) mkdir -p "$marker" ;;
+            fifo) mkfifo "$marker" ;;
+            symlink)
+                printf 'SYMLINK TARGET\n' > "$sandbox/marker.target"
+                ln -s "$sandbox/marker.target" "$marker"
+                ;;
+        esac
+
+        rc="$(run_real_graphics_capture_bounded "$sandbox" "$sandbox/out.txt" 15 --uninstall)"
+        if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok; else fail "#210 ($kind): non-regular marker must fail without hanging (rc=$rc)"; fi
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#210 ($kind): no success line"
+        assert_contains "Could not read pending-uninstall marker" "$(cat "$sandbox/out.txt")" "#210 ($kind): preflight error names the unreadable marker"
+        assert_contains "not a regular file" "$(cat "$sandbox/out.txt")" "#210 ($kind): preflight rejects non-regular/symlink marker path"
+        assert_contains "aborting before rollback" "$(cat "$sandbox/out.txt")" "#210 ($kind): error states abort before rollback"
+        assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#210 ($kind): service file untouched"
+        assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#210 ($kind): script file untouched"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#210 ($kind): unit state untouched"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#210 ($kind): no service mutation"
+        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#210 ($kind): no marker temp created"
+        case "$kind" in
+            directory) if [ -d "$marker" ]; then ok; else fail "#210 (directory): marker directory preserved"; fi ;;
+            fifo) if [ -p "$marker" ]; then ok; else fail "#210 (fifo): marker FIFO preserved"; fi ;;
+            symlink)
+                if [ -L "$marker" ]; then ok; else fail "#210 (symlink): marker symlink preserved"; fi
+                assert_eq "SYMLINK TARGET" "$(cat "$sandbox/marker.target")" "#210 (symlink): marker target unchanged"
+                ;;
+        esac
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 211. older base-style graphics manifest with tracked installer-created
+#      unit/script records (was_existing=false) and no service record:
+#      uninstall performs checked disable/stop BEFORE removing files/records,
+#      restoring the unit to disabled/inactive and clearing the marker; a
+#      repeat uninstall is idempotent with no service mutations.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_created_teardown_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#211: old created/no-baseline uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#211: uninstall success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#211: old created unit is disabled/inactive before/for file removal"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#211: checked teardown runs separate disable/stop"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#211: uninstall removes installer-created unit/script files"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#211: uninstall drops tracked file records"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#211: no synthetic service record added"
+    if [ ! -e "$marker" ]; then ok; else fail "#211: uninstall clears pending marker"; fi
+
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#211: repeat uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#211: repeat uninstall success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#211: repeat uninstall keeps disabled/inactive state"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#211: repeat uninstall performs no service mutation"
+}
+
+# ---------------------------------------------------------------------------
+# 212. old created/no-baseline teardown failure: failed disable/stop retains
+#      files, manifest byte-identical, marker, and unit state, exits nonzero
+#      without success; clearing failures and retrying succeeds.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_teardown_failure_retry_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    : > "$sandbox/systemd/disable_fail"
+    : > "$sandbox/systemd/stop_fail"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#212: failed legacy teardown rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#212: no success line on teardown failure"
+    assert_contains "Failed to disable/stop chell-cdclk-fix.service safely" "$(cat "$sandbox/out.txt")" "#212: teardown failure is reported"
+    assert_contains "simulated disable failure" "$(cat "$sandbox/out.txt")" "#212: disable stderr is visible"
+    assert_contains "simulated stop failure" "$(cat "$sandbox/out.txt")" "#212: stop stderr is visible"
+    assert_contains "leaving its files and manifest records in place" "$(cat "$sandbox/out.txt")" "#212: error states files/records retained"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#212: unit state unchanged after failed teardown"
+    assert_eq "OLD SERVICE" "$(cat "$service_file")" "#212: service file retained after failed teardown"
+    assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#212: script file retained after failed teardown"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#212: manifest byte-identical after failed teardown"
+    if [ -f "$marker" ]; then ok; else fail "#212: pending marker retained after failed teardown"; fi
+    assert_contains "disable chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#212: disable attempted before abort"
+    assert_contains "stop chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#212: stop attempted before abort"
+
+    rm -f "$sandbox/systemd/disable_fail" "$sandbox/systemd/stop_fail"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#212: retry after clearing teardown failures rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#212: retry reports success"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#212: retry disables/stops the unit"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#212: retry removes old created files"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#212: retry drops file records"
+    if [ ! -e "$marker" ]; then ok; else fail "#212: retry clears pending marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 213. pre-existing recorded unit/script without service baseline: restore
+#      originals from backup without direct disable/stop or unit-state change,
+#      and drop records.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_pre_existing_no_baseline_control_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")" "$sandbox/backups/manual"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    printf 'ORIGINAL SERVICE\n' > "$sandbox/backups/manual/service"
+    printf 'ORIGINAL SCRIPT\n' > "$sandbox/backups/manual/script"
+    python3 - "$sandbox/manifest/install-manifest.json" "$service_file" "$script_file" "$sandbox/backups/manual" << 'EOF'
+import json, sys
+mp, service, script, backups = sys.argv[1:5]
+records = [
+    {"target": service, "component": "graphics", "was_existing": True,
+     "backup_path": f"{backups}/service"},
+    {"target": script, "component": "graphics", "was_existing": True,
+     "backup_path": f"{backups}/script"},
+]
+json.dump({"version": "2.0", "records": records, "services": [], "groups": []},
+          open(mp, "w"), indent=2)
+EOF
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#213: pre-existing no-baseline uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#213: success line"
+    assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#213: original service file restored"
+    assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#213: original script file restored"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#213: pre-existing unit state untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#213: no direct disable/stop/enable/start for pre-existing originals"
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#213: pre-existing records dropped after restore"
+}
+
+# ---------------------------------------------------------------------------
+# 214. ambiguous service state for a confirmed created/no-baseline unit:
+#      malformed, duplicate, wrong-component, or non-object service entries
+#      fail closed before rollback: nonzero/no success, files/records/raw
+#      service entries/marker retained, no service mutation.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_ambiguous_service_stateful() {
+    local variant sandbox rc before_services after_services
+    for variant in malformed duplicate wrong_component nondict nondict_record; do
+        make_sandbox sandbox
+        setup_graphics_harness_stateful "$sandbox"
+        set_graphics_systemd_state "$sandbox" 1 1 1
+        local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+        local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+        local marker="$sandbox/manifest/graphics-uninstall-pending"
+        mkdir -p "$(dirname "$script_file")"
+        printf 'OLD SERVICE\n' > "$service_file"
+        printf 'OLD SCRIPT\n' > "$script_file"
+        seed_older_graphics_created_manifest "$sandbox"
+        python3 - "$sandbox/manifest/install-manifest.json" "$variant" << 'EOF'
+import json, sys
+mp, variant = sys.argv[1:3]
+d = json.load(open(mp))
+if variant == "malformed":
+    d["services"] = [{"name": "chell-cdclk-fix.service", "component": "graphics",
+                      "was_enabled": None, "was_active": False}]
+elif variant == "duplicate":
+    d["services"] = [
+        {"name": "chell-cdclk-fix.service", "component": "graphics",
+         "was_enabled": False, "was_active": False},
+        {"name": "chell-cdclk-fix.service", "component": "graphics",
+         "was_enabled": True, "was_active": True},
+    ]
+elif variant == "wrong_component":
+    d["services"] = [{"name": "chell-cdclk-fix.service", "component": "power",
+                      "was_enabled": False, "was_active": False}]
+elif variant == "nondict":
+    d["services"] = ["bogus-service"]
+else:
+    d["records"].append("bogus-record")
+json.dump(d, open(mp, "w"), indent=2)
+EOF
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        before_services="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", []), sort_keys=True))' "$sandbox/manifest/install-manifest.json")"
+
+        rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+        if [ "$rc" -ne 0 ]; then ok; else fail "#214 ($variant): ambiguous service state teardown must fail (rc=$rc)"; fi
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#214 ($variant): no success line"
+        assert_contains "Cannot safely determine graphics service teardown state" "$(cat "$sandbox/out.txt")" "#214 ($variant): ambiguity error names teardown state"
+        assert_graphics_systemd_state "$sandbox" 1 1 1 "#214 ($variant): unit state untouched"
+        assert_eq "OLD SERVICE" "$(cat "$service_file")" "#214 ($variant): service file retained"
+        assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#214 ($variant): script file retained"
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#214 ($variant): manifest byte-identical"
+        after_services="$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", []), sort_keys=True))' "$sandbox/manifest/install-manifest.json")"
+        assert_eq "$before_services" "$after_services" "#214 ($variant): raw service entries preserved"
+        assert_eq "" "$(graphics_service_mutations "$sandbox")" "#214 ($variant): no direct service mutation on ambiguity"
+        if [ -f "$marker" ]; then ok; else fail "#214 ($variant): pending marker retained after ambiguity abort"; fi
+    done
+}
+
+# ---------------------------------------------------------------------------
+# 215. no-manifest legacy cleanup teardown failure: nonzero/no success,
+#      files and unit state retained with stderr visible; clearing failures
+#      and retrying removes files after confirmed teardown.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_legacy_teardown_failure_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'CUSTOM SERVICE\n' > "$service_file"
+    printf 'CUSTOM SCRIPT\n' > "$script_file"
+    : > "$sandbox/systemd/disable_fail"
+    : > "$sandbox/systemd/stop_fail"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#215: legacy teardown failure rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#215: no success line"
+    assert_contains "Failed to disable/stop chell-cdclk-fix.service safely" "$(cat "$sandbox/out.txt")" "#215: legacy teardown failure reported"
+    assert_contains "simulated disable failure" "$(cat "$sandbox/out.txt")" "#215: legacy disable stderr visible"
+    assert_contains "simulated stop failure" "$(cat "$sandbox/out.txt")" "#215: legacy stop stderr visible"
+    assert_eq "CUSTOM SERVICE" "$(cat "$service_file")" "#215: legacy service file retained on failure"
+    assert_eq "CUSTOM SCRIPT" "$(cat "$script_file")" "#215: legacy script file retained on failure"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#215: legacy unit state unchanged on teardown failure"
+    if [ -f "$marker" ]; then ok; else fail "#215: marker retained on legacy teardown failure"; fi
+
+    rm -f "$sandbox/systemd/disable_fail" "$sandbox/systemd/stop_fail"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#215: legacy retry after clearing failures rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#215: legacy retry success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#215: legacy retry confirms disabled/inactive"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#215: legacy retry performs checked disable/stop"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#215: legacy retry removes leftover files"; fi
+    if [ ! -e "$marker" ]; then ok; else fail "#215: legacy retry clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 216. old created/no-baseline unit already disabled+inactive: checked
+#      teardown performs no disable/stop actions, removes files/records cleanly.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_already_disabled_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 0 0
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#216: already-disabled old manifest uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#216: success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#216: disabled/inactive state unchanged"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#216: no disable/stop needed for already-disabled unit"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#216: removes files after confirmed safe state"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#216: records dropped"
+}
+
+# ---------------------------------------------------------------------------
+# 217. strict confirmation: query_unknown for old created/no-baseline unit
+#      fails closed before disable/stop; files/records/marker
+#      retained with nonzero/no success; clearing query_unknown retries safely.
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_query_unknown_stateful() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    : > "$sandbox/systemd/query_unknown"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    if [ "$rc" -ne 0 ]; then ok; else fail "#217: query-unknown teardown rc must be nonzero (rc=$rc)"; fi
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#217: no success line"
+    assert_contains "Failed to disable/stop chell-cdclk-fix.service safely" "$(cat "$sandbox/out.txt")" "#217: unconfirmed state reported"
+    assert_contains "is-enabled=unknown, is-active=unknown" "$(cat "$sandbox/out.txt")" "#217: strict unknown query state reported"
+    assert_eq "OLD SERVICE" "$(cat "$service_file")" "#217: service file retained when state unconfirmed"
+    assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#217: script file retained when state unconfirmed"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#217: manifest byte-identical when state unconfirmed"
+    if [ -f "$marker" ]; then ok; else fail "#217: marker retained when state unconfirmed"; fi
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#217: uncertain query leaves service untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#217: no teardown before confirmation"
+
+    rm -f "$sandbox/systemd/query_unknown"
+    : > "$sandbox/systemd/runtime"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/runtime.txt" --uninstall)"
+    assert_eq "1" "$rc" "#217: unsupported runtime policy aborts"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#217: runtime policy never mutated"
+    rm "$sandbox/systemd/runtime"
+    : > "$sandbox/systemd/calls.log"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#217: retry after clearing query_unknown rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#217: retry success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#217: retry confirms disabled/inactive"
+    assert_eq $'disable chell-cdclk-fix.service\nstop chell-cdclk-fix.service' "$(graphics_service_mutations "$sandbox")" "#217: retry tears down only after confirmation"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#217: retry removes old files"; fi
+    assert_eq "0" "$(manifest_record_count "$sandbox")" "#217: retry drops records"
+    if [ ! -e "$marker" ]; then ok; else fail "#217: retry clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# 218. permission-hidden root-owned manifest dir with old created/no-baseline
+#      records and enabled/active unit: sudo-aware classification and checked
+#      teardown succeed for an unprivileged caller (skips under root).
+# ---------------------------------------------------------------------------
+test_graphics_real_uninstall_old_manifest_permission_hidden_stateful() {
+    if [ "$(id -u)" -eq 0 ]; then
+        skip "permission-hidden old-manifest teardown (root bypasses DAC)"
+        return 0
+    fi
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    write_root_escalating_sudo_stub "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local service_file="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    local script_file="$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    mkdir -p "$(dirname "$script_file")"
+    printf 'OLD SERVICE\n' > "$service_file"
+    printf 'OLD SCRIPT\n' > "$script_file"
+    seed_older_graphics_created_manifest "$sandbox"
+    as_root chown -R root:root "$sandbox/manifest"
+    as_root chmod 700 "$sandbox/manifest"
+
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "0" "$rc" "#218: hidden old-manifest uninstall rc=0"
+    assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#218: hidden old-manifest success line"
+    assert_graphics_systemd_state "$sandbox" 1 0 0 "#218: hidden old-manifest unit disabled/stopped"
+    assert_eq "disable chell-cdclk-fix.service
+stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#218: hidden old-manifest checked teardown runs"
+    if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#218: hidden old-manifest removes installer-created files"; fi
+    assert_eq "0" "$(as_root python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("records", [])))' "$sandbox/manifest/install-manifest.json")" "#218: hidden old-manifest drops records"
+    if ! as_root test -e "$marker"; then ok; else fail "#218: hidden old-manifest clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
+# A successful partial rollback can leave an out-of-scope graphics
+# co-owner, while the other shared target is released to power only.
+test_graphics_uninstall_remaining_ownership() {
+    local sandbox outside rc
+    make_sandbox sandbox
+    make_sandbox outside
+    setup_graphics_harness_stateful "$sandbox"
+    local retained="$sandbox/etc/retained" released="$sandbox/etc/released"
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    printf 'USER FILE\n' > "$outside/user"
+    ln -s "$outside/user" "$retained"
+    printf 'SHARED\n' > "$released"
+    cat > "$sandbox/manifest/install-manifest.json" << EOF
+{"records":[
+  {"target":"$retained","component":"power","components":["power","graphics"],"was_existing":false},
+  {"target":"$released","component":"graphics","components":["graphics","power"],"was_existing":false}
+]}
+EOF
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "retained graphics ownership fails uninstall"
+    assert_contains "Retained graphics ownership" "$(cat "$sandbox/out.txt")" "scope failure names retained ownership"
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "scope skip suppresses success"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$released")" "properly released co-owner is not counted"
+    if [ -f "$marker" ] && [ -L "$retained" ]; then ok; else fail "scope skip retains marker and symlink"; fi
+    rm "$retained"
+    printf 'REPAIRED\n' > "$retained"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/retry.txt" --uninstall)"
+    assert_eq "0" "$rc" "scope repair permits successful retry"
+    assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$retained")" "retry releases only graphics"
+    assert_eq "USER FILE" "$(cat "$outside/user")" "scope retry preserves external file"
+    if [ ! -e "$marker" ]; then ok; else fail "scope retry clears marker"; fi
+}
+
+test_graphics_uninstall_alternate_unit() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    mkdir -p "$sandbox/vendor" "$sandbox/usr-local-bin"
+    printf 'VENDOR\n' > "$sandbox/vendor/chell-cdclk-fix.service"
+    printf 'LOCAL\n' > "$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    printf 'WORKER\n' > "$sandbox/usr-local-bin/chell-cdclk-fix.sh"
+    seed_older_graphics_created_manifest "$sandbox"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "same-name vendor service blocks teardown without a service baseline"
+    assert_contains "alternate unit" "$(cat "$sandbox/out.txt")" "vendor unit is identified"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "vendor service not stopped or disabled"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "vendor unit state unchanged"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before" "ambiguous unit keeps all records"
+    assert_eq "LOCAL" "$(cat "$sandbox/etc/systemd/system/chell-cdclk-fix.service")" "ambiguous unit keeps local file"
+    assert_eq "WORKER" "$(cat "$sandbox/usr-local-bin/chell-cdclk-fix.sh")" "ambiguous unit keeps worker"
+    if [ -f "$sandbox/manifest/graphics-uninstall-pending" ]; then ok; else fail "ambiguous unit keeps marker"; fi
+    mv "$sandbox/vendor" "$sandbox/custom"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "custom UnitPath blocks teardown"
+    rm "$sandbox/custom/chell-cdclk-fix.service"
+    touch "$sandbox/systemd/foreign"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "foreign FragmentPath blocks teardown"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "custom units untouched"
+    rm "$sandbox/manifest/install-manifest.json"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "lost manifest after failed teardown leaves restoration unknown"
+    assert_contains "cannot verify restoration" "$(cat "$sandbox/out.txt")" "marker alone cannot prove restoration"
+    assert_eq "WORKER" "$(cat "$sandbox/usr-local-bin/chell-cdclk-fix.sh")" "unrestored worker retained"
+}
+
+test_graphics_legacy_absence() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    touch "$sandbox/systemd/legacy_blank"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/loaded.txt" --install-service)"
+    assert_eq "1" "$rc" "blank is-enabled with loaded unit cannot establish absence"
+    set_graphics_systemd_state "$sandbox" 0 0 0
+    touch "$sandbox/systemd/load_error"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/failure.txt" --install-service)"
+    assert_eq "1" "$rc" "failed LoadState query cannot confirm absence"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "no mutation on inconclusive manager reply"
+    if [ ! -e "$sandbox/etc/systemd/system/chell-cdclk-fix.service" ] && [ ! -e "$sandbox/usr-local-bin/chell-cdclk-fix.sh" ]; then ok; else fail "ambiguous manager state allowed installation"; fi
+    rm "$sandbox/systemd/load_error"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/install.txt" --install-service)"
+    assert_eq "0" "$rc" "systemd 252 blank response with confirmed absence permits install"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "fresh service has a disabled inactive baseline"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "confirmed fresh installation enables service"
+}
+
+test_graphics_partial_unit_baseline() {
+    local sandbox outside rc unit
+    make_sandbox sandbox
+    make_sandbox outside
+    setup_graphics_harness_stateful "$sandbox"
+    unit="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/install.txt" --install-service)"
+    assert_eq "0" "$rc" "partial rollback fixture installs service"
+    mkdir -p "$sandbox/vendor"
+    printf 'VENDOR\n' > "$sandbox/vendor/chell-cdclk-fix.service"
+    printf 'KEEP\n' > "$outside/original"
+    rm "$unit"
+    ln -s "$outside/original" "$unit"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/partial.txt" --uninstall)"
+    assert_eq "1" "$rc" "out-of-scope unit blocks completion"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "sibling consumed while unit remains"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "partial rollback retains disabled inactive baseline"
+    rm "$unit"
+    printf 'LOCAL\n' > "$unit"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/retry.txt" --uninstall)"
+    assert_eq "0" "$rc" "retry with a retained baseline succeeds despite vendor unit"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "successful retry retires baseline"
+    assert_eq "KEEP" "$(cat "$outside/original")" "external original remains unchanged"
+}
+
+test_graphics_runtime_baseline() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    printf 'ORIGINAL\n' > "$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    printf '{"version":"2.0","records":[],"services":[]}\n' > "$sandbox/manifest/install-manifest.json"
+    touch "$sandbox/systemd/runtime"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "1" "$rc" "runtime-only enablement refuses lossy capture"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "runtime baseline never persistently enabled"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "no lossy baseline"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/systemd/system/chell-cdclk-fix.service")" "preflight preserves original unit"
+    assert_eq "is-enabled chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "policy checked before reload"
+}
+
+test_graphics_uninstall_recorded_teardown_retry() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/install.txt" --install-service)"
+    assert_eq "0" "$rc" "tracked teardown fixture captures disabled/inactive baseline"
+    set_graphics_systemd_state "$sandbox" 1 1 1
+    local marker="$sandbox/manifest/graphics-uninstall-pending"
+    : > "$sandbox/systemd/stop_fail"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/stop.txt" --uninstall)"
+    assert_eq "1" "$rc" "failed stop aborts before removing tracked files"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "failed stop retains both file records"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "failed stop retains baseline"
+    if [ -f "$sandbox/etc/systemd/system/chell-cdclk-fix.service" ] && [ -x "$sandbox/usr-local-bin/chell-cdclk-fix.sh" ] && [ -f "$marker" ]; then ok; else fail "failed stop retains unit, executable and marker"; fi
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/all.txt" '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rollback_component all
+    ')"
+    assert_eq "1" "$rc" "full rollback also aborts on failed CDCLK stop"
+    assert_eq "2" "$(manifest_record_count "$sandbox")" "full rollback retains graphics file records"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "full rollback keeps baseline for retry"
+    if [ -f "$sandbox/etc/systemd/system/chell-cdclk-fix.service" ] && [ -x "$sandbox/usr-local-bin/chell-cdclk-fix.sh" ]; then ok; else fail "full rollback retains unit and executable on failed stop"; fi
+    rm "$sandbox/systemd/stop_fail"
+    : > "$sandbox/systemd/daemon_reload_fail"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/reload.txt" --uninstall)"
+    assert_eq "1" "$rc" "failed final reload fails uninstall"
+    assert_contains "daemon-reload failed" "$(cat "$sandbox/reload.txt")" "failed final reload is visible"
+    assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/reload.txt")" "failed reload suppresses success"
+    if [ -f "$marker" ]; then ok; else fail "failed reload retains marker"; fi
+    rm "$sandbox/systemd/daemon_reload_fail"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/retry.txt" --uninstall)"
+    assert_eq "0" "$rc" "repaired manager completes uninstall"
+    if [ ! -e "$marker" ]; then ok; else fail "successful reload clears marker"; fi
+}
+
+# ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
 run_test test_restore_existing
@@ -10576,6 +19128,128 @@ run_test test_list_backup_ls_failure
 run_test test_list_raw_utf8_ascii_locale
 run_test test_list_write_failures
 run_test test_list_bom_manifest
+run_test test_shared_target_constants
+run_test test_components_schema_validation
+run_test test_non_object_record_global_rejection
+run_test test_manifest_unique_temp_and_mode
+run_test test_writer_modes_and_legacy_compat
+run_test test_writer_merge_retain_noop
+run_test test_writer_require_existing
+run_test test_writer_force_refresh_preserves_owners
+run_test test_register_dependency_if_tracked_matrix
+run_test test_manifest_has_service_presence
+run_test test_service_group_global_components_validation
+run_test test_writer_scoped_validation_preservation
+run_test test_writer_legacy_shapes_dedup_and_alias
+run_test test_duplicate_valid_records_refusal
+run_test test_service_group_global_preflight_before_queries
+run_test test_rollback_shared_existing_matrix
+run_test test_rollback_shared_new_file_first_last
+run_test test_rollback_shared_same_component_idempotent
+run_test test_rollback_shared_force_refresh_preserves_owners
+run_test test_rollback_shared_legacy_manifest_controls
+run_test test_rollback_legacy_shared_wp_dual
+run_test test_rollback_legacy_shared_modprobe_dual
+run_test test_rollback_legacy_shared_single_controls
+run_test test_rollback_legacy_shared_counterpart_first
+run_test test_rollback_legacy_shared_all_exempt
+run_test test_rollback_legacy_shared_evidence_modes
+run_test test_rollback_legacy_shared_out_of_scope
+run_test test_rollback_legacy_shared_malformed_components
+run_test test_rollback_legacy_shared_service_skip_evidence
+run_test test_rollback_legacy_shared_canonical_alias
+run_test test_rollback_malformed_components_gates_deferred_services
+run_test test_rollback_shared_release_preserves_baseline_fields
+run_test test_rollback_shared_all_and_partial_sequence
+run_test test_rollback_duplicate_shared_records_quarantined
+run_test test_rollback_shared_quarantine_and_drift_preempt_release
+run_test test_rollback_shared_release_persists_mode_owner_no_temp
+run_test test_rollback_owner_aware_baseline_selection
+run_test test_preview_mixed_fixture_parity
+run_test test_preview_unattributed_only_real_rc0
+run_test test_preview_nondict_record_isolated
+run_test test_preview_bad_target_backup_path
+run_test test_preview_nul_target_isolation
+run_test test_preview_high_surrogate_target_isolation
+run_test test_preview_high_surrogate_coowner_isolation
+run_test test_preview_absent_manifest
+run_test test_preview_structural_fatal_wording
+run_test test_preview_schema_category_classification
+run_test test_preview_duplicate_refusal_not_kept
+run_test test_preview_quarantine_and_drift_refusal
+run_test test_preview_legacy_materialization
+run_test test_preview_out_of_scope_note
+run_test test_preview_nondict_service
+run_test test_preview_malformed_components_attribution_edge
+run_test test_preview_effective_key_duplicate_parity
+run_test test_preview_service_group_duplicate_scope
+run_test test_preview_path_unusable_preemption
+run_test test_shared_graphics_skip_registration
+run_test test_graphics_real_skip_unrelated_malformed
+run_test test_graphics_real_corrupt_for_target_preflight
+run_test test_graphics_real_untracked_correct_unclaimed
+run_test test_graphics_real_deploy_branch
+run_test test_graphics_real_transient_write_failure_retry
+run_test test_graphics_real_uninstall_failure_keeps_files
+run_test test_graphics_real_uninstall_success
+run_test test_audio_deploy_wireplumber_failure
+run_test test_shared_target_drift_guard
+run_test test_graphics_real_uninstall_retry_partial_failure
+run_test test_graphics_real_uninstall_missing_lib
+run_test test_graphics_real_dry_run_previews
+run_test test_graphics_real_deploy_aware_failure_pre_grub
+run_test test_graphics_real_grub_corrupt_post_modprobe_retry
+run_test test_graphics_real_uninstall_marker_write_failure_aborts
+run_test test_graphics_real_uninstall_nondict_partial_repair_retry
+run_test test_graphics_real_uninstall_double_idempotent
+run_test test_graphics_real_uninstall_marker_read_failure_aborts
+run_test test_graphics_real_uninstall_manifest_present_untracked_kept
+run_test test_graphics_real_uninstall_repeat_stateful
+run_test test_graphics_real_uninstall_partial_repair_retry_stateful
+run_test test_graphics_real_uninstall_marker_read_abort_stateful
+run_test test_graphics_real_uninstall_baseline_matrix_stateful
+run_test test_graphics_real_uninstall_legacy_service_cleanup_stateful
+run_test test_graphics_real_install_service_corrupt_manifest_aborts
+run_test test_graphics_real_install_service_control_stateful
+run_test test_graphics_real_install_service_repair_retry_stateful
+run_test test_graphics_real_install_service_unit_invisible_stateful
+run_test test_graphics_real_install_service_dry_run_corrupt
+run_test test_graphics_real_default_flow_corrupt_capture_aborts
+run_test test_graphics_real_default_flow_repair_retry_stateful
+run_test test_graphics_real_default_flow_enable_retry_stateful
+run_test test_graphics_real_default_flow_enable_failure_retry_stateful
+run_test test_graphics_real_default_flow_dry_run_corrupt
+run_test test_graphics_uninstall_permission_hidden_manifest_dir
+run_test test_graphics_real_install_service_query_unknown_enable_independent_stateful
+run_test test_graphics_real_install_service_postcondition_missing_record_stateful
+run_test test_graphics_real_install_service_malformed_matching_record_aborts
+run_test test_graphics_real_install_service_reload_failure_aborts_stateful
+run_test test_graphics_real_default_flow_untrusted_service_record_stateful
+run_test test_preview_mixed_was_existing_partial_rollback_parity
+run_test test_preview_mixed_invalid_baseline_partial_rollback_parity
+run_test test_preview_mixed_contradictory_partial_rollback_parity
+run_test test_preview_mixed_malformed_service_partial_rollback_parity
+run_test test_preview_service_attribution_precedence_matrix
+run_test test_preview_mixed_malformed_groups_partial_parity
+run_test test_preview_service_group_nul_safety
+run_test test_owner_field_consistency_validation_and_writers
+run_test test_owner_field_consistency_rollback_preview
+run_test test_graphics_real_uninstall_marker_atomic_write_failure_retry
+run_test test_graphics_real_uninstall_marker_nonregular_preflight
+run_test test_graphics_real_uninstall_old_manifest_created_teardown_stateful
+run_test test_graphics_real_uninstall_old_manifest_teardown_failure_retry_stateful
+run_test test_graphics_real_uninstall_pre_existing_no_baseline_control_stateful
+run_test test_graphics_real_uninstall_old_manifest_ambiguous_service_stateful
+run_test test_graphics_real_uninstall_legacy_teardown_failure_stateful
+run_test test_graphics_real_uninstall_old_manifest_already_disabled_stateful
+run_test test_graphics_real_uninstall_old_manifest_query_unknown_stateful
+run_test test_graphics_real_uninstall_old_manifest_permission_hidden_stateful
+run_test test_graphics_uninstall_remaining_ownership
+run_test test_graphics_legacy_absence
+run_test test_graphics_partial_unit_baseline
+run_test test_graphics_runtime_baseline
+run_test test_graphics_uninstall_alternate_unit
+run_test test_graphics_uninstall_recorded_teardown_retry
 
 echo ""
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
