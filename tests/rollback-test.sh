@@ -13942,9 +13942,11 @@ EOF
         rollback_component "audio"
     ')"
     assert_eq "0" "$rc" "#138: shared release persist succeeds"
-    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#138: shared release persisted remaining owner"
     assert_eq "640" "$(stat -c '%a' "$manifest")" "#138: shared release keeps manifest mode"
     assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "#138: shared release keeps manifest owner"
+    mkdir -p "$sandbox/summary-snapshot/manifest"
+    as_root cat "$manifest" > "$sandbox/summary-snapshot/manifest/install-manifest.json"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox/summary-snapshot" "$target")" "#138: shared release persisted remaining owner"
     assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#138: shared release leaves no temp files"
 
     # Injected final replace failure on release: rc1, error, no traceback,
