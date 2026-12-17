@@ -1206,7 +1206,7 @@ restore_wpctl_default() {
         # returns 1 with empty output when the owner's session is
         # unreachable — guarded so errexit cannot trip on refusal.
         wpctl_wait_ready_for_user "$user" || true
-        desired=unset
+        desired="unset"
         if [ "$state" != "unset" ]; then desired=$'configured\n'"$prior_name"; fi
         cur_out="$(capture_wpctl_configured "$user")" || cur_out=""
         if [ -z "$cur_out" ]; then
