@@ -846,12 +846,9 @@ jobs:
           # shellcheck disable=SC2016 # literal stub content, not this script's args
           printf '%s\n' '#!/bin/bash' 'echo "grub-mkconfig forced failure" >&2' 'exit 1' > /usr/local/bin/grub-mkconfig
           chmod +x /usr/local/bin/update-grub /usr/local/bin/grub-mkconfig
-          # Default install: nomodeset is removed from the GRUB file,
-          # then regeneration fails, so the run must abort nonzero
-          # BEFORE installing the modprobe config or the service,
-          # with the pending-regeneration marker recorded. The CDCLK
-          # optimal fixture (from the hidden-checkout step) avoids the
-          # DPMS cycle path.
+          : > /tmp/systemctl-state/calls.log
+          # Both boot inputs are written before regeneration. Failure
+          # must retain both markers and stop before service installation.
           if CROS_CDCLK_INFO_FILE=/tmp/cdclk-optimal.info bash scripts/fix-graphics.sh > /tmp/install-retry1.out 2>&1; then
             echo "::error::default graphics install must fail when GRUB regeneration fails"
             exit 1
@@ -862,12 +859,13 @@ jobs:
             exit 1
           fi
           test -f /var/lib/cros-enablement/graphics-regen.pending
-          test ! -e /etc/modprobe.d/99-hp-chell-power.conf
-          # Retry with a succeeding update-grub (same stub as the Stub
-          # Boot-Time Tools step): the marker alone must drive the
-          # regeneration even though nomodeset is already gone from
-          # both the GRUB file and the cmdline, then the install must
-          # proceed through modprobe and service enablement.
+          test -f /var/lib/cros-enablement/graphics-initramfs-regen.pending
+          grep -qF "enable_psr=0" /etc/modprobe.d/99-hp-chell-power.conf
+          if grep -Eq "^(enable|start|restart) " /tmp/systemctl-state/calls.log; then
+            echo "::error::service enabled or started before regeneration succeeded"
+            exit 1
+          fi
+          # Retry must regenerate even though both inputs are already current.
           # shellcheck disable=SC2016 # $* is literal stub content, not this script's arg
           printf '%s\n' '#!/bin/bash' 'echo "update-grub $*" >> /tmp/grub-regen.log' 'exit 0' > /usr/local/bin/update-grub
           chmod +x /usr/local/bin/update-grub
@@ -876,6 +874,7 @@ jobs:
           grep -qF "update-grub" /tmp/grub-regen.log
           grep -qF "update-initramfs" /tmp/grub-regen.log
           test ! -e /var/lib/cros-enablement/graphics-regen.pending
+          test ! -e /var/lib/cros-enablement/graphics-initramfs-regen.pending
           if grep -qF "nomodeset" /etc/default/grub; then
             echo "::error::nomodeset reappeared in /etc/default/grub after the retry"
             exit 1
