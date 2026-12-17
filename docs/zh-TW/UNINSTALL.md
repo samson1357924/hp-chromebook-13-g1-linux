@@ -319,6 +319,7 @@ esac
 `bash setup.sh --uninstall` 時會一併移除。
 
 !!! note
+    <!-- markdownlint-disable MD046 -->
     **解除安裝後之狀態還原**：即使是僅安裝工具的情況，也會包含 EC 控制工具；
     它與選用的電池保護服務彼此獨立。就安裝器持有的記錄而言，解除安裝會先
     嘗試停止並停用電池保護服務，再使用已安裝的 `/usr/local/bin/c640-ec-control`
@@ -334,6 +335,7 @@ esac
     先前待處理的 daemon-reload 此時可能已完成。若確認服務已停止，則繼續清理。
     若無法儲存待還原的項目，安裝器會保留檔案和擁有權紀錄。請先修復清單的
     儲存位置，再重試。
+    <!-- markdownlint-enable MD046 -->
 
     解除安裝會保留未追蹤的服務和工具。若要自行停用未追蹤的電池服務，請執行
     `sudo systemctl disable --now c640-battery-limit.service`。如需還原硬體模式，

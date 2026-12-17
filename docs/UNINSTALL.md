@@ -384,6 +384,7 @@ need to reapply `setxkbmap` after restarting keyd.
 by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
 
 !!! note
+    <!-- markdownlint-disable MD046 -->
     **State after uninstall**: even a tools-only install includes the EC
     control utility; it is independent of the optional battery-limit service.
     For installer-owned records, uninstall first tries to stop and disable the
@@ -409,6 +410,7 @@ by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
     If the service stopped, cleanup can continue. If uninstall cannot
     save an outstanding restoration request, it keeps the files and
     ownership records. Repair the manifest storage before retrying.
+    <!-- markdownlint-enable MD046 -->
 
     Uninstall leaves untracked services and tools alone. To disable an
     untracked battery service yourself, run
