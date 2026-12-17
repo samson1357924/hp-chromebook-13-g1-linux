@@ -2221,7 +2221,10 @@ manifest_add_service_user() {
                                     enabled_state="enabled"
                                     enabled=1
                                     ;;
-                                disabled | not-found)
+                                # v252 reports a missing unit with rc 1 and no
+                                # stdout. Only accept it after the independent
+                                # LoadState and inactivity checks below.
+                                disabled | not-found | "")
                                     enabled_state="disabled"
                                     enabled=0
                                     ;;
@@ -2256,6 +2259,10 @@ manifest_add_service_user() {
             [ "$load_raw" = not-found ] || unknown=1
             case "$en_rc:$enabled_state_raw" in
                 1:disabled | 4:not-found | 1:not-found) ;;
+                1:) case "$cat_rc" in
+                    1 | 4) ;;
+                    *) unknown=1 ;;
+                esac ;;
                 *) unknown=1 ;;
             esac
             case "$ac_rc:$active_raw" in
@@ -5013,7 +5020,7 @@ def verified_absence(prefix, name):
     active = query("is-active", "--", name)
     enabled = query("is-enabled", "--", name)
     if (active not in ((3, "inactive"), (4, "inactive"))
-            or enabled not in ((1, "disabled"), (1, "not-found"), (4, "not-found"))):
+            or enabled not in ((1, "disabled"), (1, "not-found"), (4, "not-found"), (1, ""))):
         print(f"  [FAILED] {name}: absence not confirmed by active and enabled queries ({active!r}, {enabled!r}); keeping service record for retry", file=sys.stderr)
         return False
     return True

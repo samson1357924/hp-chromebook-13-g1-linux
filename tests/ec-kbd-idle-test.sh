@@ -493,6 +493,35 @@ for original in yes no; do
 done
 
 # ---------------------------------------------------------------------------
+# Older systemd reports no stdout from is-enabled for a missing unit.
+# A manager-confirmed absence and explicit inactive result are both required.
+reset_sandbox
+export STUB_IS_ENABLED_OUTPUT="" STUB_IS_ENABLED_RC=1
+DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/v252.out" 2>&1
+assert_eq 0 "$?" "v252: confirmed absent user unit can be installed"
+assert_contains '"was_enabled": false' <(manifest_services) "v252: disabled baseline recorded"
+rm -f "$ALICE_UNIT" "$SANDBOX/state/alice/enabled" "$SANDBOX/state/alice/active"
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/v252-rollback.out" 2>&1
+assert_eq 0 "$?" "v252: confirmed absence also permits rollback"
+assert_eq "[]" "$(manifest_services)" "v252: absent service record retired"
+for failure in show is-active loaded masked; do
+    reset_sandbox
+    export STUB_IS_ENABLED_OUTPUT="" STUB_IS_ENABLED_RC=1
+    case "$failure" in
+        loaded)
+            mkdir -p "$(dirname "$ALICE_UNIT")"
+            echo ORIGINAL > "$ALICE_UNIT"
+            ;;
+        masked) export STUB_IS_ENABLED_OUTPUT=masked ;;
+        *) export STUB_FAIL_USER_VERB="$failure" ;;
+    esac
+    DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/v252-$failure.out" 2>&1
+    assert_eq 1 "$?" "v252 ($failure): cannot prove safe baseline"
+    assert_eq NORECORD "$(manifest_field "$ALICE_UNIT" target)" "v252 ($failure): unit not deployed"
+    assert_not_contains "--user enable" "$SANDBOX/systemctl.log" "v252 ($failure): service untouched"
+done
+
+# ---------------------------------------------------------------------------
 # Scenario 4: dry-run uninstall touches nothing (sentinels, deployed
 # content, stub state and manifest all unchanged; no --user calls)
 # ---------------------------------------------------------------------------
