@@ -3645,7 +3645,7 @@ cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
       "components": ["audio"],
       "was_existing": false,
       "installed_at": "2026-01-01 00:00:00",
-      "backup_path": "$SANDBOX/backups/asound-backup.state"
+      "backup_path": ""
     }
   ],
   "services": [],
@@ -3693,7 +3693,7 @@ cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
       "components": ["audio"],
       "was_existing": false,
       "installed_at": "2026-01-01 00:00:00",
-      "backup_path": "$SANDBOX/backups/asound-backup.state"
+      "backup_path": ""
     },
     {
       "target": "$WP_DST/50-avs-chell.conf",
@@ -3745,7 +3745,7 @@ cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
       "components": ["audio", "power"],
       "was_existing": false,
       "installed_at": "2026-01-01 00:00:00",
-      "backup_path": "$SANDBOX/backups/asound-backup.state"
+      "backup_path": ""
     }
   ],
   "services": [],
@@ -3958,67 +3958,39 @@ SEED_EOF
 assert_eq "true true false false" "$(manifest_asound_pre_read "$ASOUND_STATE")" "C14 non-bool removed: pre-read token is the conservative false (suppress), state stays true"
 
 # ---------------------------------------------------------------------------
-# Scenario C15 (P3 shape): corrupt gate. A non-bool was_existing
-# record makes the pre-read corrupt (marker written this run), but
-# the rollback itself succeeds (the rollback library reads the
-# truthy string as existing, restores the backup and drops the
-# record). The post-rollback gate must honour the marker written
-# this run: apply the live snapshot rc=0 with no marker leak —
-# instead of the old corrupt info-skip rc=0. Variant: alsactl fails
-# -> rc=1, marker kept for retry.
+# C15: malformed baseline is retained until repaired, then the persisted
+# marker ensures the original live mixer snapshot is applied on retry.
 # ---------------------------------------------------------------------------
-seed_corrupt_asound() {
-    printf 'S0\n' > "$SANDBOX/backups/asound-backup.state"
-    printf 'MUTATED-STATE\n' > "$ASOUND_STATE"
-    printf 'L0\n' > "$ALSA_LIVE"
-    cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
-{
-  "version": "2.0",
-  "records": [
-    {
-      "target": "$ASOUND_STATE",
-      "component": "audio",
-      "components": ["audio"],
-      "was_existing": "yes",
-      "installed_at": "2026-01-01 00:00:00",
-      "backup_path": "$SANDBOX/backups/asound-backup.state"
-    }
-  ],
-  "services": [],
-  "groups": []
-}
-SEED_EOF
-}
-
 reset_sandbox
-seed_corrupt_asound
+printf 'S0\n' > "$SANDBOX/backups/asound-backup.state"
+printf 'MUTATED-STATE\n' > "$ASOUND_STATE"
+printf 'L0\n' > "$ALSA_LIVE"
 export STUB_APPLIED_STATE="$STUB_APPLIED"
-assert_eq "corrupt unknown unknown unknown" "$(manifest_asound_pre_read "$ASOUND_STATE")" "C15 corrupt: non-bool was_existing makes the pre-read corrupt"
+cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
+{"version":"2.0","records":[{"target":"$ASOUND_STATE","component":"audio","was_existing":"yes","backup_path":"$SANDBOX/backups/asound-backup.state"}],"services":[],"groups":[]}
+SEED_EOF
+assert_eq "corrupt unknown unknown unknown" "$(manifest_asound_pre_read "$ASOUND_STATE")" "C15: malformed baseline detected"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c15-uninstall1.out" 2>&1
 c15_rc=$?
-assert_eq "0" "$c15_rc" "C15 corrupt: uninstall succeeds applying the owed reapply (no corrupt skip)"
-assert_eq "S0" "$(cat "$ASOUND_STATE")" "C15 corrupt: persisted file restored by the rollback"
-assert_eq "L0" "$(cat "$STUB_APPLIED")" "C15 corrupt: live snapshot applied (marker written this run honoured)"
-assert_exact_line "-I -f $ALSA_LIVE restore" "$SANDBOX/alsactl.log" "C15 corrupt: restore argv is alsactl -I -f <live> restore"
-if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C15 corrupt: no marker leak after the successful reapply"; fi
-if [ ! -e "$ALSA_LIVE" ]; then ok; else fail "C15 corrupt: live snapshot gone after the successful reapply"; fi
-assert_eq "0" "$(manifest_count)" "C15 corrupt: record dropped after uninstall"
-
-reset_sandbox
-seed_corrupt_asound
-export STUB_APPLIED_STATE="$STUB_APPLIED" ALSACTL_FAIL_RESTORE=1
-DRY_RUN=0 uninstall_audio > "$SANDBOX/c15-uninstall-fail.out" 2>&1
-c15_rc=$?
-assert_eq "1" "$c15_rc" "C15 corrupt variant: uninstall fails rc=1 when the owed restore fails"
-assert_eq "S0" "$(cat "$ASOUND_STATE")" "C15 corrupt variant: persisted file still restored by the rollback"
-if [ -e "$ALSA_MARKER" ]; then ok; else fail "C15 corrupt variant: marker KEPT for retry"; fi
-if [ ! -e "$STUB_APPLIED" ]; then ok; else fail "C15 corrupt variant: nothing applied by the failed restore"; fi
-unset ALSACTL_FAIL_RESTORE
+assert_eq "1" "$c15_rc" "C15: corrupt record fails uninstall"
+assert_eq "MUTATED-STATE" "$(cat "$ASOUND_STATE")" "C15: current state untouched"
+assert_no_call "alsactl" "C15: no reapply while manifest corrupt"
+if [ -e "$ALSA_MARKER" ]; then ok; else fail "C15: marker retained until repair"; fi
+if [ -e "$ALSA_LIVE" ]; then ok; else fail "C15: live snapshot retained until repair"; fi
+python3 - "$SANDBOX/manifest/install-manifest.json" << 'PYCODE'
+import json, sys
+p = sys.argv[1]
+with open(p) as f: data = json.load(f)
+data["records"][0]["was_existing"] = True
+with open(p, "w") as f: json.dump(data, f)
+PYCODE
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c15-uninstall-retry.out" 2>&1
 c15_rc=$?
-assert_eq "0" "$c15_rc" "C15 corrupt variant: retry succeeds once alsactl works again"
-assert_eq "L0" "$(cat "$STUB_APPLIED")" "C15 corrupt variant: retry applies the live snapshot L0"
-if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C15 corrupt variant: marker gone after the successful retry"; fi
+assert_eq "0" "$c15_rc" "C15: repaired manifest retry succeeds"
+assert_eq "S0" "$(cat "$ASOUND_STATE")" "C15: persisted baseline restored"
+assert_eq "L0" "$(cat "$STUB_APPLIED")" "C15: live baseline reapplied"
+if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C15: marker cleared after retry"; fi
+if [ ! -e "$ALSA_LIVE" ]; then ok; else fail "C15: live snapshot cleared after retry"; fi
 
 # ---------------------------------------------------------------------------
 # Scenario C16 (dry shared preview): a shared attributable record
@@ -4979,7 +4951,7 @@ cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
       "components": ["audio"],
       "was_existing": false,
       "installed_at": "2026-01-01 00:00:00",
-      "backup_path": "$SANDBOX/backups/asound-backup.state"
+      "backup_path": ""
     }
   ],
   "services": [],
