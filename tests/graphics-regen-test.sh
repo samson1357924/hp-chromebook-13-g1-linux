@@ -58,8 +58,10 @@ test ! -e "$sandbox/pending-regen"
 test ! -e "$sandbox/pending-initramfs-regen"
 test "$(wc -l < "$sandbox/log")" -eq 2
 rm "$sandbox/grub" "$sandbox/modprobe" "$sandbox/grublog"
+before_initramfs="$(wc -l < "$sandbox/log")"
 bash "$sandbox/run"
 test ! -e "$sandbox/grublog"
+test "$(wc -l < "$sandbox/log")" -eq "$((before_initramfs + 1))"
 touch "$sandbox/pending-regen"
 if bash "$sandbox/run"; then
     echo "FAIL: missing GRUB file cleared pending work"

@@ -1120,7 +1120,7 @@ mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
 
 reset_rc2_state() {
     mkdir -p "$RC2_STATE_DIR" "$CROS_ENABLEMENT_MANIFEST_DIR"
-    rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE" "$JOURNAL_FILE" "$PROVENANCE_FILE"
+    rm -f "$RC2_STATE_DIR/consumed" "$PENDING_REGEN_FILE" "$JOURNAL_FILE" "$PROVENANCE_FILE" "$CROS_ENABLEMENT_MANIFEST_DIR/graphics-initramfs-regen.pending"
     reset_systemctl_state
     reset_stub_log
     reset_rollback_log
