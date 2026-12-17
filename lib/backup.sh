@@ -3198,6 +3198,13 @@ for rec_index, rec in enumerate(records):
             remaining_str = ", ".join(safe_label(owner) for owner in remaining_owners)
             print(f"Dry-run rollback preview: shared record {target} would be KEPT for other owners ({remaining_str}) after releasing {target_comp}; the file would be left in place.")
             continue
+        if rec_user_value and comp == "audio" and rec.get("removed") is True and os.path.lexists(target):
+            backup_found = preview_find_backup(rec, target)
+            if backup_found:
+                print(f"Dry-run rollback preview: preserve recreated override {target} and retain original backup {backup_found}.")
+            else:
+                print(f"Dry-run rollback preview: missing original backup for recreated override {target}; would fail and keep record.")
+            continue
         # Valid non-shared record: predict the read-only filesystem outcome
         # (mirroring the real restore/remove branches) without opening or
         # mutating anything; any unexpected probe error is caught below and
@@ -4395,6 +4402,20 @@ for rec_index, rec in enumerate(records):
             print(f"  [KEPT SHARED FILE] {target}: still owned by {remaining_str} after releasing {target_comp}; leaving file in place.")
             remaining_records.append(released)
             continue
+        # A confirmed audio removal only accounts for the old file.
+        # A user may recreate it before a reinstall even reaches its
+        # first journal write. Leave both versions available in that case.
+        if rec_user and comp == "audio" and rec.get("removed") is True:
+            try:
+                os.lstat(target)
+            except FileNotFoundError:
+                pass
+            else:
+                original_backup = find_backup(rec, target)
+                if not original_backup:
+                    raise RuntimeError("recreated override has no original backup; keeping record")
+                print(f"  [RECREATED OVERRIDE] Preserving {target}. Original backup retained at {original_backup}.")
+                continue
         if rec.get("removed") is False:
             try:
                 os.lstat(target)

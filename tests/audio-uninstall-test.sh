@@ -922,7 +922,7 @@ assert_eq "true" "$(manifest_asound_tolerant_evidence "$ASOUND_STATE" | head -1)
 DRY_RUN=0 uninstall_audio > "$SANDBOX/alias-uninstall.out" 2>&1
 alias_rc=$?
 assert_eq "0" "$alias_rc" "canonical ALSA alias uninstalls"
-assert_call_present "alsactl -I -f $ASOUND_STATE restore" "canonical ALSA alias reapplies restored mixer"
+assert_call_present "alsactl -I -f $SANDBOX/backups/asound-backup.state restore" "canonical ALSA alias reapplies restored mixer"
 
 # ---------------------------------------------------------------------------
 # Scenario A: legacy overrides + pre-existing asound.state + wpctl pin
@@ -1081,6 +1081,7 @@ assert_contains "Would run alsactl -I -f $ALSA_LIVE restore" "$DRYRUN_LOG" "A dr
 # New session: drop any stub configured state the install pin
 # created so the renumbered fixture is read verbatim.
 clear_wpctl_stub_state
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 printf '%s\n' \
     'Audio' \
     ' ├─ Sinks:' \
@@ -1299,6 +1300,7 @@ assert_no_call "set-default" "scope skip does not consume configured default"
 reset_sandbox
 printf '%s\n' "configured" "alsa_output.test-analog-stereo" > "$SIDECAR"
 write_wpctl_default_fixtures "63" "alsa_output.test-analog-stereo" "OldSink"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 DRY_RUN=1 uninstall_audio > "$SANDBOX/t5a-dry.out" 2>&1
 t5a_dry_rc=$?
 assert_eq "0" "$t5a_dry_rc" "T5a: dry no-manifest uninstall succeeds as a preview"
@@ -1359,6 +1361,7 @@ printf '%s\n' \
     ' ├─ Sources:' \
     'Settings' ' └─ Default Configured Devices:' \
     '         0. Audio/Sink    alsa_output.gone-node' > "$SANDBOX/wpctl-status.txt"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 DRY_RUN=0 restore_wpctl_default > "$SANDBOX/t6-gone.out" 2>&1
 t6_rc=$?
 if [ "$t6_rc" -ne 0 ]; then ok; else fail "T6 node-gone: restore must fail when the configured sink is gone"; fi
@@ -1384,6 +1387,7 @@ printf '%s\n' \
     ' │      77. Friendly Old Sink [vol: 0.40]' \
     ' │  *   63. OtherDesc [vol: 0.40]' \
     ' ├─ Sources:' > "$SANDBOX/wpctl-status.txt"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 DRY_RUN=0 restore_wpctl_default > "$SANDBOX/t6-desc.out" 2>&1
 t6_rc=$?
 if [ "$t6_rc" -ne 0 ]; then ok; else fail "T6 desc-not-identity: restore must fail when only a description matches an absent node"; fi
@@ -1405,6 +1409,7 @@ printf '%s\n' \
     ' │      61. Built-in Audio Analog Stereo [vol: 0.40]' \
     ' │  *   62. Built-in Audio Analog Stereo [vol: 0.40]' \
     ' ├─ Sources:' > "$SANDBOX/wpctl-status.txt"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 DRY_RUN=0 restore_wpctl_default > "$SANDBOX/t6-sharedesc.out" 2>&1
 t6_rc=$?
 assert_eq "0" "$t6_rc" "T6 shared-desc: unique node.name restores despite a shared description"
@@ -1427,6 +1432,7 @@ printf '%s\n' \
     ' │      72. WrongDescPointingElsewhere [vol: 0.40]' \
     ' │  *   71. LegacySinkDesc [vol: 0.40]' \
     ' ├─ Sources:' > "$SANDBOX/wpctl-status.txt"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 DRY_RUN=0 restore_wpctl_default > "$SANDBOX/t6-legacy.out" 2>&1
 t6_rc=$?
 assert_eq "0" "$t6_rc" "T6 legacy-named: restore succeeds by line-2 name only"
@@ -1469,7 +1475,7 @@ assert_contains "ambiguous" "$WARN_LOG" "T6 duplicate: warning explains the ambi
 
 # Malformed sidecars in one pass: bad state keyword, configured
 # with an empty name, unset WITH a name, v2 with an extra garbage
-# line 3, bad user 9bad, and an empty file — all removed, rc=0,
+# line 3, bad user 9bad, and an empty file — all preserved, rc=1,
 # warned. Dry variant keeps the file.
 reset_sandbox
 printf '%s\n' "bogus" "alsa_output.x" > "$SIDECAR"
@@ -1480,14 +1486,14 @@ printf '%s\n' "configured" "alsa_output.x" > "$SANDBOX/backups/wpctl-default-9ba
 : > "$SANDBOX/backups/wpctl-default-empty.txt"
 DRY_RUN=0 restore_wpctl_default > "$SANDBOX/t6-malformed.out" 2>&1
 t6_rc=$?
-assert_eq "0" "$t6_rc" "T6 malformed: pass succeeds while dropping malformed sidecars"
-if [ ! -e "$SIDECAR" ]; then ok; else fail "T6 malformed: bad-state-keyword sidecar removed"; fi
-if [ ! -e "$SANDBOX/backups/wpctl-default-bob.txt" ]; then ok; else fail "T6 malformed: configured-with-empty-name sidecar removed"; fi
-if [ ! -e "$SANDBOX/backups/wpctl-default-carol.txt" ]; then ok; else fail "T6 malformed: unset-with-name sidecar removed"; fi
-if [ ! -e "$SANDBOX/backups/wpctl-default-dave.txt" ]; then ok; else fail "T6 malformed: extra-garbage-line sidecar removed"; fi
-if [ ! -e "$SANDBOX/backups/wpctl-default-9bad.txt" ]; then ok; else fail "T6 malformed: bad-user (9bad) sidecar removed"; fi
-if [ ! -e "$SANDBOX/backups/wpctl-default-empty.txt" ]; then ok; else fail "T6 malformed: empty sidecar removed"; fi
-assert_contains "malformed wpctl default sidecar" "$WARN_LOG" "T6 malformed: removal is warned about"
+assert_eq "1" "$t6_rc" "T6 malformed: manual recovery required"
+if [ -e "$SIDECAR" ]; then ok; else fail "T6 malformed: bad-state-keyword sidecar retained"; fi
+if [ -e "$SANDBOX/backups/wpctl-default-bob.txt" ]; then ok; else fail "T6 malformed: configured-with-empty-name sidecar retained"; fi
+if [ -e "$SANDBOX/backups/wpctl-default-carol.txt" ]; then ok; else fail "T6 malformed: unset-with-name sidecar retained"; fi
+if [ -e "$SANDBOX/backups/wpctl-default-dave.txt" ]; then ok; else fail "T6 malformed: extra-garbage-line sidecar retained"; fi
+if [ -e "$SANDBOX/backups/wpctl-default-9bad.txt" ]; then ok; else fail "T6 malformed: bad-user (9bad) sidecar retained"; fi
+if [ -e "$SANDBOX/backups/wpctl-default-empty.txt" ]; then ok; else fail "T6 malformed: empty sidecar retained"; fi
+assert_contains "malformed wpctl default sidecar" "$WARN_LOG" "T6 malformed: retention is warned about"
 
 reset_sandbox
 printf '%s\n' "bogus" "alsa_output.x" > "$SIDECAR"
@@ -1495,7 +1501,7 @@ DRY_RUN=1 restore_wpctl_default > "$SANDBOX/t6-malformed-dry.out" 2>&1
 t6_rc=$?
 assert_eq "0" "$t6_rc" "T6 malformed-dry: preview succeeds"
 if [ -f "$SIDECAR" ]; then ok; else fail "T6 malformed-dry: malformed sidecar NOT removed in dry-run"; fi
-assert_contains "would remove it" "$WARN_LOG" "T6 malformed-dry: dry warning announces the would-be removal"
+assert_contains "manual recovery" "$WARN_LOG" "T6 malformed-dry: dry warning announces the need for recovery"
 
 # Two sidecars (alice + bob hand-placed): both restored by owner.
 reset_sandbox
@@ -2090,6 +2096,7 @@ assert_contains "will NOT be pinned" "$WARN_LOG" "T9(v): failing capture warns t
 reset_sandbox
 printf '%s\n' "configured" "alsa_output.test-analog-stereo" > "$SIDECAR"
 write_wpctl_default_fixtures "63" "alsa_output.test-analog-stereo" "OldSink"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 export SYSTEMCTL_FAIL=1
 DRY_RUN=0 uninstall_audio > "$SANDBOX/t9-systemctl.out" 2>&1
 t9_rc=$?
@@ -2103,6 +2110,7 @@ if [ ! -e "$SIDECAR" ]; then ok; else fail "T9 systemctl-fail: sidecar removed a
 reset_sandbox
 printf '%s\n' "configured" "alsa_output.test-analog-stereo" > "$SIDECAR"
 write_wpctl_default_fixtures "63" "alsa_output.test-analog-stereo" "OldSink"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 export WPCTL_FAIL_SET_DEFAULT=1
 DRY_RUN=0 restore_wpctl_default > "$SANDBOX/t9-setdefault.out" 2>&1
 t9_rc=$?
@@ -2222,6 +2230,7 @@ assert_eq "0" "$t11_rc" "T11 cycle1/L9: install succeeds under a set -e subshell
 assert_eq "configured" "$(sed -n '1p' "$SIDECAR")" "T11 cycle1: sidecar captures configured state for default A"
 printf 'MUT1\n' > "$ASOUND_STATE"
 write_wpctl_default_fixtures "71" "alsa_output.a-analog-stereo" "ASink"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 : > "$SANDBOX/wpctl.log"
 # Cycle-1 uninstall folds in ALSACTL_FAIL: the reapply failure is
 # now HONEST (rc=1, pending marker kept for retry) but must not
@@ -2237,6 +2246,7 @@ assert_contains "restore failed" "$WARN_LOG" "T11 cycle1/T9: alsactl failure war
 assert_exact_line "-I -f $ALSA_LIVE restore" "$SANDBOX/alsactl.log" "T11 cycle1/T9: alsactl -I -f <live> restore was attempted"
 if [ -e "$ALSA_MARKER" ]; then ok; else fail "T11 cycle1: pending marker KEPT after alsactl failure for retry"; fi
 
+assert_success uninstall_audio
 # Cycle 2 without a full sandbox reset: the manifest is empty and the
 # sidecar gone after cycle 1, exactly like a real second run. Only
 # the logs/fixtures are reset between cycles.
@@ -2254,6 +2264,7 @@ assert_eq "configured" "$(sed -n '1p' "$SIDECAR")" "T11 cycle2: sidecar recaptur
 assert_eq "alsa_output.b-analog-stereo" "$(sed -n '2p' "$SIDECAR")" "T11 cycle2: sidecar captures B's node name (stale A not kept)"
 printf 'MUT2\n' > "$ASOUND_STATE"
 write_wpctl_default_fixtures "72" "alsa_output.b-analog-stereo" "BSink"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 : > "$SANDBOX/wpctl.log"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/t11-uninstall2.out" 2>&1
 t11_rc=$?
@@ -2261,7 +2272,7 @@ assert_eq "0" "$t11_rc" "T11 cycle2: second uninstall succeeds"
 assert_file_cmp "$SANDBOX/expected-s1" "$ASOUND_STATE" "T11 cycle2: S1 (not S0) restored"
 assert_exact_line "set-default 72" "$SANDBOX/wpctl.log" "T11 cycle2: default B restored at its renumbered id"
 if [ ! -e "$SIDECAR" ]; then ok; else fail "T11 cycle2: sidecar removed"; fi
-if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "T11 cycle2: pending marker from cycle 1 cleared by the successful cycle-2 reapply"; fi
+if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "T11 cycle2: no marker after second cycle"; fi
 
 # ---------------------------------------------------------------------------
 # Scenario T14a: automatic priority selection (NO configured sink
@@ -2425,7 +2436,7 @@ printf '%s\n' "configured" "alsa_output.node-b" > "$SIDECAR_BOB"
 printf '%s\n' "configured" "alsa_output.node-a" > "$SANDBOX/backups/wpctl-default-9bad.txt"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/t14d1.out" 2>&1
 t14_rc=$?
-assert_eq "0" "$t14_rc" "T14d1 multi-owner: uninstall succeeds"
+assert_eq "1" "$t14_rc" "T14d1 multi-owner: invalid owner requires recovery"
 assert_call_present "systemctl --user restart pipewire wireplumber XDG_RUNTIME_DIR=$CROS_RUNTIME_DIR_BASE/1000" "T14d1: alice session restarted (runtime 1000)"
 assert_call_present "systemctl --user restart pipewire wireplumber XDG_RUNTIME_DIR=$CROS_RUNTIME_DIR_BASE/1001" "T14d1: bob session restarted (runtime 1001)"
 assert_eq "1" "$(restart_count 1000)" "T14d1: alice restarted exactly once"
@@ -2433,7 +2444,7 @@ assert_eq "1" "$(restart_count 1001)" "T14d1: bob restarted exactly once"
 assert_contains "invalid wpctl sidecar owner '9bad'" "$WARN_LOG" "T14d1: invalid-owner sidecar skipped with a warning"
 assert_exact_line "set-default 61" "$SANDBOX/wpctl.log" "T14d1: alice default restored"
 assert_exact_line "set-default 62" "$SANDBOX/wpctl.log" "T14d1: bob default restored"
-if [ ! -e "$SANDBOX/backups/wpctl-default-9bad.txt" ]; then ok; else fail "T14d1: invalid-owner sidecar removed by the restore"; fi
+if [ -e "$SANDBOX/backups/wpctl-default-9bad.txt" ]; then ok; else fail "T14d1: invalid-owner sidecar retained by the restore"; fi
 assert_eq "1" "$(manifest_count)" "T14d1: power record still kept"
 
 # (2) Sidecar-only-bob while invoking alice (no audio records):
@@ -3342,11 +3353,12 @@ if [ ! -e "$ALSA_LIVE" ]; then ok; else fail "C2: no live file left behind by th
 if [ -e "$ALSA_SENTINEL" ]; then ok; else fail "C2: live-capture-unavailable sentinel PRESENT after the failed store (cycle outcome recorded)"; fi
 unset ALSACTL_FAIL_STORE
 printf 'MUTATED-STATE\n' > "$ASOUND_STATE"
+expected_backup="$(manifest_field "$ASOUND_STATE" backup_path)"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c2-uninstall.out" 2>&1
 c2_rc=$?
 assert_eq "0" "$c2_rc" "C2: uninstall succeeds via the persisted fallback"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C2: applied state is the persisted S0"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C2: persisted restore argv is alsactl -I -f <asound.state> restore"
+assert_exact_line "-I -f $expected_backup restore" "$SANDBOX/alsactl.log" "C2: persisted restore argv is alsactl -I -f <asound.state> restore"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C2: marker gone after successful persisted reapply"; fi
 if [ ! -e "$ALSA_SENTINEL" ]; then ok; else fail "C2: sentinel gone after the successful persisted reapply (cycle ended)"; fi
 
@@ -3418,11 +3430,12 @@ assert_eq "1" "$c4_rc" "C4 persisted-only: uninstall #1 fails rc=1 on the missin
 if [ -e "$ALSA_MARKER" ]; then ok; else fail "C4 persisted-only: marker PRESENT after sibling failure"; fi
 assert_no_call "alsactl" "C4 persisted-only: no alsactl call on uninstall #1"
 printf 'WP-ORIGINAL\n' > "$SANDBOX/backups/wp-backup.conf"
+printf "LATER\n" > "$ASOUND_STATE"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c4-uninstall2.out" 2>&1
 c4_rc=$?
 assert_eq "0" "$c4_rc" "C4 persisted-only: retry succeeds"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C4 persisted-only: retry reapplies the persisted S0 file"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C4 persisted-only: retry restore argv is alsactl -I -f <asound.state> restore"
+assert_exact_line "-I -f $SANDBOX/backups/asound-backup.state restore" "$SANDBOX/alsactl.log" "C4 persisted-only: retry restore argv is alsactl -I -f <asound.state> restore"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C4 persisted-only: marker gone after the retry"; fi
 
 # ---------------------------------------------------------------------------
@@ -3536,7 +3549,7 @@ if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C7 restore-fail: marker gone aft
 # ---------------------------------------------------------------------------
 reset_sandbox
 printf 'L0\n' > "$ALSA_LIVE"
-printf '%s\n' "pending ALSA reapply since test" "reason: seeded" > "$ALSA_MARKER"
+assert_success alsa_write_reapply_marker seeded live false captured ""
 export STUB_APPLIED_STATE="$STUB_APPLIED"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c8-uninstall.out" 2>&1
 c8_rc=$?
@@ -3597,12 +3610,12 @@ assert_contains "Stale ALSA live snapshot" "$WARN_LOG" "C10 stale: stale leftove
 reset_sandbox
 printf 'S1\n' > "$ASOUND_STATE"
 printf 'LKEEP\n' > "$ALSA_LIVE"
-printf '%s\n' "pending ALSA reapply since test" "reason: seeded" > "$ALSA_MARKER"
+assert_success alsa_write_reapply_marker seeded live false captured ""
 printf 'L2\n' > "$STUB_LIVE"
 export STUB_LIVE_STATE="$STUB_LIVE" STUB_APPLIED_STATE="$STUB_APPLIED"
-assert_success snapshot_asound_state
+if snapshot_asound_state; then fail "C10 marker-keep: pending journal blocks new cycle"; else ok; fi
 assert_eq "LKEEP" "$(cat "$ALSA_LIVE")" "C10 marker-keep: live file kept first-wins while a cycle is in progress (marker present)"
-assert_contains "Keeping first live ALSA mixer snapshot" "$INFO_LOG" "C10 marker-keep: first-wins keep is info-logged"
+assert_contains "Complete --uninstall" "$WARN_LOG" "C10 pending journal: retry advice"
 
 reset_sandbox
 printf 'LKEEP\n' > "$ALSA_LIVE"
@@ -4216,7 +4229,7 @@ c19b_rc=$?
 unset SUDO_RM_FAIL
 assert_eq "1" "$c19b_rc" "C19b sentinel-gate: uninstall #1 fails rc=1 when the marker rm fails"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C19b sentinel-gate: persisted S0 applied by run 1 (never the bogus L1)"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C19b sentinel-gate: run 1 restore argv is the persisted file"
+assert_exact_line "-I -f $SANDBOX/backups/asound-backup.state restore" "$SANDBOX/alsactl.log" "C19b sentinel-gate: run 1 restore argv is the persisted file"
 assert_no_exact_line "-I -f $ALSA_LIVE restore" "$SANDBOX/alsactl.log" "C19b sentinel-gate: bogus live snapshot is never the restore source"
 if [ -e "$ALSA_MARKER" ]; then ok; else fail "C19b sentinel-gate: marker PRESENT after run 1 (rm failed)"; fi
 if [ -e "$ALSA_LIVE" ]; then ok; else fail "C19b sentinel-gate: bogus live snapshot KEPT after run 1 (deleted only after a successful marker rm)"; fi
@@ -4226,7 +4239,7 @@ DRY_RUN=0 uninstall_audio > "$SANDBOX/c19b-uninstall2.out" 2>&1
 c19b_rc=$?
 assert_eq "0" "$c19b_rc" "C19b sentinel-gate: retry uninstall #2 succeeds once the marker rm works"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C19b sentinel-gate: retry reapplies the persisted S0 (still never the bogus L1)"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C19b sentinel-gate: retry restore argv is again the persisted file"
+assert_exact_line "-I -f $SANDBOX/backups/asound-backup.state restore" "$SANDBOX/alsactl.log" "C19b sentinel-gate: retry restore argv is again the persisted file"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C19b sentinel-gate: marker gone after the successful retry"; fi
 if [ ! -e "$ALSA_LIVE" ]; then ok; else fail "C19b sentinel-gate: bogus live snapshot gone after the successful retry"; fi
 if [ ! -e "$ALSA_SENTINEL" ]; then ok; else fail "C19b sentinel-gate: sentinel gone after the successful retry"; fi
@@ -4355,7 +4368,7 @@ DRY_RUN=0 uninstall_audio > "$SANDBOX/c21-uninstall.out" 2>&1
 c21_rc=$?
 assert_eq "0" "$c21_rc" "C21: uninstall succeeds via the persisted fallback"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C21: applied state is the persisted S0 (never the mutated L1)"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C21: restore argv is alsactl -I -f <asound.state> restore"
+assert_exact_line "-I -f $c21_backup restore" "$SANDBOX/alsactl.log" "C21: restore argv is alsactl -I -f <asound.state> restore"
 assert_no_exact_line "-I -f $ALSA_LIVE restore" "$SANDBOX/alsactl.log" "C21: live snapshot is never the restore source"
 assert_eq "S0" "$(cat "$ASOUND_STATE")" "C21: persisted file rolled back to S0"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C21: marker gone after the successful reapply"; fi
@@ -4383,11 +4396,12 @@ assert_success snapshot_asound_state
 if [ ! -e "$ALSA_LIVE" ]; then ok; else fail "C21b partial: mutated L1 not captured on reinstall"; fi
 printf 'MUTATED-STATE\n' > "$ASOUND_STATE"
 : > "$SANDBOX/alsactl.log"
+expected_backup="$(manifest_field "$ASOUND_STATE" backup_path)"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c21b-uninstall.out" 2>&1
 c21b_rc=$?
 assert_eq "0" "$c21b_rc" "C21b partial: uninstall succeeds via the persisted fallback"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C21b partial: applied state is the persisted S0 (never L1)"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C21b partial: restore argv is alsactl -I -f <asound.state> restore"
+assert_exact_line "-I -f $expected_backup restore" "$SANDBOX/alsactl.log" "C21b partial: restore argv is alsactl -I -f <asound.state> restore"
 if [ ! -e "$ALSA_SENTINEL" ]; then ok; else fail "C21b partial: sentinel gone after uninstall"; fi
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C21b partial: marker gone after uninstall"; fi
 
@@ -4438,11 +4452,12 @@ assert_success snapshot_asound_state
 printf 'L1\n' > "$ALSA_LIVE"
 printf 'MUTATED-STATE\n' > "$ASOUND_STATE"
 : > "$SANDBOX/alsactl.log"
+expected_backup="$(manifest_field "$ASOUND_STATE" backup_path)"
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c21d-uninstall.out" 2>&1
 c21d_rc=$?
 assert_eq "0" "$c21d_rc" "C21d bogus-live: uninstall succeeds via the persisted fallback despite a bogus live file"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C21d bogus-live: applied state is S0 (never the bogus L1)"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C21d bogus-live: restore argv is the persisted file"
+assert_exact_line "-I -f $expected_backup restore" "$SANDBOX/alsactl.log" "C21d bogus-live: restore argv is the persisted file"
 assert_no_exact_line "-I -f $ALSA_LIVE restore" "$SANDBOX/alsactl.log" "C21d bogus-live: bogus live snapshot is never the restore source"
 if [ ! -e "$ALSA_LIVE" ]; then ok; else fail "C21d bogus-live: bogus live snapshot deleted by the cycle cleanup"; fi
 if [ ! -e "$ALSA_SENTINEL" ]; then ok; else fail "C21d bogus-live: sentinel gone after uninstall"; fi
@@ -4576,7 +4591,7 @@ DRY_RUN=0 uninstall_audio > "$SANDBOX/c23-uninstall3.out" 2>&1
 c23_rc=$?
 assert_eq "0" "$c23_rc" "C23 gate: uninstall #3 succeeds after repairing the WP backup"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C23 gate: run 3 applies the persisted S0 (never a live snapshot)"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C23 gate: run 3 restore argv is alsactl -I -f <asound.state> restore"
+assert_exact_line "-I -f $SANDBOX/backups/asound-backup.state restore" "$SANDBOX/alsactl.log" "C23 gate: run 3 restore argv is alsactl -I -f <asound.state> restore"
 assert_eq "WP-ORIGINAL" "$(cat "$WP_DST/50-avs-chell.conf")" "C23 gate: WP config restored by run 3"
 assert_eq "0" "$(manifest_count)" "C23 gate: all records dropped after run 3"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C23 gate: marker gone after the successful run 3"; fi
@@ -4610,7 +4625,7 @@ DRY_RUN=0 uninstall_audio > "$SANDBOX/c23b-uninstall3.out" 2>&1
 c23b_rc=$?
 assert_eq "0" "$c23b_rc" "C23b gate-no-sentinel: uninstall #3 succeeds after repairing the WP backup"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C23b gate-no-sentinel: run 3 applies the persisted S0"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C23b gate-no-sentinel: run 3 restore argv is the persisted file"
+assert_exact_line "-I -f $SANDBOX/backups/asound-backup.state restore" "$SANDBOX/alsactl.log" "C23b gate-no-sentinel: run 3 restore argv is the persisted file"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C23b gate-no-sentinel: marker gone after run 3"; fi
 
 # ---------------------------------------------------------------------------
@@ -4835,7 +4850,7 @@ assert_eq "0" "$(manifest_count)" "C25 suppression-gate: record dropped after th
 # ---------------------------------------------------------------------------
 reset_sandbox
 printf 'BOGUS-L1\n' > "$ALSA_LIVE"
-printf '%s\n' "pending ALSA reapply since test" "reason: seeded" > "$ALSA_MARKER"
+assert_success alsa_write_reapply_marker seeded none false unavailable ""
 printf '%s\n' "live ALSA capture unavailable since test" "reason: seeded" > "$ALSA_SENTINEL"
 export STUB_APPLIED_STATE="$STUB_APPLIED"
 DRY_RUN=1 uninstall_audio > "$SANDBOX/c26a-dry.out" 2>&1
@@ -4871,7 +4886,7 @@ if [ ! -e "$STUB_APPLIED" ]; then ok; else fail "C26a stale-marker: nothing appl
 # ---------------------------------------------------------------------------
 reset_sandbox
 printf 'BOGUS-L1\n' > "$ALSA_LIVE"
-printf '%s\n' "pending ALSA reapply since test" "reason: seeded" > "$ALSA_MARKER"
+assert_success alsa_write_reapply_marker seeded none false unavailable ""
 printf '%s\n' "live ALSA capture unavailable since test" "reason: seeded" > "$ALSA_SENTINEL"
 export STUB_APPLIED_STATE="$STUB_APPLIED"
 export SUDO_RM_FAIL="$ALSA_MARKER"
@@ -4905,7 +4920,7 @@ if [ ! -e "$ALSA_SENTINEL" ]; then ok; else fail "C26b marker-rm-fail: sentinel 
 # ---------------------------------------------------------------------------
 reset_sandbox
 printf 'BOGUS-L1\n' > "$ALSA_LIVE"
-printf '%s\n' "pending ALSA reapply since test" "reason: seeded" > "$ALSA_MARKER"
+assert_success alsa_write_reapply_marker seeded none false unavailable ""
 printf '%s\n' "live ALSA capture unavailable since test" "reason: seeded" > "$ALSA_SENTINEL"
 export STUB_APPLIED_STATE="$STUB_APPLIED"
 export SUDO_RM_FAIL="$ALSA_LIVE"
@@ -5017,7 +5032,7 @@ c26_rc=$?
 unset SUDO_RM_FAIL
 assert_eq "1" "$c26_rc" "C26e reapply-live-rm-fail: uninstall #1 fails rc=1 when the live rm fails"
 assert_eq "S0" "$(cat "$STUB_APPLIED")" "C26e reapply-live-rm-fail: persisted S0 applied by run 1 (never the bogus L1)"
-assert_exact_line "-I -f $ASOUND_STATE restore" "$SANDBOX/alsactl.log" "C26e reapply-live-rm-fail: run 1 restore argv is the persisted file"
+assert_exact_line "-I -f $SANDBOX/backups/asound-backup.state restore" "$SANDBOX/alsactl.log" "C26e reapply-live-rm-fail: run 1 restore argv is the persisted file"
 assert_no_exact_line "-I -f $ALSA_LIVE restore" "$SANDBOX/alsactl.log" "C26e reapply-live-rm-fail: bogus live snapshot is never the restore source"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C26e reapply-live-rm-fail: marker gone after run 1 (marker rm succeeded)"; fi
 if [ -e "$ALSA_LIVE" ]; then ok; else fail "C26e reapply-live-rm-fail: bogus live snapshot PRESENT after run 1 (rm failed)"; fi
@@ -5036,6 +5051,145 @@ if [ ! -e "$ALSA_LIVE" ]; then ok; else fail "C26e reapply-live-rm-fail: bogus l
 if [ ! -e "$ALSA_SENTINEL" ]; then ok; else fail "C26e reapply-live-rm-fail: sentinel gone after the retry"; fi
 
 # ---------------------------------------------------------------------------
+
+# R4 regression cases
+reset_sandbox
+printf 'configured\nalsa_output.saved\n' > "$SIDECAR"
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$SIDECAR"
+    parse_wpctl_sidecar "$SIDECAR"
+    assert_eq unreadable "$WPCTL_SIDECAR_STATE" "R4 read permission failure"
+    if restore_wpctl_default; then fail "R4 unreadable restore"; else ok; fi
+    if snapshot_wpctl_default configured alsa_output.mutated alice; then fail "R4 unreadable reinstall"; else ok; fi
+    chmod 0644 "$SIDECAR"
+    assert_exact_line alsa_output.saved "$SIDECAR" "R4 unreadable baseline survives"
+fi
+(
+    cat() {
+        printf 'unset\n\n'
+        return 1
+    }
+    parse_wpctl_sidecar "$SIDECAR"
+    [ "$WPCTL_SIDECAR_STATE" = unreadable ]
+)
+assert_eq 0 "$?" "R4 partial read cannot become unset"
+printf 'unset\n' > "$SIDECAR"
+if snapshot_wpctl_default unset "" alice; then fail "R4 truncated baseline replaced"; else ok; fi
+
+reset_sandbox
+printf 'configured\nalsa_output.offline\n' > "$SIDECAR"
+seed_wpctl_configured_state "1000" "alsa_output.offline" "" ""
+assert_success restore_wpctl_default
+assert_no_call "status -n" "R4 matching offline configured sink needs no live node"
+assert_no_call "set-default" "R4 matching offline sink needs no mutation"
+assert_success test ! -e "$SIDECAR"
+
+reset_sandbox
+printf 'configured\nalsa_output.saved\n' > "$SIDECAR"
+write_wpctl_default_fixtures 63 alsa_output.saved OldSink
+seed_wpctl_configured_state "1000" "alsa_output.current" "" ""
+(
+    wpctl_set_default_for_user() { return 0; }
+    restore_wpctl_default
+)
+assert_eq 1 "$?" "R4 set reports success without changing Settings"
+assert_success test -e "$SIDECAR"
+SUDO_RM_FAIL="$SIDECAR" restore_wpctl_default
+assert_eq 1 "$?" "R4 successful restore with cleanup failure"
+assert_eq alsa_output.saved "$(wpctl_stub_configured 1000 Audio/Sink)" "R4 saved policy applied"
+: > "$SANDBOX/wpctl-status-n.txt"
+: > "$CALL_LOG"
+assert_success restore_wpctl_default
+assert_no_call "set-default" "R4 cleanup retry skips set after disconnect"
+assert_success test ! -e "$SIDECAR"
+printf 'unset\n\n' > "$SIDECAR"
+(
+    wpctl_clear_default_for_user() { return 0; }
+    restore_wpctl_default
+)
+assert_eq 1 "$?" "R4 clear reports success without changing Settings"
+assert_success test -e "$SIDECAR"
+
+# R4 source identity after partial rollback, with and without manifest.
+reset_sandbox
+printf 'L0\n' > "$STUB_LIVE"
+export STUB_LIVE_STATE="$STUB_LIVE" STUB_APPLIED_STATE="$STUB_APPLIED"
+assert_success snapshot_asound_state
+printf 'NEW\n' > "$ASOUND_STATE"
+ALSACTL_FAIL_RESTORE=1 uninstall_audio
+assert_eq 1 "$?" "R4 failed reload leaves a live obligation"
+assert_success test -e "$ALSA_MARKER"
+rm "$ALSA_LIVE"
+printf 'LATER\n' > "$ASOUND_STATE"
+: > "$CALL_LOG"
+uninstall_audio
+assert_eq 1 "$?" "R4 missing live snapshot cannot fall back to current state"
+rm "$MANIFEST_FILE"
+printf 'WRONG\n' > "$ALSA_LIVE"
+uninstall_audio
+assert_eq 1 "$?" "R4 changed live snapshot rejected without manifest"
+assert_no_call "alsactl" "R4 never loads an unrelated state"
+assert_success test -e "$ALSA_MARKER"
+printf 'L0\n' > "$ALSA_LIVE"
+assert_success uninstall_audio
+assert_eq L0 "$(cat "$STUB_APPLIED")" "R4 source recovery unblocks replay"
+
+# R4 failed or interrupted pre-mark leaves V1 and V2 available.
+for interruption in failed interrupted; do
+    reset_sandbox
+    mkdir -p "$LEGACY_DIR"
+    printf 'V1\n' > "$LEGACY_CHELL"
+    assert_success deploy_wireplumber
+    first_backup="$(manifest_field "$LEGACY_CHELL" backup_path)"
+    printf 'V2\n' > "$LEGACY_CHELL"
+    (
+        manifest_set_removed_flag() {
+            if [ "$interruption" = interrupted ]; then exit 77; fi
+            return 1
+        }
+        deploy_wireplumber
+    )
+    result=$?
+    if [ "$interruption" = interrupted ]; then
+        assert_eq 77 "$result" "R4 pre-mark interrupted"
+    else
+        assert_eq 1 "$result" "R4 pre-mark failed"
+    fi
+    assert_success uninstall_audio
+    assert_eq V2 "$(cat "$LEGACY_CHELL")" "R4 recreated override retained"
+    assert_eq V1 "$(cat "$first_backup")" "R4 prior backup retained"
+done
+
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+printf 'same\n' > "$LEGACY_CHELL"
+assert_success deploy_wireplumber
+original_gid="$(stat -c %g "$(manifest_field "$LEGACY_CHELL" backup_path)")"
+other_gid="$(id -G | tr ' ' '\n' | grep -vxF "$original_gid" | head -1)"
+if [ "$(id -u)" = 0 ]; then other_gid=1; fi
+if [ -n "$other_gid" ]; then
+    printf 'same\n' > "$LEGACY_CHELL"
+    assert_success chgrp "$other_gid" "$LEGACY_CHELL"
+    assert_success deploy_wireplumber
+    assert_eq "$other_gid" "$(stat -c %g "$(manifest_field "$LEGACY_CHELL" backup_path)")" "R4 group-only drift refreshes backup"
+fi
+cp "$MANIFEST_FILE" "$SANDBOX/before-owner-error"
+(
+    manifest_audio_override_owners() { return 3; }
+    TEST_REAL_USER=bob uninstall_audio
+)
+assert_eq 1 "$?" "R4 unreadable override owners abort before rollback"
+assert_success cmp "$SANDBOX/before-owner-error" "$MANIFEST_FILE"
+assert_success test ! -e "$LEGACY_CHELL"
+: > "$CALL_LOG"
+TEST_REAL_USER=bob uninstall_audio
+assert_eq 0 "$?" "R4 bob restores alice override"
+assert_eq 1 "$(restart_count 1000)" "R4 owner restarted once without sidecar"
+assert_eq 1 "$(restart_count 1001)" "R4 invoker restarted once"
+if [ -n "$other_gid" ] && [ "$(id -u)" = 0 ]; then
+    assert_eq "$other_gid" "$(stat -c %g "$LEGACY_CHELL")" "R4 group-only drift restored"
+fi
+
 # Wiring: snapshot/restore calls stay in the right order in the CLI paths
 # ---------------------------------------------------------------------------
 assert_eq "ok" "$(
@@ -5092,8 +5246,8 @@ if 'clear-default "$' in t:
 clear_helper_seg = t[t.index("wpctl_clear_default_for_user() {"):t.index("wpctl_sinks_section() {")]
 if "wpctl clear-default 0" not in clear_helper_seg:
     errors.append("clear-default helper does not emit the literal wpctl clear-default 0")
-unset_start = t.index('if [ "$state" = "unset" ]')
-unset_seg = t[unset_start:t.index("# configured / legacy-named:", unset_start)]
+unset_start = t.index('elif [ "$state" = "unset" ]')
+unset_seg = t[unset_start:t.index("        else\n            live_status=", unset_start)]
 if "wpctl_unique_sink_id_for_name" in unset_seg:
     errors.append("unset branch still resolves a live sink id for clear-default")
 if "status -n" in unset_seg:
