@@ -1744,10 +1744,6 @@ uninstall_graphics() {
         # real uninstall path aborts on rc > 1 instead. Untracked
         # worker/unit files are preserved by default in every preview
         # branch (never-rm-on-miss, #60 P1).
-        local pending_regen=0
-        if graphics_pending_regen_exists || graphics_pending_regen_exists initramfs-regen; then
-            pending_regen=1
-        fi
         if [ "$(type -t manifest_has_target 2> /dev/null)" = "function" ]; then
             local worker_rc=0
             local unit_rc=0
@@ -1757,6 +1753,9 @@ uninstall_graphics() {
             manifest_has_target "$service_file" || unit_rc=$?
             manifest_has_target "$grub_file" || grub_rc=$?
             graphics_modprobe_tracked || modprobe_rc=$?
+            if [ "$modprobe_rc" -eq 0 ]; then
+                dryrun_preserve_suffix="(legacy cleanup not eligible: managed modprobe ownership requires preservation)"
+            fi
             if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ] || [ "$modprobe_rc" -gt 1 ]; then
                 log_warn "manifest tracked status unknown (manifest corrupt/unreadable; manifest_has_target rc worker=$worker_rc unit=$unit_rc grub=$grub_rc); a real uninstall would abort before rollback/removal/regeneration"
                 log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix -- ownership unknown here, so no removal is claimed in this preview"
@@ -1765,18 +1764,21 @@ uninstall_graphics() {
                 log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) after restoring $grub_file"
                 log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
             elif [ "$modprobe_rc" -eq 0 ]; then
-                log_dryrun "Would regenerate initramfs after restoring tracked modprobe settings"
-                log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
-            elif [ "$pending_regen" = "1" ]; then
-                log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) for pending regeneration from an earlier failed run"
+                log_dryrun "Would regenerate initramfs for managed modprobe settings"
                 log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
             else
-                log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics or pending regeneration is recorded (not tracked and no pending regeneration)"
+                graphics_pending_regen_exists || log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics or pending regeneration is recorded (not tracked)"
                 log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
             fi
         else
             log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is manifest-tracked for graphics or pending regeneration is recorded (manifest helpers unavailable in this copy)"
             log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
+        fi
+        if graphics_pending_regen_exists initramfs-regen; then
+            log_dryrun "Would regenerate initramfs for pending regeneration from an earlier failed run"
+        fi
+        if graphics_pending_regen_exists; then
+            log_dryrun "Would regenerate GRUB/boot configuration for pending regeneration from an earlier failed run"
         fi
         return 0
     fi
@@ -1950,7 +1952,7 @@ uninstall_graphics() {
     # invoke the writer only when the path is not already a regular
     # file or symlink, so a planted directory/FIFO reaches its
     # non-regular refusal and aborts here, before rollback.
-    if { [ "$provenance_preexists" = "1" ] || [ "$journal_loaded" = "1" ] || [ "$pending_regen_preexists" = "1" ] || [ "$worker_tracked" = "1" ] || [ "$unit_tracked" = "1" ] || [ "$grub_tracked" = "1" ] || [ "$records_at_start_present" = "1" ]; } && [ ! -f "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
+    if { [ "$provenance_preexists" = "1" ] || [ "$journal_loaded" = "1" ] || [ "$pending_regen_preexists" = "1" ] || [ "$worker_tracked" = "1" ] || [ "$unit_tracked" = "1" ] || [ "$grub_tracked" = "1" ] || [ "$modprobe_tracked" = "1" ] || [ "$records_at_start_present" = "1" ]; } && [ ! -f "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
         graphics_uninstall_provenance_write || return 1
     fi
 
@@ -2075,7 +2077,7 @@ uninstall_graphics() {
     # genuine legacy -- a one-time upgrade residual; new code always
     # writes the tombstone before any rollback consumption.
     local legacy_cleanup_eligible=0
-    if [ "$provenance_preexists" = "0" ] && [ "$journal_loaded" = "0" ] && [ "$pending_regen_preexists" = "0" ] && [ "$worker_tracked" = "0" ] && [ "$unit_tracked" = "0" ] && [ "$grub_tracked" = "0" ] && [ "$records_at_start_present" = "0" ] && [ "$detector_rc" = "0" ] && [ "$svc_record_present" = "0" ] && [ "$unit_record_present" = "0" ]; then
+    if [ "$provenance_preexists" = "0" ] && [ "$journal_loaded" = "0" ] && [ "$pending_regen_preexists" = "0" ] && [ "$worker_tracked" = "0" ] && [ "$unit_tracked" = "0" ] && [ "$grub_tracked" = "0" ] && [ "$modprobe_tracked" = "0" ] && [ "$records_at_start_present" = "0" ] && [ "$detector_rc" = "0" ] && [ "$svc_record_present" = "0" ] && [ "$unit_record_present" = "0" ]; then
         legacy_cleanup_eligible=1
     fi
 
@@ -2402,15 +2404,19 @@ uninstall_graphics() {
         fi
     fi
 
+    # Shared modprobe ownership is a conservative preservation signal;
+    # rollback_component restores only records whose primary owner is graphics.
     # The journal proves a legacy cleanup was requested before an
     # interruption, not that the current files are safe to delete.
     # Reconcile the service below, but report any unfinished file work.
+    local legacy_leftover=0
     if [ "$journal_source" = "explicit-legacy-cleanup" ]; then
         local leftover
         for leftover in "$installed_script" "$service_file"; do
             if ! graphics_path_absent "$leftover"; then
                 log_error "Interrupted legacy cleanup incomplete: $leftover remains or its absence cannot be verified. Check the file manually and remove it only if it is an installer leftover."
                 rc=1
+                legacy_leftover=1
             fi
         done
     fi
@@ -2602,10 +2608,10 @@ uninstall_graphics() {
         # retry (at-least-once window); power loss is outside the
         # guaranteed contract (no fsync).
         if [ "$svc_journal_active" = "1" ]; then
-            if [ "$svc_apply_fail" -eq 0 ] && [ "$rc_daemon" -eq 0 ]; then
+            if [ "$svc_apply_fail" -eq 0 ] && [ "$rc_daemon" -eq 0 ] && [ "$legacy_leftover" -eq 0 ]; then
                 graphics_pending_service_state_clear
             else
-                log_info "Retaining pending service-state journal $journal_file because the service post-apply or daemon-reload did not fully succeed; the next --uninstall resumes from it."
+                log_info "Retaining pending service-state journal $journal_file because service reconciliation failed or legacy files still require manual verification; the next --uninstall resumes from it."
             fi
         fi
     else
@@ -2831,6 +2837,9 @@ fi
 # written before the sed below and cleared only after a successful
 # regeneration, so the retry regenerates here; dry-runs never write
 # or clear the marker.
+if [ "${DRY_RUN:-0}" = "1" ] && graphics_pending_regen_exists initramfs-regen; then
+    log_dryrun "Would regenerate initramfs for pending regeneration from an earlier failed run"
+fi
 pending_regen=0
 needs_regen=0
 if graphics_pending_regen_exists; then

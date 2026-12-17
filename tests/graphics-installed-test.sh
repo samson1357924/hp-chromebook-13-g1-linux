@@ -3535,8 +3535,47 @@ assert_run_contains "Interrupted legacy cleanup incomplete: $SANDBOX/legacy-unit
 assert_run_not_contains "Graphics fix uninstalled" "11g no false success"
 assert_stub_not_contains "rm -f $SANDBOX/legacy-" "11g retry preserves ambiguous files"
 assert_stub_contains "systemctl disable chell-cdclk-fix.service" "11g reconcile journaled service"
-assert_journal_absent "11g service reconciliation completed"
+assert_journal_exists "11g unfinished file obligation retained"
+reset_stub_log
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$legacy_copy" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "11g second retry still reports leftovers"
+assert_run_contains "Interrupted legacy cleanup incomplete: $SANDBOX/legacy-worker" "11g second retry reports worker"
+assert_stub_not_contains "rm -f $SANDBOX/legacy-" "11g second retry preserves files"
+assert_journal_exists "11g second retry retains obligation"
+rm -f "$SANDBOX/legacy-worker" "$SANDBOX/legacy-unit"
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$legacy_copy" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "11g verified absence resolves obligation"
+assert_journal_absent "11g journal cleared after verified absence"
 assert_provenance_exists "11g provenance remains"
+
+# Shared-only ownership conservatively blocks legacy cleanup on both runs.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+shared_copy="$RC2_ROOT/scripts/shared-retry.sh"
+sed -e "s|^    local installed_script=.*|    local installed_script=\"$SANDBOX/chell-cdclk-fix.sh\"|" \
+    -e "s|^    local service_file=.*|    local service_file=\"$SANDBOX/chell-cdclk-fix.service\"|" \
+    "$RC2_BIN" > "$shared_copy"
+seed_manifest_json << 'JSON'
+{"version":"2.0","records":[{"target":"/etc/modprobe.d/99-hp-chell-power.conf","component":"power","components":["power","graphics"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}
+JSON
+printf 'original worker\n' > "$SANDBOX/chell-cdclk-fix.sh"
+printf 'original unit\n' > "$SANDBOX/chell-cdclk-fix.service"
+for attempt in 1 2; do
+    reset_stub_log
+    rm -f "$RC2_STATE_DIR/consumed"
+    RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_RC=0 MANIFEST_HAS_TARGET_WORKER_RC=1 MANIFEST_HAS_TARGET_UNIT_RC=1 MANIFEST_HAS_TARGET_GRUB_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$shared_copy" --uninstall 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "shared attempt $attempt succeeds"
+    assert_provenance_exists "shared attempt $attempt records provenance"
+    assert_stub_not_contains "rm -f $SANDBOX/chell-cdclk" "shared attempt $attempt preserves originals"
+    assert_stub_not_contains "systemctl disable chell-cdclk-fix.service" "shared attempt $attempt does not own service"
+    assert_manifest_record_present "/etc/modprobe.d/99-hp-chell-power.conf" power "shared attempt $attempt retains power record"
+    assert_stub_contains "update-initramfs -u" "shared attempt $attempt regenerates initramfs"
+done
+assert_file_contains "original worker" "$SANDBOX/chell-cdclk-fix.sh" "shared worker preserved"
+assert_file_contains "original unit" "$SANDBOX/chell-cdclk-fix.service" "shared unit preserved"
 
 # ---------------------------------------------------------------------------
 # 12. R2 (round 3 finding 2): symlink-safe atomic writes + backup
@@ -5345,6 +5384,31 @@ assert_run_not_contains "(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)" "1
 assert_stub_absent "16g corrupt-manifest uninstall dry-run invoked stubbed sudo"
 assert_rollback_absent "16g corrupt-manifest uninstall dry-run invoked rollback"
 if [ -f "$PROVENANCE_FILE" ] && [ "$(cat "$PROVENANCE_FILE")" = "keep-me" ]; then ok; else fail "16g corrupt-manifest uninstall dry-run provenance sentinel must be unchanged"; fi
+
+# Preview independent pending boot obligations without mutating markers.
+reset_rc2_state
+seed_manifest_json << 'JSON'
+{"version":"2.0","records":[],"services":[],"groups":[]}
+JSON
+touch "$CROS_ENABLEMENT_MANIFEST_DIR/graphics-initramfs-regen.pending"
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "initramfs-only uninstall preview"
+assert_run_contains "Would regenerate initramfs for pending regeneration" "initramfs-only preview reports pending"
+assert_run_not_contains "Would regenerate GRUB/boot configuration for pending" "initramfs-only preview does not claim pending GRUB"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "initramfs-only install preview"
+assert_run_contains "Would regenerate initramfs for pending regeneration" "initramfs-only install preview reports pending"
+touch "$PENDING_REGEN_FILE"
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "both markers uninstall preview"
+assert_run_contains "Would regenerate initramfs for pending regeneration" "both markers preview initramfs"
+assert_run_contains "Would regenerate GRUB/boot configuration for pending regeneration" "both markers preview GRUB"
+assert_run_not_contains "Would regenerate GRUB/boot configuration only if" "both markers avoid conditional GRUB fallback"
+assert_pending_marker_exists "both markers preserve GRUB marker"
+if [ -f "$CROS_ENABLEMENT_MANIFEST_DIR/graphics-initramfs-regen.pending" ]; then ok; else fail "both markers preserve initramfs marker"; fi
 
 echo ""
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
