@@ -482,9 +482,12 @@ marker intact, and a non-regular or symlink marker path is rejected before
 rollback. A failed attempt retains the pending-uninstall marker
 (`/var/lib/cros-enablement/graphics-uninstall-pending`) so a retry leaves
 restored originals in place. If the manifest is missing, a non-empty marker
-continues protecting these originals across repeated uninstalls.
+continues protecting these files across repeated uninstalls. Each retry exits
+nonzero because the marker cannot prove that restoration finished. Recover
+the manifest before retrying.
 
-Both legacy teardown paths first check the other systemd unit directories.
+Both legacy teardown paths check the manager’s effective `UnitPath`, the
+unit’s `FragmentPath`, and the standard systemd unit directories.
 If a same-name unit exists there or the check fails, uninstall leaves the
 unit and files untouched. Check the original service policy and recover its
 recorded baseline before retrying. A failed stop or disable of a tracked
@@ -499,7 +502,10 @@ belongs only to another component counts as successfully released.
 `chell-cdclk-fix.service` without a verified service-state baseline: it runs
 `systemctl daemon-reload` after writing the unit, captures the unit's prior
 state, and confirms a usable matching service-state record exists in the
-install manifest before calling `systemctl enable`. It fails fast when the
+install manifest before calling `systemctl enable`. Before writing either service file,
+the installer checks new baselines for plain `enabled`, `disabled`, or confirmed
+absence. It rejects other policies, including `enabled-runtime`, because
+boolean records cannot restore them. Existing records remain unchanged. It fails fast when the
 reload fails; when `manifest_add_service` fails — for example when the
 manifest's global validation rejects an unrelated malformed `components`
 record, a matching malformed or duplicate service record exists, a systemd

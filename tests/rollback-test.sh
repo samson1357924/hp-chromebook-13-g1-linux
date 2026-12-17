@@ -5803,8 +5803,16 @@ bus_down|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT= STUB_IS_ENABLED_ERR="無法�
 absent|STUB_IS_ENABLED_RC=4 STUB_IS_ENABLED_OUT=not-found STUB_IS_ACTIVE_RC=4 STUB_IS_ACTIVE_OUT=inactive|0|False False
 enabled_active|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active|0|True True
 disabled_inactive||0|False False
-masked|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=masked|0|False False
-static|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=static|0|False False
+enabled-runtime|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled-runtime|1|none
+alias|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=alias|1|none
+generated|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=generated|1|none
+transient|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=transient|1|none
+static|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=static|1|none
+indirect|STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=indirect|1|none
+masked|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=masked|1|none
+masked-runtime|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=masked-runtime|1|none
+linked|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=linked|1|none
+linked-runtime|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=linked-runtime|1|none
 cat_fail_known|STUB_CAT_RC=1 STUB_IS_ENABLED_RC=0 STUB_IS_ENABLED_OUT=enabled STUB_IS_ACTIVE_RC=0 STUB_IS_ACTIVE_OUT=active|0|True True
 whitespace_token|STUB_IS_ENABLED_RC=1 STUB_IS_ENABLED_OUT=" disabled " STUB_IS_ACTIVE_RC=3 STUB_IS_ACTIVE_OUT=" inactive "|0|False False
 CASES
@@ -13949,9 +13957,11 @@ EOF
         rollback_component "audio"
     ')"
     assert_eq "0" "$rc" "#138: shared release persist succeeds"
-    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox" "$target")" "#138: shared release persisted remaining owner"
     assert_eq "640" "$(stat -c '%a' "$manifest")" "#138: shared release keeps manifest mode"
     assert_eq "12345:12345" "$(stat -c '%u:%g' "$manifest")" "#138: shared release keeps manifest owner"
+    mkdir -p "$sandbox/summary-snapshot/manifest"
+    as_root cat "$manifest" > "$sandbox/summary-snapshot/manifest/install-manifest.json"
+    assert_eq '["power"]|power|True' "$(manifest_shared_summary "$sandbox/summary-snapshot" "$target")" "#138: shared release persisted remaining owner"
     assert_eq "0" "$(manifest_tmp_leftover_count "$sandbox")" "#138: shared release leaves no temp files"
 
     # Injected final replace failure on release: rc1, error, no traceback,
@@ -15476,6 +15486,13 @@ setup_graphics_harness() {
 #!/usr/bin/env bash
 case "${1:-}" in
     cat) exit 0 ;;
+    show)
+        if [ "$2" = "--property=UnitPath" ]; then
+            echo "${CROS_ENABLEMENT_CDCLK_SERVICE_FILE%/*}"
+        else
+            echo "FragmentPath=$CROS_ENABLEMENT_CDCLK_SERVICE_FILE"
+        fi
+        ;;
     is-enabled)
         echo disabled
         exit 1
@@ -15566,7 +15583,21 @@ case "\${1:-}" in
         fi
         exit 1
         ;;
+    show)
+        if [ "\$2" = "--property=LoadState" ]; then
+            if [ -f "\$state_dir/load_error" ]; then echo not-found; exit 1; fi
+            if [ -f "\$state_dir/exists" ]; then echo loaded; else echo not-found; fi
+        elif [ "\$2" = "--property=UnitPath" ]; then
+            echo "$sandbox/etc/systemd/system $sandbox/custom"
+        elif [ -f "\$state_dir/foreign" ]; then
+            echo "FragmentPath=/other/chell-cdclk-fix.service"
+        else
+            echo "FragmentPath=\$CROS_ENABLEMENT_CDCLK_SERVICE_FILE"
+        fi
+        ;;
     is-enabled)
+        if [ -f "\$state_dir/runtime" ]; then echo enabled-runtime; exit 0; fi
+        if [ -f "\$state_dir/legacy_blank" ]; then exit 1; fi
         if [ -f "\$state_dir/query_unknown" ]; then
             printf 'not-found\n'
             exit 0
@@ -15640,6 +15671,10 @@ case "\${1:-}" in
         rm -f "\$state_dir/active"
         ;;
     daemon-reload)
+        if [ -f "\$state_dir/legacy_blank" ] && [ -f "\$CROS_ENABLEMENT_CDCLK_SERVICE_FILE" ]; then
+            rm -f "\$state_dir/legacy_blank"
+            : > "\$state_dir/exists"
+        fi
         if [ -f "\$state_dir/daemon_reload_fail" ]; then
             echo "Failed to reload systemd: simulated reload failure" >&2
             exit 1
@@ -16932,8 +16967,8 @@ stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#183: 
 # 184. --install-service with an unrelated malformed components record:
 #      the unit file is written and daemon-reload runs, then
 #      manifest_add_service fails global validation so the unit state
-#      cannot be captured. The install must abort BEFORE any state query or
-#      enable: rc!=0, only daemon-reload in the systemctl log, unit state
+#      cannot be captured. The install must abort before enabling.
+#      Only the policy preflight and reload run, leaving unit state
 #      unchanged, no service record, and the unrelated record preserved.
 # ---------------------------------------------------------------------------
 test_graphics_real_install_service_corrupt_manifest_aborts() {
@@ -16951,7 +16986,7 @@ test_graphics_real_install_service_corrupt_manifest_aborts() {
     assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#184: underlying lib validation error is visible"
     assert_contains --install-service "$(cat "$sandbox/out.txt")" "#184: error tells the user how to retry"
     assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#184: no false enable success line"
-    assert_eq "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#184: reload precedes the failed capture and no query/enable runs"
+    assert_eq $'is-enabled chell-cdclk-fix.service\ndaemon-reload' "$(cat "$sandbox/systemd/calls.log")" "#184: only the policy preflight and reload precede the failed capture"
     assert_eq "" "$(graphics_service_mutations "$sandbox")" "#184: no unit-state mutation after a failed capture"
     assert_graphics_systemd_state "$sandbox" 1 0 0 "#184: unit state stays disabled/inactive"
     assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#184: no service record captured"
@@ -17366,9 +17401,9 @@ test_graphics_real_install_service_query_unknown_enable_independent_stateful() {
         assert_eq "" "$(graphics_service_mutations "$sandbox")" "#195 ($baseline): enable would succeed independently but is never called"
         assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#195 ($baseline): no poisoned service record captured"
         assert_graphics_systemd_state "$sandbox" 1 "$enabled" "$active" "#195 ($baseline): unit state stays at the original baseline"
-        assert_eq "daemon-reload" "$(head -n 1 "$sandbox/systemd/calls.log")" "#195 ($baseline): daemon-reload runs before the state queries"
+        assert_not_contains "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#195 ($baseline): preflight stops before reload"
         assert_contains "is-enabled chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#195 ($baseline): is-enabled query was attempted"
-        assert_contains "is-active chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#195 ($baseline): is-active query was attempted"
+        assert_not_contains "is-active" "$(cat "$sandbox/systemd/calls.log")" "#195 ($baseline): preflight stops before capture"
 
         rm -f "$sandbox/systemd/query_unknown"
         : > "$sandbox/systemd/calls.log"
@@ -17419,7 +17454,7 @@ test_graphics_real_install_service_postcondition_missing_record_stateful() {
     assert_eq "" "$(graphics_service_mutations "$sandbox")" "#196: enable is never called without a persisted baseline"
     assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#196: no service record exists"
     assert_graphics_systemd_state "$sandbox" 1 0 0 "#196: unit state stays disabled/inactive"
-    assert_eq "daemon-reload" "$(head -n 1 "$sandbox/systemd/calls.log")" "#196: reload happened before the capture"
+    assert_eq "daemon-reload" "$(sed -n '2p' "$sandbox/systemd/calls.log")" "#196: reload happened before the capture"
     assert_contains "is-enabled chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "#196: capture queried is-enabled before the writer no-op"
     if [ -f "$service_file" ] && [ -f "$script_file" ]; then ok; else fail "#196: written unit/script files remain tracked for the repair rerun"; fi
 
@@ -17514,7 +17549,7 @@ test_graphics_real_install_service_reload_failure_aborts_stateful() {
     assert_contains "refusing to capture its state or enable it" "$(cat "$sandbox/out.txt")" "#198: reload failure refuses capture and enable"
     assert_contains "simulated reload failure" "$(cat "$sandbox/out.txt")" "#198: daemon-reload stderr is preserved"
     assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#198: no false enable success line"
-    assert_eq "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#198: failed reload stops before queries and enable"
+    assert_eq $'is-enabled chell-cdclk-fix.service\ndaemon-reload' "$(cat "$sandbox/systemd/calls.log")" "#198: failed reload stops before capture and enable"
     assert_graphics_systemd_state "$sandbox" 1 0 0 "#198: unit state stays disabled/inactive"
     assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#198: no service record captured"
     if [ -f "$service_file" ] && [ -f "$script_file" ]; then ok; else fail "#198: written unit/script files remain tracked after the failed reload"; fi
@@ -18428,19 +18463,19 @@ test_graphics_real_uninstall_marker_atomic_write_failure_retry() {
 
         write_generic_sudo_stub "$sandbox"
         rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
-        assert_eq "0" "$rc" "#209 ($mode): retry with normal sudo succeeds"
-        assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#209 ($mode): retry reports success"
+        assert_eq "1" "$rc" "#209 ($mode): retry cannot verify restoration"
+        assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#209 ($mode): retry suppresses success"
         assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): retry keeps restored service original"
         assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): retry keeps restored script original"
         assert_graphics_systemd_state "$sandbox" 1 1 1 "#209 ($mode): retry keeps unit state unchanged"
         assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): retry performs no service mutation"
         assert_file_unchanged "$marker" "$sandbox/marker.before" "#209 ($mode): missing manifest requires durable protection"
         rc="$(run_real_graphics_capture "$sandbox" "$sandbox/repeat.txt" --uninstall)"
-        assert_eq "0" "$rc" "#209 ($mode): protected repeat succeeds"
+        assert_eq "1" "$rc" "#209 ($mode): protected repeat remains incomplete"
         assert_eq "ORIGINAL SERVICE" "$(cat "$service_file")" "#209 ($mode): repeat keeps original service"
         assert_eq "ORIGINAL SCRIPT" "$(cat "$script_file")" "#209 ($mode): repeat keeps original script"
         assert_eq "" "$(graphics_service_mutations "$sandbox")" "#209 ($mode): repeat does not mutate restored service"
-        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): successful retry leaves no marker temp"
+        assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): retry leaves no marker temp"
     done
 }
 
@@ -18747,7 +18782,7 @@ test_graphics_real_uninstall_old_manifest_already_disabled_stateful() {
 
 # ---------------------------------------------------------------------------
 # 217. strict confirmation: query_unknown for old created/no-baseline unit
-#      fails closed even if disable/stop mutate state; files/records/marker
+#      fails closed before disable/stop; files/records/marker
 #      retained with nonzero/no success; clearing query_unknown retries safely.
 # ---------------------------------------------------------------------------
 test_graphics_real_uninstall_old_manifest_query_unknown_stateful() {
@@ -18774,15 +18809,21 @@ test_graphics_real_uninstall_old_manifest_query_unknown_stateful() {
     assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#217: script file retained when state unconfirmed"
     assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#217: manifest byte-identical when state unconfirmed"
     if [ -f "$marker" ]; then ok; else fail "#217: marker retained when state unconfirmed"; fi
-    assert_graphics_systemd_state "$sandbox" 1 0 0 "#217: stub disable/stop changed state but final state remained unconfirmed"
+    assert_graphics_systemd_state "$sandbox" 1 1 1 "#217: uncertain query leaves service untouched"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#217: no teardown before confirmation"
 
     rm -f "$sandbox/systemd/query_unknown"
+    : > "$sandbox/systemd/runtime"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/runtime.txt" --uninstall)"
+    assert_eq "1" "$rc" "#217: unsupported runtime policy aborts"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#217: runtime policy never mutated"
+    rm "$sandbox/systemd/runtime"
     : > "$sandbox/systemd/calls.log"
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
     assert_eq "0" "$rc" "#217: retry after clearing query_unknown rc=0"
     assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#217: retry success line"
     assert_graphics_systemd_state "$sandbox" 1 0 0 "#217: retry confirms disabled/inactive"
-    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#217: retry sees confirmed-safe state and needs no disable/stop"
+    assert_eq $'disable chell-cdclk-fix.service\nstop chell-cdclk-fix.service' "$(graphics_service_mutations "$sandbox")" "#217: retry tears down only after confirmation"
     if [ ! -e "$service_file" ] && [ ! -e "$script_file" ]; then ok; else fail "#217: retry removes old files"; fi
     assert_eq "0" "$(manifest_record_count "$sandbox")" "#217: retry drops records"
     if [ ! -e "$marker" ]; then ok; else fail "#217: retry clears marker"; fi
@@ -18878,6 +18919,79 @@ test_graphics_uninstall_alternate_unit() {
     assert_eq "LOCAL" "$(cat "$sandbox/etc/systemd/system/chell-cdclk-fix.service")" "ambiguous unit keeps local file"
     assert_eq "WORKER" "$(cat "$sandbox/usr-local-bin/chell-cdclk-fix.sh")" "ambiguous unit keeps worker"
     if [ -f "$sandbox/manifest/graphics-uninstall-pending" ]; then ok; else fail "ambiguous unit keeps marker"; fi
+    mv "$sandbox/vendor" "$sandbox/custom"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "custom UnitPath blocks teardown"
+    rm "$sandbox/custom/chell-cdclk-fix.service"
+    touch "$sandbox/systemd/foreign"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "foreign FragmentPath blocks teardown"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "custom units untouched"
+    rm "$sandbox/manifest/install-manifest.json"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
+    assert_eq "1" "$rc" "lost manifest after failed teardown leaves restoration unknown"
+    assert_contains "cannot verify restoration" "$(cat "$sandbox/out.txt")" "marker alone cannot prove restoration"
+    assert_eq "WORKER" "$(cat "$sandbox/usr-local-bin/chell-cdclk-fix.sh")" "unrestored worker retained"
+}
+
+test_graphics_legacy_absence() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    touch "$sandbox/systemd/legacy_blank"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/loaded.txt" --install-service)"
+    assert_eq "1" "$rc" "blank is-enabled with loaded unit cannot establish absence"
+    set_graphics_systemd_state "$sandbox" 0 0 0
+    touch "$sandbox/systemd/load_error"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/failure.txt" --install-service)"
+    assert_eq "1" "$rc" "failed LoadState query cannot confirm absence"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "no mutation on inconclusive manager reply"
+    if [ ! -e "$sandbox/etc/systemd/system/chell-cdclk-fix.service" ] && [ ! -e "$sandbox/usr-local-bin/chell-cdclk-fix.sh" ]; then ok; else fail "ambiguous manager state allowed installation"; fi
+    rm "$sandbox/systemd/load_error"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/install.txt" --install-service)"
+    assert_eq "0" "$rc" "systemd 252 blank response with confirmed absence permits install"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "fresh service has a disabled inactive baseline"
+    assert_graphics_systemd_state "$sandbox" 1 1 0 "confirmed fresh installation enables service"
+}
+
+test_graphics_partial_unit_baseline() {
+    local sandbox outside rc unit
+    make_sandbox sandbox
+    make_sandbox outside
+    setup_graphics_harness_stateful "$sandbox"
+    unit="$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/install.txt" --install-service)"
+    assert_eq "0" "$rc" "partial rollback fixture installs service"
+    mkdir -p "$sandbox/vendor"
+    printf 'VENDOR\n' > "$sandbox/vendor/chell-cdclk-fix.service"
+    printf 'KEEP\n' > "$outside/original"
+    rm "$unit"
+    ln -s "$outside/original" "$unit"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/partial.txt" --uninstall)"
+    assert_eq "1" "$rc" "out-of-scope unit blocks completion"
+    assert_eq "1" "$(manifest_record_count "$sandbox")" "sibling consumed while unit remains"
+    assert_eq "False|False" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "partial rollback retains disabled inactive baseline"
+    rm "$unit"
+    printf 'LOCAL\n' > "$unit"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/retry.txt" --uninstall)"
+    assert_eq "0" "$rc" "retry with a retained baseline succeeds despite vendor unit"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "successful retry retires baseline"
+    assert_eq "KEEP" "$(cat "$outside/original")" "external original remains unchanged"
+}
+
+test_graphics_runtime_baseline() {
+    local sandbox rc
+    make_sandbox sandbox
+    setup_graphics_harness_stateful "$sandbox"
+    printf 'ORIGINAL\n' > "$sandbox/etc/systemd/system/chell-cdclk-fix.service"
+    printf '{"version":"2.0","records":[],"services":[]}\n' > "$sandbox/manifest/install-manifest.json"
+    touch "$sandbox/systemd/runtime"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --install-service)"
+    assert_eq "1" "$rc" "runtime-only enablement refuses lossy capture"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "runtime baseline never persistently enabled"
+    assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "no lossy baseline"
+    assert_eq "ORIGINAL" "$(cat "$sandbox/etc/systemd/system/chell-cdclk-fix.service")" "preflight preserves original unit"
+    assert_eq "is-enabled chell-cdclk-fix.service" "$(cat "$sandbox/systemd/calls.log")" "policy checked before reload"
 }
 
 test_graphics_uninstall_recorded_teardown_retry() {
@@ -19146,6 +19260,9 @@ run_test test_graphics_real_uninstall_old_manifest_already_disabled_stateful
 run_test test_graphics_real_uninstall_old_manifest_query_unknown_stateful
 run_test test_graphics_real_uninstall_old_manifest_permission_hidden_stateful
 run_test test_graphics_uninstall_remaining_ownership
+run_test test_graphics_legacy_absence
+run_test test_graphics_partial_unit_baseline
+run_test test_graphics_runtime_baseline
 run_test test_graphics_uninstall_alternate_unit
 run_test test_graphics_uninstall_recorded_teardown_retry
 
