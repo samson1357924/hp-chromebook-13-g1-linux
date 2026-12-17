@@ -4137,7 +4137,9 @@ EOF
         set --
         source "$repo/audio/install-audio.sh"
         # isolate install_audio from hardware probing and earlier steps
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4173,7 +4175,9 @@ EOF
         sb="$2"
         set --
         source "$repo/audio/install-audio.sh"
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4198,11 +4202,11 @@ EOF
     for mode in install-fail backup-fail; do
         make_sandbox sandbox
         mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/stub" "$sandbox/manifest" "$sandbox/backups" \
-            "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+            "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
         echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
         echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
-        echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
-        echo "legacy chell" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf"
+        echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+        echo "legacy chell" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf"
         cat > "$sandbox/stub/sudo" << 'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "install" ] && [ "${STUB_FAIL_INSTALL:-0}" = "1" ]; then
@@ -4222,9 +4226,12 @@ EOF
             export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
             repo="$1"
             sb="$2"
+            export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
             set --
             source "$repo/audio/install-audio.sh"
-            check_dmi_board() { return 0; }
+            syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+            snapshot_asound_state() { return 0; }
+            capture_wpctl_configured() { return 1; }
             check_avs_modules_local() { return 0; }
             check_avs_firmware_local() { return 0; }
             fix_ucm_fallbacks() { return 0; }
@@ -4232,7 +4239,7 @@ EOF
             fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
             get_real_user() { echo testuser; }
             get_real_user_uid() { echo 1000; }
-            getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+            getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home/testuser" ;; esac; }
             backup_file_manifest_aware() { return 1; }
             WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
             WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
@@ -4240,8 +4247,8 @@ EOF
             install_audio
         ')"
         if [ "$rc" -ne 0 ]; then ok; else fail "$mode: install_audio must fail (rc=$rc)"; fi
-        if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ] \
-            && [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then
+        if [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ] \
+            && [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then
             ok
         else
             fail "$mode: legacy user configs must be left in place"
@@ -4256,20 +4263,24 @@ EOF
     # success control (non-root): legacy configs are backed up and removed
     make_sandbox sandbox
     mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/manifest" "$sandbox/backups" "$sandbox/stub" \
-        "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+        "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
     install_sudo_shim "$sandbox"
+    ln -s /bin/true "$sandbox/stub/alsactl"
     printf '#!/usr/bin/env bash\nprintf "systemctl %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\nexit 0\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
     echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
     echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
-    echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         export PATH="$2/stub:$PATH"
         repo="$1"
         sb="$2"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
         set --
         source "$repo/audio/install-audio.sh"
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4277,14 +4288,14 @@ EOF
         fix_mixers() { return 0; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
-        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home/testuser" ;; esac; }
         WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
         WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
         WP_DST="$sb/wp-dst"
         install_audio
     ')"
     assert_eq "0" "$rc" "non-root success control rc0"
-    if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then
+    if [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then
         fail "legacy user config removed on success"
     else
         ok
@@ -4295,17 +4306,21 @@ EOF
     # legacy user configs untouched
     make_sandbox sandbox
     mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/manifest" "$sandbox/backups" "$sandbox/stub" \
-        "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+        "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
     install_sudo_shim "$sandbox"
+    ln -s /bin/true "$sandbox/stub/alsactl"
     echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
-    echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         export PATH="$2/stub:$PATH"
         repo="$1"
         sb="$2"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
         set --
         source "$repo/audio/install-audio.sh"
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4313,14 +4328,14 @@ EOF
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
-        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home/testuser" ;; esac; }
         WP_SRC_AVS="$sb/wp-src/does-not-exist.conf"
         WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
         WP_DST="$sb/wp-dst"
         install_audio
     ')"
     if [ "$rc" -ne 0 ]; then ok; else fail "missing WP source must fail install_audio (rc=$rc)"; fi
-    if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then ok; else fail "legacy configs must be left in place when a source is missing"; fi
+    if [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then ok; else fail "legacy configs must be left in place when a source is missing"; fi
     assert_eq "0" "$(find "$sandbox/backups" -name '50-avs-*' 2> /dev/null | wc -l)" "legacy configs must not be backed up when a source is missing"
     if grep -q "Removed legacy" "$sandbox/out.txt"; then fail "missing source must not report legacy removal"; else ok; fi
 }

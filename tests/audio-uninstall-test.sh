@@ -735,12 +735,12 @@ id() {
     esac
 }
 
-# E2E install_audio overrides (T1): DMI check is a no-op success, the
+# E2E install_audio overrides (T1): mutation gate allows audio, the
 # UCM steps are marker stubs logged to CALL_LOG, and sleep is a noop
 # (also logged). Everything else install_audio calls stays real:
 # snapshot_asound_state, deploy_wireplumber, fix_mixers (against the
 # amixer stub), alsactl/wpctl/systemctl stubs.
-check_dmi_board() { return 0; }
+syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
 fix_ucm_fallbacks() {
     printf '%s\n' "fix_ucm_fallbacks" >> "$CALL_LOG"
     return 0
