@@ -738,8 +738,8 @@ DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable12.out" 2>&1
 rc=$?
 assert_eq "1" "$rc" "S12: enable --now failure returns rc=1"
 assert_before "--user daemon-reload" "--user enable --now $UNIT_NAME" "$SANDBOX/systemctl.log" "S12: daemon-reload is attempted before enable"
-assert_contains "captured as unknown" "$ERROR_LOG" "S12: enable failure remedy states the captured-as-unknown condition"
-assert_contains "if capture succeeded, rollback will restore it" "$ERROR_LOG" "S12: enable failure remedy states rollback restores a known capture"
+assert_not_contains "captured as unknown" "$ERROR_LOG" "S12: remedy does not suggest unknown capture"
+assert_contains "A rerun preserves the original rollback baseline" "$ERROR_LOG" "S12: enable failure remedy states rollback restores a known capture"
 svc_json="$(manifest_services)"
 if printf '%s' "$svc_json" | grep -qF '"was_enabled": true'; then ok; else fail "S12: service record captures was_enabled=true despite the enable failure"; fi
 if printf '%s' "$svc_json" | grep -qF '"was_active": true'; then ok; else fail "S12: service record captures was_active=true despite the enable failure"; fi
@@ -769,7 +769,7 @@ rc=$?
 assert_eq "1" "$rc" "S13: user daemon-reload failure returns rc=1"
 assert_contains "--user daemon-reload" "$SANDBOX/systemctl.log" "S13: user daemon-reload was attempted"
 assert_not_contains "--user enable" "$SANDBOX/systemctl.log" "S13: enable is not attempted after the daemon-reload failure"
-assert_contains "if capture succeeded, rollback will restore it" "$ERROR_LOG" "S13: daemon-reload failure reports the rollback remedy"
+assert_contains "A rerun preserves the original rollback baseline" "$ERROR_LOG" "S13: daemon-reload failure reports the rollback remedy"
 if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then ok; else fail "S13: tracked unit+script remain after the daemon-reload failure"; fi
 
 # ---------------------------------------------------------------------------
@@ -1160,6 +1160,42 @@ assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S21: no battery reset for pendi
 assert_not_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S21: pending deployment does not control a foreign service"
 
 # ---------------------------------------------------------------------------
+# A new pending service cannot silently consume a completed legacy unit.
+reset_sandbox
+printf 'LEGACY\n' > "$CROS_BATTERY_LIMIT_UNIT_FILE"
+touch "$SANDBOX/state/system/enabled" "$SANDBOX/state/system/active"
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","was_existing":false,"backup_path":""}],"services":[],"groups":[]}' "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$MANIFEST_FILE"
+cp "$MANIFEST_FILE" "$SANDBOX/legacy.before"
+manifest_add_service c640-battery-limit.service ec capture
+CROS_MANIFEST_DEPLOY_PENDING=1 CROS_MANIFEST_COMMIT_CAPTURED_SERVICE=1 \
+    backup_file_manifest_aware "$CROS_BATTERY_LIMIT_UNIT_FILE" ec > "$SANDBOX/mixed.out" 2>&1
+assert_eq 1 "$?" "legacy completed record rejects pending service"
+if cmp -s "$MANIFEST_FILE" "$SANDBOX/legacy.before"; then ok; else fail "legacy manifest changed"; fi
+sed -i 's/"services":\[\]/"services":[{"component":"ec","name":"c640-battery-limit.service","was_enabled":true,"was_active":true,"deploy_pending":true}]/' "$MANIFEST_FILE"
+DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/mixed-uninstall.out" 2>&1
+assert_eq 1 "$?" "mixed pending deployment needs manual reconciliation"
+assert_eq LEGACY "$(cat "$CROS_BATTERY_LIMIT_UNIT_FILE")" "legacy unit retained"
+assert_contains "deploy_pending" "$MANIFEST_FILE" "mixed service retained"
+assert_not_contains "disable" "$SANDBOX/systemctl.log" "legacy policy untouched"
+
+for verb in cat is-active; do
+    reset_sandbox
+    mkdir -p "$(dirname "$ALICE_UNIT")"
+    echo ORIGINAL > "$ALICE_UNIT"
+    STUB_FAIL_USER_VERB="$verb" DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/ambiguous.out" 2>&1
+    assert_eq 1 "$?" "$verb failure refuses capture despite reachable bus"
+    assert_eq ORIGINAL "$(cat "$ALICE_UNIT")" "$verb failure preserves unit"
+    assert_eq NORECORD "$(manifest_field "$ALICE_UNIT" target)" "$verb failure creates no unit record"
+done
+
+reset_sandbox
+manifest_add_service c640-battery-limit.service ec
+assert_eq 0 "$?" "saved EC baseline"
+cp "$MANIFEST_FILE" "$SANDBOX/ec.before"
+STUB_FAIL_SYSTEM_VERB=is-enabled manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/recheck.out" 2>&1
+assert_eq 1 "$?" "EC capture requires live state even on reinstall"
+if cmp -s "$MANIFEST_FILE" "$SANDBOX/ec.before"; then ok; else fail "failed live check changed saved baseline"; fi
+
 # Scenario 21b. Stop immediately after the installer has captured and
 # committed an existing service, before copying or enabling anything.
 reset_sandbox

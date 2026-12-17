@@ -1821,11 +1821,9 @@ manifest_add_service() {
         log_dryrun "Would record service state: $1"
         return 0
     }
-    # Check the recorded state BEFORE querying the live system: a valid
-    # record means first-wins (a transient bus-down must not break a
-    # reinstall), a malformed one is refused, and only a clean slate needs
-    # the is-enabled/is-active queries below. Global ownership preflight
-    # first so an unrelated corrupt record aborts before either path.
+    # Ordinary commits reuse an existing baseline. EC and capture mode
+    # require live observations even on reinstall, since the caller will
+    # deploy files. Deduplication still preserves the first saved baseline.
     if ! manifest_records_components_preflight; then
         log_error "Install manifest for $1 is corrupt/unreadable; refusing to record service state."
         return 1
@@ -2010,30 +2008,9 @@ manifest_add_service_user() {
     # Bus reachability is probed directly (systemctl --user
     # show-environment rc) BEFORE probing the unit — never inferred
     # from error text, whose wording varies by systemd version/locale.
-    # If the probe fails (user manager down / not logged in), the
-    # record is written with was_enabled/was_active=false plus
-    # "state_unknown": true — file tracking still protects the unit
-    # content, but rollback will not touch the service state for it
-    # (guessing would corrupt pre-existing state). First-record-wins
-    # means a rerun while logged in fixes the install/enable but does
-    # NOT heal this record: the pre-install service state remains
-    # unknown permanently. That tradeoff is accepted over guessing.
-    # A cat failure on a reachable bus is NOT trusted as "absent unit"
-    # on its own: the bus/unit may have raced between probe and cat
-    # (see the re-probe + cross-check below). Unit and component are
-    # validated before any systemctl call (and re-validated in the
-    # python writer) so a leading-dash unit or component, slash- or
-    # whitespace/control-containing value cannot be smuggled into
-    # systemctl/sudo argv parsing. Capture subprocesses are bounded
-    # with timeout(1) when available (timeout --kill-after=2s 5s:
-    # SIGTERM at 5s, SIGKILL 2s later for a process that ignores
-    # TERM, yielding rc 137 rather than hanging): a timeout on
-    # id/probe classifies as bus-unavailable (unknown), on cat it
-    # feeds the re-probe logic, and on a state query it records
-    # unknown rather than a guessed false. On the cat-ok path an
-    # either-nonzero (small rc) state result is only trusted as
-    # observed when a post-query show-environment re-probe still
-    # succeeds (see below).
+    # Capture fails before mutation on an unavailable bus or ambiguous
+    # state. A failed cat additionally requires an explicit not-found
+    # LoadState, plus a confirmed disabled/absent and inactive result.
     # mode=capture: perform ALL validation/capture exactly as commit mode
     # (including unknown fail-closed), set CROS_CAPTURED_SVC_* globals for
     # an atomic commit, and run manifest validation/existing-record checks
@@ -2081,7 +2058,7 @@ manifest_add_service_user() {
     local enabled=0 active=0 unknown=0 enabled_state="" enabled_state_raw=""
     if ! [[ "$uid" =~ ^[0-9]+$ ]]; then
         unknown=1
-        log_warn "Cannot determine UID for user '$user'; service state for $unit will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+        log_warn "Cannot determine UID for user '$user'; capture aborted. Check the user manager and retry."
     else
         local -a user_systemctl=(sudo -u "$user" env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user)
         if command -v timeout > /dev/null 2>&1; then
@@ -2093,9 +2070,9 @@ manifest_add_service_user() {
         probe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || probe_rc=$?
         if [ "$probe_rc" -ne 0 ]; then
             unknown=1
-            log_warn "User bus for '$user' unavailable while capturing $unit state (show-environment failed${probe_err:+: $probe_err}); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit). A rerun while logged in will not recapture this state."
+            log_warn "User bus for '$user' unavailable while capturing $unit state (show-environment failed${probe_err:+: $probe_err}); capture aborted. Check the user manager and retry."
         else
-            local cat_rc=0 en_rc=0 ac_rc=0
+            local cat_rc=0 en_rc=0 ac_rc=0 active_raw="" load_raw=""
             local postprobe_err="" postprobe_rc=0
             "${user_systemctl[@]}" cat "$unit" > /dev/null 2>&1 || cat_rc=$?
             if [ "$cat_rc" -eq 0 ]; then
@@ -2106,7 +2083,7 @@ manifest_add_service_user() {
                 # classifies the capture as unknown below, so skip the
                 # second query instead of spending another timeout on it.
                 if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
-                    "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                    active_raw="$("${user_systemctl[@]}" is-active "$unit" 2> /dev/null)" || ac_rc=$?
                 fi
                 if [ "$en_rc" -eq 0 ]; then
                     enabled=1
@@ -2123,7 +2100,7 @@ manifest_add_service_user() {
                     enabled=0
                     active=0
                     enabled_state=""
-                    log_warn "Timed out capturing enabled/active state of $unit for user '$user'; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    log_warn "Timed out capturing enabled/active state of $unit for user '$user'; capture aborted. Check the user manager and retry."
                 elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
                     # rc >= 128 not from a timeout above is death by
                     # signal (128+signum): legitimate is-enabled/
@@ -2134,7 +2111,7 @@ manifest_add_service_user() {
                     enabled=0
                     active=0
                     enabled_state=""
-                    log_warn "Capturing enabled/active state of $unit for user '$user' died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    log_warn "Capturing enabled/active state of $unit for user '$user' died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); capture aborted. Check the user manager and retry."
                 elif [ "$en_rc" -ne 0 ] || [ "$ac_rc" -ne 0 ]; then
                     # Either query returned a small nonzero rc
                     # (disabled/inactive as far as it reported) — but
@@ -2154,7 +2131,7 @@ manifest_add_service_user() {
                         enabled=0
                         active=0
                         enabled_state=""
-                        log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after is-enabled/is-active returned nonzero (is-enabled rc=$en_rc, is-active rc=$ac_rc)); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                        log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after is-enabled/is-active returned nonzero (is-enabled rc=$en_rc, is-active rc=$ac_rc)); capture aborted. Check the user manager and retry."
                     else
                         case "$enabled_state_raw" in
                             enabled)
@@ -2196,34 +2173,12 @@ manifest_add_service_user() {
                     esac
                 fi
             else
-                # Probe ok but cat failed (including a cat timeout):
-                # an absent unit OR a transient bus/unit race between
-                # probe and cat. Re-probe the bus, then cross-check
-                # with is-enabled/is-active (rc only, never stderr
-                # text): rc 0 from either definitively reports the
-                # unit enabled/active, i.e. it exists and the cat
-                # failure was a race — record unknown. Only when both
-                # return small nonzero rcs (is-enabled 1=disabled /
-                # >1 not-found, is-active nonzero = inactive/not-found;
-                # not timeout 124/137 and not signal death >= 128) AND
-                # a post-query show-environment re-probe still succeeds
-                # is the unit treated as known-absent (the common
-                # fresh-install case — the installer is about to create
-                # and enable the unit): the bus was reachable before
-                # and after the cross-check, so the nonzero rcs are
-                # attributed to disabled/inactive/absent rather than a
-                # dead bus. That narrows the race window but cannot
-                # eliminate a bus drop-and-recovery between probes; a
-                # failed post-query re-probe records unknown instead.
-                # (The cat-ok path above post-probes on either-nonzero
-                # for the same reason; here either rc0 already routes
-                # to unknown, so only the both-nonzero known-absent
-                # conclusion needs the re-probe.)
+                # Only trust a negative result after checking the bus again.
                 local reprobe_err="" reprobe_rc=0
                 reprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || reprobe_rc=$?
                 if [ "$reprobe_rc" -ne 0 ]; then
                     unknown=1
-                    log_warn "User bus for '$user' became unavailable while capturing $unit state (show-environment re-probe failed${reprobe_err:+: $reprobe_err} after cat failed); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    log_warn "User bus for '$user' became unavailable while capturing $unit state (show-environment re-probe failed${reprobe_err:+: $reprobe_err} after cat failed); capture aborted. Check the user manager and retry."
                 else
                     enabled_state_raw="$("${user_systemctl[@]}" is-enabled "$unit" 2> /dev/null)" || en_rc=$?
                     enabled_state_raw="${enabled_state_raw%%$'\n'*}"
@@ -2234,22 +2189,22 @@ manifest_add_service_user() {
                     # spending another timeout on it (mirrors the
                     # cat-ok path above).
                     if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
-                        "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                        active_raw="$("${user_systemctl[@]}" is-active "$unit" 2> /dev/null)" || ac_rc=$?
                     fi
                     if [ "$en_rc" -eq 124 ] || [ "$en_rc" -eq 137 ] || [ "$ac_rc" -eq 124 ] || [ "$ac_rc" -eq 137 ]; then
                         unknown=1
                         enabled_state=""
-                        log_warn "Timed out cross-checking $unit state for user '$user' after cat failed; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                        log_warn "Timed out cross-checking $unit state for user '$user' after cat failed; capture aborted. Check the user manager and retry."
                     elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
                         # Signal death (128+signum, not a timeout): the
                         # state was not observed — unknown directly.
                         unknown=1
                         enabled_state=""
-                        log_warn "Cross-checking $unit state for user '$user' after cat failed died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                        log_warn "Cross-checking $unit state for user '$user' after cat failed died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); capture aborted. Check the user manager and retry."
                     elif [ "$en_rc" -eq 0 ] || [ "$ac_rc" -eq 0 ]; then
                         unknown=1
                         enabled_state=""
-                        log_warn "systemctl cat failed for $unit (user '$user') but is-enabled/is-active report it enabled/active, so the capture raced a transient bus/unit change; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                        log_warn "systemctl cat failed for $unit (user '$user') but is-enabled/is-active report it enabled/active, so the capture raced a transient bus/unit change; capture aborted. Check the user manager and retry."
                     else
                         # Both nonzero small rcs: trust known-absent only
                         # if the bus is still reachable on a post-query
@@ -2259,7 +2214,7 @@ manifest_add_service_user() {
                         if [ "$postprobe_rc" -ne 0 ]; then
                             unknown=1
                             enabled_state=""
-                            log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after cat failed and is-enabled/is-active reported disabled/inactive); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                            log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after cat failed and is-enabled/is-active reported disabled/inactive); capture aborted. Check the user manager and retry."
                         else
                             case "$enabled_state_raw" in
                                 enabled)
@@ -2284,6 +2239,29 @@ manifest_add_service_user() {
                     fi
                 fi
             fi
+        fi
+    fi
+    if [ "$unknown" -eq 0 ]; then
+        if [ "$cat_rc" -eq 0 ]; then
+            case "$en_rc:$enabled_state_raw" in
+                0:enabled | 1:disabled) ;;
+                *) unknown=1 ;;
+            esac
+            case "$ac_rc:$active_raw" in
+                0:active | 3:inactive) ;;
+                *) unknown=1 ;;
+            esac
+        else
+            load_raw="$("${user_systemctl[@]}" show "$unit" --property=LoadState --value 2> /dev/null)" || unknown=1
+            [ "$load_raw" = not-found ] || unknown=1
+            case "$en_rc:$enabled_state_raw" in
+                1:disabled | 4:not-found | 1:not-found) ;;
+                *) unknown=1 ;;
+            esac
+            case "$ac_rc:$active_raw" in
+                3:inactive | 4:inactive) ;;
+                *) unknown=1 ;;
+            esac
         fi
     fi
     if [ "$unknown" -eq 1 ]; then
@@ -3283,6 +3261,10 @@ else:
 if svc_name:
     validate_records_components_global(data, manifest_path, 1)
     existing_svc = checked_service(data, svc_name, svc_comp, svc_user)
+    if deploy_pending and matching and not matching[0].get("deploy_pending") and (
+            existing_svc is None or existing_svc.get("deploy_pending")):
+        print(f"Error: cannot pair pending {svc_name} with a completed file record. Reconcile the legacy installation before retrying.", file=sys.stderr)
+        sys.exit(1)
     user_suffix = f", user {svc_user}" if svc_user else ""
     if existing_svc is not None:
         if existing_svc.get("state_unknown") is True:
@@ -5137,6 +5119,15 @@ for svc in phased_services:
         svc_user = svc.get("user")
         print(f"Restoring service state: {name}" + (f" (user: {svc_user})" if svc_user else ""))
         if svc.get("deploy_pending") is True:
+            if any(isinstance(rec, dict) and not rec.get("deploy_pending")
+                   and isinstance(rec.get("target"), str)
+                   and os.path.basename(rec["target"].rstrip("/")) == name
+                   and (rec.get("user") or "") == service_scope(svc)
+                   and svc["component"] in components_owners(rec)
+                   for rec in data.get("records", [])):
+                print(f"  [FAILED] pending service {name} has a completed unit file record; reconcile the legacy installation before retrying.", file=sys.stderr)
+                service_failures += 1
+                continue
             # Pending deployment never reached enablement. Preserve its
             # baseline until the related file records have converged.
             print(f"  [PENDING NO-OP] {name}: leaving service state and wants links untouched until file reconciliation.")
@@ -5167,26 +5158,14 @@ for svc in phased_services:
                     id_result = None
                 if id_result is not None and id_result.returncode == 0:
                     try:
-                        uid = int(id_result.stdout.strip())
+                        uid = int(id_result.stdout.strip()) if id_result.stdout.strip().isdecimal() else None
                     except ValueError:
                         uid = None
             if uid is None:
-                # Deleted/renamed user poison pill: the owner can never
-                # be addressed again, so keeping this record would fail
-                # every future rollback forever. Log clearly, count one
-                # service failure, and drop the record like a vanished
-                # unit (file records are processed independently below).
-                # An id timeout lands here too: the fallback failed.
-                print(f"  [FAILED] cannot determine UID for user {svc_user!r} for {name} (pwd entry missing and id fallback failed or timed out); dropping service record like a vanished unit (user deleted/renamed?)", file=sys.stderr)
-                # Best-effort: a cleanup failure is logged loudly but
-                # not double-counted (the UID failure above is the one
-                # counted failure) and the record is still dropped --
-                # a deleted account can never be addressed again, so
-                # keeping the record for retry would poison rollback.
-                if cleanup_wants_links(user_home_candidates(svc_user), name):
-                    print(f"  [FAILED] wants-symlink cleanup for {name} (user {svc_user}) failed or was refused; dropping the ghost service record anyway (no retry possible for a deleted/renamed user)", file=sys.stderr)
+                # Neither a missing NSS result nor an id failure proves
+                # deletion. Keep the record and its dependencies retryable.
+                print(f"  [FAILED] cannot determine UID for user {svc_user!r} for {name}; retaining service record and wants links. Restore user lookup or reconcile the account manually.", file=sys.stderr)
                 service_failures += 1
-                restored_services.append(svc)
                 continue
             prefix = ["sudo", "-u", svc_user, "env", "-u", "DBUS_SESSION_BUS_ADDRESS", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
             # Probe owner-bus reachability directly (rc only; error

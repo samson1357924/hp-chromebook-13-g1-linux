@@ -666,16 +666,16 @@ enable_kbd_follow_idle() {
     local real_uid
     real_uid="$(id -u "$real_user" 2> /dev/null)" || real_uid=""
     if ! [[ "$real_uid" =~ ^[0-9]+$ ]]; then
-        log_error "Cannot determine UID for '$real_user'; cannot enable $unit_name. Tracked files remain in place, so a rerun is clean for files/enable — but note a rerun fixes the enable/files only: if the pre-install service state was captured as unknown, it remains unknown (first record wins) and uninstall will restore the unit file without changing its enabled/active state; if capture succeeded, rollback will restore the captured state."
+        log_error "Cannot determine UID for '$real_user'; cannot enable $unit_name. Tracked files remain in place. A rerun preserves the original rollback baseline."
         return 1
     fi
     local -a user_systemctl=(sudo -u "$real_user" env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$real_uid" systemctl --user)
     if ! "${user_systemctl[@]}" daemon-reload; then
-        log_error "Failed to reload the user systemd manager for '$real_user'. Ensure '$real_user' is logged in / the user manager is running, then rerun to enable $unit_name. Tracked files remain in place, so a rerun is clean — but note a rerun fixes the enable/files only: if the pre-install service state was captured as unknown, it remains unknown (first record wins), so uninstall will restore the unit file without changing its enabled/active state; if capture succeeded, rollback will restore it."
+        log_error "Failed to reload the user systemd manager for '$real_user'. Ensure '$real_user' is logged in / the user manager is running, then rerun to enable $unit_name. Tracked files remain in place. A rerun preserves the original rollback baseline."
         return 1
     fi
     if ! "${user_systemctl[@]}" enable --now "$unit_name"; then
-        log_error "Failed to enable+start $unit_name for '$real_user'. Ensure '$real_user' is logged in / the user manager is running (check: sudo -u $real_user env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/$real_uid systemctl --user status $unit_name), then rerun. Tracked files remain in place, so a rerun is clean — but note a rerun fixes the enable/files only: if the pre-install service state was captured as unknown, it remains unknown (first record wins), so uninstall will restore the unit file without changing its enabled/active state; if capture succeeded, rollback will restore it."
+        log_error "Failed to enable+start $unit_name for '$real_user'. Ensure '$real_user' is logged in / the user manager is running (check: sudo -u $real_user env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/$real_uid systemctl --user status $unit_name), then rerun. Tracked files remain in place. A rerun preserves the original rollback baseline."
         return 1
     fi
     log_success "Keyboard follow-idle enabled (opt-in). Disable: systemctl --user disable --now kbd-backlight-follow-idle.service"

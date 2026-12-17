@@ -265,6 +265,12 @@ EOF
 # the real id path resolved at stub-write time (command -v id), so
 # the fallback does not depend on /usr/bin/id or /bin/id existing.
 REAL_ID_PATH="__REAL_ID_PATH__"
+if [ "${2:-}" = crosghost70zz ]; then
+    case "${STUB_LOOKUP:-missing}" in
+        timeout) exec sleep 8 ;;
+        repaired) echo 1000; exit 0 ;;
+    esac
+fi
 if [ "${STUB_ID_FAIL:-0}" = "1" ] && [ "${1:-}" = "-u" ]; then
     exit 1
 fi
@@ -932,12 +938,8 @@ print("%d:%s" % (len(svcs), ",".join(users)))
 
 # ---------------------------------------------------------------------------
 # 112. ghost user service record (#70 Phase 2): pwd KeyError AND the id
-#     fallback fails, so the UID cannot be determined. The record is
-#     dropped like a vanished unit with one counted service failure
-#     (rc!=0 first rollback) instead of being kept forever, while a
-#     sibling file record is still processed; a second rollback is rc=0.
-#     (8 checks)
-# ---------------------------------------------------------------------------
+#     fallback fails. Unrelated files still converge while the user
+#     service baseline remains available across retries.
 test_user_service_ghost_user() {
     local sandbox="/tmp/rollback-test-usersvc-ghost"
     rm -rf "$sandbox"
@@ -967,14 +969,17 @@ EOF
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet")"
     if [ "$rc" -ne 0 ]; then ok; else fail "ghost user: first rollback must fail (rc=$rc)"; fi
     assert_contains "cannot determine UID" "$(cat "$sandbox/out.txt")" "ghost user: UID failure is reported"
-    assert_contains "dropping service record like a vanished unit" "$(cat "$sandbox/out.txt")" "ghost user: vanished-drop is reported"
+    assert_contains "retaining service record" "$(cat "$sandbox/out.txt")" "ghost user: retention is reported"
     assert_eq "ORIGINAL" "$(cat "$sandbox/etc/demo.conf")" "ghost user: sibling file record still processed"
-    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "ghost user: service record dropped, not kept forever"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "ghost user: service record retained"
     assert_eq "0" "$(manifest_record_count "$sandbox")" "ghost user: sibling file record dropped"
 
-    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet")"
-    assert_eq "0" "$rc" "ghost user: second rollback succeeds with the poison record gone"
-    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "ghost user: service record stays absent on retry"
+    rc="$(STUB_LOOKUP=timeout run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet")"
+    assert_eq "1" "$rc" "ghost user: retry fails while lookup is unavailable"
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "ghost user: service record survives retry"
+    rc="$(STUB_LOOKUP=repaired run_sandboxed_capture "$sandbox" "$sandbox/out.txt" "$snippet")"
+    assert_eq "0" "$rc" "identity lookup recovery allows rollback"
+    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox/manifest/install-manifest.json")" "resolved service record consumed only on successful retry"
 }
 
 # ---------------------------------------------------------------------------
@@ -1855,9 +1860,9 @@ test_user_service_root_record() {
 
 # ---------------------------------------------------------------------------
 # 124. ghost wants + already-gone (#70 Phase 2 deferred, Phase 4a):
-#     (i) a ghost user record drops and its wants symlink at the
+#     (i) keep the service record and its wants symlink at the
 #     sandbox home candidate (allowed-prefix/<home>/<ghost>/ tree the
-#     production cleanup computes) is removed; (ii) a created file
+#     production cleanup computes); (ii) a created file
 #     target deleted before rollback takes the already-gone branch
 #     (distinct from #114's present-target removal branch): bus-down
 #     first keeps the service record and drops only the file record
@@ -1886,8 +1891,8 @@ test_user_service_ghost_wants_already_gone() {
     ')"
     if [ "$rc" -ne 0 ]; then ok; else fail "ghost wants: rollback must fail (rc=$rc)"; fi
     assert_contains "cannot determine UID" "$(cat "$sandbox/out.txt")" "ghost wants: UID failure is reported"
-    assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "ghost wants: service record dropped"
-    if [ ! -L "$wants_link" ]; then ok; else fail "ghost wants: wants symlink at the candidate home path is removed"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "ghost wants: service record retained"
+    if [ -L "$wants_link" ]; then ok; else fail "ghost wants: wants symlink must survive failed lookup"; fi
     rm -rf "$sandbox"
 
     sandbox="$(mktemp -d /tmp/rollback-test-usersvc65b.XXXXXX)"
