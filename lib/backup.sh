@@ -1171,6 +1171,17 @@ systemctl_query_state() {
             0:enabled) echo enabled ;;
             1:disabled) echo disabled ;;
             4:not-found) echo absent ;;
+            1: | 4:)
+                # Older systemd (including v252) can omit the not-found
+                # token. Only a successful manager query can prove absence.
+                local load_state=""
+                if load_state="$(timeout "$timeout_s" systemctl show --property=LoadState --value -- "$unit" 2> /dev/null)" \
+                    && [ "$load_state" = not-found ]; then
+                    echo absent
+                else
+                    echo unknown
+                fi
+                ;;
             *) echo unknown ;;
         esac
     else
@@ -2812,6 +2823,7 @@ def counterpart_evidence(counterpart, exclude_rec, requesting_component):
 services = data.get("services", [])
 remaining_services = []
 deferred_services = []
+quiesced_cdclk = None
 service_failures = 0
 matched_services = 0
 
@@ -2946,7 +2958,11 @@ for svc in services:
         if svc["was_enabled"] or svc["was_active"]:
             deferred_services.append(svc)
             remaining_services.append(svc)
-        # else: fully torn down, drop the record.
+        elif svc_comp == "graphics" and name == "chell-cdclk-fix.service":
+            # Keep proof of ownership until the unit and its baseline
+            # can be retired together in one atomic manifest update.
+            quiesced_cdclk = svc
+            remaining_services.append(svc)
     except Exception as e:
         print(f"  [FAILED] restoring service state failed: {e}", file=sys.stderr)
         service_failures += 1
@@ -3283,6 +3299,14 @@ if deferred_services:
         kept_deferred = [s for s in deferred_services if id(s) not in restored_ids]
     service_failures += len(kept_deferred)
     remaining_services = [s for s in remaining_services if id(s) not in restored_ids]
+if quiesced_cdclk is not None:
+    unit_pending = any(
+        isinstance(r, dict) and "graphics" in components_owners(r)
+        and isinstance(r.get("target"), str)
+        and os.path.basename(r["target"].rstrip("/")) == quiesced_cdclk["name"]
+        for r in remaining_records)
+    if not unit_pending:
+        remaining_services = [s for s in remaining_services if s is not quiesced_cdclk]
 data["services"] = remaining_services
 
 # Persist successes even when some records failed: remaining_records holds

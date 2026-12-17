@@ -314,6 +314,13 @@ PY
     fi
     enabled_state="$(systemctl_query_state is-enabled "$unit")"
     active_state="$(systemctl_query_state is-active "$unit")"
+    case "$enabled_state:$active_state" in
+        enabled:active | enabled:inactive | disabled:active | disabled:inactive | absent:absent | absent:inactive) ;;
+        *)
+            log_error "Failed to disable/stop $unit safely (is-enabled=$enabled_state, is-active=$active_state); refusing to change an unverified service state."
+            return 1
+            ;;
+    esac
     if { [ "$enabled_state" = "disabled" ] || [ "$enabled_state" = "absent" ]; } \
         && { [ "$active_state" = "inactive" ] || [ "$active_state" = "absent" ]; }; then
         log_info "Service $unit is already disabled/inactive; no teardown action needed."
