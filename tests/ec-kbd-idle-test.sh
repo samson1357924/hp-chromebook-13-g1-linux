@@ -193,6 +193,10 @@ case "$verb" in
         exit 0
         ;;
     show)
+        if [ "$user_mode" = 0 ] && [ -n "${STUB_ABSENCE_RC:-}" ]; then
+            echo not-found
+            exit "$STUB_ABSENCE_RC"
+        fi
         if [ "$user_mode" = "1" ] && [ ! -e "$SANDBOX/home/$user_key/.config/systemd/user/$unit" ]; then
             echo not-found
         else
@@ -1216,6 +1220,16 @@ for verb in cat is-active; do
     assert_eq ORIGINAL "$(cat "$ALICE_UNIT")" "$verb failure preserves unit"
     assert_eq NORECORD "$(manifest_field "$ALICE_UNIT" target)" "$verb failure creates no unit record"
 done
+
+# A failed manager query may leave partial stdout behind.
+reset_sandbox
+STUB_FAIL_SYSTEM_VERB=cat STUB_ABSENCE_RC=1 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/failed-show.out" 2>&1
+assert_eq 1 "$?" "failed LoadState with not-found output cannot establish absence"
+assert_eq "[]" "$(manifest_services)" "failed LoadState leaves no baseline"
+STUB_FAIL_SYSTEM_VERB=cat STUB_ABSENCE_RC=0 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/absent.out" 2>&1
+assert_eq 0 "$?" "successful LoadState confirms absence"
+assert_eq 0 "$CROS_CAPTURED_SVC_WAS_ENABLED" "verified absent service was disabled"
+assert_eq 0 "$CROS_CAPTURED_SVC_WAS_ACTIVE" "verified absent service was inactive"
 
 reset_sandbox
 manifest_add_service c640-battery-limit.service ec

@@ -1936,10 +1936,8 @@ _manifest_capture_system_service() {
             log_error "Refusing to record service state for $1: cannot query systemd manager (show-environment failed${probe_err:+: $probe_err}); refusing before mutation."
             return 1
         fi
-        load_state="$(timeout 10 systemctl show --property=LoadState --value -- "$1" 2> /dev/null || true)"
-        load_state="${load_state%%$'\n'*}"
-        load_state="${load_state%%$'\r'*}"
-        if [ "$load_state" = "not-found" ]; then
+        if load_state="$(timeout 10 systemctl show --property=LoadState --value -- "$1" 2> /dev/null)" \
+            && [ "$load_state" = "not-found" ]; then
             enabled_state="disabled"
             enabled=0
             active=0
