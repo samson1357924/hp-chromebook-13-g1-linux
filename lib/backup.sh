@@ -418,6 +418,7 @@ def valid_record(rec):
             and isinstance(rec.get("target"), str) and bool(rec["target"])
             and isinstance(rec.get("component"), str) and bool(rec["component"])
             and valid_user(rec.get("user", ""))
+            and isinstance(rec.get("deploy_pending", False), bool)
             and isinstance(rec.get("removed", True), bool)
             and isinstance(rec.get("was_existing"), bool)
             # "backup_path": null is rejected deliberately: no writer emits
@@ -465,6 +466,57 @@ def valid_record(rec):
         return False
     return True
 
+
+def service_scope(svc):
+    # Keep malformed scopes hashable during tolerant duplicate scans.
+    user = svc.get("user", "")
+    return user if isinstance(user, str) else ""
+
+def ec_battery_service(svc):
+    return (isinstance(svc, dict) and svc.get("component") == "ec"
+            and svc.get("name") == "c640-battery-limit.service" and not svc.get("user"))
+
+def ec_battery_targets(default_file, control, lib_dir, ectool):
+    # The unit reads the default and runs the controller for start/stop.
+    # The controller in turn sources two libraries and can use ectool.
+    return [default_file or "/etc/default/c640-battery-limit",
+            control or "/usr/local/bin/c640-ec-control",
+            os.path.join(lib_dir or "/usr/local/lib/c640-ec", "logger.sh"),
+            os.path.join(lib_dir or "/usr/local/lib/c640-ec", "syscheck.sh"),
+            ectool or "/usr/local/bin/ectool"]
+
+def service_metadata_problem(svc):
+    if "user" in svc and (not svc["user"] or not valid_user(svc["user"])):
+        return "user is not a valid username"
+    if not isinstance(svc.get("state_unknown", False), bool):
+        return "state_unknown is not a bool"
+    if not isinstance(svc.get("deploy_pending", False), bool):
+        return "deploy_pending is not a bool"
+    if svc.get("rollback_phase", "needs_reload") != "needs_reload":
+        return "invalid rollback_phase"
+    if "enabled_state" in svc and (svc["enabled_state"] not in ("disabled", "enabled")
+            or (svc["enabled_state"] == "enabled") != svc.get("was_enabled")):
+        return "enabled_state disagrees with the baseline"
+    deps = svc.get("required_targets", [])
+    if not isinstance(deps, list) or any(
+            not isinstance(t, str) or not t.startswith("/") or _path_unusable(t)
+            or any(ord(c) < 32 or ord(c) == 127 for c in t) for t in deps):
+        return "invalid required_targets"
+    if svc.get("user") and (not isinstance(svc.get("name"), str)
+            or not re.fullmatch(r"[A-Za-z0-9_.@:-]+", svc["name"])
+            or svc["name"].startswith("-") or svc["name"] in (".", "..")):
+        return "invalid user service name"
+    return None
+
+def checked_service(data, name, comp, user):
+    matches = [s for s in data.get("services", []) if isinstance(s, dict)
+               and s.get("name") == name and s.get("component") == comp
+               and (service_scope(s) == user or service_metadata_problem(s))]
+    if len(matches) > 1 or any(not valid_service(s) for s in matches):
+        print(f"Error: malformed or duplicate service record for {name} ({comp}, user {user!r})", file=sys.stderr)
+        sys.exit(1)
+    return matches[0] if matches else None
+
 def valid_service(svc):
     if not (isinstance(svc, dict)
             and isinstance(svc.get("name"), str) and bool(svc["name"])
@@ -477,6 +529,8 @@ def valid_service(svc):
     # Name/component strings carrying NUL or lone surrogates are unusable
     # (the _path_unusable rule, applied to names): systemctl/log output
     # cannot carry them end-to-end, so the record is malformed.
+    if service_metadata_problem(svc):
+        return False
     return not (_path_unusable(svc["name"]) or _path_unusable(svc["component"]))
 
 def valid_group(grp):
@@ -644,7 +698,7 @@ def validate_entries(data):
     # Strict entry validation shared by the whole-manifest preflight and the
     # group removal reader. Raises ValueError naming the first bad entry.
     # Keys: a file record is keyed by target alone (writers dedup by target
-    # regardless of component), a service by (component, name), a group by
+    # regardless of component), a service by (component, name, user), a group by
     # (component, group, user). Two individually valid records with the
     # same key are corrupt in combination: they may claim contradictory
     # originals for the same target/service/group.
@@ -703,11 +757,11 @@ def validate_entries(data):
         raise ValueError(f"duplicate record for target {sorted(dup_baselines)[0]!r} (duplicate _canonical_key baseline)")
     dup_services = _dup_keys(
         data.get("services", []),
-        lambda s: (s["component"], s["name"]) if isinstance(s, dict)
+        lambda s: (s["component"], s["name"], service_scope(s)) if isinstance(s, dict)
         and isinstance(s.get("component"), str) and s["component"]
         and isinstance(s.get("name"), str) and s["name"] else None)
     if dup_services:
-        dup_comp, dup_name = sorted(dup_services)[0]
+        dup_comp, dup_name, _ = sorted(dup_services)[0]
         raise ValueError(f"duplicate service record for component {dup_comp!r} name {dup_name!r}")
     dup_groups = _dup_keys(
         data.get("groups", []),
@@ -1006,7 +1060,7 @@ comp = sys.argv[3]
 data = load_or_exit(sys.argv[1])
 reject_non_object_records(data, sys.argv[1], 2)
 for s in data.get("services", []):
-    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp:
+    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and not service_scope(s):
         sys.exit(0)
 sys.exit(1)
 ' "$MANIFEST_FILE" "$name" "$component" || rc=$?
@@ -1600,7 +1654,7 @@ reject_non_object_records(data, mp, 2)
 state = 1
 valid_matches = 0
 for s in data.get("services", []):
-    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp:
+    if isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and not service_scope(s):
         if not valid_service(s):
             sys.exit(2)
         valid_matches += 1
@@ -1692,7 +1746,7 @@ for svc in services:
         print(f"Error: graphics unit teardown state ambiguous: service entry is not a JSON object: {svc!r}", file=sys.stderr)
         sys.exit(2)
     name = svc.get("name")
-    if name == unit:
+    if name == unit and not service_scope(svc):
         if not valid_service(svc) or svc.get("component") != component:
             print(f"Error: graphics unit teardown state ambiguous: malformed or mismatched service record for {unit}: {svc!r}", file=sys.stderr)
             sys.exit(2)
@@ -1755,6 +1809,14 @@ manifest_add_service() {
     # unit at install time so rollback can restore it on uninstall.
     # First record wins: a reinstall must not overwrite the state captured
     # at the original install, or rollback would undo installer-created state.
+    local mode="${3:-commit}"
+    case "$mode" in
+        commit | capture) ;;
+        *)
+            log_error "Invalid manifest_add_service mode: $mode"
+            return 1
+            ;;
+    esac
     [ "${DRY_RUN:-0}" = "1" ] && {
         log_dryrun "Would record service state: $1"
         return 0
@@ -1770,6 +1832,10 @@ manifest_add_service() {
     fi
     local rec_rc=0
     manifest_service_record_state "$1" "$2" || rec_rc=$?
+    if [ "$mode" = capture ] || [ "$2" = ec ]; then
+        _manifest_capture_system_service "$1" "$2" "$mode"
+        return $?
+    fi
     if [ "$rec_rc" -eq 0 ]; then
         log_info "Service state already recorded for $1; keeping the first record."
         return 0
@@ -1805,7 +1871,7 @@ data.setdefault("groups", [])
 validate_records_components_global(data, mp, 1)
 
 def is_match(s):
-    return isinstance(s, dict) and s.get("name") == name and s.get("component") == comp
+    return isinstance(s, dict) and s.get("name") == name and s.get("component") == comp and not service_scope(s)
 
 matching = [s for s in data["services"] if is_match(s)]
 # Fail closed on a matching malformed record: it may be the only copy of the
@@ -1825,6 +1891,509 @@ data["services"].append({
 })
 save_or_exit(mp, data)
 ' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" || return 1
+}
+
+_manifest_capture_system_service() {
+    local mode="$3"
+    local enabled=0 active=0 enabled_state_raw="" enabled_state=""
+    if timeout 10 systemctl cat -- "$1" > /dev/null 2>&1; then
+        enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null || true)"
+        enabled_state_raw="${enabled_state_raw%%$'\n'*}"
+        enabled_state_raw="${enabled_state_raw%%$'\r'*}"
+        case "$enabled_state_raw" in
+            enabled)
+                enabled_state="enabled"
+                enabled=1
+                ;;
+            disabled | not-found)
+                enabled_state="disabled"
+                enabled=0
+                ;;
+            static | indirect | generated | transient | masked | masked-runtime | linked | linked-runtime | alias | bad)
+                log_error "Refusing to record service state for $1: unsupported systemd is-enabled state '$enabled_state_raw' (resolve it manually before installing)."
+                return 1
+                ;;
+            *)
+                log_error "Refusing to record service state for $1: unrecognized systemd is-enabled state '${enabled_state_raw:-<empty>}' (refusing before mutation)."
+                return 1
+                ;;
+        esac
+        local active_state
+        active_state="$(systemctl_query_state is-active "$1")"
+        case "$active_state" in
+            active) active=1 ;;
+            inactive | absent) active=0 ;;
+            *)
+                log_error "Cannot determine active state of $1; refusing to record service state."
+                return 1
+                ;;
+        esac
+    else
+        # Unit not readable by cat: distinguish a verified absent unit
+        # (record disabled/inactive baseline) from query failure/ambiguity
+        # (fail closed before mutation).
+        local probe_err="" probe_rc=0 load_state=""
+        probe_err="$(timeout 10 systemctl show-environment 2>&1 > /dev/null)" || probe_rc=$?
+        if [ "$probe_rc" -ne 0 ]; then
+            log_error "Refusing to record service state for $1: cannot query systemd manager (show-environment failed${probe_err:+: $probe_err}); refusing before mutation."
+            return 1
+        fi
+        load_state="$(timeout 10 systemctl show --property=LoadState --value -- "$1" 2> /dev/null || true)"
+        load_state="${load_state%%$'\n'*}"
+        load_state="${load_state%%$'\r'*}"
+        if [ "$load_state" = "not-found" ]; then
+            enabled_state="disabled"
+            enabled=0
+            active=0
+        else
+            log_error "Refusing to record service state for $1: systemctl cat failed but unit LoadState is '${load_state:-<unknown>}' (not a verified-absent unit); refusing before mutation."
+            return 1
+        fi
+    fi
+    # Export captured state for atomic commit callers (B4/B1).
+    CROS_CAPTURED_SVC_NAME="$1"
+    CROS_CAPTURED_SVC_COMPONENT="$2"
+    CROS_CAPTURED_SVC_USER=""
+    CROS_CAPTURED_SVC_WAS_ENABLED="$enabled"
+    CROS_CAPTURED_SVC_WAS_ACTIVE="$active"
+    CROS_CAPTURED_SVC_ENABLED_STATE="$enabled_state"
+    CROS_CAPTURED_SVC_UNKNOWN="0"
+    CROS_CAPTURED_SVC_REQUIRED_TARGETS=""
+    export CROS_CAPTURED_SVC_NAME CROS_CAPTURED_SVC_COMPONENT CROS_CAPTURED_SVC_USER CROS_CAPTURED_SVC_WAS_ENABLED CROS_CAPTURED_SVC_WAS_ACTIVE CROS_CAPTURED_SVC_ENABLED_STATE CROS_CAPTURED_SVC_UNKNOWN CROS_CAPTURED_SVC_REQUIRED_TARGETS
+    if [ "$mode" != "capture" ]; then
+        sudo mkdir -p "$MANIFEST_DIR" || return 1
+    fi
+    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+mp, name, comp, enabled, active, enabled_state, mode = sys.argv[1:8]
+if enabled_state and not re.fullmatch(r"[A-Za-z0-9-]+", enabled_state):
+    print(f"Error: invalid enabled_state {enabled_state!r} for service record of {name}", file=sys.stderr)
+    sys.exit(1)
+data = load_for_write_or_exit(mp)
+validate_records_components_global(data, mp, 1)
+data.setdefault("services", [])
+existing = checked_service(data, name, comp, "")
+if existing and existing.get("state_unknown"):
+    print(f"Error: service record for {name} has unknown pre-install state; refusing to continue.", file=sys.stderr)
+    sys.exit(1)
+if existing is None:
+    rec = {
+        "name": name, "component": comp,
+        "was_enabled": enabled == "1", "was_active": active == "1"
+    }
+    if enabled_state:
+        rec["enabled_state"] = enabled_state
+    data["services"].append(rec)
+else:
+    pending = existing.get("rollback_phase")
+    if pending:
+        print(f"Error: service record for {name} (component {comp}) has pending rollback phase {pending!r}; complete the previous uninstall/rollback before reinstalling. If rollback was completed manually, repair or remove the record, then rerun.", file=sys.stderr)
+        sys.exit(1)
+if mode == "capture":
+    sys.exit(0)
+if existing is None:
+    save_or_exit(mp, data)
+' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" "$enabled_state" "$mode" || return 1
+}
+
+manifest_add_service_user() {
+    # $1=unit $2=component $3=user [$4=mode: commit|capture] [$5=required_target]
+    # — record the enable/active state of a per-user systemd unit
+    # (systemctl --user on the target user's bus) at install time so
+    # rollback can restore it on uninstall. The record carries the
+    # optional "user" field of the shared #48 schema (absent on system
+    # records). First record for (name, component, user) wins: a
+    # reinstall must not overwrite the state captured at the original
+    # install. Capture goes through the owner's bus with an explicit
+    # runtime dir (sudo strips XDG_RUNTIME_DIR, so relying on the
+    # caller's environment would talk to the wrong/no user manager):
+    #   sudo -u <user> env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/<uid> systemctl --user ...
+    # Bus reachability is probed directly (systemctl --user
+    # show-environment rc) BEFORE probing the unit — never inferred
+    # from error text, whose wording varies by systemd version/locale.
+    # If the probe fails (user manager down / not logged in), the
+    # record is written with was_enabled/was_active=false plus
+    # "state_unknown": true — file tracking still protects the unit
+    # content, but rollback will not touch the service state for it
+    # (guessing would corrupt pre-existing state). First-record-wins
+    # means a rerun while logged in fixes the install/enable but does
+    # NOT heal this record: the pre-install service state remains
+    # unknown permanently. That tradeoff is accepted over guessing.
+    # A cat failure on a reachable bus is NOT trusted as "absent unit"
+    # on its own: the bus/unit may have raced between probe and cat
+    # (see the re-probe + cross-check below). Unit and component are
+    # validated before any systemctl call (and re-validated in the
+    # python writer) so a leading-dash unit or component, slash- or
+    # whitespace/control-containing value cannot be smuggled into
+    # systemctl/sudo argv parsing. Capture subprocesses are bounded
+    # with timeout(1) when available (timeout --kill-after=2s 5s:
+    # SIGTERM at 5s, SIGKILL 2s later for a process that ignores
+    # TERM, yielding rc 137 rather than hanging): a timeout on
+    # id/probe classifies as bus-unavailable (unknown), on cat it
+    # feeds the re-probe logic, and on a state query it records
+    # unknown rather than a guessed false. On the cat-ok path an
+    # either-nonzero (small rc) state result is only trusted as
+    # observed when a post-query show-environment re-probe still
+    # succeeds (see below).
+    # mode=capture: perform ALL validation/capture exactly as commit mode
+    # (including unknown fail-closed), set CROS_CAPTURED_SVC_* globals for
+    # an atomic commit, and run manifest validation/existing-record checks
+    # without mkdir or any manifest write. mode=commit (default): existing
+    # behavior (capture + write).
+    # required_target (optional): absolute path to a file dependency
+    # deployed alongside the service (e.g. helper script). When set,
+    # stored as required_targets in the service record so rollback
+    # refuses to remove the dependency while this service is pending.
+    local unit="$1" component="$2" user="$3" mode="${4:-commit}" required_target="${5:-}"
+    if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_error "Invalid user '$user' for user service record of $unit; refusing to record it."
+        return 1
+    fi
+    if ! [[ "$unit" =~ ^[A-Za-z0-9_.@:-]+$ ]] || [[ "$unit" == -* ]]; then
+        log_error "Invalid unit '$unit' for user service record (component $component, user $user); refusing to record it."
+        return 1
+    fi
+    if ! [[ "$component" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
+        log_error "Invalid component '$component' for user service record of $unit (user $user); refusing to record it."
+        return 1
+    fi
+    if [ -n "$required_target" ]; then
+        case "$required_target" in
+            *$'\n'* | *$'\r'* | *[[:cntrl:]]*)
+                log_error "Invalid required_target for user service record of $unit (user $user): contains control characters; refusing to record it."
+                return 1
+                ;;
+        esac
+        if [[ "$required_target" != /* ]]; then
+            log_error "Invalid required_target '$required_target' for user service record of $unit (user $user): must be an absolute path; refusing to record it."
+            return 1
+        fi
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would record user service state: $unit for user $user"
+        return 0
+    fi
+    local -a id_cmd=(id -u "$user")
+    if command -v timeout > /dev/null 2>&1; then
+        id_cmd=(timeout --kill-after=2s 5s "${id_cmd[@]}")
+    fi
+    local uid=""
+    uid="$("${id_cmd[@]}" 2> /dev/null)" || uid=""
+    local enabled=0 active=0 unknown=0 enabled_state="" enabled_state_raw=""
+    if ! [[ "$uid" =~ ^[0-9]+$ ]]; then
+        unknown=1
+        log_warn "Cannot determine UID for user '$user'; service state for $unit will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+    else
+        local -a user_systemctl=(sudo -u "$user" env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$uid" systemctl --user)
+        if command -v timeout > /dev/null 2>&1; then
+            user_systemctl=(timeout --kill-after=2s 5s "${user_systemctl[@]}")
+        fi
+        # Probe bus reachability directly (rc only; stderr text is
+        # kept for the warning log, never classified on).
+        local probe_err="" probe_rc=0
+        probe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || probe_rc=$?
+        if [ "$probe_rc" -ne 0 ]; then
+            unknown=1
+            log_warn "User bus for '$user' unavailable while capturing $unit state (show-environment failed${probe_err:+: $probe_err}); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit). A rerun while logged in will not recapture this state."
+        else
+            local cat_rc=0 en_rc=0 ac_rc=0
+            local postprobe_err="" postprobe_rc=0
+            "${user_systemctl[@]}" cat "$unit" > /dev/null 2>&1 || cat_rc=$?
+            if [ "$cat_rc" -eq 0 ]; then
+                enabled_state_raw="$("${user_systemctl[@]}" is-enabled "$unit" 2> /dev/null)" || en_rc=$?
+                enabled_state_raw="${enabled_state_raw%%$'\n'*}"
+                enabled_state_raw="${enabled_state_raw%%$'\r'*}"
+                # A timeout (124/137) on the first state query already
+                # classifies the capture as unknown below, so skip the
+                # second query instead of spending another timeout on it.
+                if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
+                    "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                fi
+                if [ "$en_rc" -eq 0 ]; then
+                    enabled=1
+                fi
+                if [ "$ac_rc" -eq 0 ]; then
+                    active=1
+                fi
+                if [ "$en_rc" -eq 124 ] || [ "$en_rc" -eq 137 ] || [ "$ac_rc" -eq 124 ] || [ "$ac_rc" -eq 137 ]; then
+                    # timeout(1) killed a state query (rc 124 for TERM,
+                    # 137 when --kill-after had to SIGKILL): the unit
+                    # exists (cat succeeded) but its state was not
+                    # observed, so do not guess false.
+                    unknown=1
+                    enabled=0
+                    active=0
+                    enabled_state=""
+                    log_warn "Timed out capturing enabled/active state of $unit for user '$user'; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
+                    # rc >= 128 not from a timeout above is death by
+                    # signal (128+signum): legitimate is-enabled/
+                    # is-active rcs are small, so the state was not
+                    # observed — unknown directly, with no post-query
+                    # re-probe.
+                    unknown=1
+                    enabled=0
+                    active=0
+                    enabled_state=""
+                    log_warn "Capturing enabled/active state of $unit for user '$user' died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                elif [ "$en_rc" -ne 0 ] || [ "$ac_rc" -ne 0 ]; then
+                    # Either query returned a small nonzero rc
+                    # (disabled/inactive as far as it reported) — but
+                    # the bus may have died between cat and that query,
+                    # making it fail for the wrong reason. Only trust
+                    # the recorded values when a post-query
+                    # show-environment re-probe still reaches the bus;
+                    # if it fails (incl. timeout), the state was not
+                    # observed — unknown, resetting both flags false.
+                    # Uniform either-nonzero probing (rather than
+                    # exempting en-nonzero/ac-rc0, which the later rc0
+                    # corroborates) keeps this simple; both rc0 needs
+                    # no re-probe.
+                    postprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || postprobe_rc=$?
+                    if [ "$postprobe_rc" -ne 0 ]; then
+                        unknown=1
+                        enabled=0
+                        active=0
+                        enabled_state=""
+                        log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after is-enabled/is-active returned nonzero (is-enabled rc=$en_rc, is-active rc=$ac_rc)); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    else
+                        case "$enabled_state_raw" in
+                            enabled)
+                                enabled_state="enabled"
+                                enabled=1
+                                ;;
+                            disabled | not-found)
+                                enabled_state="disabled"
+                                enabled=0
+                                ;;
+                            static | indirect | generated | transient | masked | masked-runtime | linked | linked-runtime | alias | bad)
+                                log_error "Refusing to record service state for $unit (user '$user'): unsupported systemd is-enabled state '$enabled_state_raw' (resolve it manually before installing)."
+                                return 1
+                                ;;
+                            *)
+                                log_error "Refusing to record service state for $unit (user '$user'): unrecognized systemd is-enabled state '${enabled_state_raw:-<empty>}' (refusing before mutation)."
+                                return 1
+                                ;;
+                        esac
+                    fi
+                else
+                    case "$enabled_state_raw" in
+                        enabled)
+                            enabled_state="enabled"
+                            enabled=1
+                            ;;
+                        disabled | not-found)
+                            enabled_state="disabled"
+                            enabled=0
+                            ;;
+                        static | indirect | generated | transient | masked | masked-runtime | linked | linked-runtime | alias | bad)
+                            log_error "Refusing to record service state for $unit (user '$user'): unsupported systemd is-enabled state '$enabled_state_raw' (resolve it manually before installing)."
+                            return 1
+                            ;;
+                        *)
+                            log_error "Refusing to record service state for $unit (user '$user'): unrecognized systemd is-enabled state '${enabled_state_raw:-<empty>}' (refusing before mutation)."
+                            return 1
+                            ;;
+                    esac
+                fi
+            else
+                # Probe ok but cat failed (including a cat timeout):
+                # an absent unit OR a transient bus/unit race between
+                # probe and cat. Re-probe the bus, then cross-check
+                # with is-enabled/is-active (rc only, never stderr
+                # text): rc 0 from either definitively reports the
+                # unit enabled/active, i.e. it exists and the cat
+                # failure was a race — record unknown. Only when both
+                # return small nonzero rcs (is-enabled 1=disabled /
+                # >1 not-found, is-active nonzero = inactive/not-found;
+                # not timeout 124/137 and not signal death >= 128) AND
+                # a post-query show-environment re-probe still succeeds
+                # is the unit treated as known-absent (the common
+                # fresh-install case — the installer is about to create
+                # and enable the unit): the bus was reachable before
+                # and after the cross-check, so the nonzero rcs are
+                # attributed to disabled/inactive/absent rather than a
+                # dead bus. That narrows the race window but cannot
+                # eliminate a bus drop-and-recovery between probes; a
+                # failed post-query re-probe records unknown instead.
+                # (The cat-ok path above post-probes on either-nonzero
+                # for the same reason; here either rc0 already routes
+                # to unknown, so only the both-nonzero known-absent
+                # conclusion needs the re-probe.)
+                local reprobe_err="" reprobe_rc=0
+                reprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || reprobe_rc=$?
+                if [ "$reprobe_rc" -ne 0 ]; then
+                    unknown=1
+                    log_warn "User bus for '$user' became unavailable while capturing $unit state (show-environment re-probe failed${reprobe_err:+: $reprobe_err} after cat failed); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                else
+                    enabled_state_raw="$("${user_systemctl[@]}" is-enabled "$unit" 2> /dev/null)" || en_rc=$?
+                    enabled_state_raw="${enabled_state_raw%%$'\n'*}"
+                    enabled_state_raw="${enabled_state_raw%%$'\r'*}"
+                    # A timeout (124/137) on the first cross-check
+                    # query already classifies the capture as unknown
+                    # below, so skip the second query instead of
+                    # spending another timeout on it (mirrors the
+                    # cat-ok path above).
+                    if [ "$en_rc" -ne 124 ] && [ "$en_rc" -ne 137 ]; then
+                        "${user_systemctl[@]}" is-active "$unit" > /dev/null 2>&1 || ac_rc=$?
+                    fi
+                    if [ "$en_rc" -eq 124 ] || [ "$en_rc" -eq 137 ] || [ "$ac_rc" -eq 124 ] || [ "$ac_rc" -eq 137 ]; then
+                        unknown=1
+                        enabled_state=""
+                        log_warn "Timed out cross-checking $unit state for user '$user' after cat failed; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    elif [ "$en_rc" -ge 128 ] || [ "$ac_rc" -ge 128 ]; then
+                        # Signal death (128+signum, not a timeout): the
+                        # state was not observed — unknown directly.
+                        unknown=1
+                        enabled_state=""
+                        log_warn "Cross-checking $unit state for user '$user' after cat failed died by signal (is-enabled rc=$en_rc, is-active rc=$ac_rc); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    elif [ "$en_rc" -eq 0 ] || [ "$ac_rc" -eq 0 ]; then
+                        unknown=1
+                        enabled_state=""
+                        log_warn "systemctl cat failed for $unit (user '$user') but is-enabled/is-active report it enabled/active, so the capture raced a transient bus/unit change; it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                    else
+                        # Both nonzero small rcs: trust known-absent only
+                        # if the bus is still reachable on a post-query
+                        # re-probe; a failed re-probe (incl. timeout)
+                        # means the state was not observed — unknown.
+                        postprobe_err="$("${user_systemctl[@]}" show-environment 2>&1 > /dev/null)" || postprobe_rc=$?
+                        if [ "$postprobe_rc" -ne 0 ]; then
+                            unknown=1
+                            enabled_state=""
+                            log_warn "User bus for '$user' became unavailable while capturing $unit state (post-query show-environment re-probe failed${postprobe_err:+: $postprobe_err} after cat failed and is-enabled/is-active reported disabled/inactive); it will be recorded as unknown unless a record already exists (first record wins; rollback will not touch its service state; file tracking still protects the unit)."
+                        else
+                            case "$enabled_state_raw" in
+                                enabled)
+                                    enabled_state="enabled"
+                                    enabled=1
+                                    ;;
+                                disabled | not-found)
+                                    enabled_state="disabled"
+                                    enabled=0
+                                    ;;
+                                static | indirect | generated | transient | masked | masked-runtime | linked | linked-runtime | alias | bad)
+                                    log_error "Refusing to record service state for $unit (user '$user'): unsupported systemd is-enabled state '$enabled_state_raw' (resolve it manually before installing)."
+                                    return 1
+                                    ;;
+                                *)
+                                    log_error "Refusing to record service state for $unit (user '$user'): unrecognized systemd is-enabled state '${enabled_state_raw:-<empty>}' (refusing before mutation)."
+                                    return 1
+                                    ;;
+                            esac
+                            active=0
+                        fi
+                    fi
+                fi
+            fi
+        fi
+    fi
+    if [ "$unknown" -eq 1 ]; then
+        log_error "Cannot reliably capture pre-existing service state for $unit (user '$user'); refusing to mutate service state before a rollback baseline is known. Ensure the user manager is reachable, then rerun."
+        return 1
+    fi
+    # Expose captured state for atomic commit helpers (B1): callers can
+    # capture (no write) then commit service+file records in one manifest
+    # transaction so a failed capture never leaves a file record behind.
+    CROS_CAPTURED_SVC_NAME="$unit"
+    CROS_CAPTURED_SVC_COMPONENT="$component"
+    CROS_CAPTURED_SVC_USER="$user"
+    CROS_CAPTURED_SVC_WAS_ENABLED="$enabled"
+    CROS_CAPTURED_SVC_WAS_ACTIVE="$active"
+    CROS_CAPTURED_SVC_ENABLED_STATE="$enabled_state"
+    CROS_CAPTURED_SVC_UNKNOWN="$unknown"
+    CROS_CAPTURED_SVC_REQUIRED_TARGETS="$required_target"
+    # Bound the writer subprocesses (pre-mutation/atomic write is safe
+    # to time out) with timeout(1) when available; the whole rollback
+    # invocation is never wrapped this way.
+    if [ "$mode" != "capture" ]; then
+        local -a mkdir_cmd=(sudo mkdir -p "$MANIFEST_DIR")
+        if command -v timeout > /dev/null 2>&1; then
+            mkdir_cmd=(timeout --kill-after=2s 10s "${mkdir_cmd[@]}")
+        fi
+        "${mkdir_cmd[@]}" || return 1
+    fi
+    # The python writer's stderr is captured (stdout discarded) so a
+    # dedup-hit note can be surfaced via log_warn below instead of
+    # leaking raw, and so the bash warnings above never assert
+    # "recorded as unknown" before the first-record-wins outcome is
+    # known. Corrupt-manifest errors are re-emitted via log_error.
+    # mode=capture: runs the same validation/existing-record checks but
+    # skips the manifest write (and mkdir above).
+    local py_err="" py_rc=0
+    local -a py_cmd=(sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+mp, name, comp, enabled, active, user, unknown, enabled_state = sys.argv[1:9]
+mode = sys.argv[9] if len(sys.argv) > 9 else "commit"
+required_target = sys.argv[10] if len(sys.argv) > 10 else ""
+if mode not in ("commit", "capture"):
+    print(f"Error: invalid manifest_add_service_user mode {mode!r}", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[a-z_][a-z0-9_-]*", user or ""):
+    print(f"Error: invalid user {user!r} for service record of {name}", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", name or "") or name.startswith("-"):
+    print(f"Error: invalid unit {name!r} for service record (component {comp!r}, user {user})", file=sys.stderr)
+    sys.exit(1)
+if not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", comp or ""):
+    print(f"Error: invalid component {comp!r} for service record of {name} (user {user})", file=sys.stderr)
+    sys.exit(1)
+if enabled_state and not re.fullmatch(r"[A-Za-z0-9-]+", enabled_state):
+    print(f"Error: invalid enabled_state {enabled_state!r} for service record of {name} (user {user})", file=sys.stderr)
+    sys.exit(1)
+if required_target:
+    if any(c in required_target for c in ("\n", "\r")) or any(ord(c) < 32 or ord(c) == 127 for c in required_target):
+        print(f"Error: invalid required_target for service record of {name} (user {user}): contains control characters", file=sys.stderr)
+        sys.exit(1)
+    if not required_target.startswith("/"):
+        print(f"Error: invalid required_target {required_target!r} for service record of {name} (user {user}): must be an absolute path", file=sys.stderr)
+        sys.exit(1)
+data = load_for_write_or_exit(mp)
+validate_records_components_global(data, mp, 1)
+data.setdefault("services", [])
+existing = checked_service(data, name, comp, user)
+if existing is not None:
+    if existing.get("state_unknown") is True:
+        print(f"Error: existing service record for {name} (component {comp}, user {user}) has unknown pre-install state; refusing to continue because rollback cannot safely restore service state. Repair or remove the record manually, then rerun.", file=sys.stderr)
+        sys.exit(1)
+    pending = existing.get("rollback_phase")
+    if pending:
+        print(f"Error: service record for {name} (component {comp}, user {user}) has pending rollback phase {pending!r}; complete the previous uninstall/rollback before reinstalling. If rollback was completed manually, repair or remove the record, then rerun.", file=sys.stderr)
+        sys.exit(1)
+    # Dedup hit: first record wins.
+    print(f"Note: service record for {name} (component {comp}, user {user}) already exists; keeping the first record (first record wins) and ignoring the newly captured state.", file=sys.stderr)
+else:
+    if unknown == "1":
+        print(f"Error: refusing to persist unknown pre-install service state for {name} (component {comp}, user {user}); capture a known baseline before mutation.", file=sys.stderr)
+        sys.exit(1)
+    rec = {
+        "name": name, "component": comp,
+        "was_enabled": enabled == "1", "was_active": active == "1",
+        "user": user
+    }
+    if enabled_state:
+        rec["enabled_state"] = enabled_state
+    if required_target:
+        rec["required_targets"] = [required_target]
+    data["services"].append(rec)
+# mode=capture: validation/existing-record checks passed; do not
+# mkdir or write the manifest. The caller will commit atomically with
+# the file record.
+if mode == "capture":
+    sys.exit(0)
+if existing is None:
+    save_or_exit(mp, data)
+' "$MANIFEST_FILE" "$unit" "$component" "$enabled" "$active" "$user" "$unknown" "$enabled_state" "$mode" "$required_target")
+    if command -v timeout > /dev/null 2>&1; then
+        py_cmd=(timeout --kill-after=2s 10s "${py_cmd[@]}")
+    fi
+    py_err="$("${py_cmd[@]}" 2>&1 > /dev/null)" || py_rc=$?
+    if [ "$py_rc" -ne 0 ]; then
+        if [ -n "$py_err" ]; then
+            log_error "$py_err"
+        fi
+        return 1
+    fi
+    if [ -n "$py_err" ]; then
+        log_warn "Manifest writer note for user service record of $unit: $py_err"
+    fi
 }
 
 group_contains_member() {
@@ -2467,11 +3036,53 @@ refresh_mode = sys.argv[7] if len(sys.argv) > 7 else "default"
 rec_user, require_existing_arg, prefixes, removed_arg, ancestors_arg = sys.argv[8:13]
 require_existing = require_existing_arg == "1"
 allowed_prefixes = tuple(prefixes.split())
+# Optional atomic service-record commit (B1): when svc_name is provided,
+# upsert the captured per-user service state in the same manifest
+# transaction as the file record so no file ownership is recorded without
+# its service baseline.
+svc_name = sys.argv[13] if len(sys.argv) > 13 else ""
+svc_comp = sys.argv[14] if len(sys.argv) > 14 else ""
+svc_user = sys.argv[15] if len(sys.argv) > 15 else ""
+svc_enabled = sys.argv[16] if len(sys.argv) > 16 else "0"
+svc_active = sys.argv[17] if len(sys.argv) > 17 else "0"
+svc_unknown = sys.argv[18] if len(sys.argv) > 18 else "0"
+svc_enabled_state = sys.argv[19] if len(sys.argv) > 19 else ""
+svc_required_targets_raw = sys.argv[20] if len(sys.argv) > 20 else ""
+svc_required_targets = []
+deploy_pending = len(sys.argv) > 21 and sys.argv[21] == "1"
+if svc_name:
+    if svc_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", svc_user):
+        print(f"Error: invalid user {svc_user!r} for service record of {svc_name}", file=sys.stderr)
+        sys.exit(1)
+    if not re.fullmatch(r"[A-Za-z0-9_.@:-]+", svc_name) or svc_name.startswith("-"):
+        print(f"Error: invalid unit {svc_name!r} for service record (component {svc_comp!r}, user {svc_user})", file=sys.stderr)
+        sys.exit(1)
+    if not re.fullmatch(r"[A-Za-z0-9._][A-Za-z0-9._-]*", svc_comp or ""):
+        print(f"Error: invalid component {svc_comp!r} for service record of {svc_name} (user {svc_user})", file=sys.stderr)
+        sys.exit(1)
+    if svc_enabled_state and not re.fullmatch(r"[A-Za-z0-9-]+", svc_enabled_state):
+        print(f"Error: invalid enabled_state {svc_enabled_state!r} for service record of {svc_name} (user {svc_user})", file=sys.stderr)
+        sys.exit(1)
+    if svc_required_targets_raw:
+        # Single absolute-path dependency (newline/control-char free).
+        _rt = svc_required_targets_raw
+        if any(c in _rt for c in ("\n", "\r")) or any(ord(c) < 32 or ord(c) == 127 for c in _rt):
+            print(f"Error: invalid required_target for service record of {svc_name} (user {svc_user}): contains control characters", file=sys.stderr)
+            sys.exit(1)
+        if not _rt.startswith("/"):
+            print(f"Error: invalid required_target {_rt!r} for service record of {svc_name} (user {svc_user}): must be an absolute path", file=sys.stderr)
+            sys.exit(1)
+        svc_required_targets = [_rt]
+if svc_name and (svc_comp != comp or svc_user != rec_user or os.path.basename(target) != svc_name
+                 or svc_enabled not in ("0", "1") or svc_active not in ("0", "1")
+                 or svc_enabled_state != ("enabled" if svc_enabled == "1" else "disabled")):
+    print(f"Error: captured service identity or baseline does not match file {target!r}", file=sys.stderr)
+    sys.exit(1)
 if removed_arg not in ("", "true", "false"):
     print(f"Error: invalid removed flag value {removed_arg!r} for manifest record of {target}", file=sys.stderr)
     sys.exit(1)
 removed_set = None if removed_arg == "" else (removed_arg == "true")
-# $9 ancestors JSON (argv[14], len-guarded like $8): "" = no incoming
+# $9 ancestors JSON: "" = no incoming
 # metadata; a non-empty value must validate strictly BEFORE any
 # manifest write (this writer is the trusted construction site, so
 # it is stricter than the lenient per-entry rollback reader). The
@@ -2635,7 +3246,7 @@ if matching:
             rec["ancestors"] = ancestors_list
         else:
             rec.pop("ancestors", None)
-    if rec == original:
+    if rec == original and not svc_name:
         # Ownership-neutral no-op: preserve the manifest byte-for-byte
         # (no temp file, no os.replace).
         sys.exit(0)
@@ -2666,9 +3277,57 @@ else:
     # right for those cases.
     if ancestors_list:
         new_rec["ancestors"] = ancestors_list
+    if deploy_pending:
+        new_rec["deploy_pending"] = True
     data["records"].append(new_rec)
+if svc_name:
+    validate_records_components_global(data, manifest_path, 1)
+    existing_svc = checked_service(data, svc_name, svc_comp, svc_user)
+    user_suffix = f", user {svc_user}" if svc_user else ""
+    if existing_svc is not None:
+        if existing_svc.get("state_unknown") is True:
+            print(f"Error: existing service record for {svc_name} (component {svc_comp}{user_suffix}) has unknown pre-install state; refusing to continue because rollback cannot safely restore service state. Repair or remove the record manually, then rerun.", file=sys.stderr)
+            sys.exit(1)
+        pending = existing_svc.get("rollback_phase")
+        if pending:
+            print(f"Error: service record for {svc_name} (component {svc_comp}{user_suffix}) has pending rollback phase {pending!r}; complete the previous uninstall/rollback before reinstalling. If rollback was completed manually, repair or remove the record, then rerun.", file=sys.stderr)
+            sys.exit(1)
+        # Dedup hit: first record wins.
+        print(f"Note: service record for {svc_name} (component {svc_comp}{user_suffix}) already exists; keeping the first record (first record wins) and ignoring the newly captured state.", file=sys.stderr)
+    else:
+        if svc_unknown == "1":
+            print(f"Error: refusing to persist unknown pre-install service state for {svc_name} (component {svc_comp}{user_suffix}); capture a known baseline before mutation.", file=sys.stderr)
+            sys.exit(1)
+        rec = {
+            "name": svc_name, "component": svc_comp,
+            "was_enabled": svc_enabled == "1", "was_active": svc_active == "1",
+        }
+        if svc_user:
+            rec["user"] = svc_user
+        if svc_enabled_state:
+            rec["enabled_state"] = svc_enabled_state
+        if ec_battery_service(rec):
+            svc_required_targets.extend(ec_battery_targets(*sys.argv[22:26]))
+        if svc_required_targets:
+            rec["required_targets"] = list(dict.fromkeys(svc_required_targets))
+            if service_metadata_problem(rec):
+                print(f"Error: invalid dependencies for {svc_name}", file=sys.stderr)
+                sys.exit(1)
+        if deploy_pending:
+            rec["deploy_pending"] = True
+        data["services"].append(rec)
 save_or_exit(manifest_path, data)
-' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh_mode" "$user" "$require_existing" "$allowed_prefixes" "$removed_arg" "$ancestors_arg" || py_rc=$?
+' "$MANIFEST_FILE" "$target" "$component" "$was_existing" "$timestamp" "${backup_path:-}" "$refresh_mode" "$user" "$require_existing" "$allowed_prefixes" "$removed_arg" "$ancestors_arg" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_NAME:-}}" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_COMPONENT:-}}" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_USER:-}}" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_WAS_ENABLED:-0}}" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_WAS_ACTIVE:-0}}" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_UNKNOWN:-0}}" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_ENABLED_STATE:-}}" \
+        "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_REQUIRED_TARGETS:-}}" \
+        "${CROS_MANIFEST_DEPLOY_PENDING:+1}" \
+        "${CROS_EC_BATTERY_DEFAULT:-}" "${CROS_EC_CONTROL_BIN:-}" "${CROS_EC_LIB_DIR:-}" "${CROS_EC_ETOOL_BIN:-}" || py_rc=$?
     # Propagate the writer rc=3 (require-existing: record vanished)
     # distinctly; every other failure keeps the historical rc=1.
     if [ "$py_rc" -eq 3 ]; then
@@ -2730,6 +3389,98 @@ if rec is not None and comp in components_owners(rec) and rec.get("removed") is 
     if [ "$py_rc" -ne 0 ]; then
         return 1
     fi
+}
+
+manifest_clear_deploy_pending() {
+    # $1=component $2=user(optional) $3=service_name(optional) $4=target1(optional) $5=target2(optional)
+    # Clear deploy_pending markers after successful deployment. Fail closed:
+    # manifest must exist/parse, and every named target/service must match a
+    # pending record for this component+scope. File-only completion never
+    # touches service markers.
+    [ "${DRY_RUN:-0}" = "1" ] && return 0
+    local comp="${1:-}" user="${2:-}" svc_name="${3:-}" t1="${4:-}" t2="${5:-}"
+    if [ -z "$comp" ]; then
+        log_error "Cannot clear deploy_pending: component is required."
+        return 1
+    fi
+    if [ -z "$svc_name" ] && [ -z "$t1" ] && [ -z "$t2" ]; then
+        log_error "Cannot clear deploy_pending for component '$comp': no service name or target specified."
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+mp, comp, user, svc_name, t1, t2, fail_inject = sys.argv[1:8]
+targets = [t for t in (t1, t2) if t]
+data = load_for_write_or_exit(mp)
+validate_records_components_global(data, mp, 1)
+changed = False
+errors = []
+if svc_name:
+    matched = checked_service(data, svc_name, comp, user)
+    if matched is None:
+        errors.append(f"service record for {svc_name!r} (component {comp!r}, scope {user!r}) not found")
+    elif matched.get("deploy_pending") is True:
+        del matched["deploy_pending"]
+        changed = True
+    # existing matching record but not pending: idempotent no-op
+
+for t in targets:
+    matched = checked_target(data, mp, t, 1)
+    if matched and (comp not in components_owners(matched) or (matched.get("user") or "") != user):
+        matched = None
+    if matched is None:
+        errors.append(f"file record for {t!r} (component {comp!r}, scope {user!r}) not found")
+    elif matched.get("deploy_pending") is True:
+        del matched["deploy_pending"]
+        changed = True
+    # existing matching record but not pending: idempotent no-op
+
+if errors:
+    for e in errors:
+        print(f"Error: cannot clear deploy_pending for component {comp!r}: {e}", file=sys.stderr)
+    sys.exit(1)
+if not changed:
+    sys.exit(0)
+if fail_inject == "1":
+    print(f"Error: injected failure before clearing deploy_pending for component {comp!r}", file=sys.stderr)
+    sys.exit(1)
+save_or_exit(mp, data)
+' "$MANIFEST_FILE" "$comp" "$user" "$svc_name" "$t1" "$t2" "${CROS_MANIFEST_FAIL_CLEAR_DEPLOY_PENDING:-0}" || return 1
+}
+
+manifest_ec_battery_state() {
+    # Classify before uninstall takes any direct service or EC action.
+    # Only an unambiguous, completed, exclusively EC-owned system unit
+    # permits the caller to act. A legacy file-only install must have
+    # created the unit itself, not merely replaced an existing file.
+    local rc=0
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+mp, target = sys.argv[1:3]
+data = load_or_exit(mp)
+rec = checked_target(data, mp, target, 2)
+services = [s for s in data.get("services", []) if isinstance(s, dict)
+            and s.get("name") == "c640-battery-limit.service" and not service_scope(s)]
+if len(services) > 1 or any(not valid_service(s) for s in services):
+    sys.exit(2)
+svc = services[0] if services else {}
+if (not rec or rec.get("user") or components_owners(rec) != ["ec"]
+        or (svc and svc["component"] != "ec")):
+    print("untracked")
+elif rec.get("deploy_pending") or svc.get("deploy_pending"):
+    print("pending")
+elif svc.get("rollback_phase") == "needs_reload":
+    print("reloading")
+elif svc:
+    print("managed" if not svc.get("state_unknown") else "untracked")
+elif not rec["was_existing"]:
+    print("legacy")
+else:
+    print("untracked")
+' "$MANIFEST_FILE" "$1" || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        1) echo untracked ;;
+        *) return 2 ;;
+    esac
 }
 
 rollback_component() {
@@ -2834,6 +3585,8 @@ def record_problem(rec):
         return "target is not a non-empty string"
     if not valid_user(rec.get("user", "")):
         return "user is not a valid username"
+    if not isinstance(rec.get("deploy_pending", False), bool):
+        return "deploy_pending is not a boolean"
     if not isinstance(rec.get("removed", True), bool):
         return "removed is not a boolean"
     if not isinstance(rec.get("was_existing"), bool):
@@ -2867,7 +3620,7 @@ def service_problem(svc):
         return "was_active is not a real boolean"
     if _path_unusable(name) or _path_unusable(comp):
         return "name or component contains NUL or unencodable characters"
-    return None
+    return service_metadata_problem(svc)
 
 def preview_find_backup(rec, target):
     # Read-only mirror of find_backup recorded-path containment/glob
@@ -2911,7 +3664,7 @@ groups = data.get("groups", [])
 
 dup_service_keys = _dup_keys(
     services,
-    lambda s: (s["component"], s["name"]) if isinstance(s, dict)
+    lambda s: (s["component"], s["name"], service_scope(s)) if isinstance(s, dict)
     and isinstance(s.get("component"), str) and s["component"]
     and isinstance(s.get("name"), str) and s["name"] else None)
 dup_group_keys = _dup_keys(
@@ -3040,7 +3793,7 @@ for svc in services:
             print(f"Dry-run rollback preview: malformed service record {svc!r} ({detail}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
         continue
     if (isinstance(svc_name, str) and svc_name
-            and (svc_comp, svc_name) in dup_service_keys):
+            and (svc_comp, svc_name, service_scope(svc)) in dup_service_keys):
         print(f"Dry-run rollback preview: duplicate service record for component {safe_label(svc_comp)} name {safe_label(svc_name)}; a real rollback would refuse it, keep all duplicate records, and fail the rollback.")
         continue
     detail = service_problem(svc)
@@ -3191,6 +3944,12 @@ for rec_index, rec in enumerate(records):
             else:
                 print(f"Dry-run rollback preview: record {target} was never confirmed removed (removed=false) and is absent and {backup_problem}; a real rollback would fail (rc=1) and keep the record (keeping record for manual recovery; never silently discard).")
             continue
+        if rec.get("deploy_pending") and not remaining_owners:
+            if not rec["was_existing"] and not os.path.lexists(target):
+                print(f"Dry-run rollback preview: absent new file {target} would drop its deploy-pending record.")
+            else:
+                print(f"Dry-run rollback preview: deploy-pending file record for {target} has unverified deployment outcome; a real rollback would fail and keep it for manual reconciliation.")
+            continue
         if materialized_counterpart is not None:
             print(f"Dry-run rollback preview: legacy shared record {target} would be KEPT via materialized co-owner {materialized_counterpart} (evidence: {materialized_evidence}); a real rollback would release {target_comp} without touching the file.")
             continue
@@ -3245,7 +4004,10 @@ for rec_index, rec in enumerate(records):
 
     if command -v python3 > /dev/null 2>&1; then
         local py_rc=0
-        sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+        # Feed the program on stdin. The shared helpers and rollback
+        # executor together exceed the Linux per-argument size limit.
+        sudo python3 - "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" \
+            "${CROS_EC_BATTERY_DEFAULT:-}" "${CROS_EC_CONTROL_BIN:-}" "${CROS_EC_LIB_DIR:-}" "${CROS_EC_ETOOL_BIN:-}" <<< "$_MANIFEST_PY_HELPERS"'
 import copy, glob, fnmatch, shutil, tempfile, subprocess
 
 manifest_path = sys.argv[1]
@@ -3348,6 +4110,185 @@ def _verify_parent_still_in_scope(target, expected_prefixes):
     parent_now = os.path.dirname(_target_key(target))
     if not _prefix_contains(parent_now, expected_prefixes):
         raise RuntimeError(f"target {target} parent {parent_now} is no longer within its expected scope (possible symlink swap); refusing to mutate")
+
+def user_home_candidates(user):
+    # Home candidates for wants-symlink cleanup, derived from the base
+    # canonical single-home scope (user_scope_prefixes above): the one
+    # canonical home (pw_dir only when it really is the home of <user>, else
+    # the /home/<user> fallback; /root/ only for root) plus any exact
+    # test-sandbox hatch prefix for <root>/home/<user>/ (or /root/).
+    # Glob hatch patterns are not literal directories and are skipped.
+    literals, hatch = user_scope_prefixes(user)
+    candidates = []
+    for prefix, _is_glob in literals + hatch:
+        if _is_glob or any(c in prefix for c in "*?["):
+            continue
+        cand = prefix.rstrip("/")
+        if cand and cand not in candidates:
+            candidates.append(cand)
+    return candidates
+
+def cleanup_wants_links(home_candidates, unit_name):
+    # Remove only installer-created wants enablement links for a
+    # tracked user service record: a symlink named exactly
+    # <unit_name> under a real <home>/.config/systemd/user/*.wants/
+    # directory whose lexically resolved target is exactly the home
+    # unit path <home>/.config/systemd/user/<unit_name> for a
+    # canonical home candidate. So a leftover enablement symlink
+    # cannot resurrect a unit whose service record is dropped, but a
+    # foreign/pre-existing link (e.g. one pointing at a lower-priority
+    # /etc/systemd/user/<unit_name>) is preserved, as are regular
+    # files/directories with that name.
+    #
+    # Traversal never follows symlinks in the user-controlled part of
+    # the path: every component (.config, systemd, user, then each
+    # *.wants entry) is opened relative to the previous directory fd
+    # with O_NOFOLLOW|O_DIRECTORY, and the link itself is lstat-ed,
+    # read and unlinked relative to the wants directory fd. Ancestors
+    # above the home itself are kernel-resolved (candidates are
+    # canonical realpathd homes whose ancestors are system dirs).
+    # Owner-execution decision: the unlink is done by this (root)
+    # rollback process via dirfd+nofollow after target verification;
+    # sudo -u <user> rm would reintroduce path traversal through the
+    # user-writable home. The target-match check is therefore the
+    # recorded-owner equivalence: only a link verified to belong to
+    # this home unit is removed.
+    #
+    # Returns True iff cleanup FAILED for a required tracked link:
+    # a target-matched removal failed, or traversal was refused
+    # (symlink/ENOTDIR/ELOOP/other OSError) at a component or wants
+    # entry that exists. Missing structure is "nothing" (False), and
+    # foreign-only links are preserved (False). Never raises: OSError
+    # (and ValueError for NUL/surrogate names) per candidate is caught
+    # and converted to the FAILED/nothing outcome above. Callers
+    # decide retryability per site: ghost drops are best-effort,
+    # vanished/created-unit drops keep the service record on FAILED.
+    if not isinstance(unit_name, str) or not unit_name or "/" in unit_name or "\x00" in unit_name or unit_name in (".", ".."):
+        print(f"  [WARN] refusing wants cleanup for invalid unit name {unit_name!r}", file=sys.stderr)
+        return False
+    import stat as _stat
+    failed = False
+    for home in home_candidates or []:
+        if not isinstance(home, str) or not home or "\x00" in home:
+            continue
+        home_lex = home.rstrip("/") or "/"
+        unit_dir_lex = "/.config/systemd/user" if home_lex == "/" else home_lex + "/.config/systemd/user"
+        expected_target = unit_dir_lex + "/" + unit_name
+        _fds = []
+        try:
+            try:
+                parent_fd = os.open(home_lex, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
+            except PermissionError as e:
+                # Unreadable real home (e.g. non-root test run): cannot
+                # inspect it, but O_NOFOLLOW would have returned ELOOP
+                # for a symlink, not EACCES/EPERM, so this is not a
+                # traversal risk. Skip this candidate; production
+                # rollback runs as root and can read real homes.
+                print(f"  [WARN] skipping unreadable home {home_lex!r} while cleaning wants links for {unit_name}: {e}", file=sys.stderr)
+                continue
+            except (OSError, ValueError) as e:
+                print(f"  [WARN] refusing to follow symlinked/inaccessible home {home_lex!r} while cleaning wants links for {unit_name}: {e}", file=sys.stderr)
+                failed = True
+                continue
+            _fds.append(parent_fd)
+            _missing = False
+            _refused = False
+            for _comp in (".config", "systemd", "user"):
+                try:
+                    _next_fd = os.open(_comp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                except FileNotFoundError:
+                    _missing = True
+                    break
+                except (OSError, ValueError) as e:
+                    print(f"  [WARN] refusing to follow symlinked ancestor {_comp!r} under {home_lex!r} while cleaning wants links for {unit_name}: {e}", file=sys.stderr)
+                    _refused = True
+                    break
+                _fds.append(_next_fd)
+                parent_fd = _next_fd
+            if _missing:
+                continue
+            if _refused:
+                failed = True
+                continue
+            unit_fd = parent_fd
+            try:
+                _entries = sorted(os.listdir(unit_fd))
+            except (OSError, ValueError) as e:
+                print(f"  [WARN] failed to list wants dirs under {unit_dir_lex} for {unit_name}: {e}", file=sys.stderr)
+                failed = True
+                continue
+            for _entry in _entries:
+                if not _entry.endswith(".wants"):
+                    continue
+                try:
+                    _st = os.stat(_entry, dir_fd=unit_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as e:
+                    print(f"  [WARN] failed to stat wants entry {_entry!r} under {unit_dir_lex} for {unit_name}: {e}", file=sys.stderr)
+                    failed = True
+                    continue
+                if _stat.S_ISLNK(_st.st_mode):
+                    # A symlinked *.wants entry could redirect to a
+                    # directory holding an installer link we must not
+                    # reach by following it: refused traversal = FAILED.
+                    print(f"  [WARN] refusing to follow symlinked wants dir {unit_dir_lex}/{_entry} while cleaning wants links for {unit_name}", file=sys.stderr)
+                    failed = True
+                    continue
+                if not _stat.S_ISDIR(_st.st_mode):
+                    continue
+                try:
+                    _wants_fd = os.open(_entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=unit_fd)
+                except (OSError, ValueError) as e:
+                    print(f"  [WARN] refusing to open wants dir {unit_dir_lex}/{_entry} for {unit_name}: {e}", file=sys.stderr)
+                    failed = True
+                    continue
+                try:
+                    try:
+                        _lst = os.stat(unit_name, dir_fd=_wants_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except (OSError, ValueError) as e:
+                        print(f"  [WARN] failed to stat wants link {_entry}/{unit_name} under {unit_dir_lex}: {e}", file=sys.stderr)
+                        failed = True
+                        continue
+                    if not _stat.S_ISLNK(_lst.st_mode):
+                        continue
+                    try:
+                        _raw = os.readlink(unit_name, dir_fd=_wants_fd)
+                    except (OSError, ValueError) as e:
+                        print(f"  [WARN] failed to read wants link {_entry}/{unit_name} under {unit_dir_lex}: {e}", file=sys.stderr)
+                        failed = True
+                        continue
+                    _wants_lex = unit_dir_lex + "/" + _entry
+                    _resolved = os.path.normpath(_raw if os.path.isabs(_raw) else os.path.join(_wants_lex, _raw))
+                    if _resolved != expected_target:
+                        print(f"  [PRESERVED FOREIGN WANTS SYMLINK] {_wants_lex}/{unit_name} -> {_raw!r} (not the installer-created link to {expected_target} for {unit_name}); leaving in place")
+                        continue
+                    try:
+                        os.unlink(unit_name, dir_fd=_wants_fd)
+                    except (OSError, ValueError) as e:
+                        print(f"  [WARN] failed to remove wants symlink {_wants_lex}/{unit_name}: {e}", file=sys.stderr)
+                        failed = True
+                        continue
+                    print(f"  [REMOVED WANTS SYMLINK] {_wants_lex}/{unit_name} (wants enablement for removed unit {unit_name})")
+                finally:
+                    try:
+                        os.close(_wants_fd)
+                    except OSError:
+                        pass
+        except (OSError, ValueError) as e:
+            print(f"  [WARN] wants cleanup for {unit_name} under {home_lex!r} failed: {e}", file=sys.stderr)
+            failed = True
+        finally:
+            for _fd in reversed(_fds):
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+    return failed
 
 def find_backup(rec, target):
     # Prefer the backup recorded at install time. This is the
@@ -3808,7 +4749,7 @@ if kind == "corrupt":
 # Deepcopy: the baseline fill below mutates record dicts in place, and the
 # final-write changed comparison must still see the pre-fill records.
 original_records = copy.deepcopy(data.get("records", []))
-original_services = list(data.get("services", []))
+original_services = copy.deepcopy(data.get("services", []))
 
 # Duplicate keys are GLOBAL (computed over every record, not just the
 # selected component): two individually valid file records for one target
@@ -3911,7 +4852,7 @@ for i, rec in enumerate(baseline_records):
 dup_targets = _dup_keys(effective_target_keys, lambda k: k)
 dup_services = _dup_keys(
     data.get("services", []),
-    lambda s: (s["component"], s["name"]) if isinstance(s, dict)
+    lambda s: (s["component"], s["name"], service_scope(s)) if isinstance(s, dict)
     and isinstance(s.get("component"), str) and s["component"]
     and isinstance(s.get("name"), str) and s["name"] else None)
 
@@ -4073,6 +5014,49 @@ def classify_is_active(result):
     return "unknown"
 
 
+def verified_absence(prefix, name):
+    # A failed cat can mean a dead manager or a transient read error.
+    # Verify on the same bus, requiring a coherent set of explicit states.
+    def query(*args):
+        result = subprocess.run(prefix + list(args), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, errors="replace", timeout=5)
+        return result.returncode, result.stdout.strip()
+    if query("show-environment")[0] != 0:
+        print(f"  [FAILED] systemctl cat {name} failed and systemd manager is unavailable; keeping service record for retry", file=sys.stderr)
+        return False
+    rc, load = query("show", "--property=LoadState", "--value", "--", name)
+    if rc != 0 or load != "not-found":
+        print(f"  [FAILED] {name}: unit LoadState is {load!r} (not verified absent); keeping service record for retry", file=sys.stderr)
+        return False
+    active = query("is-active", "--", name)
+    enabled = query("is-enabled", "--", name)
+    if (active not in ((3, "inactive"), (4, "inactive"))
+            or enabled not in ((1, "disabled"), (1, "not-found"), (4, "not-found"))):
+        print(f"  [FAILED] {name}: absence not confirmed by active and enabled queries ({active!r}, {enabled!r}); keeping service record for retry", file=sys.stderr)
+        return False
+    return True
+
+# Older EC captures did not record battery dependencies. Include known
+# runtime paths even when the recorded dependency list is partial.
+def service_target_keys(svc):
+    paths = svc.get("required_targets")
+    targets = list(paths) if isinstance(paths, list) else []
+    if ec_battery_service(svc):
+        targets.extend(ec_battery_targets(*sys.argv[7:11]))
+    return {_target_key_safe(t) for t in targets if isinstance(t, str) and t.startswith("/")} - {None}
+
+# Battery units require teardown before their runtime files are changed,
+# even for a legacy baseline with no explicit phase metadata.
+def phased_service(svc):
+    return ec_battery_service(svc) or isinstance(svc, dict) and any(k in svc for k in (
+        "user", "enabled_state", "deploy_pending", "rollback_phase",
+        "required_targets", "state_unknown"))
+
+phased_services = []
+restored_services = []
+teardown_done_services = []
+reload_candidates = []
+
 for svc in services:
     try:
         if not isinstance(svc, dict):
@@ -4091,7 +5075,7 @@ for svc in services:
         # count a failure, never defer.
         svc_name = svc.get("name")
         svc_comp = svc["component"]
-        if isinstance(svc_name, str) and svc_name and (svc_comp, svc_name) in dup_services:
+        if isinstance(svc_name, str) and svc_name and (svc_comp, svc_name, service_scope(svc)) in dup_services:
             print(f"  [FAILED] duplicate service record for {svc_name} (component: {svc_comp}); keeping all duplicate records and making no service changes.", file=sys.stderr)
             service_failures += 1
             remaining_services.append(svc)
@@ -4099,6 +5083,10 @@ for svc in services:
         matched_services += 1
         # Real booleans only: null/0/1/"false" would silently pick the
         # wrong systemctl action, so refuse before calling systemctl at all.
+        if phased_service(svc):
+            phased_services.append(svc)
+            remaining_services.append(svc)
+            continue
         if not valid_service(svc):
             raise ValueError(f"malformed service record (name must be a non-empty string and was_enabled/was_active must be real booleans): {svc!r}")
         name = svc["name"]
@@ -4137,6 +5125,206 @@ for svc in services:
         print(f"  [FAILED] restoring service state failed: {e}", file=sys.stderr)
         service_failures += 1
         remaining_services.append(svc)
+
+for svc in phased_services:
+    try:
+        problem = service_metadata_problem(svc)
+        if problem:
+            raise ValueError(f"malformed service record ({problem}): {svc!r}")
+        if not valid_service(svc):
+            raise ValueError(f"malformed service record (name must be a non-empty string and was_enabled/was_active must be real booleans): {svc!r}")
+        name = svc["name"]
+        svc_user = svc.get("user")
+        print(f"Restoring service state: {name}" + (f" (user: {svc_user})" if svc_user else ""))
+        if svc.get("deploy_pending") is True:
+            # Pending deployment never reached enablement. Preserve its
+            # baseline until the related file records have converged.
+            print(f"  [PENDING NO-OP] {name}: leaving service state and wants links untouched until file reconciliation.")
+            teardown_done_services.append(svc)
+            continue
+        if svc.get("state_unknown"):
+            # Pre-install state was never captured (user bus was
+            # unavailable at install time): skip state actions entirely.
+            # The record is appended to restored_services immediately,
+            # so it is dropped from the persisted manifest regardless
+            # of the outcome for the file records (they are processed
+            # and persisted independently below). Touching the service
+            # here would mean guessing at state we never observed.
+            print(f"  [SKIPPED UNKNOWN STATE] {name}: leaving service state untouched.")
+            restored_services.append(svc)
+            continue
+        if svc_user:
+            # Per-user unit (#47): address the owner bus explicitly:
+            # sudo strips XDG_RUNTIME_DIR, so set it via env for the
+            # target user manager.
+            uid = None
+            try:
+                uid = pwd.getpwnam(svc_user).pw_uid
+            except KeyError:
+                try:
+                    id_result = subprocess.run(["id", "-u", svc_user], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
+                except subprocess.TimeoutExpired:
+                    id_result = None
+                if id_result is not None and id_result.returncode == 0:
+                    try:
+                        uid = int(id_result.stdout.strip())
+                    except ValueError:
+                        uid = None
+            if uid is None:
+                # Deleted/renamed user poison pill: the owner can never
+                # be addressed again, so keeping this record would fail
+                # every future rollback forever. Log clearly, count one
+                # service failure, and drop the record like a vanished
+                # unit (file records are processed independently below).
+                # An id timeout lands here too: the fallback failed.
+                print(f"  [FAILED] cannot determine UID for user {svc_user!r} for {name} (pwd entry missing and id fallback failed or timed out); dropping service record like a vanished unit (user deleted/renamed?)", file=sys.stderr)
+                # Best-effort: a cleanup failure is logged loudly but
+                # not double-counted (the UID failure above is the one
+                # counted failure) and the record is still dropped --
+                # a deleted account can never be addressed again, so
+                # keeping the record for retry would poison rollback.
+                if cleanup_wants_links(user_home_candidates(svc_user), name):
+                    print(f"  [FAILED] wants-symlink cleanup for {name} (user {svc_user}) failed or was refused; dropping the ghost service record anyway (no retry possible for a deleted/renamed user)", file=sys.stderr)
+                service_failures += 1
+                restored_services.append(svc)
+                continue
+            prefix = ["sudo", "-u", svc_user, "env", "-u", "DBUS_SESSION_BUS_ADDRESS", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
+            # Probe owner-bus reachability directly (rc only; error
+            # text varies by systemd version/locale and is logged,
+            # never classified on). A user record whose owner bus is
+            # unreachable at rollback time is not a vanished unit:
+            # keep the record for a retry when the user is logged in
+            # instead of dropping it as missing.
+            probe_detail = ""
+            try:
+                probe_result = subprocess.run(prefix + ["show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+                bus_unavailable = probe_result.returncode != 0
+                probe_detail = (probe_result.stderr or "").strip()
+            except subprocess.TimeoutExpired:
+                bus_unavailable = True
+                probe_detail = "show-environment timed out after 5s"
+        else:
+            prefix = ["systemctl"]
+            probe_detail = ""
+            bus_unavailable = False
+        desired_enabled_state = svc.get("enabled_state")
+        if desired_enabled_state not in ("enabled", "disabled"):
+            desired_enabled_state = "enabled" if svc.get("was_enabled") else "disabled"
+        desired_enabled = desired_enabled_state == "enabled"
+        failed = False
+        if bus_unavailable:
+            detail = probe_detail
+            print(f"  [FAILED] systemctl --user show-environment failed for {name} (user bus unavailable)" + (f": {detail}" if detail else ""), file=sys.stderr)
+            service_failures += 1
+            continue
+        if svc.get("rollback_phase") == "needs_reload":
+            # Prior pass already completed teardown; retry reload+phaseC.
+            # B2: do not mark restored until file+phase C postconditions pass.
+            teardown_done_services.append(svc)
+            reload_candidates.append((svc, name, list(prefix), svc.get("was_active"), desired_enabled, bool(svc_user)))
+            continue
+        cat_timed_out = False
+        cat_detail = ""
+        try:
+            cat_result = subprocess.run(prefix + ["cat", name], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+            unit_exists = cat_result.returncode == 0
+            cat_detail = (cat_result.stderr or "").strip()
+        except subprocess.TimeoutExpired:
+            cat_timed_out = True
+            unit_exists = False
+            cat_detail = "cat timed out after 5s"
+        if not unit_exists:
+            if cat_timed_out or not verified_absence(prefix, name):
+                label = "systemctl --user" if svc_user else "systemctl"
+                print(f"  [FAILED] {label} cat {name} failed; keeping service record for retry: {cat_detail}", file=sys.stderr)
+                service_failures += 1
+                continue
+            has_matching_unit_file_record = any(
+                isinstance(r, dict)
+                and svc["component"] in components_owners(r)
+                and (r.get("user") or None) == svc_user
+                and isinstance(r.get("target"), str)
+                and os.path.basename(r["target"].rstrip("/")) == name
+                for r in data.get("records", [])
+            )
+            if has_matching_unit_file_record:
+                print(f"  [VERIFIED ABSENT] {name}: unit file absent and service inactive/disabled; scheduling phase C to reconcile original baseline.")
+                teardown_done_services.append(svc)
+                svc["rollback_phase"] = "needs_reload"
+                reload_candidates.append((svc, name, list(prefix), svc.get("was_active"), desired_enabled, bool(svc_user)))
+                continue
+            positive_baseline = desired_enabled or bool(svc.get("was_active"))
+            if positive_baseline:
+                print(f"  [FAILED] {name}: unit file absent and service inactive/disabled, but original baseline requires restore and no matching unit file record exists; keeping service record for manual reconciliation.", file=sys.stderr)
+                service_failures += 1
+                continue
+            print(f"  [VERIFIED ABSENT] {name}: unit file absent, service inactive/disabled, no matching unit file record, and no positive baseline to restore; dropping service record.")
+            restored_services.append(svc)
+            continue
+        # Teardown deployed definition before file restore: stop first,
+        # then disable links. Phase C re-applies desired enablement/start
+        # against the restored definition after daemon-reload.
+        teardown_actions = [["stop", name], ["disable", name]]
+        for action in teardown_actions:
+            try:
+                result = subprocess.run(prefix + action, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                failed = True
+                print(f"  [FAILED] systemctl {action[0]} {name} timed out after 10s", file=sys.stderr)
+                continue
+            if result.returncode != 0:
+                failed = True
+                detail = (result.stderr or "").strip()
+                print(f"  [FAILED] systemctl {action[0]} {name} failed (rc={result.returncode})" + (f": {detail}" if detail else ""), file=sys.stderr)
+        if failed:
+            service_failures += 1
+            continue
+        if svc_user and not desired_enabled and not svc.get("state_unknown"):
+            # Desired restored state is "not enabled". A leftover wants
+            # link pointing at this exact home unit target can still
+            # resurrect it on next boot. Clean only target-verified
+            # links. desired_enabled=True will be re-enabled in phase C.
+            if cleanup_wants_links(user_home_candidates(svc_user), name):
+                print(f"  [FAILED] wants-symlink cleanup for {name} (user {svc_user}) failed or was refused; keeping service record for retry", file=sys.stderr)
+                service_failures += 1
+                continue
+        # B2: teardown done, but do not drop the service record until
+        # matching file records are resolved and phase C succeeds.
+        teardown_done_services.append(svc)
+        svc["rollback_phase"] = "needs_reload"
+        reload_candidates.append((svc, name, list(prefix), svc.get("was_active"), desired_enabled, bool(svc_user)))
+    except Exception as e:
+        print(f"  [FAILED] restoring service state failed: {e}", file=sys.stderr)
+        service_failures += 1
+# R3 (P2#3): keep dependent unit file records when the matching
+# service record is still pending so a plain retry can converge state.
+# B2: services whose teardown completed (needs_reload) are not in
+# restored_services until phase C succeeds, but their file phase must
+# still run; only still-pending (no teardown / failed) services block.
+# B4: also keep required_targets (e.g. helper scripts) referenced by
+# pending service records so a dependent unit file cannot be removed
+# while the service definition is still pending.
+kept_service_units = set()
+kept_dependency_targets = set()
+teardown_done_set = {id(s) for s in teardown_done_services}
+for svc in remaining_services:
+    if not phased_service(svc):
+        continue
+    if not isinstance(svc, dict):
+        continue
+    if target_comp != "all" and svc.get("component") != target_comp:
+        continue
+    if svc in restored_services or id(svc) in teardown_done_set:
+        continue
+    _svc_name = svc.get("name")
+    _svc_comp = svc.get("component")
+    _svc_user = svc.get("user")
+    if isinstance(_svc_comp, str) and _svc_comp:
+        if not isinstance(_svc_user, str) or not _svc_user:
+            _svc_user = None
+        if isinstance(_svc_name, str) and _svc_name:
+            kept_service_units.add((_svc_comp, _svc_user, _svc_name))
+        kept_dependency_targets.update((_svc_comp, key) for key in service_target_keys(svc))
 
 records = data.get("records", [])
 remaining_records = []
@@ -4200,6 +5388,8 @@ for rec_index, rec in enumerate(records):
     try:
         if not isinstance(target, str) or not target:
             raise ValueError(f"malformed record (target is not a non-empty string): {rec!r}")
+        if not isinstance(rec.get("deploy_pending", False), bool):
+            raise ValueError(f"malformed record (deploy_pending is not a boolean): {rec!r}")
         if not valid_user(rec.get("user", "")):
             raise ValueError(f"malformed record (user is not a valid username): {rec!r}")
         rec_user = rec.get("user") or None
@@ -4377,6 +5567,18 @@ for rec_index, rec in enumerate(records):
         # is no single requester, so keep the per-record component.
         display_comp = comp if target_comp == "all" else target_comp
         print(f"Processing rollback for: {target} (component: {display_comp})")
+        _base = os.path.basename(target.rstrip("/")) if isinstance(target, str) and target else ""
+        _rec_user_key = rec_user if isinstance(rec_user, str) and rec_user else None
+        if _base and (display_comp, _rec_user_key, _base) in kept_service_units:
+            print(f"  [FAILED] {target}: matching service record for {_base} (component {display_comp}) is still pending rollback; keeping file and record for retry.", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+            continue
+        if any((owner, real) in kept_dependency_targets for owner in owners):
+            print(f"  [FAILED] {target}: required by a pending service record (component {display_comp}); keeping file and record for retry.", file=sys.stderr)
+            remaining_records.append(rec)
+            failures += 1
+            continue
         if remaining_owners:
             # Shared file with other owners remaining: release only this
             # component. The file (and its first-install baseline backup)
@@ -4394,6 +5596,29 @@ for rec_index, rec in enumerate(records):
             remaining_str = ", ".join(repr(o) if _path_unusable(o) else o for o in remaining_owners)
             print(f"  [KEPT SHARED FILE] {target}: still owned by {remaining_str} after releasing {target_comp}; leaving file in place.")
             remaining_records.append(released)
+            continue
+        if rec.get("deploy_pending") is True:
+            # Prepared-but-not-completed deployment: outcome is ambiguous
+            # (artifact may be written, marker clear may have failed, or a
+            # foreign replacement may exist). Do not delete/restore/disown
+            # blindly; keep the record for manual reconciliation unless the
+            # new-file artifact is already gone.
+            try:
+                os.lstat(target)
+                present = True
+            except FileNotFoundError:
+                present = False
+            if not was_existing and not present:
+                print(f"  [NOTE] {target} was created by install and is already gone; dropping deploy-pending record.")
+                continue
+            state = "exists" if present else "missing"
+            print(
+                f"  [FAILED] {target}: deploy-pending file record has unverified deployment outcome "
+                f"(was_existing={str(bool(was_existing)).lower()}, target_{state}); leaving file untouched and keeping record for manual reconciliation.",
+                file=sys.stderr,
+            )
+            remaining_records.append(rec)
+            failures += 1
             continue
         if rec.get("removed") is False:
             try:
@@ -4505,6 +5730,167 @@ if deferred_services:
         kept_deferred = [s for s in deferred_services if id(s) not in restored_ids]
     service_failures += len(kept_deferred)
     remaining_services = [s for s in remaining_services if id(s) not in restored_ids]
+
+# Daemon-reload + phase C (restore enablement/start against the restored
+# definition) after the file phase, before manifest persistence.
+# Phase A disabled/stopped the deployed definition; here we reload unit
+# definitions, then re-apply the original enablement state and start the
+# service if it was active before install. Both system and user services
+# are handled (with owner bus probe for user services). A probe/reload/
+# action failure counts a service failure and keeps the record for retry.
+# B2: only drop a service record after its matching unit file record(s)
+# were resolved and phase C succeeded.
+unresolved_unit_files = set()
+for _rr in remaining_records:
+    if not isinstance(_rr, dict):
+        continue
+    _rt = _rr.get("target")
+    _rc = _rr.get("component")
+    if not isinstance(_rt, str) or not _rt or not isinstance(_rc, str) or not _rc:
+        continue
+    _ru = _rr.get("user")
+    if not isinstance(_ru, str) or not _ru:
+        _ru = None
+    _base = os.path.basename(_rt.rstrip("/"))
+    if _base:
+        unresolved_unit_files.add((_rc, _ru, _base))
+for reload_svc, reload_name, reload_prefix, reload_was_active, desired_enabled, is_user_svc in reload_candidates:
+    try:
+        svc_comp = reload_svc.get("component")
+        svc_user = reload_svc.get("user")
+        if not isinstance(svc_user, str) or not svc_user:
+            svc_user = None
+        if isinstance(svc_comp, str) and (svc_comp, svc_user, reload_name) in unresolved_unit_files:
+            print(f"  [FAILED] {reload_name}: matching unit file record is still pending; skipping phase C and keeping service record for retry", file=sys.stderr)
+            service_failures += 1
+            continue
+        # B2/B4: also block phase C when a required runtime dependency file
+        # record is still unresolved and phase C would need to (re)start/use
+        # the service. Converged missing-unit / disable-only cases do not
+        # need the helper at runtime.
+        dep_blocked = False
+        _req_targets = service_target_keys(reload_svc)
+        if (desired_enabled or reload_was_active) and _req_targets:
+            for _rr in remaining_records:
+                if not isinstance(_rr, dict):
+                    continue
+                _rt = _rr.get("target")
+                if (svc_comp in components_owners(_rr) and isinstance(_rt, str)
+                        and _target_key_safe(_rt) in _req_targets):
+                    print(f"  [FAILED] {reload_name}: required dependency file record is still pending ({_rt}); skipping phase C and keeping service record for retry", file=sys.stderr)
+                    service_failures += 1
+                    dep_blocked = True
+                    break
+        if dep_blocked:
+            continue
+        reload_detail = ""
+        reload_failed = False
+        if is_user_svc:
+            try:
+                probe_result = subprocess.run(reload_prefix + ["show-environment"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=5)
+                if probe_result.returncode != 0:
+                    reload_failed = True
+                    reload_detail = (probe_result.stderr or "").strip()
+            except subprocess.TimeoutExpired:
+                reload_failed = True
+                reload_detail = "show-environment timed out after 5s"
+            if reload_failed:
+                print(f"  [FAILED] systemctl --user show-environment failed for {reload_name} in reload phase (user bus unavailable)" + (f": {reload_detail}" if reload_detail else ""), file=sys.stderr)
+                service_failures += 1
+                if reload_svc in restored_services:
+                    restored_services.remove(reload_svc)
+                continue
+        try:
+            reload_result = subprocess.run(reload_prefix + ["daemon-reload"], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
+            reload_failed = reload_result.returncode != 0
+            reload_detail = (reload_result.stderr or "").strip()
+        except subprocess.TimeoutExpired:
+            reload_failed = True
+            reload_detail = "daemon-reload timed out after 10s"
+        if reload_failed:
+            prefix_label = "systemctl --user" if is_user_svc else "systemctl"
+            print(f"  [FAILED] {prefix_label} daemon-reload for {reload_name} failed" + (f": {reload_detail}" if reload_detail else ""), file=sys.stderr)
+            service_failures += 1
+            if reload_svc in restored_services:
+                restored_services.remove(reload_svc)
+            continue
+
+        unit_missing_after = False
+        try:
+            cat_check = subprocess.run(reload_prefix + ["cat", reload_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, timeout=5)
+            unit_missing_after = cat_check.returncode != 0
+        except subprocess.TimeoutExpired:
+            print(f"  [FAILED] cat {reload_name} timed out after reload; keeping service record for retry", file=sys.stderr)
+            service_failures += 1
+            continue
+        if unit_missing_after:
+            if not verified_absence(reload_prefix, reload_name):
+                service_failures += 1
+                continue
+            if (not desired_enabled) and (not reload_was_active):
+                # Teardown+reload already converged and no enable/start
+                # is desired; a removed installer-created unit cannot be
+                # disabled again by name, but there is nothing to restore.
+                if reload_svc not in restored_services:
+                    restored_services.append(reload_svc)
+                continue
+            # Desired enabled/active but unit is missing: cannot restore.
+            if is_user_svc:
+                print(f"  [FAILED] {reload_name}: unit is absent after reload but enabled/active state must be restored; keeping service record for retry", file=sys.stderr)
+            else:
+                print(f"  [FAILED] {reload_name}: unit is absent after reload but enabled/active state must be restored; keeping service record for retry", file=sys.stderr)
+            service_failures += 1
+            if reload_svc in restored_services:
+                restored_services.remove(reload_svc)
+            continue
+        phasec_actions = [["enable" if desired_enabled else "disable", reload_name]]
+        if reload_was_active:
+            phasec_actions.append(["start", reload_name])
+        phasec_failed = False
+        for action in phasec_actions:
+            action_detail = ""
+            action_failed = False
+            try:
+                action_result = subprocess.run(reload_prefix + action, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=10)
+                action_failed = action_result.returncode != 0
+                action_detail = (action_result.stderr or "").strip()
+            except subprocess.TimeoutExpired:
+                action_failed = True
+                action_detail = f"{action[0]} timed out after 10s"
+            if action_failed:
+                prefix_label = "systemctl --user" if is_user_svc else "systemctl"
+                print(f"  [FAILED] {prefix_label} {action[0]} {reload_name} failed" + (f": {action_detail}" if action_detail else ""), file=sys.stderr)
+                phasec_failed = True
+                break
+        if phasec_failed:
+            service_failures += 1
+            if reload_svc in restored_services:
+                restored_services.remove(reload_svc)
+        else:
+            if reload_svc not in restored_services:
+                restored_services.append(reload_svc)
+    except Exception as e:
+        print(f"  [FAILED] reload/restore phase failed for {reload_name}: {e}", file=sys.stderr)
+        service_failures += 1
+        if reload_svc in restored_services:
+            restored_services.remove(reload_svc)
+
+for svc in teardown_done_services:
+    if not svc.get("deploy_pending"):
+        continue
+    if any(isinstance(rec, dict) and svc["component"] in components_owners(rec)
+           and isinstance(rec.get("target"), str)
+           and ((os.path.basename(rec["target"].rstrip("/")) == svc["name"]
+                 and (rec.get("user") or "") == service_scope(svc))
+                or _target_key_safe(rec["target"]) in service_target_keys(svc))
+           for rec in remaining_records):
+        pending_name = svc["name"]
+        print(f"  [FAILED] pending deployment of {pending_name} still has unresolved files; keeping service baseline.", file=sys.stderr)
+        service_failures += 1
+    else:
+        restored_services.append(svc)
+restored_scoped_ids = {id(s) for s in restored_services}
+remaining_services = [s for s in remaining_services if id(s) not in restored_scoped_ids]
 data["services"] = remaining_services
 
 # Persist successes even when some records failed: remaining_records holds
@@ -4552,7 +5938,7 @@ total_failures = failures + service_failures
 if total_failures:
     print(f"Error: rollback failed for {total_failures} record(s) ({failures} file, {service_failures} service); their manifest records were kept in the manifest.", file=sys.stderr)
     sys.exit(1)
-' "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" || py_rc=$?
+' || py_rc=$?
         if [ "$py_rc" -ne 0 ]; then
             log_error "Rollback failed for component [$target_comp] (rc=$py_rc)."
             return "$py_rc"

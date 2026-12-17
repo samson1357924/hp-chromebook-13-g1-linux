@@ -1688,9 +1688,8 @@ else
     fail "cli graphics --cycle-dpms non-dry exempt on unrelated: no sudo chvt/gdbus attempt and no raised-CDCLK marker (output: $RUN_OUT)"
 fi
 
-# 7g. EC sub-gate independence: source a copy of the EC installer with
-# only the bottom dispatch case stripped (copy only; the real file is
-# untouched), stub install_ec_tools, then call the sub-installers
+# 7g. EC sub-gate independence: source the unmodified installer copy.
+# Its BASH_SOURCE guard must skip dispatch. Call both sub-installers
 # directly. Each must gate on its own (rc 1, refusal printed, post-gate
 # section absent, stub sudo untouched) even though the top-level
 # install dispatch never ran. Sourcing needs `set --` first so the
@@ -1708,18 +1707,6 @@ cp "$REPO_ROOT/ec/systemd/c640-battery-limit.service" "$REPO_ROOT/ec/systemd/c64
 cp "$REPO_ROOT/ec/systemd/user/kbd-backlight-follow-idle.service" "$EC_SOURCE_COPY/ec/systemd/user/"
 cp "$REPO_ROOT/power/kbd-follow-idle.sh" "$EC_SOURCE_COPY/power/"
 cp "$REPO_ROOT/power/systemd/user/kbd-backlight-follow-idle.service" "$EC_SOURCE_COPY/power/systemd/user/"
-sed -i '/^case "\$ACTION" in$/,$d' "$EC_SOURCE_COPY/ec/install-ec.sh"
-if grep -q '^enable_kbd_follow_idle()' "$EC_SOURCE_COPY/ec/install-ec.sh"; then
-    ok
-else
-    fail "ec sourced-copy probe setup: enable_kbd_follow_idle missing after strip"
-fi
-if ! grep -q '^case "$ACTION" in$' "$EC_SOURCE_COPY/ec/install-ec.sh"; then
-    ok
-else
-    fail "ec sourced-copy probe setup: bottom dispatch still present after strip"
-fi
-
 RUN_RC=0
 RUN_OUT="$(
     (

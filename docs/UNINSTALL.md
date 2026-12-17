@@ -819,10 +819,14 @@ need to reapply `setxkbmap` after restarting keyd.
 by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
 
 !!! note
-    **State after uninstall**: when `/usr/local/bin/c640-ec-control` is still
-    present, uninstall runs `battery-full` (standard 100% full charging) and
-    `fan-auto` (automatic fan control) on a best-effort basis — `fan-auto`
-    additionally requires `ectool`. Verify afterwards with
+    EC uninstall restores tracked keyboard idle files and user service state.
+    It leaves untracked keyboard files and fan settings alone. If rollback
+    skips an EC file outside the allowed paths, uninstall reports failure and
+    keeps its record. Check the reported path and any symlinks before retrying
+    `./ec/install-ec.sh --uninstall`. For a tracked
+    battery unit that is enabled, active or in an unknown state, it attempts
+    `battery-full` if the tool is available and disables the service before
+    rollback. Verify afterwards with
     `./scripts/c640-ec-control.sh status` (the installed copy may have been
     removed). The `plugdev` group itself is not removed
     (other components or distro packages may still need it) — only the

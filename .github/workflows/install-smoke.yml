@@ -370,6 +370,7 @@ jobs:
           chmod +x /usr/local/bin/systemctl
           bash tests/rollback-test.sh
           bash tests/audio-rollback-container.sh
+          bash tests/ec-rollback-container.sh
 
   rollback-tests-py311:
     name: Backup / Rollback Sandbox Tests (Python 3.11 Required)
