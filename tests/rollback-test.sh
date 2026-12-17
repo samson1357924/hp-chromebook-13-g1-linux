@@ -16942,8 +16942,8 @@ stop chell-cdclk-fix.service" "$(graphics_service_mutations "$sandbox")" "#183: 
 # 184. --install-service with an unrelated malformed components record:
 #      the unit file is written and daemon-reload runs, then
 #      manifest_add_service fails global validation so the unit state
-#      cannot be captured. The install must abort BEFORE any state query or
-#      enable: rc!=0, only daemon-reload in the systemctl log, unit state
+#      cannot be captured. The install must abort before enabling.
+#      Only the policy preflight and reload run, leaving unit state
 #      unchanged, no service record, and the unrelated record preserved.
 # ---------------------------------------------------------------------------
 test_graphics_real_install_service_corrupt_manifest_aborts() {
@@ -16961,7 +16961,7 @@ test_graphics_real_install_service_corrupt_manifest_aborts() {
     assert_contains "corrupt install manifest" "$(cat "$sandbox/out.txt")" "#184: underlying lib validation error is visible"
     assert_contains --install-service "$(cat "$sandbox/out.txt")" "#184: error tells the user how to retry"
     assert_not_contains "Enabled chell-cdclk-fix.service" "$(cat "$sandbox/out.txt")" "#184: no false enable success line"
-    assert_eq "daemon-reload" "$(cat "$sandbox/systemd/calls.log")" "#184: reload precedes the failed capture and no query/enable runs"
+    assert_eq $'is-enabled chell-cdclk-fix.service\ndaemon-reload' "$(cat "$sandbox/systemd/calls.log")" "#184: only the policy preflight and reload precede the failed capture"
     assert_eq "" "$(graphics_service_mutations "$sandbox")" "#184: no unit-state mutation after a failed capture"
     assert_graphics_systemd_state "$sandbox" 1 0 0 "#184: unit state stays disabled/inactive"
     assert_eq "NOSERVICE" "$(manifest_service_state "$sandbox" "chell-cdclk-fix.service")" "#184: no service record captured"
