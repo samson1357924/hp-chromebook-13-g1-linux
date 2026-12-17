@@ -1167,10 +1167,9 @@ systemctl_query_state() {
     out="${out%"${out##*[![:space:]]}"}"
     if [ "$verb" = "is-enabled" ]; then
         case "$rc:$out" in
-            0:enabled | 0:enabled-runtime | 0:alias | 0:generated | 0:transient) echo enabled ;;
-            # man systemctl: static/indirect are NOT enabled - pinned here.
-            0:static | 0:indirect) echo disabled ;;
-            1:disabled | 1:masked | 1:masked-runtime | 1:linked | 1:linked-runtime) echo disabled ;;
+            # Only accept policies a boolean can restore without loss.
+            0:enabled) echo enabled ;;
+            1:disabled) echo disabled ;;
             4:not-found) echo absent ;;
             *) echo unknown ;;
         esac
@@ -2868,12 +2867,9 @@ def _token(result):
 
 def classify_is_enabled(result):
     key = (result.returncode, _token(result))
-    if key in ((0, "enabled"), (0, "enabled-runtime"), (0, "alias"), (0, "generated"), (0, "transient")):
+    if key == (0, "enabled"):
         return "enabled"
-    # man systemctl: static/indirect are NOT enabled - pinned here.
-    if key in ((0, "static"), (0, "indirect")):
-        return "disabled"
-    if key in ((1, "disabled"), (1, "masked"), (1, "masked-runtime"), (1, "linked"), (1, "linked-runtime")):
+    if key == (1, "disabled"):
         return "disabled"
     if key == (4, "not-found"):
         return "absent"

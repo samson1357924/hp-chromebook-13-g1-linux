@@ -385,9 +385,11 @@ disabled／absent 且 inactive／absent 才算成功（失敗、狀態未知，�
 marker，非一般檔案或 symlink 的 marker 路徑會在 rollback 前被拒絕。失敗的嘗試會保留
 pending-uninstall marker（`/var/lib/cros-enablement/graphics-uninstall-pending`），
 讓重試時保留已還原的原始檔。若 manifest 遺失，非空的 marker 會持續保護這些
-原始檔，即使多次執行解除安裝也不會清除。
+檔案，即使多次執行解除安裝也不會清除。由於 marker 無法證明還原已完成，
+每次重試都會以非零狀態結束。請先復原 manifest 再重試。
 
-兩種舊版清理流程都會先檢查其他 systemd unit 目錄。若有同名 unit 或無法完成
+兩種舊版清理流程都會先檢查 systemd 管理器實際使用的 `UnitPath`、
+unit 的 `FragmentPath` 和標準 unit 目錄。若有同名 unit 或無法完成
 檢查，解除安裝會保留服務狀態與檔案。請先確認原始服務設定並復原其基線記錄，
 再重試。已追蹤的 CDCLK 服務若停用或停止失敗，也會保留 unit 與執行腳本。
 若 rollback 後仍有檔案由 graphics 持有（例如 symlink 指向允許範圍外），
@@ -398,7 +400,9 @@ pending-uninstall marker（`/var/lib/cros-enablement/graphics-uninstall-pending`
 `bash ./scripts/fix-graphics.sh` 在沒有已驗證的服務狀態基線時拒絕啟用
 `chell-cdclk-fix.service`：它會在寫入 unit 後執行 `systemctl daemon-reload`、
 擷取 unit 先前狀態，並在呼叫 `systemctl enable` 前確認 install manifest 中
-存在可用且符合的服務狀態記錄。以下情況會 fail-fast：reload 失敗；
+存在可用且符合的服務狀態記錄。安裝程式會在寫入腳本與 unit 前先檢查新基線，
+只接受 `enabled`、`disabled` 或確認不存在。布林值無法還原 `enabled-runtime`
+等其他狀態，因此會拒絕擷取，既有記錄保持不變。以下情況會 fail-fast：reload 失敗；
 `manifest_add_service` 失敗——例如 manifest 全域驗證拒絕不相關的格式錯誤
 `components` 記錄、存在符合但格式錯誤或重複的服務記錄、systemctl 查詢狀態無法
 判定，或服務記錄寫入失敗（會記錄

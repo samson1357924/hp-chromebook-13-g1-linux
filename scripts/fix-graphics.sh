@@ -142,6 +142,16 @@ install_autofix_service() {
         return 0
     fi
 
+    # Replacing a unit can hide its original enablement policy. Check new
+    # baselines before writing either file. Existing records remain authoritative
+    # and untrusted manifests still go through the checked capture below.
+    local baseline_rc=0
+    manifest_service_record_state "chell-cdclk-fix.service" "graphics" || baseline_rc=$?
+    if [ "$baseline_rc" -eq 1 ] && [ "$(systemctl_query_state is-enabled chell-cdclk-fix.service)" = unknown ]; then
+        log_error "Cannot determine enable/active state of chell-cdclk-fix.service as a restorable boolean baseline; refusing to enable it or overwrite files. Check systemctl is-enabled chell-cdclk-fix.service."
+        return 1
+    fi
+
     # Install a portable copy so the service does not depend on the git checkout path
     local existed_script=0
     [ -e "$installed_script" ] && existed_script=1
@@ -176,7 +186,7 @@ SERVICE_EOF
     fi
     # Make the newly written unit visible to systemd before capturing its
     # prior state. A failed reload means the manager/reload contract cannot
-    # be established, so fail before querying or enabling the unit. stderr
+    # be established, so fail before capturing or enabling the unit. stderr
     # is deliberately not suppressed so the reload error is visible.
     if ! sudo systemctl daemon-reload; then
         log_error "Failed to reload systemd after installing chell-cdclk-fix.service; refusing to capture its state or enable it. Fix the systemd error above and rerun: $0 --install-service"
@@ -268,6 +278,23 @@ graphics_service_teardown_checked() {
     if [ -n "${CROS_GRAPHICS_VENDOR_UNIT_DIRS:-}" ]; then
         read -r -a unit_dirs <<< "$CROS_GRAPHICS_VENDOR_UNIT_DIRS"
     fi
+    local paths fragment directory
+    local -a manager_dirs
+    if ! paths="$(timeout 10 systemctl show --property=UnitPath --value)" \
+        || [[ "$paths" != /* || "$paths" == *$'\n'* || "$paths" == *\\* ]] \
+        || ! fragment="$(timeout 10 systemctl show --property=FragmentPath --all "$unit")" \
+        || [[ "$fragment" != "FragmentPath=$CDCLK_SERVICE_FILE" && "$fragment" != "FragmentPath=" ]]; then
+        log_error "Cannot verify UnitPath or FragmentPath for $unit. Leaving service state and files intact."
+        return 1
+    fi
+    read -r -a manager_dirs <<< "$paths"
+    for directory in "${manager_dirs[@]}"; do
+        if [[ "$directory" != /* ]]; then
+            log_error "Cannot interpret systemd UnitPath. Leaving $unit intact."
+            return 1
+        fi
+        [ "$directory" = "${CDCLK_SERVICE_FILE%/*}" ] || unit_dirs+=("$directory")
+    done
     if ! sudo python3 - "$unit" "${unit_dirs[@]}" << 'PY'; then
 import os, sys
 for directory in sys.argv[2:]:
@@ -567,7 +594,8 @@ $CDCLK_SERVICE_FILE
     # now the only evidence that these files may be restored originals.
     # Keep it across every repeat until a manifest protects them again.
     if [ "$manifest_present" -eq 0 ] && [ -n "$marker_content" ]; then
-        log_info "Keeping $pending_marker to protect restored originals while the manifest is missing."
+        log_error "Graphics uninstall incomplete: cannot verify restoration without the manifest. Keeping $pending_marker and protected files. Recover the manifest before retrying."
+        return 1
     elif [ -n "${MANIFEST_DIR:-}" ] && ! sudo rm -f "$pending_marker" 2> /dev/null; then
         log_warn "Could not clear pending-uninstall marker $pending_marker; a stale marker remains, which only makes a future uninstall retry leave restored originals in place. Remove it manually or rerun the uninstall."
     fi
