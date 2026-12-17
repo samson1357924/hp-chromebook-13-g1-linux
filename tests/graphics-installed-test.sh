@@ -3477,6 +3477,11 @@ assert_manifest_svc_absent "11e manifest service record consumed"
 #     explicit-legacy-cleanup still owns the service, so quiesce
 #     stop+disable fires and no enable/start or rm happens.
 reset_rc2_state
+# Redirect the two real paths so this case is independent of host files.
+legacy_copy="$RC2_ROOT/scripts/legacy-retry.sh"
+sed -e "s|^    local installed_script=.*|    local installed_script=\"$SANDBOX/legacy-worker\"|" \
+    -e "s|^    local service_file=.*|    local service_file=\"$SANDBOX/legacy-unit\"|" \
+    "$RC2_BIN" > "$legacy_copy"
 seed_systemctl_state unit-exists enabled active
 seed_manifest_json << 'JSON'
 {
@@ -3488,7 +3493,7 @@ seed_manifest_json << 'JSON'
 JSON
 touch "$RC2_STATE_DIR/consumed"
 seed_journal 0 0 explicit-legacy-cleanup 0
-RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$legacy_copy" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "11f opt-in-retry without opt-in env"
 assert_run_contains "pending-journal" "11f journal owns despite consumed manifest and no CROS_GRAPHICS_REMOVE_UNTRACKED"
@@ -3510,6 +3515,28 @@ fi
 assert_stub_not_contains "rm -f" "11f no opt-in: preserved files must not be rm-ed"
 assert_journal_absent "11f journal cleared after successful owned apply"
 assert_provenance_exists "11f journal retry writes provenance tombstone (not cleared by uninstall success)"
+
+# 11g. The opt-in journal was written but neither file was removed.
+# A retry must reconcile the service without deleting the leftovers
+# or claiming that the requested legacy cleanup finished.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{"version":"2.0","records":[],"services":[],"groups":[]}
+JSON
+seed_journal 0 0 explicit-legacy-cleanup 0
+printf 'worker\n' > "$SANDBOX/legacy-worker"
+ln -s nonexistent "$SANDBOX/legacy-unit"
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$legacy_copy" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "11g interrupted legacy cleanup remains incomplete"
+assert_run_contains "Interrupted legacy cleanup incomplete: $SANDBOX/legacy-worker" "11g worker requires manual verification"
+assert_run_contains "Interrupted legacy cleanup incomplete: $SANDBOX/legacy-unit" "11g dangling unit requires manual verification"
+assert_run_not_contains "Graphics fix uninstalled" "11g no false success"
+assert_stub_not_contains "rm -f $SANDBOX/legacy-" "11g retry preserves ambiguous files"
+assert_stub_contains "systemctl disable chell-cdclk-fix.service" "11g reconcile journaled service"
+assert_journal_absent "11g service reconciliation completed"
+assert_provenance_exists "11g provenance remains"
 
 # ---------------------------------------------------------------------------
 # 12. R2 (round 3 finding 2): symlink-safe atomic writes + backup
@@ -3621,28 +3648,65 @@ if [ "$pending_plain_mv_count" -eq 0 ]; then
 else
     fail "Stage 3 expected 0 plain pending mv call sites, got $pending_plain_mv_count"
 fi
-# Runner probes (Stage 3 fixer): the capture, journal-read and
-# retained-records sudo runners must confirm existence via test -L
-# as well as test -e, so a dangling symlink in a root-owned 0700 dir
-# selects sudo python3 (where lstat/isfile classify it corrupt)
-# instead of falling back to a direct python3 that cannot prove
-# absence on EACCES. Exactly the 3 code call sites; comment lines are
-# excluded from the count.
-runner_l_probe_count="$(grep -F 'sudo -n test -L' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
-if [ "$runner_l_probe_count" -eq 3 ]; then
-    ok
+# Root-only directories hide both absent and present recovery files.
+# Simulate privileged access in a subshell, restoring permissions before
+# leaving. No real sudo, systemctl, or installed paths are used here.
+if [ "$(id -u)" -ne 0 ]; then
+    hidden_dir="$SANDBOX/hidden-manifest"
+    mkdir -p "$hidden_dir"
+    sed '/^# Parse CLI arguments/,$d' "$RC2_BIN" > "$RC2_ROOT/scripts/recovery-helpers.sh"
+    if (
+        set +e
+        export CROS_ENABLEMENT_MANIFEST_DIR="$hidden_dir"
+        # shellcheck disable=SC1091
+        source "$RC2_ROOT/scripts/recovery-helpers.sh"
+        set +e
+        sudo() {
+            local status=0
+            if [ "${1:-}" = "-n" ]; then shift; fi
+            case "$1" in
+                true) return 0 ;;
+                python3 | rm) ;;
+                *) return 1 ;;
+            esac
+            if [ "$1" = rm ] && [ "${LEAVE_MARKER:-0}" = 1 ]; then
+                return 0
+            fi
+            chmod 700 "$hidden_dir" || return 1
+            "$@" || status=$?
+            chmod 000 "$hidden_dir" || return 1
+            return "$status"
+        }
+        touch "$(graphics_pending_regen_file)" "$(graphics_uninstall_provenance_file)"
+        chmod 000 "$hidden_dir"
+        graphics_check_uninstall_journal || exit 1
+        graphics_uninstall_provenance_exists || exit 2
+        graphics_pending_regen_exists || exit 3
+        graphics_pending_regen_clear
+        if graphics_pending_regen_exists; then exit 4; fi
+        chmod 700 "$hidden_dir"
+        ln -s missing "$(graphics_pending_service_state_file)"
+        chmod 000 "$hidden_dir"
+        if graphics_check_uninstall_journal; then exit 5; fi
+        if LEAVE_MARKER=1 CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 graphics_check_uninstall_journal; then exit 6; fi
+        CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1 graphics_check_uninstall_journal || exit 7
+        if graphics_pending_service_state_exists; then exit 8; fi
+        exit 0
+    ) > "$SANDBOX/hidden.log" 2>&1; then
+        ok
+    else
+        fail "hidden recovery files (step $?): $(cat "$SANDBOX/hidden.log")"
+    fi
+    chmod 700 "$hidden_dir"
 else
-    fail "Stage 3 expected 3 sudo -n test -L runner probes (capture + journal read + retained records), got $runner_l_probe_count"
+    echo "SKIP: hidden recovery files (root bypasses DAC)"
 fi
-# Lstat guards (round 7): capture, detector and journal readers must
-# prove absence via the lstat try (FileNotFoundError only), never via
-# a lexists-style check that folds EACCES to absent. Exactly the 3
-# python try-lines; comment lines are excluded from the count.
+# Capture, detector, journal and marker probes must still use lstat.
 lstat_count="$(grep -F 'os.lstat' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
-if [ "$lstat_count" -eq 3 ]; then
+if [ "$lstat_count" -ge 4 ]; then
     ok
 else
-    fail "round 7 expected 3 lstat guards (capture + detector + journal read), got $lstat_count"
+    fail "expected lstat guards for all four recovery readers, got $lstat_count"
 fi
 postcheck_count="$(grep -c 'not a regular file after atomic replace' "$GRAPHICS_SCRIPT")"
 if [ "$postcheck_count" -eq 2 ]; then

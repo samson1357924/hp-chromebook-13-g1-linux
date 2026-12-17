@@ -330,6 +330,58 @@ graphics_manifest_file() {
     printf '%s\n' "${MANIFEST_FILE:-${MANIFEST_DIR:-${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}}/install-manifest.json}"
 }
 
+# Only an lstat ENOENT proves that a recovery file is absent. A
+# permission-hidden entry must still gate legacy cleanup and install.
+# 0 absent, 1 present (including dangling links), 2 unverifiable.
+graphics_path_absent() {
+    local path="$1" result="" probe='
+import os, sys
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print("absent")
+except OSError:
+    sys.exit(1)
+else:
+    print("present")
+'
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        return 1
+    fi
+    if ! result="$(python3 -c "$probe" "$path" 2> /dev/null)"; then
+        [ "${DRY_RUN:-0}" != "1" ] && [ "${2:-}" != "direct" ] || return 2
+        result="$(sudo -n python3 -c "$probe" "$path" 2> /dev/null)" || return 2
+    fi
+    case "$result" in
+        absent) return 0 ;;
+        present) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# A hidden file and a truly absent file in an unsearchable directory
+# both require a privileged reader. Never infer absence from sudo's
+# exit status. Keep dry-run local and free of sudo calls.
+graphics_state_reader() {
+    local file="$1"
+    shift
+    if [ ! -r "$file" ] && [ "${DRY_RUN:-0}" != "1" ] \
+        && ! graphics_path_absent "$file" direct && sudo -n true 2> /dev/null; then
+        sudo -n python3 - "$file" "$@"
+    else
+        python3 - "$file" "$@"
+    fi
+}
+
+graphics_clear_recovery_file() {
+    local file="$1"
+    graphics_path_absent "$file" && return 0
+    if rm -f "$file" 2> /dev/null && graphics_path_absent "$file"; then
+        return 0
+    fi
+    sudo rm -f "$file" && graphics_path_absent "$file"
+}
+
 # Capture the originally recorded chell-cdclk-fix.service state and
 # the unit file record from the manifest BEFORE rollback consumes
 # them (#60 P1 Stage 3). Prints key=value lines for the bash caller:
@@ -346,35 +398,11 @@ graphics_manifest_file() {
 # (was_enabled/was_active/was_existing not boolean) or the service
 # record is duplicated (more than one matching graphics
 # chell-cdclk-fix.service record).
-# Runner selection (Stage R4): direct python3 when the file is
-# readable or provably absent (manifest dir searchable and neither
-# -e nor -L matches), else `sudo python3` when passwordless sudo
-# confirms the entry exists via `test -e` OR `test -L` (the -L arm
-# covers a dangling symlink, which -e misses; mirrors
-# lib/backup.sh path_absent) -- this covers a root-owned 0700
-# manifest dir. Falls back to direct python3 when sudo cannot
-# confirm existence; the lstat guard below fails closed there
-# (ENOENT absent; PermissionError/other OSError corrupt), never
-# a silent absent on EACCES -- including a truly absent file in an
-# unsearchable dir when sudo existence tests cannot confirm it
-# (fail-closed rc3 there, never false-absent).
 graphics_capture_manifest_service_state() {
     local manifest_file="$1"
     local target_service_file="$2"
-    local manifest_dir=""
-    manifest_dir="$(dirname "$manifest_file")"
-    local -a py_runner=(python3)
-    if [ -r "$manifest_file" ]; then
-        py_runner=(python3)
-    elif [ -d "$manifest_dir" ] && [ -x "$manifest_dir" ] && [ ! -e "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
-        py_runner=(python3)
-    elif sudo -n true 2> /dev/null && { sudo -n test -e "$manifest_file" 2> /dev/null || sudo -n test -L "$manifest_file" 2> /dev/null; }; then
-        py_runner=(sudo python3)
-    else
-        py_runner=(python3)
-    fi
     local capture_rc=0
-    "${py_runner[@]}" - "$manifest_file" "$target_service_file" << 'PYEOF' || capture_rc=$?
+    graphics_state_reader "$manifest_file" "$target_service_file" << 'PYEOF' || capture_rc=$?
 import json, os, sys
 
 manifest_path, service_file = sys.argv[1], sys.argv[2]
@@ -461,7 +489,7 @@ graphics_reinsert_service_record() {
     local active="${2:-0}"
     local manifest_file=""
     manifest_file="$(graphics_manifest_file)"
-    if [ ! -f "$manifest_file" ]; then
+    if [ ! -f "$manifest_file" ] && { graphics_path_absent "$manifest_file" || ! sudo -n test -f "$manifest_file"; }; then
         return 1
     fi
     local -a py_runner=(python3)
@@ -541,7 +569,7 @@ graphics_upsert_service_record() {
     local active="${2:-0}"
     local manifest_file=""
     manifest_file="$(graphics_manifest_file)"
-    if [ ! -f "$manifest_file" ]; then
+    if [ ! -f "$manifest_file" ] && { graphics_path_absent "$manifest_file" || ! sudo -n test -f "$manifest_file"; }; then
         return 1
     fi
     local -a py_runner=(python3)
@@ -623,25 +651,12 @@ PYEOF
 # claim completion on an unverifiable manifest; the fallback direct
 # python likewise cannot prove absence in an unsearchable dir
 # (lstat EACCES -> exit 2), including a truly absent file there
-# when sudo cannot confirm existence). Runner selection copied
-# from graphics_capture_manifest_service_state above.
+# when elevated access is unavailable).
 graphics_retained_graphics_records() {
     local manifest_file=""
     manifest_file="$(graphics_manifest_file)"
-    local manifest_dir=""
-    manifest_dir="$(dirname "$manifest_file")"
-    local -a py_runner=(python3)
-    if [ -r "$manifest_file" ]; then
-        py_runner=(python3)
-    elif [ -d "$manifest_dir" ] && [ -x "$manifest_dir" ] && [ ! -e "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
-        py_runner=(python3)
-    elif sudo -n true 2> /dev/null && { sudo -n test -e "$manifest_file" 2> /dev/null || sudo -n test -L "$manifest_file" 2> /dev/null; }; then
-        py_runner=(sudo python3)
-    else
-        py_runner=(python3)
-    fi
     local retained_rc=0
-    "${py_runner[@]}" - "$manifest_file" << 'PYEOF' || retained_rc=$?
+    graphics_state_reader "$manifest_file" << 'PYEOF' || retained_rc=$?
 import json, os, sys
 
 manifest_path = sys.argv[1]
@@ -725,7 +740,7 @@ graphics_vendor_unit_present() {
 graphics_remove_service_record() {
     local manifest_file=""
     manifest_file="$(graphics_manifest_file)"
-    if [ ! -f "$manifest_file" ]; then
+    if [ ! -f "$manifest_file" ] && { graphics_path_absent "$manifest_file" || ! sudo -n test -f "$manifest_file"; }; then
         return 1
     fi
     local -a py_runner=(python3)
@@ -798,23 +813,18 @@ PYEOF
 # failing command is checked explicitly and every path returns an
 # explicit status.
 graphics_pending_regen_file() {
-    printf '%s\n' "${MANIFEST_DIR:-${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}}/graphics-regen.pending"
+    printf '%s\n' "${MANIFEST_DIR:-${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}}/graphics-${1:-regen}.pending"
 }
 
 graphics_pending_regen_exists() {
-    local pending_file
-    pending_file="$(graphics_pending_regen_file)"
-    if [ -e "$pending_file" ] || [ -L "$pending_file" ]; then
-        return 0
-    fi
-    return 1
+    ! graphics_path_absent "$(graphics_pending_regen_file "${1:-}")"
 }
 
 graphics_pending_regen_write() {
     local pending_file
     local pending_dir
     local pending_tmp
-    pending_file="$(graphics_pending_regen_file)"
+    pending_file="$(graphics_pending_regen_file "${1:-}")"
     pending_dir="$(dirname "$pending_file")"
     pending_tmp="${pending_file}.tmp.$$"
     if ! mkdir -p "$pending_dir" 2> /dev/null; then
@@ -858,7 +868,7 @@ graphics_pending_regen_write() {
             return 1
         fi
     else
-        if [ -e "$pending_tmp" ] || [ -L "$pending_tmp" ]; then
+        if ! graphics_path_absent "$pending_tmp"; then
             if ! sudo rm -f "$pending_tmp"; then
                 log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
                 return 1
@@ -887,20 +897,8 @@ graphics_pending_regen_write() {
 
 graphics_pending_regen_clear() {
     local pending_file
-    pending_file="$(graphics_pending_regen_file)"
-    if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
-        return 0
-    fi
-    if rm -f "$pending_file" 2> /dev/null; then
-        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
-            return 0
-        fi
-    fi
-    if sudo rm -f "$pending_file"; then
-        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
-            return 0
-        fi
-    fi
+    pending_file="$(graphics_pending_regen_file "${1:-}")"
+    graphics_clear_recovery_file "$pending_file" && return 0
     # Clear failure is a warning only, never fatal: the marker stays in
     # place, the caller still reports success, and a later run simply
     # re-runs regeneration idempotently before clearing again.
@@ -926,12 +924,7 @@ graphics_uninstall_provenance_file() {
 }
 
 graphics_uninstall_provenance_exists() {
-    local provenance_file
-    provenance_file="$(graphics_uninstall_provenance_file)"
-    if [ -e "$provenance_file" ] || [ -L "$provenance_file" ]; then
-        return 0
-    fi
-    return 1
+    ! graphics_path_absent "$(graphics_uninstall_provenance_file)"
 }
 
 graphics_uninstall_provenance_write() {
@@ -979,7 +972,7 @@ graphics_uninstall_provenance_write() {
             return 1
         fi
     else
-        if [ -e "$provenance_tmp" ] || [ -L "$provenance_tmp" ]; then
+        if ! graphics_path_absent "$provenance_tmp"; then
             if ! sudo rm -f "$provenance_tmp"; then
                 log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
                 return 1
@@ -1009,19 +1002,7 @@ graphics_uninstall_provenance_write() {
 graphics_uninstall_provenance_clear() {
     local provenance_file
     provenance_file="$(graphics_uninstall_provenance_file)"
-    if [ ! -e "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
-        return 0
-    fi
-    if rm -f "$provenance_file" 2> /dev/null; then
-        if [ ! -e "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
-            return 0
-        fi
-    fi
-    if sudo rm -f "$provenance_file"; then
-        if [ ! -e "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
-            return 0
-        fi
-    fi
+    graphics_clear_recovery_file "$provenance_file" && return 0
     # Clear failure is a warning only, never fatal: the tombstone stays
     # in place, so legacy cleanup stays ineligible until a later fully
     # successful install clears it. (No guidance here suggests removing
@@ -1055,12 +1036,7 @@ graphics_pending_service_state_file() {
 }
 
 graphics_pending_service_state_exists() {
-    local pending_file
-    pending_file="$(graphics_pending_service_state_file)"
-    if [ -e "$pending_file" ] || [ -L "$pending_file" ]; then
-        return 0
-    fi
-    return 1
+    ! graphics_path_absent "$(graphics_pending_service_state_file)"
 }
 
 graphics_pending_service_state_write() {
@@ -1159,7 +1135,7 @@ graphics_pending_service_state_write() {
             return 1
         fi
     else
-        if [ -e "$pending_tmp" ] || [ -L "$pending_tmp" ]; then
+        if ! graphics_path_absent "$pending_tmp"; then
             if ! sudo rm -f "$pending_tmp"; then
                 log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
                 return 1
@@ -1188,35 +1164,16 @@ graphics_pending_service_state_write() {
 
 graphics_pending_service_state_read() {
     local pending_file
-    local pending_dir
     pending_file="$(graphics_pending_service_state_file)"
-    pending_dir="$(dirname "$pending_file")"
-    # Same runner selection as graphics_capture_manifest_service_state:
-    # direct python when the file is readable or provably absent, else
-    # sudo python3 when sudo confirms the entry exists via `test -e`
-    # OR `test -L` (root-owned 0700 manifest dir; the -L arm covers a
-    # dangling symlink, which -e misses), falling back to direct
-    # python. The lstat guard fails closed on that fallback (ENOENT
-    # absent rc 1; PermissionError/other OSError malformed rc 2).
-    local -a py_runner=(python3)
-    if [ -r "$pending_file" ]; then
-        py_runner=(python3)
-    elif [ -d "$pending_dir" ] && [ -x "$pending_dir" ] && [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
-        py_runner=(python3)
-    elif sudo -n true 2> /dev/null && { sudo -n test -e "$pending_file" 2> /dev/null || sudo -n test -L "$pending_file" 2> /dev/null; }; then
-        py_runner=(sudo python3)
-    else
-        py_runner=(python3)
-    fi
     local read_rc=0
-    "${py_runner[@]}" - "$pending_file" << 'PYEOF' || read_rc=$?
+    graphics_state_reader "$pending_file" << 'PYEOF' || read_rc=$?
 import json, os, sys
 
 pending_path = sys.argv[1]
 try:
     os.lstat(pending_path)
 except FileNotFoundError:
-    sys.exit(1)
+    sys.exit(42)  # reserved for proven absence; sudo failures can return 1
 except OSError:
     sys.exit(2)
 if not os.path.isfile(pending_path):
@@ -1247,25 +1204,17 @@ print(f"desired_active={1 if state['desired_active'] else 0}")
 print(f"source={state['source']}")
 print(f"sanitize_delete={1 if state['sanitize_delete'] else 0}")
 PYEOF
-    return "$read_rc"
+    case "$read_rc" in
+        0) return 0 ;;
+        42) return 1 ;;
+        *) return 2 ;;
+    esac
 }
 
 graphics_pending_service_state_clear() {
     local pending_file
     pending_file="$(graphics_pending_service_state_file)"
-    if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
-        return 0
-    fi
-    if rm -f "$pending_file" 2> /dev/null; then
-        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
-            return 0
-        fi
-    fi
-    if sudo rm -f "$pending_file"; then
-        if [ ! -e "$pending_file" ] && [ ! -L "$pending_file" ]; then
-            return 0
-        fi
-    fi
+    graphics_clear_recovery_file "$pending_file" && return 0
     # Clear failure is a warning only: recovery is at-least-once. A kill
     # after a successful post-apply start but before this clear makes the
     # retry re-run the quiesce stop plus the oneshot start; only the final
@@ -1348,6 +1297,31 @@ graphics_regenerate_grub() {
     fi
     log_warn "GRUB regeneration unsupported: neither update-grub nor grub-mkconfig found; regenerate the bootloader configuration manually if this system uses GRUB."
     return 0
+}
+
+# Return 0 only when the modprobe target belongs to graphics.
+graphics_modprobe_tracked() {
+    local target="${CROS_GRAPHICS_MODPROBE_CONF:-/etc/modprobe.d/99-hp-chell-power.conf}"
+    local rc=0
+    manifest_has_target "$target" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    # Older standalone test stubs do not export the shared helper.
+    if [ "$(type -t manifest_python)" != function ] || [ -z "${_MANIFEST_PY_HELPERS:-}" ]; then
+        return 0
+    fi
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+data = load_or_exit(sys.argv[1])
+key = _target_key_safe(sys.argv[2])
+if key is None:
+    sys.exit(2)
+for rec in data.get("records", []):
+    if isinstance(rec, dict) and isinstance(rec.get("target"), str) and _target_key_safe(rec["target"]) == key:
+        owners = rec.get("components", [])
+        if not isinstance(owners, list) or any(not isinstance(owner, str) for owner in owners):
+            sys.exit(2)
+        sys.exit(0 if rec.get("component") == "graphics" or "graphics" in owners else 1)
+sys.exit(1)
+' "$MANIFEST_FILE" "$target"
 }
 
 graphics_regenerate_initramfs() {
@@ -1447,7 +1421,7 @@ cycle_dpms() {
 
     cur_clk="$(get_cdclk_khz)"
     if [ -n "$cur_clk" ] && [ "$cur_clk" -ge 400000 ] 2> /dev/null; then
-        log_success "CDCLK successfully raised to ${cur_clk} kHz (>= 450 MHz required for 3200x1800)."
+        log_success "CDCLK successfully raised to ${cur_clk} kHz (>= 400 MHz threshold)."
     else
         log_warn "CDCLK is currently ${cur_clk} kHz."
     fi
@@ -1771,22 +1745,27 @@ uninstall_graphics() {
         # worker/unit files are preserved by default in every preview
         # branch (never-rm-on-miss, #60 P1).
         local pending_regen=0
-        if graphics_pending_regen_exists; then
+        if graphics_pending_regen_exists || graphics_pending_regen_exists initramfs-regen; then
             pending_regen=1
         fi
         if [ "$(type -t manifest_has_target 2> /dev/null)" = "function" ]; then
             local worker_rc=0
             local unit_rc=0
             local grub_rc=0
+            local modprobe_rc=0
             manifest_has_target "$installed_script" || worker_rc=$?
             manifest_has_target "$service_file" || unit_rc=$?
             manifest_has_target "$grub_file" || grub_rc=$?
-            if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ]; then
+            graphics_modprobe_tracked || modprobe_rc=$?
+            if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ] || [ "$modprobe_rc" -gt 1 ]; then
                 log_warn "manifest tracked status unknown (manifest corrupt/unreadable; manifest_has_target rc worker=$worker_rc unit=$unit_rc grub=$grub_rc); a real uninstall would abort before rollback/removal/regeneration"
                 log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix -- ownership unknown here, so no removal is claimed in this preview"
                 log_dryrun "Would regenerate GRUB/boot configuration only if $grub_file is proven tracked -- ownership unknown here, so no regeneration is claimed in this preview"
             elif [ "$grub_rc" -eq 0 ]; then
                 log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) after restoring $grub_file"
+                log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
+            elif [ "$modprobe_rc" -eq 0 ]; then
+                log_dryrun "Would regenerate initramfs after restoring tracked modprobe settings"
                 log_dryrun "Would preserve untracked $installed_script and $service_file $dryrun_preserve_suffix"
             elif [ "$pending_regen" = "1" ]; then
                 log_dryrun "Would regenerate GRUB/boot configuration (update-grub/grub-mkconfig and update-initramfs -u) for pending regeneration from an earlier failed run"
@@ -1895,7 +1874,7 @@ uninstall_graphics() {
         provenance_preexists=1
     fi
     local pending_regen_preexists=0
-    if graphics_pending_regen_exists; then
+    if graphics_pending_regen_exists || graphics_pending_regen_exists initramfs-regen; then
         pending_regen_preexists=1
     fi
 
@@ -1926,16 +1905,20 @@ uninstall_graphics() {
     local worker_rc=0
     local unit_rc=0
     local grub_rc=0
+    local modprobe_rc=0
     manifest_has_target "$installed_script" || worker_rc=$?
     manifest_has_target "$service_file" || unit_rc=$?
     manifest_has_target "$grub_file" || grub_rc=$?
-    if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ]; then
+    graphics_modprobe_tracked || modprobe_rc=$?
+    if [ "$worker_rc" -gt 1 ] || [ "$unit_rc" -gt 1 ] || [ "$grub_rc" -gt 1 ] || [ "$modprobe_rc" -gt 1 ]; then
         log_error "manifest corrupt/unreadable (manifest_has_target rc worker=$worker_rc unit=$unit_rc grub=$grub_rc); cannot determine ownership, aborting uninstall before rollback/removal/regeneration. Fix the manifest and re-run --uninstall."
         return 1
     fi
     local worker_tracked=0
     local unit_tracked=0
     local grub_tracked=0
+    local modprobe_tracked=0
+    [ "$modprobe_rc" -eq 0 ] && modprobe_tracked=1
     if [ "$worker_rc" -eq 0 ]; then
         worker_tracked=1
     fi
@@ -1980,6 +1963,9 @@ uninstall_graphics() {
     # closed before disable/rollback if the marker cannot be recorded.
     if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
         graphics_pending_regen_write || return 1
+    fi
+    if [ "$modprobe_tracked" = "1" ] || graphics_pending_regen_exists initramfs-regen; then
+        graphics_pending_regen_write initramfs-regen || return 1
     fi
 
     # Pre-capture the ORIGINAL service/unit state from the manifest
@@ -2416,6 +2402,19 @@ uninstall_graphics() {
         fi
     fi
 
+    # The journal proves a legacy cleanup was requested before an
+    # interruption, not that the current files are safe to delete.
+    # Reconcile the service below, but report any unfinished file work.
+    if [ "$journal_source" = "explicit-legacy-cleanup" ]; then
+        local leftover
+        for leftover in "$installed_script" "$service_file"; do
+            if ! graphics_path_absent "$leftover"; then
+                log_error "Interrupted legacy cleanup incomplete: $leftover remains or its absence cannot be verified. Check the file manually and remove it only if it is an installer leftover."
+                rc=1
+            fi
+        done
+    fi
+
     # Reload units (restored/removed unit files). Daemon-reload is
     # checked separately: the post-apply start/stop below is gated on
     # it (the loaded definition must be the restored unit), while
@@ -2612,7 +2611,7 @@ uninstall_graphics() {
     else
         log_warn "no captured original service state for chell-cdclk-fix.service; no positive ownership (no service record, no fresh-install unit record, no eligible legacy-cleanup opt-in on this invocation), so the service was not stopped or disabled; leaving enablement/state as-is - verify manually with 'systemctl is-enabled/is-active chell-cdclk-fix.service' and restore manually if needed."
     fi
-    if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
+    if graphics_pending_regen_exists; then
         local regen_rc=0
         graphics_regenerate_boot_config || regen_rc=$?
         # Clear the marker only on wrapper rc 0, independent of the
@@ -2623,6 +2622,15 @@ uninstall_graphics() {
         # the warning already told the user to regenerate manually.
         if [ "$regen_rc" -eq 0 ]; then
             graphics_pending_regen_clear
+            if graphics_pending_regen_exists initramfs-regen; then
+                graphics_pending_regen_clear initramfs-regen
+            fi
+        else
+            rc=1
+        fi
+    elif graphics_pending_regen_exists initramfs-regen; then
+        if graphics_regenerate_initramfs; then
+            graphics_pending_regen_clear initramfs-regen
         else
             rc=1
         fi
@@ -2804,7 +2812,7 @@ echo "Driver now: $(readlink /sys/class/drm/card*/device/driver 2>&1 | head -1 |
 
 cdclk_khz="$(get_cdclk_khz)"
 if [ -n "$cdclk_khz" ] && [ "$cdclk_khz" -gt 0 ] 2> /dev/null; then
-    echo "Current CDCLK: ${cdclk_khz} kHz (Required: >= 361310 kHz / 450 MHz)"
+    echo "Current CDCLK: ${cdclk_khz} kHz (DPMS cycle threshold: 400 MHz)"
 fi
 
 # 1. Check and fix nomodeset
@@ -2870,12 +2878,10 @@ if [ "$needs_regen" = "1" ]; then
             # graphics_regenerate_* says it was NOT regenerated and
             # how to recover. The marker persists on failure. No tool
             # at all warns (unsupported, rc 0).
-            graphics_regenerate_boot_config || exit 1
-            graphics_pending_regen_clear
             if [ "$has_nomodeset" = "1" ]; then
-                log_success "Removed nomodeset from GRUB."
+                log_info "Removed nomodeset from GRUB; regeneration will run after modprobe configuration."
             else
-                log_success "GRUB/boot configuration regenerated (pending regeneration completed)."
+                log_info "Pending regeneration will run after modprobe configuration."
             fi
         else
             if graphics_pending_regen_exists; then
@@ -2904,6 +2910,8 @@ if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /de
             log_error "Failed to back up/record $MODPROBE_CONF in the manifest; aborting before installing the i915 tuning config."
             exit 1
         fi
+        # Persist the retry obligation before changing initramfs input.
+        graphics_pending_regen_write initramfs-regen || exit 1
         # Prefer source file if present, else embedded fallback. The
         # atomic helpers create the destination directory themselves.
         if [ -f "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" ]; then
@@ -2927,9 +2935,27 @@ CONF_EOF
     fi
 fi
 
+# Regenerate after all boot and modprobe inputs have been installed.
+if [ "${DRY_RUN:-0}" != "1" ]; then
+    if graphics_pending_regen_exists; then
+        if [ ! -f "$GRUB_FILE" ]; then
+            log_error "Pending GRUB regeneration requires $GRUB_FILE; restore it and retry."
+            exit 1
+        fi
+        graphics_regenerate_boot_config || exit 1
+        graphics_pending_regen_clear
+        if graphics_pending_regen_exists initramfs-regen; then
+            graphics_pending_regen_clear initramfs-regen
+        fi
+    elif graphics_pending_regen_exists initramfs-regen; then
+        graphics_regenerate_initramfs || exit 1
+        graphics_pending_regen_clear initramfs-regen
+    fi
+fi
+
 # 3. Check CDCLK frequency status
 if [ -n "$cdclk_khz" ] && [ "$cdclk_khz" -lt 400000 ] 2> /dev/null; then
-    log_warn "CDCLK is ${cdclk_khz} kHz (< 450 MHz target). Triggering DPMS cycle..."
+    log_warn "CDCLK is ${cdclk_khz} kHz (< 400 MHz threshold). Triggering DPMS cycle..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would trigger DPMS cycle (skipped in dry-run)"
     else

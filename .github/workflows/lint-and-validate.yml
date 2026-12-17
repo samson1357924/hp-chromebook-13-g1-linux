@@ -83,6 +83,8 @@ jobs:
 
       - name: Run Graphics Installed-Layout Test
         run: bash tests/graphics-installed-test.sh
+      - name: Run graphics regeneration test
+        run: bash tests/graphics-regen-test.sh
 
   hardware-configs:
     name: Validate hwdb, udev & keyd
