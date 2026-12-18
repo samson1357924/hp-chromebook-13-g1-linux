@@ -76,6 +76,12 @@ if [ -n "${STUB_SUDO_FAIL_PATTERN:-}" ]; then
     esac
 fi
 case "$*" in
+    "mktemp -- $CROS_ENABLEMENT_MANIFEST_DIR/.graphics-uninstall-pending.XXXXXX")
+        # As with tee and mv, simulate only. The rollback container
+        # exercises actual atomic marker writes and read-back.
+        printf '%s\n' "$CROS_ENABLEMENT_MANIFEST_DIR/.graphics-uninstall-pending.stub"
+        exit 0
+        ;;
     systemctl*)
         # Delegate systemctl verbs to the stateful systemctl stub
         # (section 9) so fail-<verb>/unit-exists state-file semantics
@@ -170,6 +176,14 @@ fi
 verb="${1:-}"
 unit="${2:-}"
 case "$verb" in
+    show)
+        case "$2" in
+            --property=UnitPath) echo /usr/lib/systemd/system ;;
+            --property=FragmentPath) echo FragmentPath= ;;
+            *) exit 1 ;;
+        esac
+        exit 0
+        ;;
     cat)
         if [ -f "$STATE_DIR/unit-exists" ]; then
             exit 0
@@ -857,6 +871,9 @@ if isinstance(data, dict):
         r for r in data.get("records", [])
         if not (isinstance(r, dict) and r.get("component") == "graphics" and r.get("target") not in retain_targets)
     ]
+    for record in data["records"]:
+        if isinstance(record, dict) and record.get("component") != "graphics" and "graphics" in record.get("components", []) and record.get("target") not in retain_targets:
+            record["components"].remove("graphics")
     tmp = mp + ".tmp"
     with open(tmp, "w") as f:
         if corrupt_after:
@@ -874,6 +891,10 @@ PYEOF
         kill -9 $$
     fi
     return "$rollback_rc"
+}
+register_dependency_if_tracked() {
+    [ "$2" = graphics ] || return 2
+    manifest_has_target "$1"
 }
 backup_file_manifest_aware() {
     # Model the real lib: record the target via manifest_add_entry
@@ -975,6 +996,22 @@ systemctl_query_state() {
         esac
     fi
 }
+manifest_service_record_state() {
+    python3 - "$MANIFEST_FILE" "$1" "$2" << 'PYEOF'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1]))
+    matches = [s for s in data.get("services", []) if isinstance(s, dict)
+               and s.get("name") == sys.argv[2] and s.get("component") == sys.argv[3]]
+    if not matches:
+        sys.exit(1)
+    if len(matches) != 1 or any(type(matches[0].get(k)) is not bool for k in ("was_enabled", "was_active")):
+        sys.exit(2)
+except Exception:
+    sys.exit(2)
+PYEOF
+}
+manifest_unit_teardown_state() { return 1; }
 manifest_add_service() {
     # Faithful strict semantics of the merged lib (section 14),
     # with one deliberate injection deviation: ADD_SERVICE_RC, when
@@ -2063,8 +2100,7 @@ assert_pending_marker_absent "9f fresh-install-default uninstall"
 
 # 9g Malformed service record aborts capture (extra): was_enabled is
 #    a string, not a boolean (exit 4). Abort before rollback and
-#    before any systemctl/sudo call; the marker written just before
-#    capture persists.
+#    before any systemctl/sudo call or retry marker write.
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
 seed_manifest_json << 'JSON'
@@ -2087,7 +2123,7 @@ assert_run_contains "malformed" "9g malformed record wording"
 assert_run_contains "aborting before rollback" "9g malformed record abort wording"
 assert_rollback_absent "9g malformed record must abort before rollback"
 assert_stub_absent "9g malformed record must abort before any systemctl/sudo call"
-assert_pending_marker_exists "9g marker written before capture persists on capture abort"
+assert_pending_marker_absent "9g capture abort precedes marker write"
 assert_journal_absent "9g capture abort happens before derivation/journal write"
 
 # 9h Unparseable manifest aborts capture (extra, exit 3): the stub

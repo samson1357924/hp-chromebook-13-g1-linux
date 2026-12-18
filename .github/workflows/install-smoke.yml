@@ -430,6 +430,14 @@ jobs:
               exit 1
           fi
           case "$verb" in
+              show)
+                  case "$*" in
+                      *--property=UnitPath*) echo "/etc/systemd/system /usr/lib/systemd/system /lib/systemd/system" ;;
+                      *--property=LoadState*) if [ -e "$DISK" ]; then echo loaded; else echo not-found; fi ;;
+                      *--property=FragmentPath*) echo "FragmentPath=$DISK" ;;
+                      *) echo "FragmentPath=$DISK" ;;
+                  esac
+                  ;;
               cat)
                   # A masked unit is a symlink to /dev/null. Real
                   # `systemctl cat` reports the mask with rc 0 instead

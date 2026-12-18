@@ -10,7 +10,8 @@ export sandbox root
 python3 - "$root/scripts/fix-graphics.sh" "$sandbox/flow" << 'PY'
 import sys
 s = open(sys.argv[1]).read()
-s = s[s.index('# 1. Check and fix nomodeset'):s.index('# 3. Check CDCLK frequency status')]
+start = '# Register or deploy the shared power/graphics configuration' if '# Register or deploy the shared power/graphics configuration' in s else '# 1. Check and fix nomodeset'
+s = s[s.index(start):s.index('# 3. Check CDCLK frequency status')]
 s = s.replace('GRUB_FILE="/etc/default/grub"', 'GRUB_FILE="$sandbox/grub"')
 open(sys.argv[2], 'w').write(s)
 PY
@@ -19,6 +20,8 @@ cat > "$sandbox/run" << 'SH'
 set -e
 ROOT_DIR="$root"
 MODPROBE_CONF="$sandbox/modprobe"
+GRUB_FILE="$sandbox/grub"
+CMDLINE_FILE="$sandbox/cmdline"
 DRY_RUN=0
 log_info() { :; }
 log_success() { :; }
@@ -28,6 +31,7 @@ graphics_pending_regen_exists() { test -e "$sandbox/pending-${1:-regen}"; }
 graphics_pending_regen_write() { touch "$sandbox/pending-${1:-regen}"; }
 graphics_pending_regen_clear() { rm -f "$sandbox/pending-${1:-regen}"; }
 graphics_backup_checked() { :; }
+register_dependency_if_tracked() { return 1; }
 graphics_refuse_nonregular() { :; }
 graphics_atomic_install_file() { cp "$1" "$2"; }
 graphics_atomic_write_file() { cat > "$1"; }
@@ -80,6 +84,7 @@ export PATH="$sandbox/bin:$PATH"
 export CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest"
 export CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups"
 export CROS_GRAPHICS_MODPROBE_CONF="$sandbox/modprobe"
+MODPROBE_CONF="$CROS_GRAPHICS_MODPROBE_CONF"
 # Source the library plus just the function under test.
 source "$root/lib/backup.sh"
 python3 - "$root/scripts/fix-graphics.sh" "$sandbox/tracked" << 'PYCODE'

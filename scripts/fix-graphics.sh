@@ -10,6 +10,13 @@ source "$ROOT_DIR/lib/logger.sh" 2> /dev/null || true
 # shellcheck source=../lib/backup.sh
 source "$ROOT_DIR/lib/backup.sh" 2> /dev/null || true
 
+GRUB_FILE="${CROS_ENABLEMENT_GRUB_FILE:-/etc/default/grub}"
+CMDLINE_FILE="${CROS_ENABLEMENT_CMDLINE_FILE:-/proc/cmdline}"
+CDCLK_SERVICE_FILE="${CROS_ENABLEMENT_CDCLK_SERVICE_FILE:-/etc/systemd/system/chell-cdclk-fix.service}"
+CDCLK_SCRIPT_FILE="${CROS_ENABLEMENT_CDCLK_SCRIPT_FILE:-/usr/local/bin/chell-cdclk-fix.sh}"
+MODPROBE_CONF="${CROS_GRAPHICS_MODPROBE_CONF:-${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENABLEMENT_MODPROBE_TARGET:-/etc/modprobe.d/99-hp-chell-power.conf}}}"
+export CHELL_SHARED_MODPROBE_TARGET="$MODPROBE_CONF"
+
 # Resolve syscheck with the same fallback as scripts/c640-ec-control.sh:
 # repo checkout ($ROOT_DIR/lib) first, then the installed layout
 # (/usr/local/lib/c640-ec). Each candidate is considered on syscheck.sh
@@ -98,7 +105,7 @@ graphics_require_backup_libs() {
     local context="${1:-mutate the system}"
     local missing=""
     local fn
-    for fn in backup_file_manifest_aware manifest_has_target manifest_add_entry manifest_add_service systemctl_query_state rollback_component; do
+    for fn in backup_file_manifest_aware manifest_has_target manifest_add_entry manifest_add_service manifest_service_record_state manifest_unit_teardown_state systemctl_query_state rollback_component; do
         if [ "$(type -t "$fn" 2> /dev/null)" != "function" ]; then
             missing="$missing $fn"
         fi
@@ -450,11 +457,12 @@ unit_record = 0
 unit_existing = 0
 for rec in records:
     if isinstance(rec, dict) and rec.get("target") == service_file:
+        if unit_record or rec.get("component") != "graphics" or rec.get("components", []) not in ([], ["graphics"]):
+            sys.exit(4)
         if type(rec.get("was_existing")) is not bool:
             sys.exit(4)
         unit_record = 1
         unit_existing = 1 if rec["was_existing"] else 0
-        break
 print(f"svc_record={svc_record}")
 if svc_record:
     print(f"svc_was_enabled={svc_enabled}")
@@ -681,7 +689,12 @@ if not isinstance(records, list):
 seen = set()
 targets = []
 for rec in records:
-    if not isinstance(rec, dict) or rec.get("component") != "graphics":
+    if not isinstance(rec, dict):
+        sys.exit(2)
+    owners = rec.get("components", [])
+    if not isinstance(owners, list) or any(not isinstance(owner, str) for owner in owners):
+        sys.exit(2)
+    if rec.get("component") != "graphics" and "graphics" not in owners:
         continue
     target = rec.get("target")
     if not isinstance(target, str) or not target:
@@ -801,7 +814,7 @@ PYEOF
 }
 
 # Pending-regeneration marker (#60 P1): install/uninstall edit or
-# restore /etc/default/grub and then regenerate the boot configuration.
+# restore "$GRUB_FILE" and then regenerate the boot configuration.
 # If regeneration fails, that failure must not be forgotten on the next
 # run just because rollback consumed the manifest records (uninstall)
 # or nomodeset is no longer present in /proc/cmdline|grub (install).
@@ -1301,7 +1314,7 @@ graphics_regenerate_grub() {
 
 # Return 0 only when the modprobe target belongs to graphics.
 graphics_modprobe_tracked() {
-    local target="${CROS_GRAPHICS_MODPROBE_CONF:-/etc/modprobe.d/99-hp-chell-power.conf}"
+    local target="$MODPROBE_CONF"
     local rc=0
     manifest_has_target "$target" || rc=$?
     [ "$rc" -eq 0 ] || return "$rc"
@@ -1433,8 +1446,8 @@ install_autofix_service() {
     # --allow-unverified or DRY_RUN. Missing helper fails closed.
     graphics_require_mutation_allowed || return 1
     log_section "Installing Chell CDCLK Auto-Fix Service"
-    local service_file="/etc/systemd/system/chell-cdclk-fix.service"
-    local installed_script="/usr/local/bin/chell-cdclk-fix.sh"
+    local service_file="$CDCLK_SERVICE_FILE"
+    local installed_script="$CDCLK_SCRIPT_FILE"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         # Stage A (round 4 finding 1): preview the pending-uninstall
@@ -1610,6 +1623,7 @@ install_autofix_service() {
     if [ "$cap_svc_record" = "1" ]; then
         log_info "chell-cdclk-fix.service baseline already recorded; not re-snapshotting on refresh"
     elif [ "$cap_svc_record" = "0" ] && [ "$cap_unit_record" = "1" ] && [ "$cap_unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
+        graphics_require_unique_unit || return 1
         # Legacy-proven only: a pre-existing fresh-install unit
         # record (was_existing=0, captured before this run's unit
         # backup) with no service record and no vendor unit proves
@@ -1632,6 +1646,10 @@ install_autofix_service() {
     # manifest is untouched by this call.
     if ! manifest_add_service "chell-cdclk-fix.service" "graphics"; then
         log_error "Failed to record chell-cdclk-fix.service state in the manifest; aborting before writing worker/unit; no new baseline written by this call (any pre-existing or legacy-proven record is untouched)."
+        return 1
+    fi
+    if ! manifest_service_record_state "chell-cdclk-fix.service" "graphics"; then
+        log_error "Cannot verify the saved chell-cdclk-fix.service baseline; refusing to deploy or enable without a valid service record."
         return 1
     fi
     # Install a portable copy so the service does not depend on the git checkout path.
@@ -1708,11 +1726,94 @@ SERVICE_EOF
     return 0
 }
 
+write_pending_uninstall_marker() {
+    # $1=pending marker path $2=content — write a unique same-directory
+    # temp, set mode 0644, then atomically rename over the marker. On any
+    # failure the temp is removed and the previous marker is left intact.
+    local marker="$1" content="$2"
+    local marker_dir tmp="" rc=0
+    if [ -z "${MANIFEST_DIR:-}" ]; then
+        return 1
+    fi
+    marker_dir="${marker%/*}"
+    [ -n "$marker_dir" ] || marker_dir="."
+    sudo mkdir -p "$MANIFEST_DIR" 2> /dev/null || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        tmp="$(sudo mktemp -- "$marker_dir/.graphics-uninstall-pending.XXXXXX" 2> /dev/null)" || rc=$?
+    fi
+    if [ "$rc" -eq 0 ] && [ -z "$tmp" ]; then
+        rc=1
+    fi
+    if [ "$rc" -eq 0 ]; then
+        printf '%s\n' "$content" | sudo tee -- "$tmp" > /dev/null 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        sudo chmod 0644 -- "$tmp" 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -eq 0 ]; then
+        sudo mv -fT -- "$tmp" "$marker" > /dev/null 2> /dev/null || rc=$?
+    fi
+    if [ "$rc" -ne 0 ] && [ -n "$tmp" ]; then
+        sudo rm -f -- "$tmp" 2> /dev/null || true
+    fi
+    return "$rc"
+}
+
+graphics_require_unique_unit() {
+    local unit=chell-cdclk-fix.service
+    # A local unit may shadow a pre-existing service of the same name.
+    # Without a baseline we cannot undo a stop/disable by name.
+    local -a unit_dirs=(
+        /etc/systemd/system.control /run/systemd/system.control
+        /run/systemd/transient /run/systemd/generator.early
+        /etc/systemd/system.attached /run/systemd/system /run/systemd/system.attached
+        /run/systemd/generator /usr/local/lib/systemd/system
+        /usr/lib/systemd/system /lib/systemd/system /run/systemd/generator.late
+    )
+    if [ -n "${CROS_GRAPHICS_VENDOR_UNIT_DIRS:-}" ]; then
+        read -r -a unit_dirs <<< "$CROS_GRAPHICS_VENDOR_UNIT_DIRS"
+    fi
+    local paths fragment directory
+    local -a manager_dirs
+    if ! paths="$(timeout 10 systemctl show --property=UnitPath --value)" \
+        || [[ "$paths" != /* || "$paths" == *$'\n'* || "$paths" == *\\* ]] \
+        || ! fragment="$(timeout 10 systemctl show --property=FragmentPath --all "$unit")" \
+        || [[ "$fragment" != "FragmentPath=$CDCLK_SERVICE_FILE" && "$fragment" != "FragmentPath=" ]]; then
+        log_error "Cannot verify UnitPath or FragmentPath for $unit. Leaving service state and files intact."
+        return 1
+    fi
+    read -r -a manager_dirs <<< "$paths"
+    for directory in "${manager_dirs[@]}"; do
+        if [[ "$directory" != /* ]]; then
+            log_error "Cannot interpret systemd UnitPath. Leaving $unit intact."
+            return 1
+        fi
+        [ "$directory" = "${CDCLK_SERVICE_FILE%/*}" ] || unit_dirs+=("$directory")
+    done
+    if ! sudo python3 - "$unit" "${unit_dirs[@]}" << 'PY'; then
+import os, sys
+for directory in sys.argv[2:]:
+    path = os.path.join(directory, sys.argv[1])
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        continue
+    except OSError as error:
+        print(f"Cannot inspect alternate unit {path}: {error}", file=sys.stderr)
+        sys.exit(1)
+    print(f"Found alternate unit {path}", file=sys.stderr)
+    sys.exit(1)
+PY
+        log_error "Cannot rule out an alternate definition of $unit without a service baseline. Leaving service state, files and records intact. Verify the original unit and restore its baseline before retrying."
+        return 1
+    fi
+}
+
 uninstall_graphics() {
     log_section "Uninstalling Graphics Fix (graphics)"
-    local installed_script="/usr/local/bin/chell-cdclk-fix.sh"
-    local service_file="/etc/systemd/system/chell-cdclk-fix.service"
-    local grub_file="/etc/default/grub"
+    local installed_script="$CDCLK_SCRIPT_FILE"
+    local service_file="$CDCLK_SERVICE_FILE"
+    local grub_file="$GRUB_FILE"
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         local dryrun_ownership_line="Would stop/disable/re-apply chell-cdclk-fix.service only if positive graphics service ownership is proven (service record, fresh-install unit record, or an eligible CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with no unit record on a positively identified legacy-only first uninstall); otherwise the service is left completely untouched (including pending-regeneration retries)"
@@ -1931,6 +2032,55 @@ uninstall_graphics() {
         grub_tracked=1
     fi
 
+    local pending_marker="${MANIFEST_DIR:-}/graphics-uninstall-pending"
+    local preexisting_marker_entries=""
+    # Same sudo-aware tri-state for the marker: a root-owned 0700 directory
+    # hides it from raw [ -f ], which would overwrite earlier retry state.
+    # Provably absent (0) = no prior marker; exists (1) = read via sudo,
+    # read failure aborts; unknown (2) = cannot confirm existence, abort
+    # before rolling back or rewriting the marker.
+    if [ -n "${MANIFEST_DIR:-}" ]; then
+        local marker_absent_rc=0
+        graphics_path_absent "$pending_marker" || marker_absent_rc=$?
+        case "$marker_absent_rc" in
+            0) ;;
+            1)
+                if ! sudo test -f "$pending_marker" 2> /dev/null \
+                    || sudo test -L "$pending_marker" 2> /dev/null; then
+                    log_error "Could not read pending-uninstall marker $pending_marker (path is not a regular file or cannot be inspected); cannot read the pending-uninstall state, aborting before rollback. Fix or remove the marker path and rerun the uninstall."
+                    return 1
+                fi
+                local marker_read_rc=0
+                preexisting_marker_entries="$(sudo cat "$pending_marker" 2> /dev/null)" || marker_read_rc=$?
+                if [ "$marker_read_rc" -ne 0 ]; then
+                    log_error "Could not read pending-uninstall marker $pending_marker; cannot read the pending-uninstall state, aborting before rollback. Fix the marker permissions/sudo access and rerun the uninstall."
+                    return 1
+                fi
+                ;;
+            *)
+                log_error "Could not determine pending-uninstall marker state at $pending_marker (manifest directory unreadable); cannot confirm the pending-uninstall state, aborting before rollback. Fix the manifest directory permissions/sudo access and rerun the uninstall."
+                return 1
+                ;;
+        esac
+    fi
+    local marker_content="$preexisting_marker_entries"
+    if [ "$worker_rc" -ne 1 ] && ! printf '%s\n' "$marker_content" | grep -Fxq -- "$CDCLK_SCRIPT_FILE"; then
+        marker_content="${marker_content:+$marker_content
+}$CDCLK_SCRIPT_FILE"
+    fi
+    if [ "$unit_rc" -ne 1 ] && ! printf '%s\n' "$marker_content" | grep -Fxq -- "$CDCLK_SERVICE_FILE"; then
+        marker_content="${marker_content:+$marker_content
+}$CDCLK_SERVICE_FILE"
+    fi
+    # Migrate older retry protection into the permanent provenance record.
+    if [ -n "$preexisting_marker_entries" ]; then
+        provenance_preexists=1
+        if graphics_path_absent "$(graphics_manifest_file)"; then
+            log_error "Graphics uninstall incomplete: cannot verify restoration without the manifest. Keeping $pending_marker and protected files. Recover the manifest before retrying."
+            return 1
+        fi
+    fi
+
     # Detector snapshot at uninstall start (#60 round-7 P2): whether
     # any graphics file record is present BEFORE this run's rollback
     # can consume/restore siblings. rc2/other is unverifiable: abort
@@ -1945,36 +2095,9 @@ uninstall_graphics() {
         return 1
     fi
 
-    # Provenance write #1 (#60 round-7 P2), before the marker write and
-    # any rollback: if this invocation is, or may resume, a managed
-    # uninstall, record the tombstone now so a later retry can never
-    # mistake restored originals for legacy-untracked files. Callers
-    # invoke the writer only when the path is not already a regular
-    # file or symlink, so a planted directory/FIFO reaches its
-    # non-regular refusal and aborts here, before rollback.
-    if { [ "$provenance_preexists" = "1" ] || [ "$journal_loaded" = "1" ] || [ "$pending_regen_preexists" = "1" ] || [ "$worker_tracked" = "1" ] || [ "$unit_tracked" = "1" ] || [ "$grub_tracked" = "1" ] || [ "$modprobe_tracked" = "1" ] || [ "$records_at_start_present" = "1" ]; } && [ ! -f "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
-        graphics_uninstall_provenance_write || return 1
-    fi
-
-    # Record pending regeneration BEFORE rollback consumes the manifest
-    # records (#60 P1): if the GRUB file is tracked, rollback will
-    # restore it and regeneration must still run afterwards; if a
-    # marker already exists from an earlier failed run, re-writing it
-    # (never downgrading/removing it here) keeps the pending regen
-    # alive across this run's rollback consuming the records. Fail
-    # closed before disable/rollback if the marker cannot be recorded.
-    if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
-        graphics_pending_regen_write || return 1
-    fi
-    if [ "$modprobe_tracked" = "1" ] || graphics_pending_regen_exists initramfs-regen; then
-        graphics_pending_regen_write initramfs-regen || return 1
-    fi
-
     # Pre-capture the ORIGINAL service/unit state from the manifest
-    # now -- after the marker write above (a capture abort here
-    # leaves the marker in place, so pending regeneration stays
-    # pending for the retry) and before quiesce/rollback consume or
-    # overwrite anything. Exit 3 (unparseable) and exit 4 (malformed or
+    # before writing any retry markers or allowing quiesce/rollback to
+    # consume or overwrite anything. Exit 3 (unparseable) and exit 4 (malformed or
     # duplicate service/unit record) abort before rollback; under the merged
     # #54 lib the tracked gate above returns rc > 1 for a corrupt/
     # unreadable manifest, and the uninstall/install gates abort
@@ -2057,6 +2180,41 @@ uninstall_graphics() {
         return 1
     fi
 
+    # Provenance write #1 (#60 round-7 P2), before the marker write and
+    # any rollback: if this invocation is, or may resume, a managed
+    # uninstall, record the tombstone now so a later retry can never
+    # mistake restored originals for legacy-untracked files. Callers
+    # invoke the writer only when the path is not already a regular
+    # file or symlink, so a planted directory/FIFO reaches its
+    # non-regular refusal and aborts here, before rollback.
+    if { [ "$provenance_preexists" = "1" ] || [ "$journal_loaded" = "1" ] || [ "$pending_regen_preexists" = "1" ] || [ "$worker_tracked" = "1" ] || [ "$unit_tracked" = "1" ] || [ "$grub_tracked" = "1" ] || [ "$modprobe_tracked" = "1" ] || [ "$records_at_start_present" = "1" ]; } && [ ! -f "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
+        graphics_uninstall_provenance_write || return 1
+    fi
+
+    # Record pending regeneration BEFORE rollback consumes the manifest
+    # records (#60 P1): if the GRUB file is tracked, rollback will
+    # restore it and regeneration must still run afterwards; if a
+    # marker already exists from an earlier failed run, re-writing it
+    # (never downgrading/removing it here) keeps the pending regen
+    # alive across this run's rollback consuming the records. Fail
+    # closed before disable/rollback if the marker cannot be recorded.
+    if [ "$grub_tracked" = "1" ] || graphics_pending_regen_exists; then
+        graphics_pending_regen_write || return 1
+    fi
+    if [ "$modprobe_tracked" = "1" ] || graphics_pending_regen_exists initramfs-regen; then
+        graphics_pending_regen_write initramfs-regen || return 1
+    fi
+
+    local marker_write_rc=0
+    write_pending_uninstall_marker "$pending_marker" "$marker_content" || marker_write_rc=$?
+    if [ "$marker_write_rc" -ne 0 ]; then
+        if [ -n "$marker_content" ]; then
+            log_error "Could not write pending-uninstall marker $pending_marker; cannot record pending-uninstall state for tracked/unknown targets or pre-existing marker entries, aborting before rollback. The previous marker (if any) was left intact. Fix the marker path/permissions and rerun the uninstall."
+            return 1
+        fi
+        log_warn "Could not write pending-uninstall marker $pending_marker; continuing uninstall without retry protection for restored originals (fix manifest directory permissions and rerun if the uninstall fails)."
+    fi
+
     # Provenance write #2 (#60 round-7 P2), after precapture validation
     # and before sanitize-delete mutates the captured records: a
     # captured service/unit record proves this is a managed uninstall
@@ -2079,6 +2237,27 @@ uninstall_graphics() {
     local legacy_cleanup_eligible=0
     if [ "$provenance_preexists" = "0" ] && [ "$journal_loaded" = "0" ] && [ "$pending_regen_preexists" = "0" ] && [ "$worker_tracked" = "0" ] && [ "$unit_tracked" = "0" ] && [ "$grub_tracked" = "0" ] && [ "$modprobe_tracked" = "0" ] && [ "$records_at_start_present" = "0" ] && [ "$detector_rc" = "0" ] && [ "$svc_record_present" = "0" ] && [ "$unit_record_present" = "0" ]; then
         legacy_cleanup_eligible=1
+    fi
+
+    # Validate the tracked unit and all service records before any service
+    # mutation. In particular, a foreign or malformed service entry cannot
+    # be treated as a missing baseline for a created unit.
+    if [ "$unit_tracked" = "1" ]; then
+        local teardown_state_rc=0
+        manifest_unit_teardown_state "$service_file" graphics chell-cdclk-fix.service || teardown_state_rc=$?
+        if [ "$teardown_state_rc" -gt 1 ]; then
+            log_error "Cannot safely determine graphics service teardown state: manifest/service state is ambiguous or corrupt; leaving files and records for retry."
+            return 1
+        fi
+    fi
+
+    # A unit with no original service baseline must not shadow another
+    # systemd definition, including definitions on manager-specific paths.
+    if { [ "$journal_loaded" = 1 ] && [ "$journal_source" != manifest-service-record ]; } \
+        || { [ "$journal_loaded" = 0 ] && [ "$unit_record_present" = 1 ] && [ "$unit_was_existing" = 0 ] \
+            && { [ "$svc_record_present" = 0 ] || ! graphics_vendor_unit_present; }; } \
+        || { [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = 1 ] && [ "$legacy_cleanup_eligible" = 1 ]; }; then
+        graphics_require_unique_unit || return 1
     fi
 
     # Sanitize-delete a contradictory service record (Stage R2,
@@ -2215,12 +2394,17 @@ uninstall_graphics() {
         # proven absent, so stop/disable are attempted normally.
         # The fresh-absent case (no file at all) is test -e false
         # with no link either and is proven the same way.
-        if [ ! -e "$service_file" ]; then
-            quiesce_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
-            quiesce_ac_state="$(systemctl_query_state is-active chell-cdclk-fix.service)"
-            if [ "$quiesce_en_state" = "absent" ] && { [ "$quiesce_ac_state" = "absent" ] || [ "$quiesce_ac_state" = "inactive" ]; }; then
-                quiesce_unit_absent_proven=1
-            fi
+        quiesce_en_state="$(systemctl_query_state is-enabled chell-cdclk-fix.service)"
+        quiesce_ac_state="$(systemctl_query_state is-active chell-cdclk-fix.service)"
+        case "$quiesce_en_state:$quiesce_ac_state" in
+            enabled:active | enabled:inactive | disabled:active | disabled:inactive | absent:absent | absent:inactive) ;;
+            *)
+                log_error "Cannot determine chell-cdclk-fix.service state before quiesce (is-enabled=$quiesce_en_state, is-active=$quiesce_ac_state); leaving service and rollback records untouched."
+                return 1
+                ;;
+        esac
+        if [ ! -e "$service_file" ] && [ "$quiesce_en_state" = "absent" ] && { [ "$quiesce_ac_state" = "absent" ] || [ "$quiesce_ac_state" = "inactive" ]; }; then
+            quiesce_unit_absent_proven=1
         fi
         # Disable iff the desired end-state is disabled
         # (desired_enabled=0). Stop always runs for an owned unit:
@@ -2312,6 +2496,10 @@ uninstall_graphics() {
     local allowed_prefixes="${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
     if [ "$rollback_rc" -eq 0 ]; then
         retained_output="$(graphics_retained_graphics_records)" || retained_rc=$?
+        if [ "$retained_rc" -eq 0 ] && ! graphics_path_absent "$(graphics_manifest_file)" \
+            && [ "$(type -t manifest_verify_component_released)" = function ]; then
+            manifest_verify_component_released graphics || retained_rc=2
+        fi
         if [ "$retained_rc" -eq 1 ] && [ -n "$retained_output" ]; then
             retained_count="$(printf '%s\n' "$retained_output" | grep -c . || true)"
             retained_list="$(printf '%s\n' "$retained_output" | awk 'BEGIN { first = 1 } { if (!first) printf ", "; printf "%s", $0; first = 0 } END { printf "\n" }')"
@@ -2644,6 +2832,10 @@ uninstall_graphics() {
     if [ "$rc" -ne 0 ]; then
         return 1
     fi
+    if [ -n "${MANIFEST_DIR:-}" ] && ! graphics_clear_recovery_file "$pending_marker"; then
+        log_error "Could not clear pending-uninstall marker $pending_marker; retry --uninstall."
+        return 1
+    fi
     # Tombstone rationale (#60 round-7 P2): deliberately do NOT clear
     # the uninstall provenance here. Clearing it on a successful
     # uninstall would let a second opt-in uninstall on this machine
@@ -2750,14 +2942,6 @@ case "$ACTION" in
         ;;
 esac
 
-# Stage B (round 4 finding 2): the modprobe config path is used by both
-# the default-path UPFRONT refusal below and the later per-site refusal
-# in the modprobe section, so define it once here -- just after CLI
-# dispatch, before the non-dry branch -- instead of deep in that
-# section. Dry-run fall-through still sees it for its preview lines;
-# the refuses themselves stay inside the non-dry branch below.
-MODPROBE_CONF="/etc/modprobe.d/99-hp-chell-power.conf"
-
 # Mutation gate (#42) for the default install path: this fall-through edits
 # GRUB, installs the i915 modprobe config and (below) the CDCLK service, so
 # it must pass the same gate as --install-service before ANY mutation. The
@@ -2782,7 +2966,7 @@ if [ "${DRY_RUN:-0}" != "1" ]; then
     # install_autofix_service re-validates on its own entry point.
     default_preflight_manifest_file="$(graphics_manifest_file)"
     default_preflight_cap_rc=0
-    graphics_capture_manifest_service_state "$default_preflight_manifest_file" "/etc/systemd/system/chell-cdclk-fix.service" > /dev/null || default_preflight_cap_rc=$?
+    graphics_capture_manifest_service_state "$default_preflight_manifest_file" "$CDCLK_SERVICE_FILE" > /dev/null || default_preflight_cap_rc=$?
     if [ "$default_preflight_cap_rc" -ne 0 ]; then
         log_error "install manifest corrupt/unreadable ($default_preflight_manifest_file, capture rc=$default_preflight_cap_rc); aborting before install."
         exit 1
@@ -2802,17 +2986,17 @@ if [ "${DRY_RUN:-0}" != "1" ]; then
     # mirror the per-site refuses in install_autofix_service (worker and
     # unit) and in the modprobe section below (defence in depth). The
     # dry-run branch never reaches this block.
-    graphics_refuse_nonregular "/usr/local/bin/chell-cdclk-fix.sh" "worker script" || exit 1
-    graphics_refuse_nonregular "/etc/systemd/system/chell-cdclk-fix.service" "unit file" || exit 1
+    graphics_refuse_nonregular "$CDCLK_SCRIPT_FILE" "worker script" || exit 1
+    graphics_refuse_nonregular "$CDCLK_SERVICE_FILE" "unit file" || exit 1
     graphics_refuse_nonregular "$MODPROBE_CONF" "modprobe config" || exit 1
 fi
 
 log_section "Graphics & Display Pipeline Diagnosis for Chell (HD515 i915)"
-echo "Current cmdline: $(cat /proc/cmdline 2> /dev/null | tr ' ' '\n' | grep -E 'nomodeset|quiet|i915' || true)"
-if [ -f /etc/default/grub ]; then
-    echo "GRUB file: $(grep GRUB_CMDLINE_LINUX_DEFAULT /etc/default/grub 2>&1 | head -1)"
+echo "Current cmdline: $(cat "$CMDLINE_FILE" 2> /dev/null | tr ' ' '\n' | grep -E 'nomodeset|quiet|i915' || true)"
+if [ -f "$GRUB_FILE" ]; then
+    echo "GRUB file: $(grep GRUB_CMDLINE_LINUX_DEFAULT "$GRUB_FILE" 2>&1 | head -1)"
 else
-    echo "GRUB file: (not found - /etc/default/grub missing)"
+    echo "GRUB file: (not found - $GRUB_FILE missing)"
 fi
 echo "Driver now: $(readlink /sys/class/drm/card*/device/driver 2>&1 | head -1 | xargs basename 2> /dev/null || echo none)"
 
@@ -2821,10 +3005,77 @@ if [ -n "$cdclk_khz" ] && [ "$cdclk_khz" -gt 0 ] 2> /dev/null; then
     echo "Current CDCLK: ${cdclk_khz} kHz (DPMS cycle threshold: 400 MHz)"
 fi
 
-# 1. Check and fix nomodeset
-GRUB_FILE="/etc/default/grub"
+# Register or deploy the shared power/graphics configuration before editing GRUB.
+if ! command -v register_dependency_if_tracked > /dev/null 2>&1; then
+    _graphics_guard_msg="register_dependency_if_tracked unavailable (lib/backup.sh failed to load or is incomplete); aborting before modifying GRUB or ${MODPROBE_CONF:-(unset)}. Repair the checkout and rerun fix-graphics."
+    log_error "$_graphics_guard_msg" || printf 'ERROR: %s\n' "$_graphics_guard_msg" >&2
+    exit 1
+fi
+if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
+    log_info "Configuring i915 tuning in $MODPROBE_CONF..."
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would backup file: $MODPROBE_CONF (if exists)"
+        log_dryrun "Would record in manifest: [graphics] $MODPROBE_CONF"
+        log_dryrun "Install -D -m 0644 $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf -> $MODPROBE_CONF (or embedded options)"
+    else
+        # Refuse non-regular destinations before the backup/install, so
+        # a fifo/device here is never written through (symlinks remain
+        # allowed: atomic install/rename replaces the link itself).
+        graphics_refuse_nonregular "$MODPROBE_CONF" "modprobe config" || exit 1
+        if ! graphics_backup_checked "$MODPROBE_CONF" "graphics"; then
+            log_error "Failed to back up/record $MODPROBE_CONF in the manifest; aborting before installing the i915 tuning config."
+            exit 1
+        fi
+        # Persist the retry obligation before changing initramfs input.
+        graphics_pending_regen_write initramfs-regen || exit 1
+        # Prefer source file if present, else embedded fallback. The
+        # atomic helpers create the destination directory themselves.
+        if [ -f "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" ]; then
+            if ! graphics_atomic_install_file "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF" 0644; then
+                log_error "Failed to install $MODPROBE_CONF from $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf; aborting."
+                exit 1
+            fi
+        else
+            modprobe_write_rc=0
+            graphics_atomic_write_file "$MODPROBE_CONF" 644 << 'CONF_EOF' || modprobe_write_rc=$?
+# HP Chromebook 13 G1 (Chell) Graphics & Wireless Tuning
+options i915 enable_psr=0 enable_fbc=0 enable_dc=0
+options iwlwifi power_save=1 uapsd_disable=0
+CONF_EOF
+            if [ "$modprobe_write_rc" -ne 0 ]; then
+                log_error "Failed to write $MODPROBE_CONF; aborting."
+                exit 1
+            fi
+        fi
+        log_success "Installed $MODPROBE_CONF"
+    fi
+else
+    # File already has the correct content (typically deployed by power):
+    # register dependency ownership only if it is already tracked, so
+    # power's uninstall cannot remove the file out from under graphics.
+    # register_dependency_if_tracked returns 0 when registered, 1 for an
+    # untracked (user-owned) file that stays unclaimed, and >=2 when the
+    # manifest cannot be trusted for this target or the registration
+    # write failed. Those failures are fatal here — before the GRUB
+    # edit — rather than best-effort bookkeeping to warn past.
+    register_rc=0
+    register_dependency_if_tracked "$MODPROBE_CONF" graphics || register_rc=$?
+    if [ "$register_rc" -eq 1 ]; then
+        log_info "$MODPROBE_CONF is untracked (user-owned); leaving it unclaimed (graphics did not deploy it)."
+    elif [ "$register_rc" -ge 2 ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "Could not register graphics dependency ownership for $MODPROBE_CONF (rc=$register_rc); dry-run preview only; a real run would abort here. Fix or repair the install manifest (see error above), then rerun fix-graphics."
+        else
+            log_error "Could not register graphics dependency ownership for $MODPROBE_CONF (rc=$register_rc); aborting before modifying GRUB. Fix or repair the install manifest (see error above), then rerun fix-graphics."
+            exit 1
+        fi
+    fi
+fi
+
+# 2. Check and fix nomodeset
+
 has_nomodeset=0
-if grep -q "nomodeset" /proc/cmdline 2> /dev/null; then
+if grep -q "nomodeset" "$CMDLINE_FILE" 2> /dev/null; then
     has_nomodeset=1
 elif [ -f "$GRUB_FILE" ] && grep -q "nomodeset" "$GRUB_FILE" 2> /dev/null; then
     has_nomodeset=1
@@ -2899,48 +3150,6 @@ if [ "$needs_regen" = "1" ]; then
                 log_warn "GRUB file not found; cannot remove nomodeset from $GRUB_FILE"
             fi
         fi
-    fi
-fi
-
-# 2. Check and configure modprobe parameters (MODPROBE_CONF is defined
-#    once just after CLI dispatch for the UPFRONT refusal above).
-if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
-    log_info "Configuring i915 tuning in $MODPROBE_CONF..."
-    if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would backup file: $MODPROBE_CONF (if exists)"
-        log_dryrun "Would record in manifest: [graphics] $MODPROBE_CONF"
-        log_dryrun "Install -D -m 0644 $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf -> $MODPROBE_CONF (or embedded options)"
-    else
-        # Refuse non-regular destinations before the backup/install, so
-        # a fifo/device here is never written through (symlinks remain
-        # allowed: atomic install/rename replaces the link itself).
-        graphics_refuse_nonregular "$MODPROBE_CONF" "modprobe config" || exit 1
-        if ! graphics_backup_checked "$MODPROBE_CONF" "graphics"; then
-            log_error "Failed to back up/record $MODPROBE_CONF in the manifest; aborting before installing the i915 tuning config."
-            exit 1
-        fi
-        # Persist the retry obligation before changing initramfs input.
-        graphics_pending_regen_write initramfs-regen || exit 1
-        # Prefer source file if present, else embedded fallback. The
-        # atomic helpers create the destination directory themselves.
-        if [ -f "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" ]; then
-            if ! graphics_atomic_install_file "$ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf" "$MODPROBE_CONF" 0644; then
-                log_error "Failed to install $MODPROBE_CONF from $ROOT_DIR/power/modprobe.d/99-hp-chell-power.conf; aborting."
-                exit 1
-            fi
-        else
-            modprobe_write_rc=0
-            graphics_atomic_write_file "$MODPROBE_CONF" 644 << 'CONF_EOF' || modprobe_write_rc=$?
-# HP Chromebook 13 G1 (Chell) Graphics & Wireless Tuning
-options i915 enable_psr=0 enable_fbc=0 enable_dc=0
-options iwlwifi power_save=1 uapsd_disable=0
-CONF_EOF
-            if [ "$modprobe_write_rc" -ne 0 ]; then
-                log_error "Failed to write $MODPROBE_CONF; aborting."
-                exit 1
-            fi
-        fi
-        log_success "Installed $MODPROBE_CONF"
     fi
 fi
 

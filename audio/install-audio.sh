@@ -22,7 +22,14 @@ source "$ROOT_DIR/lib/backup.sh"
 source "$ROOT_DIR/lib/syscheck.sh" 2> /dev/null || true
 
 UCM_DST="/usr/share/alsa/ucm2"
-WP_DST="/etc/wireplumber/wireplumber.conf.d"
+# WP_DST derives from the shared suspend-config target so its default
+# cannot drift from power's. Legacy compat: tests/callers may override
+# WP_DST after sourcing; the --check listing and the AVS deploy always
+# follow the current WP_DST, and deploy_wireplumber deploys the suspend
+# config under an overridden WP_DST too (see _WP_DST_AT_SOURCE below).
+# An unmodified WP_DST deploys the suspend config to the shared target.
+WP_DST="$(dirname "$CHELL_SHARED_WP_SUSPEND_TARGET")"
+_WP_DST_AT_SOURCE="$WP_DST"
 WP_SRC_DISABLE="$ROOT_DIR/power/wireplumber/50-disable-suspend.conf"
 WP_SRC_AVS="$SCRIPT_DIR/wireplumber/50-avs-chell.conf"
 
@@ -300,7 +307,11 @@ check_audio_status() {
     fi
 
     log_info "WirePlumber Configs:"
-    for f in "$WP_DST/50-avs-chell.conf" "$WP_DST/50-disable-suspend.conf"; do
+    local wp_suspend_conf="$WP_DST/50-disable-suspend.conf"
+    if [ "$WP_DST" = "${_WP_DST_AT_SOURCE:-}" ]; then
+        wp_suspend_conf="$CHELL_SHARED_WP_SUSPEND_TARGET"
+    fi
+    for f in "$WP_DST/50-avs-chell.conf" "$wp_suspend_conf"; do
         if [ -f "$f" ]; then log_success "  Found: $f"; else log_warn "  Missing: $f"; fi
     done
 
@@ -679,7 +690,15 @@ deploy_wireplumber() {
             continue
         fi
         local dst
-        dst="$WP_DST/$(basename "$src")"
+        if [ "$src" = "$WP_SRC_DISABLE" ]; then
+            if [ "$WP_DST" != "${_WP_DST_AT_SOURCE:-}" ]; then
+                dst="$WP_DST/50-disable-suspend.conf"
+            else
+                dst="$CHELL_SHARED_WP_SUSPEND_TARGET"
+            fi
+        else
+            dst="$WP_DST/$(basename "$src")"
+        fi
         if ! backup_file_manifest_aware "$dst" "audio"; then
             log_error "  Failed to back up $dst; not deploying it"
             fail=1
