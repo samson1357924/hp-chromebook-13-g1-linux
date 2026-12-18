@@ -4150,11 +4150,13 @@ export C640_ALLOW_SEAMS=1
 # shellcheck disable=SC1090
 source <(sed -n '/^envfile_classify() {/,/^}/p' "$REPO_ROOT/ec/install-ec.sh")
 for unsafe_key in PATH LD_PRELOAD GCONV_PATH GLIBC_TUNABLES BASH_ENV C640_ALLOW_SEAMS C640_ECTOOL_BIN; do
+    ENVFILE_REJECT=""
     ENVFILE_CONTENT=" $unsafe_key =/tmp/untrusted" envfile_classify
     assert_contains "unsafe service environment key $unsafe_key" "$ENVFILE_REJECT" "reject privileged environment override"
 done
 
 for hidden_assignment in $'# comment\rLD_PRELOAD=/tmp/untrusted' $'NOTE=ok\rBASH_ENV=/tmp/untrusted'; do
+    ENVFILE_REJECT=""
     ENVFILE_CONTENT="$hidden_assignment" envfile_classify
     assert_contains "embedded CR" "$ENVFILE_REJECT" "reject assignment hidden after a carriage return"
 done
