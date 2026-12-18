@@ -4317,7 +4317,8 @@ assert_eq "1" "$c20_rc" "C20 marker-write-fail: uninstall #1 fails rc=1 at the f
 assert_contains "pending reapply could not be persisted" "$WARN_LOG" "C20 marker-write-fail: persistence loss is warned about"
 assert_contains "aborting before rollback" "$WARN_LOG" "C20 marker-write-fail: gate aborts before rollback (fail-closed)"
 assert_contains "stays intact" "$WARN_LOG" "C20 marker-write-fail: asound record stays intact warning"
-assert_contains "re-run uninstall after fixing backup-dir permissions" "$WARN_LOG" "C20 marker-write-fail: warning tells the user to fix backup-dir permissions and re-run"
+assert_contains "verify the original snapshot is a nonempty regular file inside the backup directory" "$WARN_LOG" "C20 marker-write-fail: warning covers an invalid snapshot"
+assert_contains "check backup-dir permissions before retrying" "$WARN_LOG" "C20 marker-write-fail: warning covers permissions and retry"
 if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C20 marker-write-fail: marker absent after run 1 (tee failed)"; fi
 if [ -e "$ALSA_LIVE" ]; then ok; else fail "C20 marker-write-fail: live snapshot KEPT after run 1 for the retry"; fi
 if [ ! -e "$STUB_APPLIED" ]; then ok; else fail "C20 marker-write-fail: nothing applied by the gated run 1 (no alsactl attempt)"; fi

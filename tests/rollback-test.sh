@@ -5761,6 +5761,24 @@ test_list_no_python_fallback() {
     assert_contains "python3 not found" "$err" "--list reports python3 is not found"
     assert_no_match_in_files 'may be corrupt' "--list must not call the manifest corrupt when python3 is absent" "$sandbox/list.err"
     assert_no_match_in_files 'Traceback|SyntaxError' "--list must not print a Python traceback when python3 is absent" "$sandbox/list.out" "$sandbox/list.err"
+    # Minimal distro images can preview setup before Python is installed.
+    # Reuse the restricted PATH from --list, with no sudo or python3.
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before"
+    rc=0
+    PATH="$sandbox/nopybin" run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        DRY_RUN=1 backup_file_manifest_aware "$2/hwdb" keyboard
+    ' > "$sandbox/preview.out" 2>&1 || rc=$?
+    assert_eq 0 "$rc" "no-python install preview succeeds"
+    assert_contains "cannot verify scope or metadata" "$(cat "$sandbox/preview.out")" "preview warns when checks are unavailable"
+    assert_contains "Would record in manifest: [keyboard]" "$(cat "$sandbox/preview.out")" "preview includes the planned file record"
+    rc=0
+    PATH="$sandbox/nopybin" run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        DRY_RUN=0 backup_file_manifest_aware "$2/hwdb" keyboard
+    ' > "$sandbox/install.out" 2>&1 || rc=$?
+    assert_eq 1 "$rc" "no-python real install still refuses an unverifiable manifest"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before" "no-python checks preserve the manifest"
 }
 
 # ---------------------------------------------------------------------------
