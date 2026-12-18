@@ -276,6 +276,13 @@ EOF
 #!/usr/bin/env bash
 printf '%s\n' "systemctl $*" >> "${STUB_CALL_LOG:-/dev/null}"
 case "${1:-}" in
+    show)
+        # A tools-only uninstall must positively establish service absence
+        # before restoring hardware modes through the tracked utility.
+        if [ "${STUB_EC_BATTERY_ABSENT:-0}" = 1 ] && [ "${3:-}" = c640-battery-limit.service ]; then
+            printf '%s\n' 'LoadState=not-found' 'ActiveState=inactive' 'UnitFileState='
+        fi
+        ;;
     is-enabled) echo enabled ;;
     is-active) echo active ;;
 esac
@@ -3947,6 +3954,7 @@ EOF
     chmod +x "$sandbox/stub/getent"
 
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export STUB_EC_BATTERY_ABSENT=1
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
             CROS_EC_CONTROL_BIN="$2/c640-ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
             CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
@@ -19483,6 +19491,7 @@ PY
     printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/other/c640-ec-control"
     chmod +x "$sandbox/other/c640-ec-control"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export STUB_EC_BATTERY_ABSENT=1
         export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" \
             CROS_EC_CONTROL_BIN="$2/other/c640-ec-control" CROS_EC_BATTERY_SERVICE="$2/c640-battery-limit.service" \
             CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh"
