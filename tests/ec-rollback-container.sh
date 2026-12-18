@@ -1366,6 +1366,49 @@ test_user_service_exact_uid_rollback() {
     rm -rf "$sandbox"
 }
 
+test_user_service_probe_launch_failure() {
+    local sandbox rc probe
+    sandbox="$(mktemp -d /tmp/rollback-test-probe.XXXXXX)"
+    mkdir -p "$sandbox/manifest" "$sandbox/backups"
+    write_user_service_stubs "$sandbox"
+    # Raise at subprocess launch, before the stub could return an exit code.
+    # A needs_reload record probes once on entry and again before phase C.
+    cat > "$sandbox/stub/sitecustomize.py" << 'PY_PROBE'
+import os, subprocess
+original_run = subprocess.run
+probes = 0
+
+def run(args, *rest, **kwargs):
+    global probes
+    if args[-2:] == ["--user", "show-environment"]:
+        probes += 1
+        if probes == int(os.environ["FAIL_PROBE"]):
+            raise OSError("injected launch failure")
+    return original_run(args, *rest, **kwargs)
+
+subprocess.run = run
+PY_PROBE
+    for probe in 1 2; do
+        : > "$sandbox/unrelated"
+        cat > "$sandbox/manifest/install-manifest.json" << JSON
+{"version":"2.0","records":[{"target":"$sandbox/unrelated","component":"demo","components":["demo"],"was_existing":false,"backup_path":""}],"services":[{"name":"probe.service","component":"demo","user":"alice","was_enabled":false,"was_active":false,"rollback_phase":"needs_reload"}]}
+JSON
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" FAIL_PROBE="$3"
+            export STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rollback_component demo
+        ' "$probe")"
+        assert_eq 1 "$rc" "probe $probe launch failure marks rollback incomplete"
+        assert_contains "user bus unavailable" "$(cat "$sandbox/out.txt")" "probe $probe reports unavailable owner bus"
+        assert_contains "could not launch show-environment: injected launch failure" "$(cat "$sandbox/out.txt")" "probe $probe reports launch error"
+        assert_eq 1 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox/manifest/install-manifest.json")" "probe $probe retains service for retry"
+        if [ ! -e "$sandbox/unrelated" ]; then ok; else fail "probe $probe blocked unrelated rollback"; fi
+        if grep -q daemon-reload "$sandbox/systemctl.log" 2> /dev/null; then fail "probe $probe allowed reload"; else ok; fi
+    done
+    rm -rf "$sandbox"
+}
+
 test_user_service_bounded_uid_lookup() {
     # root is known to NSS, so any initial in-process lookup would bypass
     # both injected failures. No user manager may be contacted in either case.
@@ -2548,6 +2591,7 @@ test_user_service_bool_validation
 test_user_service_wants_cleanup
 test_user_service_daemon_reload
 test_user_service_rollback_mixed
+test_user_service_probe_launch_failure
 test_user_service_bounded_uid_lookup
 test_user_service_exact_uid_rollback
 test_user_service_action_failure

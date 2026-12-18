@@ -238,6 +238,10 @@ case "$verb" in
         exit 1
         ;;
     is-active)
+        if [ "$user_mode" = 0 ] && [ "${STUB_ACTIVITY_ABSENT:-0}" = 1 ]; then
+            echo inactive
+            exit 4
+        fi
         if [ -f "$state_dir/active" ]; then
             echo "active"
             exit 0
@@ -1316,6 +1320,15 @@ reset_sandbox
 STUB_IS_ENABLED_OUTPUT=enabled STUB_IS_ENABLED_RC=1 manifest_add_service c640-battery-limit.service ec > "$SANDBOX/conflict.out" 2>&1
 assert_eq 1 "$?" "loaded definition rejects enabled token with failed status"
 assert_eq "[]" "$(manifest_services)" "failed status leaves no service ownership"
+
+# The definition vanishes between successful enablement and activity probes.
+for policy in enabled disabled; do
+    reset_sandbox
+    if [ "$policy" = enabled ]; then touch "$SANDBOX/state/system/enabled"; fi
+    STUB_ACTIVITY_ABSENT=1 manifest_add_service c640-battery-limit.service ec > "$SANDBOX/vanished.out" 2>&1
+    assert_eq 1 "$?" "present $policy unit rejects subsequent absent activity"
+    assert_eq "[]" "$(manifest_services)" "vanished $policy unit leaves no service ownership"
+done
 
 reset_sandbox
 manifest_add_service c640-battery-limit.service ec

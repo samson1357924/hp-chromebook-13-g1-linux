@@ -2301,7 +2301,7 @@ uninstall_audio() {
         # idempotent no-op and `setup.sh --uninstall --dry-run` passes.
         local sidecar found_sidecar=0 sidecar_owners=""
         for sidecar in "$BACKUP_BASE_DIR"/wpctl-default-*.txt; do
-            if [ -e "$sidecar" ]; then
+            if [ -e "$sidecar" ] || [ -L "$sidecar" ]; then
                 found_sidecar=1
                 break
             fi

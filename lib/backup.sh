@@ -2281,7 +2281,9 @@ _manifest_capture_system_service() {
         active_state="$(systemctl_query_state is-active "$1")"
         case "$active_state" in
             active) active=1 ;;
-            inactive | absent) ;;
+            # A unit seen by cat and is-enabled must still be present.
+            # rc=4/inactive belongs only to the verified absence path.
+            inactive) active=0 ;;
             *)
                 log_error "Cannot determine active state of $1; refusing to record service state."
                 return 1
@@ -4661,6 +4663,9 @@ for rec_index, rec in enumerate(records):
         # mutating anything; any unexpected probe error is caught below and
         # reported as an unknown outcome.
         was_existing = rec["was_existing"]
+        if rec_user_value and os.path.isdir(target) and not os.path.islink(target):
+            print(f"Dry-run rollback preview: a user directory conflicts with {target}; would fail and keep record.")
+            continue
         if not os.path.lexists(target):
             if not was_existing:
                 print(f"Dry-run rollback preview: record {target} was created by install and is already gone; its record would be dropped.")
@@ -5166,14 +5171,20 @@ def _validated_ancestors(rec, target):
         validated[path] = (uid, gid, mode)
     return validated
 
-def _copy_regular_file(src, dst):
+from contextlib import contextmanager, ExitStack, suppress
+
+@contextmanager
+def _open_regular_backup(src):
     # Do not block on a FIFO substituted after the tree preflight.
     fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with os.fdopen(fd, "rb") as source:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"not a regular backup file: {src!r}")
-        with open(dst, "wb") as output:
-            shutil.copyfileobj(source, output)
+        yield source
+
+def _copy_regular_file(src, dst):
+    with _open_regular_backup(src) as source, open(dst, "wb") as output:
+        shutil.copyfileobj(source, output)
     return dst
 
 def _fsync_dir_best_effort(d):
@@ -5189,6 +5200,92 @@ def _fsync_dir_best_effort(d):
     except OSError:
         pass
 
+@contextmanager
+def _user_leaf_parent(target, prefixes):
+    parent, leaf = os.path.split(target)
+    if leaf in ("", ".", ".."):
+        raise RuntimeError("invalid user file target")
+    pfd = os.open(parent, os.O_PATH | os.O_DIRECTORY)
+    try:
+        if not _prefix_contains(os.readlink(f"/proc/self/fd/{pfd}"), prefixes):
+            raise RuntimeError("user file parent outside its recorded scope")
+        _verify_parent_still_in_scope(target, prefixes)
+        if not os.path.samestat(os.fstat(pfd), os.stat(parent)):
+            raise RuntimeError("user file parent changed during rollback")
+        yield pfd, leaf
+    finally:
+        os.close(pfd)
+
+def _remove_user_leaf(target, prefixes):
+    # An absent parent or leaf is already reconciled. Permission errors
+    # and directory conflicts must keep the record. Never recurse.
+    try:
+        os.lstat(target)
+    except FileNotFoundError:
+        print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
+        return
+    with _user_leaf_parent(target, prefixes) as (pfd, leaf):
+        os.unlink(leaf, dir_fd=pfd)
+        try:
+            os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+        except FileNotFoundError:
+            print(f"  [REMOVED FILE] {target}")
+            return
+        raise RuntimeError(f"user file {target} still exists after removal")
+
+def _restore_user_leaf(source, target, prefixes):
+    # The parent is writable by the session owner. Pin it and the private
+    # staging directory, and never reopen a staged regular file by name.
+    with _user_leaf_parent(target, prefixes) as (pfd, leaf), ExitStack() as stack:
+        pinned = f"/proc/self/fd/{pfd}"
+        stage = tempfile.mkdtemp(dir=pinned, prefix=".rollback-")
+        dfd = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, dfd)
+        directory = os.fstat(dfd)
+        if directory.st_uid != os.geteuid() or directory.st_mode & 0o077:
+            raise RuntimeError("unsafe user restore staging directory")
+
+        created = False
+        def cleanup():
+            if created:
+                with suppress(FileNotFoundError):
+                    os.unlink("entry", dir_fd=dfd)
+            with suppress(FileNotFoundError):
+                if os.path.samestat(directory, os.lstat(stage)):
+                    os.rmdir(stage)
+
+        stack.callback(cleanup)
+        staged = f"/proc/self/fd/{dfd}/entry"
+        st = os.lstat(source)
+        if stat.S_ISLNK(st.st_mode):
+            os.symlink(os.readlink(source), "entry", dir_fd=dfd)
+            created = True
+            _chown_entry(source, staged)
+            _copystat_entry(source, staged)
+        else:
+            fd = os.open("entry", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd)
+            created = True
+            with os.fdopen(fd, "wb") as output, _open_regular_backup(source) as original:
+                if not stat.S_ISREG(st.st_mode) or not os.path.samestat(st, os.fstat(original.fileno())):
+                    raise RuntimeError("changed user restore source")
+                shutil.copyfileobj(original, output)
+                output.flush()
+                try:
+                    os.fchown(fd, st.st_uid, st.st_gid)
+                except OSError:
+                    if os.geteuid() == 0:
+                        raise
+                # Restore xattrs, modes (including setid) and times after
+                # chown, through the still-open file descriptor.
+                _copystat_entry(source, f"/proc/self/fd/{fd}")
+                os.fsync(fd)
+        _verify_parent_still_in_scope(target, prefixes)
+        if not os.path.samestat(os.fstat(pfd), os.stat(os.path.dirname(target))):
+            raise RuntimeError("user restore parent changed before publication")
+        os.replace("entry", leaf, src_dir_fd=dfd, dst_dir_fd=pfd)
+        created = False
+        _fsync_dir_best_effort(pinned)
+
 def restore_backup(original_backup, target, rec_user=None, expected_prefixes=None, rec_ancestors=None):
     # Atomic restore: build the restored content at a unique temp sibling
     # in the target parent directory, then rename it into place. Any
@@ -5202,6 +5299,8 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
     if not (os.path.islink(original_backup) or os.path.isdir(original_backup) or os.path.isfile(original_backup)):
         raise RuntimeError(f"backup {original_backup} is not a file, directory, or symlink")
     if os.path.isdir(original_backup) and not os.path.islink(original_backup):
+        if rec_user:
+            raise RuntimeError("user recovery requires a regular file or symlink, not a directory")
         for root, dirs, files in os.walk(original_backup):
             for entry in dirs + files:
                 entry_path = os.path.join(root, entry)
@@ -5364,25 +5463,21 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                 else:
                     print(f"Warning: mapped backup counterpart {_counterpart_dir} for newly created parent directory {_new_dir} is outside the backup base and no record user fallback is available; keeping current owner", file=sys.stderr)
                     _new_owner = None
-            if _new_owner is not None:
-                try:
-                    os.lchown(_new_dir, _new_owner[0], _new_owner[1])
-                except OSError as e:
-                    print(f"Warning: could not chown newly created parent directory {_new_dir} to {_new_owner[0]}:{_new_owner[1]}: {e}", file=sys.stderr)
-            if _new_mode is not None:
-                # Recorded mode (new-format only), applied after the
-                # chown so setid bits survive. The recreated dir is
-                # a real dir made by makedirs above; the islink guard
-                # keeps a swapped-in link from redirecting the chmod
-                # (chmod follows a final symlink, lchown does not)
-                # within the documented multi-syscall TOCTOU residual.
-                if os.path.islink(_new_dir):
-                    print(f"Warning: skipping recorded ancestors mode {_new_mode:o} for newly created parent directory {_new_dir}: path is now a symlink", file=sys.stderr)
-                else:
-                    try:
-                        os.chmod(_new_dir, _new_mode)
-                    except OSError as e:
-                        print(f"Warning: could not chmod newly created parent directory {_new_dir} to recorded ancestors mode {_new_mode:o}: {e}", file=sys.stderr)
+            # Apply both operations to the same scoped directory without
+            # following a final link or re-resolving a renamed ancestor.
+            ancestor_fd = os.open(_new_dir, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                pinned = os.readlink(f"/proc/self/fd/{ancestor_fd}")
+                if expected_prefixes is not None and not _prefix_contains(pinned, expected_prefixes):
+                    raise RuntimeError(f"recreated directory {_new_dir} moved outside scope")
+                if _new_owner is not None:
+                    os.fchown(ancestor_fd, *_new_owner)
+                if _new_mode is not None:
+                    os.fchmod(ancestor_fd, _new_mode)
+            finally:
+                os.close(ancestor_fd)
+    if rec_user:
+        return _restore_user_leaf(original_backup, target, expected_prefixes)
     parent_dir = parent or "."
     tmp = None
     trash = None
@@ -6092,6 +6187,9 @@ for svc in phased_services:
             except subprocess.TimeoutExpired:
                 bus_unavailable = True
                 probe_detail = "show-environment timed out after 5s"
+            except OSError as exc:
+                bus_unavailable = True
+                probe_detail = f"could not launch show-environment: {exc}"
         else:
             prefix = ["systemctl"]
             probe_detail = ""
@@ -6542,6 +6640,9 @@ for rec_index, rec in enumerate(records):
             else:
                 print(f"  [NOTE] {target}: install never removed this target; preserving current file and dropping record.")
                 continue
+        if rec_user and not was_existing:
+            _remove_user_leaf(target, expected_prefixes)
+            continue
         if not os.path.lexists(target):
             if not was_existing:
                 print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
@@ -6720,6 +6821,9 @@ for reload_svc, reload_name, reload_prefix, reload_was_active, desired_enabled, 
             except subprocess.TimeoutExpired:
                 reload_failed = True
                 reload_detail = "show-environment timed out after 5s"
+            except OSError as exc:
+                reload_failed = True
+                reload_detail = f"could not launch show-environment: {exc}"
             if reload_failed:
                 print(f"  [FAILED] systemctl --user show-environment failed for {reload_name} in reload phase (user bus unavailable)" + (f": {reload_detail}" if reload_detail else ""), file=sys.stderr)
                 service_failures += 1
