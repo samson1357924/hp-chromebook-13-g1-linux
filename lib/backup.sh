@@ -2126,7 +2126,9 @@ _manifest_capture_system_service() {
         active_state="$(systemctl_query_state is-active "$1")"
         case "$active_state" in
             active) active=1 ;;
-            inactive | absent) active=0 ;;
+            # A unit seen by cat and is-enabled must still be present.
+            # rc=4/inactive belongs only to the verified absence path.
+            inactive) active=0 ;;
             *)
                 log_error "Cannot determine active state of $1; refusing to record service state."
                 return 1
