@@ -160,7 +160,7 @@ import os, sys
 base = os.path.realpath(sys.argv[1])
 cand = os.path.realpath(sys.argv[2])
 prefix = "/" if base == "/" else base.rstrip("/") + "/"
-sys.exit(0 if cand != base and cand.startswith(prefix) else 1)
+sys.exit(0 if base != "/" and cand != base and cand.startswith(prefix) else 1)
 ' "$BACKUP_BASE_DIR" "$1" 2> /dev/null
 }
 
@@ -182,7 +182,7 @@ _backup_path_is_deletable() {
     # Fails closed.
     [ -n "${BACKUP_BASE_DIR:-}" ] && [ -n "${1:-}" ] || return 1
     command -v python3 > /dev/null 2>&1 || return 1
-    python3 -c '
+    sudo python3 -c '
 import os, sys
 base = os.path.realpath(sys.argv[1])
 cand_path = sys.argv[2]
@@ -192,7 +192,7 @@ if os.path.islink(cand_path) and os.path.basename(cand_path) not in (".", "..", 
 else:
     cand = os.path.realpath(cand_path)
 prefix = "/" if base == "/" else base.rstrip("/") + "/"
-sys.exit(0 if cand != base and cand.startswith(prefix) else 1)
+sys.exit(0 if base != "/" and cand != base and cand.startswith(prefix) else 1)
 ' "$BACKUP_BASE_DIR" "$1" 2> /dev/null
 }
 
@@ -796,6 +796,76 @@ def _matches_user_prefixes(path, literals, hatch):
     return False
 
 
+def legacy_backup_candidates(base, target):
+    # glob silently treats unsearchable timestamp roots as no matches.
+    # Probe each literal candidate so permission errors remain uncertainty.
+    import os
+    try:
+        roots = sorted(os.listdir(base))
+    except FileNotFoundError:
+        return []
+    found = []
+    for root in roots:
+        # Match the historical glob("*") behavior used by real rollback:
+        # hidden staging directories are never backup candidates.
+        if root.startswith("."):
+            continue
+        candidate = os.path.join(base, root, target.lstrip("/"))
+        try:
+            os.lstat(candidate)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        found.append(candidate)
+    return found
+
+def preserve_audio_override(rec):
+    return rec.get("removed") is True and (
+        rec.get("preserve_audio_override") is True or "audio" in components_owners(rec))
+
+def validated_ancestors(target, ancestors_arg):
+    ancestors_list = None
+    if ancestors_arg != "":
+        def _ancestors_fail(_why):
+            print(f"Error: invalid ancestors metadata for manifest record of {target}: {_why}", file=sys.stderr)
+            sys.exit(1)
+        try:
+            _ancestors_parsed = json.loads(ancestors_arg)
+        except Exception as _anc_e:
+            _ancestors_fail(f"not valid JSON ({_anc_e})")
+        if not isinstance(_ancestors_parsed, list):
+            _ancestors_fail("value is not a JSON list")
+        ancestors_list = []
+        seen = set()
+        parent = os.path.normpath(os.path.dirname(target) or "/")
+        for _ent in _ancestors_parsed:
+            if not isinstance(_ent, dict):
+                _ancestors_fail("entry is not a JSON object")
+            _apath = _ent.get("path")
+            _auid = _ent.get("uid")
+            _agid = _ent.get("gid")
+            if not isinstance(_apath, str) or not _apath or not _apath.startswith("/") or "\x00" in _apath:
+                _ancestors_fail(f"entry path {_apath!r} is not an absolute path string")
+            try:
+                _apath.encode("utf-8")
+            except Exception:
+                _ancestors_fail(f"entry path {_apath!r} is not encodable as UTF-8")
+            if type(_auid) is not int or not (0 <= _auid <= 2**31 - 1):
+                _ancestors_fail(f"entry uid {_auid!r} for {_apath!r} is not an integer in [0, 2^31-1]")
+            if type(_agid) is not int or not (0 <= _agid <= 2**31 - 1):
+                _ancestors_fail(f"entry gid {_agid!r} for {_apath!r} is not an integer in [0, 2^31-1]")
+            if (os.path.normpath(_apath) != _apath or _apath in seen or
+                    not (_apath == "/" or parent == _apath or parent.startswith(_apath + "/"))):
+                _ancestors_fail(f"not a unique, normalized ancestor: {_apath!r}")
+            seen.add(_apath)
+            _new_ent = {"path": _apath, "uid": _auid, "gid": _agid}
+            if "mode" in _ent:
+                _amode = _ent["mode"]
+                if type(_amode) is not int or not (0 <= _amode <= 0o7777):
+                    _ancestors_fail(f"entry mode {_amode!r} for {_apath!r} is not an integer in [0, 0o7777]")
+                _new_ent["mode"] = _amode
+            ancestors_list.append(_new_ent)
+    return ancestors_list
+
 def effective_user(rec, user, refresh):
     existing = rec.get("user") if rec else None
     return user if refresh and user else existing or user
@@ -1270,7 +1340,22 @@ backup_file_manifest_aware() {
 
     BACKUP_LAST_PATH=""
     BACKUP_LAST_ANCESTORS_JSON=""
+    # Match the writer scope before creating even a staging copy.
+    if [ "${DRY_RUN:-0}" != 1 ] && { [ -n "$user" ] || [ "$has_rc" -eq 0 ]; }; then
+        sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+mp, target, user, force, prefixes = sys.argv[1:]
+allowed_prefixes = tuple(prefixes.split())
+data, kind, detail = load_manifest(mp)
+if kind in ("unreadable", "corrupt"):
+    sys.exit(1)
+rec = checked_target(data or {}, mp, target, 1)
+eff = effective_user(rec, user, force == "1")
+if not user_in_scope(target, eff):
+    sys.exit(f"Error: target {target!r} is outside the home of user {eff!r}; refusing to back up")
+' "$MANIFEST_FILE" "$target" "$user" "$force" "${CROS_ENABLEMENT_ALLOWED_PREFIXES:-}" || return 1
+    fi
     backup_file "$target" || return 1
+    if [ -n "${BACKUP_LAST_PATH:-}" ]; then existed=1; fi
     # Ancestor metadata for the baseline write: an explicit non-empty
     # $6 overrides the capture from backup_file; otherwise the captured
     # BACKUP_LAST_ANCESTORS_JSON is threaded through ($9).
@@ -1301,7 +1386,7 @@ backup_file_manifest_aware() {
         while [ "$stripped_orphan_path" != "/" ] && [ "${stripped_orphan_path%/}" != "$stripped_orphan_path" ]; do
             stripped_orphan_path="${stripped_orphan_path%/}"
         done
-        if [ -n "${BACKUP_LAST_PATH:-}" ] && { [ -e "$stripped_orphan_path" ] || [ -L "$stripped_orphan_path" ]; }; then
+        if [ -n "${BACKUP_LAST_PATH:-}" ] && { sudo test -e "$stripped_orphan_path" || sudo test -L "$stripped_orphan_path"; }; then
             local quoted_backup_path="" quoted_target=""
             printf -v quoted_backup_path '%q' "$BACKUP_LAST_PATH"
             printf -v quoted_target '%q' "$target"
@@ -1309,7 +1394,7 @@ backup_file_manifest_aware() {
                 log_warn "Refusing to remove orphaned backup $quoted_backup_path for $quoted_target after manifest recording failed: path is outside the backup base; remove it manually."
             else
                 local orphan_rm_failed=0
-                if [ -d "$stripped_orphan_path" ] && [ ! -L "$stripped_orphan_path" ]; then
+                if sudo test -d "$stripped_orphan_path" && ! sudo test -L "$stripped_orphan_path"; then
                     sudo rm -rf -- "$stripped_orphan_path" || orphan_rm_failed=1
                 else
                     sudo rm -f -- "$stripped_orphan_path" || orphan_rm_failed=1
@@ -2114,6 +2199,35 @@ sys.exit(4)
     manifest_remove_group_record "$1" "$2" "$3"
 }
 
+# The configured path and mount namespace are administrator inputs.
+# Verify each component before walking through it. A sticky shared parent
+# such as /tmp is safe only because we also check its direct child. The
+# base itself must always be private to the administrator for writes.
+# All snapshots retain original ownership (cp -a) behind a private
+# timestamp directory. The shared base stays readable for recovery markers.
+backup_prepare_store() {
+    sudo python3 -c '
+import os, stat, sys
+base = sys.argv[1]
+parts = [p for p in base.split("/") if p and p != "."]
+if not os.path.isabs(base) or not parts or ".." in parts:
+    sys.exit(f"Unsafe backup base {base!r}: require an absolute non-root path without ..")
+os.umask(0o022)
+cursor = "/"
+for i, part in enumerate(parts):
+    cursor = os.path.join(cursor, part)
+    try:
+        os.mkdir(cursor, 0o755)
+    except FileExistsError:
+        pass
+    st = os.lstat(cursor)
+    sticky_parent = i < len(parts) - 1 and st.st_mode & stat.S_ISVTX
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in (0, os.geteuid())
+            or (st.st_mode & 0o022 and not sticky_parent)):
+        sys.exit(f"Unsafe backup base {base!r}: check ownership, symlinks and permissions of {cursor!r}")
+' "$BACKUP_BASE_DIR"
+}
+
 backup_file() {
     local target="$1"
 
@@ -2134,7 +2248,13 @@ backup_file() {
         return 0
     fi
 
-    if [ -e "$target" ] || [ -L "$target" ]; then
+    local absence=0
+    path_absent "$target" || absence=$?
+    if [ "$absence" -eq 2 ]; then
+        log_error "Cannot verify whether $target exists; refusing to skip its backup."
+        return 1
+    fi
+    if [ "$absence" -eq 1 ]; then
         local timestamp
         timestamp="$(date '+%Y%m%d_%H%M%S%N')"
         # Both staging and publication append the absolute target to a
@@ -2207,7 +2327,9 @@ sys.exit(0 if depth else 1)
         case "$target" in
             /*)
                 local ancestors_capture="" ancestors_capture_rc=0
-                ancestors_capture="$(python3 -c '
+                local -a capture_cmd=(python3)
+                if ((EUID != 0)); then capture_cmd=(sudo python3); fi
+                ancestors_capture="$("${capture_cmd[@]}" -c '
 import json, os, stat, sys
 target = sys.argv[1]
 entries = []
@@ -2216,7 +2338,7 @@ while True:
     cursor = os.path.normpath(cursor)
     if cursor == "//":
         cursor = "/"
-    if cursor != "/" and os.path.isdir(cursor):
+    if cursor != "/":
         try:
             cursor.encode("utf-8")
             st = os.stat(cursor)
@@ -2225,7 +2347,8 @@ while True:
         except OSError as e:
             print(f"Warning: could not stat ancestor {cursor!r} for backup of {target!r}: {e}; skipping its ancestor metadata", file=sys.stderr)
         else:
-            entries.append({"path": cursor, "uid": st.st_uid, "gid": st.st_gid, "mode": stat.S_IMODE(st.st_mode)})
+            if stat.S_ISDIR(st.st_mode):
+                entries.append({"path": cursor, "uid": st.st_uid, "gid": st.st_gid, "mode": stat.S_IMODE(st.st_mode)})
     if cursor == "/":
         break
     nxt = os.path.dirname(cursor)
@@ -2247,7 +2370,7 @@ print(json.dumps(entries))
         # for the whole function body, so an unchecked failure here would
         # be logged as success and the installer would overwrite the
         # original with no backup to roll back to.
-        if ! sudo mkdir -p "$BACKUP_BASE_DIR"; then
+        if ! backup_prepare_store; then
             log_error "Failed to create backup directory $BACKUP_BASE_DIR; refusing to continue without a backup."
             BACKUP_LAST_PATH=""
             BACKUP_LAST_ANCESTORS_JSON=""
@@ -2284,8 +2407,12 @@ print(json.dumps(entries))
         # Publish atomically under a fresh root: the timestamp can collide
         # (two backups of one target in the same second), and mkdir is the
         # atomic claim, so neither backup can overwrite the other.
+        # Block traversal before publishing cp -a leaves whose original
+        # owner must survive restore but must not be able to edit them.
+        # Apply this to every snapshot: a system directory can contain
+        # user-owned descendants, and refresh may inherit the user scope.
         local backup_root="$timestamp" n=0
-        while ! sudo mkdir "$BACKUP_BASE_DIR/$backup_root" 2> /dev/null; do
+        while ! sudo mkdir -m 700 "$BACKUP_BASE_DIR/$backup_root" 2> /dev/null; do
             # Only an existing root means a collision; anything else
             # (read-only/full backup dir) is a real error, not a reason to
             # spin through 1000 attempts.
@@ -2307,7 +2434,20 @@ print(json.dumps(entries))
             backup_root="$timestamp.$n"
         done
         backup_path="$BACKUP_BASE_DIR/$backup_root$target"
-        if ! sudo mkdir -p "$(dirname "$backup_path")"; then
+        if ! sudo python3 -c '
+import os, sys
+os.umask(0o022)
+# Each published ancestor gets an explicit mode, including intermediate
+# levels where makedirs otherwise inherits a potentially writable ACL.
+cursor = "/"
+for part in os.path.dirname(sys.argv[1]).split("/"):
+    cursor = os.path.join(cursor, part)
+    try:
+        os.mkdir(cursor, 0o755)
+    except FileExistsError:
+        if not os.path.isdir(cursor):
+            raise
+' "$backup_path"; then
             sudo rm -rf -- "$staging_root" "$BACKUP_BASE_DIR/$backup_root"
             log_error "Failed to create backup directory for $target (expected $backup_path); refusing to continue without a backup."
             BACKUP_LAST_PATH=""
@@ -2365,7 +2505,8 @@ manifest_add_entry() {
     # writer validates it strictly (absolute path string, type-int
     # uid/gid in [0, 2^31-1], type-int mode in [0, 0o7777] when
     # present) and refuses rc=1 byte-preserving on malformed input.
-    # The DRY_RUN preview ignores $9 (zero change, per plan).]
+    # Dry-run validates the same metadata. Legacy four-argument refresh
+    # preserves existing ancestors when the caller omits metadata.]
     local target="$1"
     local component="$2"
     local was_existing="$3" # 1 = yes, 0 = created new
@@ -2418,7 +2559,8 @@ manifest_add_entry() {
         if command -v python3 > /dev/null 2>&1; then
             local dry_out="" dry_rc=0
             dry_out="$(manifest_python "$_MANIFEST_PY_HELPERS"'
-mp, target, refresh_mode, user, prefixes = sys.argv[1:]
+mp, target, refresh_mode, user, prefixes, ancestors, required = sys.argv[1:]
+validated_ancestors(target, ancestors)
 allowed_prefixes = tuple(prefixes.split())
 data, kind, detail = load_manifest(mp)
 if kind == "unreadable":
@@ -2428,9 +2570,17 @@ if kind == "corrupt":
 data = data or {}
 validate_users(data, mp, 2, groups=True)
 rec = checked_target(data, mp, target, 2)
+if required == "1" and rec is None:
+    print("UNTRACKED")
+    sys.exit(0)
 eff_user = effective_user(rec, user, refresh_mode in ("default", "1"))
 print("SCOPE_OK" if user_in_scope(target, eff_user) else "SCOPE_FAIL")
-' "$MANIFEST_FILE" "$target" "$refresh_mode" "$user" "$allowed_prefixes")" || dry_rc=$?
+' "$MANIFEST_FILE" "$target" "$refresh_mode" "$user" "$allowed_prefixes" "$ancestors_arg" "$require_existing")" || dry_rc=$?
+            if [ "$dry_rc" -eq 1 ]; then return 1; fi
+            if [ "$dry_out" = UNTRACKED ]; then
+                log_warn "Dry-run: require-existing target is not tracked."
+                return 3
+            fi
             if [ "$dry_rc" -ne 0 ]; then
                 dry_out="INDETERMINATE"
             fi
@@ -2445,6 +2595,9 @@ print("SCOPE_OK" if user_in_scope(target, eff_user) else "SCOPE_FAIL")
                 printf -v quoted_target '%q' "$target"
                 log_warn "Dry-run: scope check skipped for $quoted_target (install manifest corrupt or unreadable); a real run may abort here."
             fi
+        else
+            log_warn "Dry-run: python3 unavailable, cannot verify scope or metadata."
+            return 1
         fi
         if [ -n "$removed_arg" ]; then
             log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing removed=$removed_arg)"
@@ -2489,41 +2642,7 @@ removed_set = None if removed_arg == "" else (removed_arg == "true")
 # ancestors_list stays None for "" and is a list (possibly empty)
 # for an explicitly threaded value: new records set the field only
 # for a non-empty list, merges preserve, refresh replaces-or-pops.
-ancestors_list = None
-if ancestors_arg != "":
-    def _ancestors_fail(_why):
-        print(f"Error: invalid ancestors metadata for manifest record of {target}: {_why}", file=sys.stderr)
-        sys.exit(1)
-    try:
-        _ancestors_parsed = json.loads(ancestors_arg)
-    except Exception as _anc_e:
-        _ancestors_fail(f"not valid JSON ({_anc_e})")
-    if not isinstance(_ancestors_parsed, list):
-        _ancestors_fail("value is not a JSON list")
-    ancestors_list = []
-    for _ent in _ancestors_parsed:
-        if not isinstance(_ent, dict):
-            _ancestors_fail("entry is not a JSON object")
-        _apath = _ent.get("path")
-        _auid = _ent.get("uid")
-        _agid = _ent.get("gid")
-        if not isinstance(_apath, str) or not _apath or not _apath.startswith("/") or "\x00" in _apath:
-            _ancestors_fail(f"entry path {_apath!r} is not an absolute path string")
-        try:
-            _apath.encode("utf-8")
-        except Exception:
-            _ancestors_fail(f"entry path {_apath!r} is not encodable as UTF-8")
-        if type(_auid) is not int or not (0 <= _auid <= 2**31 - 1):
-            _ancestors_fail(f"entry uid {_auid!r} for {_apath!r} is not an integer in [0, 2^31-1]")
-        if type(_agid) is not int or not (0 <= _agid <= 2**31 - 1):
-            _ancestors_fail(f"entry gid {_agid!r} for {_apath!r} is not an integer in [0, 2^31-1]")
-        _new_ent = {"path": _apath, "uid": _auid, "gid": _agid}
-        if "mode" in _ent:
-            _amode = _ent["mode"]
-            if type(_amode) is not int or not (0 <= _amode <= 0o7777):
-                _ancestors_fail(f"entry mode {_amode!r} for {_apath!r} is not an integer in [0, 0o7777]")
-            _new_ent["mode"] = _amode
-        ancestors_list.append(_new_ent)
+ancestors_list = validated_ancestors(target, ancestors_arg)
 if rec_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", rec_user):
     print(f"Error: invalid user {rec_user!r} for manifest record of {target}", file=sys.stderr)
     sys.exit(1)
@@ -2640,7 +2759,7 @@ if matching:
         print(f"Warning: ignoring user {rec_user!r} for {target} because the existing record is already scoped to {existing_user!r} (first-wins)", file=sys.stderr)
     if removed_set is not None:
         rec["removed"] = removed_set
-    if refresh:
+    if refresh and (refresh_mode != "default" or ancestors_arg):
         if ancestors_list:
             rec["ancestors"] = ancestors_list
         else:
@@ -2721,7 +2840,20 @@ manifest_set_removed_flag() {
         return 1
     fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would set removed=$removed in manifest for [$component] $target"
+        local action
+        action="$(manifest_python "$_MANIFEST_PY_HELPERS"'
+mp, target, comp, removed = sys.argv[1:]
+data, kind, detail = load_manifest(mp)
+if kind in ("unreadable", "corrupt"):
+    sys.exit(3 if kind == "unreadable" else 1)
+rec = checked_target(data or {}, mp, target, 1)
+print("set" if rec and comp in components_owners(rec) and rec.get("removed") is not (removed == "true") else "noop")
+' "$MANIFEST_FILE" "$target" "$component" "$removed")" || return 1
+        if [ "$action" = set ]; then
+            log_dryrun "Would set removed=$removed in manifest for [$component] $target"
+        else
+            log_dryrun "No removed flag change for [$component] $target"
+        fi
         return 0
     fi
     if ! command -v python3 > /dev/null 2>&1; then
@@ -2805,7 +2937,7 @@ allowed_prefix_pairs = tuple((p, _is_glob_pattern(p)) for p in allowed_prefixes)
 def in_scope(path):
     # Same (prefix, is_glob) matching as _matches_user_prefixes (and
     # the TOCTOU _prefix_contains recheck): literals are
-    # startswith+boundary (the prefix root itself or beneath it;
+    # strict descendants only (never a literal prefix root;
     # "/" contains everything), globs are fnmatch against the
     # pattern itself and against base+"/*" so a slashless glob
     # pattern still covers targets at depth beneath it. Glob
@@ -2823,7 +2955,7 @@ def in_scope(path):
             return True
         else:
             base = p.rstrip("/")
-            if not base or path == base or path.startswith(base + "/"):
+            if not base or path.startswith(base + "/"):
                 return True
     return False
 
@@ -2896,10 +3028,13 @@ def preview_find_backup(rec, target):
         recorded = rec["backup_path"].rstrip("/") or "/"
         if not containment_ok(recorded):
             return None
-        return recorded if os.path.lexists(recorded) else None
+        try:
+            os.lstat(recorded)
+        except FileNotFoundError:
+            return None
+        return recorded
     legacy_target = target.rstrip("/") or "/"
-    pattern = os.path.join(backup_base, "*", glob.escape(legacy_target.lstrip("/")))
-    for match in sorted(glob.glob(pattern)):
+    for match in legacy_backup_candidates(backup_base, legacy_target):
         match = match.rstrip("/") or "/"
         if not containment_ok(match):
             continue
@@ -3208,7 +3343,14 @@ for rec_index, rec in enumerate(records):
             remaining_str = ", ".join(safe_label(owner) for owner in remaining_owners)
             print(f"Dry-run rollback preview: shared record {target} would be KEPT for other owners ({remaining_str}) after releasing {target_comp}; the file would be left in place.")
             continue
-        if rec_user_value and comp == "audio" and rec.get("removed") is True and os.path.lexists(target):
+        recreated = False
+        if rec_user_value and preserve_audio_override(rec):
+            try:
+                os.lstat(target)
+                recreated = True
+            except FileNotFoundError:
+                pass
+        if recreated:
             backup_found = preview_find_backup(rec, target)
             if backup_found:
                 print(f"Dry-run rollback preview: preserve recreated override {target} and retain original backup {backup_found}.")
@@ -3280,7 +3422,7 @@ allowed_prefix_pairs = tuple((p, _is_glob_pattern(p)) for p in allowed_prefixes)
 def in_scope(path):
     # Same (prefix, is_glob) matching as _matches_user_prefixes (and
     # the TOCTOU _prefix_contains recheck): literals are
-    # startswith+boundary (the prefix root itself or beneath it;
+    # strict descendants only (never a literal prefix root;
     # "/" contains everything), globs are fnmatch against the
     # pattern itself and against base+"/*" so a slashless glob
     # pattern still covers targets at depth beneath it. Glob
@@ -3298,7 +3440,7 @@ def in_scope(path):
             return True
         else:
             base = p.rstrip("/")
-            if not base or path == base or path.startswith(base + "/"):
+            if not base or path.startswith(base + "/"):
                 return True
     return False
 
@@ -3417,8 +3559,12 @@ def find_backup(rec, target):
     # Escape glob metacharacters: a target like /etc/foo[1] must not match
     # the backup of /etc/foo1.
     legacy_target = target.rstrip("/") or "/"
-    pattern = os.path.join(backup_base, "*", glob.escape(legacy_target.lstrip("/")))
-    for match in sorted(glob.glob(pattern)):
+    try:
+        legacy_matches = legacy_backup_candidates(backup_base, legacy_target)
+    except OSError as e:
+        print(f"  [FAILED] cannot inspect legacy backup candidates below {backup_base} ({type(e).__name__}); keeping record for retry.", file=sys.stderr)
+        return None
+    for match in legacy_matches:
         match = match.rstrip("/") or "/"
         if not containment_ok(match):
             print(f"  [FAILED] legacy backup {match} is outside the backup directory {backup_base}; skipping it.", file=sys.stderr)
@@ -3638,7 +3784,13 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
             # chowned through the escape. A failure raises
             # (per-record failure, record kept) like the pre-loop
             # recheck.
-            _verify_parent_still_in_scope(_new_dir, expected_prefixes)
+            # A missing scope root may itself need restoration. Never
+            # apply recorded metadata to its out-of-scope ancestors.
+            _verify_parent_still_in_scope(target, expected_prefixes)
+            if expected_prefixes is not None and not _prefix_contains(_target_key(_new_dir), expected_prefixes):
+                continue
+            if os.path.islink(_new_dir):
+                raise RuntimeError(f"recreated directory {_new_dir} became a symlink")
             _new_owner = None
             _new_mode = None
             if rec_ancestors is not None:
@@ -4406,6 +4558,8 @@ for rec_index, rec in enumerate(records):
             if materialized_counterpart is not None:
                 print(f"  [MATERIALIZED CO-OWNER] {target}: legacy record listed only {target_comp}; counterpart {materialized_counterpart} has other manifest evidence ({materialized_evidence}); treating {materialized_counterpart} as co-owner and releasing {target_comp} without touching the file. Re-run the {materialized_counterpart} installer to confirm ownership; a full uninstall needs no reconciliation.")
             released = dict(rec)
+            if rec_user and preserve_audio_override(rec):
+                released["preserve_audio_override"] = True
             released["components"] = remaining_owners
             released["component"] = remaining_owners[0]
             # Logging an unencodable owner must neither interrupt a valid
@@ -4417,7 +4571,7 @@ for rec_index, rec in enumerate(records):
         # A confirmed audio removal only accounts for the old file.
         # A user may recreate it before a reinstall even reaches its
         # first journal write. Leave both versions available in that case.
-        if rec_user and comp == "audio" and rec.get("removed") is True:
+        if rec_user and preserve_audio_override(rec):
             try:
                 os.lstat(target)
             except FileNotFoundError:

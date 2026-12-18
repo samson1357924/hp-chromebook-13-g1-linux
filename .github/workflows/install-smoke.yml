@@ -352,8 +352,8 @@ jobs:
           done
           test "$apt_ok" -eq 1 || exit 1
           apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3 passwd
-          # Real alice account so the user-scope ownership fallback
-          # assert in tests/rollback-test.sh (#44) can run.
+          # Real alice account for ownership and moved-home cases in
+          # tests/audio-rollback-container.sh.
           id alice > /dev/null 2>&1 || useradd -m alice
 
       - name: Checkout Code

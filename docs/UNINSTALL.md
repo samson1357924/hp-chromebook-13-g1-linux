@@ -40,7 +40,7 @@ bash setup.sh --uninstall
 
 Removes: (list order is not execution order)
 
-1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest) See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
+1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest). See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
 2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
@@ -700,10 +700,14 @@ Limits and best-effort steps:
   above is unaffected by card indexes).
 * **Ownership (brief)**: restored files keep their original owner/group,
   including non-primary groups and intentional root ownership (entry
-  modes themselves are preserved via the backup). The backup store
-  itself stays admin/root-controlled: backups no longer hand backup-tree
-  directories to the source owners, so a user cannot tamper with their
-  own pre-install backup. Instead each new record stores its source
+  modes themselves are preserved via the backup). Only administrators can write to
+  the backup store and its staging directories. This protects directory
+  entries from replacement. All new snapshots use root-owned
+  timestamp directories with mode `0700`. This prevents the original user
+  from editing the saved copy while `cp -a` preserves its owner, group and
+  mode for restoration. The installer reads the backup as root and compares
+  its digest with the live override as the session user before removal.
+  Existing backups keep their previous permissions. Each new record stores its source
   ancestors' `uid`/`gid`/`mode` as metadata, and parent directories
   recreated during restore get that recorded owner, group, and mode;
   pre-existing parents are never touched. Legacy records written before
@@ -713,6 +717,16 @@ Limits and best-effort steps:
   legacy records remain, an admin may reclaim the store with
   `sudo chown -R root /var/backups/cros-enablement` (or the configured
   `CROS_ENABLEMENT_BACKUP_DIR`).
+* **Audio CLI access**. The invoking account needs read and search
+  permissions on the backup directory and search access through its
+  parents to discover recovery files. The CLI uses sudo to hold a private
+  `.audio.lock` file (mode `0600`) during install and uninstall. The lock
+  helper uses `sudo -n`, so authenticate with `sudo -v` in the same terminal
+  first if your sudo policy requires a password. A root-owned
+  directory with mode `0700` requires running the CLI as root or asking
+  an administrator to grant the invoking account read and search access.
+  Keep write access restricted to administrators. The CLI never widens
+  existing permissions.
 * **Scope failures are failures**: if an attributable user-scoped record's
   home has moved (or NSS scope no longer matches), uninstall of that
   component reports failure (nonzero), keeps the record, and does not

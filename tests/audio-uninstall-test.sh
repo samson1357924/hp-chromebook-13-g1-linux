@@ -244,9 +244,12 @@ case "$cmd" in
         fi
         ;;
     python3)
+        case "$orig" in *"os.unlink(name, dir_fd=fd)"*) if [ "${SUDO_RM_FAIL:-}" = 1 ]; then exit 1; fi ;; esac
         if [ -n "${MANIFEST_PY_FAIL:-}" ]; then
+            # Inject only when the manifest writer receives the staged
+            # backup path. The scope preflight must still allow the copy.
             case "$orig" in
-                *install-manifest.json*"${MANIFEST_PY_FAIL_TARGET:-}"*)
+                *install-manifest.json*"${MANIFEST_PY_FAIL_TARGET:-}"*"$SANDBOX/backups/"*)
                     echo "stub sudo: simulated manifest python3 failure" >&2
                     exit 1
                     ;;
@@ -775,6 +778,7 @@ reset_sandbox() {
         "${SANDBOX:?}/run-user"
     mkdir -p "$SANDBOX/backups" "$SANDBOX/manifest" "$SANDBOX/alsa" "$WP_DST" "$UCM_DST" \
         "$CROS_RUNTIME_DIR_BASE/1000" "$CROS_RUNTIME_DIR_BASE/1001" "$CROS_RUNTIME_DIR_BASE/0"
+    chmod 755 "$SANDBOX/backups"
     rm -f "$SANDBOX/wpctl-status.txt" "$SANDBOX/wpctl-status-n.txt"
     clear_wpctl_stub_state
     rm -f "$SANDBOX/show-environment-queried"
@@ -923,6 +927,35 @@ DRY_RUN=0 uninstall_audio > "$SANDBOX/alias-uninstall.out" 2>&1
 alias_rc=$?
 assert_eq "0" "$alias_rc" "canonical ALSA alias uninstalls"
 assert_call_present "alsactl -I -f $SANDBOX/backups/asound-backup.state restore" "canonical ALSA alias reapplies restored mixer"
+
+# A private timestamp root must not make an inaccessible legacy snapshot
+# look absent to either evidence collection or a read-only rollback preview.
+if [ "$(id -u)" -ne 0 ]; then
+    reset_sandbox
+    mkdir -p "$SANDBOX/backups/private$(dirname "$ASOUND_STATE")"
+    printf 'baseline\n' > "$SANDBOX/backups/private$ASOUND_STATE"
+    cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
+{"version":"2.0","records":[{"target":"$ASOUND_STATE","component":"audio","was_existing":true}],"services":[],"groups":[]}
+SEED_EOF
+    chmod 000 "$SANDBOX/backups/private"
+    assert_eq "unknown" "$(manifest_asound_tolerant_evidence "$ASOUND_STATE" | head -1)" "private legacy backup leaves evidence unknown"
+    DRY_RUN=1 rollback_component audio > "$SANDBOX/private-preview.out" 2>&1
+    assert_contains "outcome for this record is unknown" "$SANDBOX/private-preview.out" "private legacy backup leaves preview unknown"
+    chmod 700 "$SANDBOX/backups/private"
+fi
+
+# Legacy preview must match real rollback's non-hidden timestamp glob: a
+# hidden staging directory is not a complete backup candidate.
+reset_sandbox
+mkdir -p "$SANDBOX/backups/.staging$(dirname "$ASOUND_STATE")"
+printf 'baseline\n' > "$SANDBOX/backups/.staging$ASOUND_STATE"
+cat > "$SANDBOX/manifest/install-manifest.json" << SEED_EOF
+{"version":"2.0","records":[{"target":"$ASOUND_STATE","component":"audio","was_existing":true}],"services":[],"groups":[]}
+SEED_EOF
+assert_eq "" "$(manifest_asound_tolerant_evidence "$ASOUND_STATE" | sed -n '3p')" "hidden staging backup is not audio evidence"
+DRY_RUN=1 rollback_component audio > "$SANDBOX/hidden-preview.out" 2>&1
+assert_eq "0" "$?" "hidden staging preview completes"
+assert_contains "no usable backup was found" "$SANDBOX/hidden-preview.out" "hidden staging path is excluded from preview candidates"
 
 # ---------------------------------------------------------------------------
 # Scenario A: legacy overrides + pre-existing asound.state + wpctl pin
@@ -2651,7 +2684,7 @@ export SYSTEMCTL_FAIL=1
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-sysfail.out" 2>&1
 xdg_sysfail_rc=$?
 unset TEST_XDG_CONFIG_HOME SYSTEMCTL_FAIL
-assert_eq "0" "$xdg_sysfail_rc" "XDG systemctl-fail: deploy succeeds via the ~/.config fallback when show-environment fails"
+assert_eq "1" "$xdg_sysfail_rc" "XDG systemctl-fail: deploy reports partial failure when show-environment fails"
 if [ -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG systemctl-fail: show-environment was queried (stub touched the marker file on attempt, before failing)"; fi
 assert_contains "falling back" "$WARN_LOG" "XDG systemctl-fail: fallback after failed query is warned about"
 if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG systemctl-fail: ~/.config legacy file migrated via fallback"; fi
@@ -3066,7 +3099,7 @@ export WPCTL_FAIL_SET_DEFAULT=1
 DRY_RUN=0 install_audio > "$SANDBOX/t15-pinfail-install.out" 2>&1
 t15_rc=$?
 unset WPCTL_FAIL_SET_DEFAULT
-assert_eq "0" "$t15_rc" "T15c pin-failure: install completes rc=0 despite the set-default failure"
+assert_eq "1" "$t15_rc" "T15c pin-failure: install reports the set-default failure"
 assert_exact_line "set-default 45" "$SANDBOX/wpctl.log" "T15c pin-failure: pin was attempted on the SSM sink"
 assert_contains "SSM4567 sink 45 found, but set-default failed" "$WARN_LOG" "T15c pin-failure: pin failure is warned about"
 assert_contains "Removed the just-snapshotted wpctl default sidecar" "$INFO_LOG" "T15c pin-failure: just-created sidecar discard is info-logged"
@@ -5191,6 +5224,81 @@ if [ -n "$other_gid" ] && [ "$(id -u)" = 0 ]; then
 fi
 
 # Wiring: snapshot/restore calls stay in the right order in the CLI paths
+# Exercise the CLI dispatcher with a separate open file description holding
+# the private lock. Distinct exit codes identify the first operation reached.
+reset_sandbox
+run_locked_cli() (
+    check_avs_modules_local() { exit 41; }
+    uninstall_audio() { exit 42; }
+    check_audio_status() { exit 43; }
+    main "$@"
+)
+run_locked_cli --uninstall
+assert_eq 42 "$?" "R5 lock holder starts before uninstall"
+assert_eq 600 "$(stat -c %a "$BACKUP_BASE_DIR/.audio.lock")" "R5 lock file is private"
+exec {held_fd}< "$BACKUP_BASE_DIR/.audio.lock"
+assert_success flock -w 3 "$held_fd"
+for action in --install --uninstall; do
+    run_locked_cli "$action" > "$SANDBOX/lock.out" 2>&1
+    assert_eq 1 "$?" "R5 $action rejects concurrent backup use"
+    assert_contains "Unable to lock" "$SANDBOX/lock.out" "R5 $action reports contention"
+done
+run_locked_cli --dry-run --install
+assert_eq 41 "$?" "R5 install preview bypasses lock"
+run_locked_cli --uninstall --dry-run
+assert_eq 42 "$?" "R5 uninstall preview bypasses lock"
+run_locked_cli --check
+assert_eq 43 "$?" "R5 status bypasses lock"
+exec {held_fd}<&-
+run_locked_cli --uninstall
+assert_eq 42 "$?" "R5 uninstall proceeds after lock release"
+if ((EUID != 0)); then
+    chmod 000 "$BACKUP_BASE_DIR"
+    run_locked_cli --uninstall > "$SANDBOX/private.out" 2>&1
+    assert_eq 1 "$?" "R5 inaccessible backup store blocks mutations"
+    assert_contains "read and search access" "$SANDBOX/private.out" "R5 diagnostic for private store"
+    assert_eq 0 "$(stat -c %a "$BACKUP_BASE_DIR")" "R5 existing permissions unchanged"
+    chmod 755 "$BACKUP_BASE_DIR"
+fi
+
+# Unsupported inputs must be rejected before reading a FIFO or mutating ALSA.
+for kind in empty symlink; do
+    reset_sandbox
+    export ALSACTL_FAIL_STORE=1
+    if [ "$kind" = empty ]; then : > "$ASOUND_STATE"; else ln -s /dev/null "$ASOUND_STATE"; fi
+    snapshot_asound_state
+    assert_eq 1 "$?" "R5 refuse $kind ALSA baseline"
+    assert_success test ! -e "$MANIFEST_FILE"
+done
+reset_sandbox
+mkfifo "$MANIFEST_FILE"
+assert_eq corrupt "$(manifest_record_was_existing "$ASOUND_STATE")" "R5 manifest FIFO rejected"
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+mkfifo "$LEGACY_CHELL"
+deploy_wireplumber
+assert_eq 1 "$?" "R5 legacy FIFO rejected"
+assert_success test -p "$LEGACY_CHELL"
+
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+echo original > "$LEGACY_CHELL"
+assert_success deploy_wireplumber
+(
+    rollback_component() {
+        cp "$(manifest_field "$LEGACY_CHELL" backup_path)" "$LEGACY_CHELL"
+        printf '{"records":[]}\n' > "$MANIFEST_FILE"
+        return 1
+    }
+    TEST_REAL_USER=bob uninstall_audio
+)
+assert_eq 1 "$?" "R5 partial rollback"
+assert_eq alice "$(pending_override_owners)" "R5 owner retained"
+: > "$CALL_LOG"
+TEST_REAL_USER=bob uninstall_audio
+assert_eq 0 "$?" "R5 retry succeeds"
+assert_eq 1 "$(restart_count 1000)" "R5 consumed owner restarted"
+assert_eq "" "$(pending_override_owners)" "R5 owner cleared"
 # ---------------------------------------------------------------------------
 assert_eq "ok" "$(
     python3 - "$INSTALLER" << 'PY'
@@ -5234,7 +5342,7 @@ if 'backup_file_manifest_aware "$legacy" "audio" "$legacy_force" "$real_user" fa
     errors.append("legacy cleanup does not record a user-scoped manifest entry with removed=false committed atomically")
 if "manifest_recorded_removed_flag" not in deploy_seg:
     errors.append("legacy cleanup does not verify removed=false by read-back before removal")
-if "manifest_recorded_backup_path" not in deploy_seg or "cmp -s" not in deploy_seg:
+if "manifest_recorded_backup_path" not in deploy_seg or "legacy_override_digest live" not in deploy_seg:
     errors.append("legacy cleanup does not force-refresh a recreated override")
 if "date '+%Y%m%d_%H%M%S'" in deploy_seg:
     errors.append("legacy cleanup still uses second-precision timestamps")

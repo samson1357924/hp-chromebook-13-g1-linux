@@ -34,17 +34,19 @@ CLR_BLUE=$'\033[1;34m'
 CLR_CYAN=$'\033[1;36m'
 CLR_MAGENTA=$'\033[1;35m'
 
+# Remove terminal control characters and line breaks from untrusted fields.
+# A literal tab remains useful for formatting; DEL is removed too.
+_log_sanitize() {
+    LC_ALL=C tr -d '\000-\010\012-\037\177'
+}
+
 _log_write() {
     local level="$1"
     local color="$2"
     local symbol="$3"
     shift 3
     local msg="$*"
-    # Strip raw ESC bytes from the message itself (the logger's own
-    # colour prefixes come from separate variables and are untouched),
-    # so a crafted message cannot inject terminal escape sequences on
-    # either the terminal or the log file. Tabs/newlines are kept.
-    msg="${msg//$'\033'/}"
+    msg="$(printf '%s' "$msg" | _log_sanitize)"
     local timestamp
     timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
 
@@ -87,18 +89,19 @@ log_step() {
     local total_steps="$2"
     shift 2
     local msg="$*"
-    step_num="${step_num//$'\033'/}"
-    total_steps="${total_steps//$'\033'/}"
-    msg="${msg//$'\033'/}"
+    step_num="$(printf '%s' "$step_num" | _log_sanitize)"
+    total_steps="$(printf '%s' "$total_steps" | _log_sanitize)"
+    msg="$(printf '%s' "$msg" | _log_sanitize)"
     printf '\n%s%s===> [%s/%s] %s%s\n' "$CLR_CYAN" "$CLR_BOLD" "$step_num" "$total_steps" "$msg" "$CLR_RESET" >&2
     if [ -n "$LOG_FILE" ]; then
+        mkdir -p "$(dirname "$LOG_FILE")" 2> /dev/null || true
         printf '\n=== [%s/%s] %s ===\n' "$step_num" "$total_steps" "$msg" >> "$LOG_FILE" 2> /dev/null || true
     fi
 }
 
 log_section() {
     local msg="$*"
-    msg="${msg//$'\033'/}"
+    msg="$(printf '%s' "$msg" | _log_sanitize)"
     printf '\n%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$CLR_BOLD" "$CLR_RESET" >&2
     printf '%s  %s%s\n' "$CLR_BOLD" "$msg" "$CLR_RESET" >&2
     printf '%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$CLR_BOLD" "$CLR_RESET" >&2
