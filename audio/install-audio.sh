@@ -1086,6 +1086,7 @@ snapshot_wpctl_default() {
         sudo rm -f "$tmpfile" 2> /dev/null || true
         return 1
     fi
+    sudo sync -- "$sidecar" "$BACKUP_BASE_DIR" || return 1
     WPCTL_SIDECAR_CREATED=1
     WPCTL_SIDECAR_PATH="$sidecar"
 }
@@ -1231,6 +1232,14 @@ restore_wpctl_default() {
                 log_warn "Cannot restore wpctl configured default for $user automatically: sidecar $sidecar is a legacy name-less snapshot holding only the pre-install session-scoped id ${WPCTL_SIDECAR_LEGACY_ID:-<unknown>} from an old session; that id may now belong to a different node and is never pinned. Set the desired default manually (wpctl set-default <live-node-id> to pin a sink, or wpctl clear-default 0 to clear the configured Audio/Sink default), then remove $sidecar. Sidecar kept for manual recovery."
                 rc=1
             fi
+            continue
+        fi
+        # A later retry may change the policy when it restarts this session.
+        # Keep this owner's snapshot until the restart obligation clears.
+        local pending_restart="$BACKUP_BASE_DIR/audio-restart-$user.pending"
+        if [ "${DRY_RUN:-0}" != 1 ] && { [ -e "$pending_restart" ] || [ -L "$pending_restart" ]; }; then
+            log_warn "Deferring wpctl policy restore for $user until the pending session restart completes. Keeping $sidecar for retry."
+            rc=1
             continue
         fi
         # Bounded readiness poll (after the uninstall restart above;
@@ -1819,6 +1828,7 @@ alsa_write_reapply_marker() {
         return 1
     fi
     sudo rm -f "$tmp" || log_warn "Remove leftover temporary ALSA journal $tmp manually."
+    sudo sync -- "$marker" "$BACKUP_BASE_DIR" || return 1
 }
 
 alsa_write_live_capture_unavailable() {
@@ -1857,6 +1867,7 @@ alsa_write_live_capture_unavailable() {
         return 1
     fi
     sudo rm -f "$tmp" || true
+    sudo sync -- "$sentinel" "$BACKUP_BASE_DIR" || return 1
     return 0
 }
 
@@ -2450,7 +2461,13 @@ uninstall_audio() {
         while read -r owner; do
             [ -n "$owner" ] || continue
             backup_prepare_store || return 1
-            sudo mkdir -p "$BACKUP_BASE_DIR/audio-restart-$owner.pending" || return 1
+            local restart_dir="$BACKUP_BASE_DIR/audio-restart-$owner.pending"
+            if [ -L "$restart_dir" ]; then
+                log_error "Refusing symlink restart marker $restart_dir"
+                return 1
+            elif [ ! -d "$restart_dir" ]; then
+                sudo mkdir "$restart_dir" || return 1
+            fi
         done <<< "$override_owners"
     fi
     override_owners="$(
@@ -3032,10 +3049,10 @@ snapshot_alsa_live_state() {
     # or a marker present means a cycle IS in progress: first-wins
     # keep. A corrupt pre-read also keeps (conservative: staleness
     # cannot be proven). An EMPTY leftover file (failed partial
-    # store) is removed and retried once on a fresh cycle. Any
+    # store) is removed and retried once on a fresh cycle. A capture
     # failure warns and CONTINUES — uninstall then falls back to
     # the persisted-file snapshot — and records the unavailable
-    # outcome in the live-capture-unavailable sentinel.
+    # outcome in the live-capture-unavailable sentinel. Failure to persist that outcome aborts install.
     # Recapture gate: with live absent/empty, ANY cycle evidence
     # (sentinel, marker, attributable asound record, corrupt
     # pre-read) forbids capturing — the live controls may already
@@ -3121,7 +3138,7 @@ snapshot_alsa_live_state() {
             return 0
         fi
         log_warn "Original live ALSA capture is unavailable for this install cycle; retaining the persisted-file fallback and not recapturing mutated live controls."
-        alsa_write_live_capture_unavailable "live capture already unavailable for this install cycle (cycle evidence present); recapture forbidden" || true
+        alsa_write_live_capture_unavailable "live capture already unavailable for this install cycle (cycle evidence present); recapture forbidden" || return 1
         if [ -e "$live_file" ] || [ -L "$live_file" ]; then
             sudo rm -f "$live_file" 2> /dev/null || true
         fi
@@ -3150,7 +3167,7 @@ snapshot_alsa_live_state() {
         fi
         if ! sudo rm -f "$live_file" 2> /dev/null; then
             log_warn "Could not capture live mixer state to $live_file (empty leftover could not be removed); uninstall will fall back to the persisted-file snapshot; recording this live-capture outcome for the current install cycle — later reinstalls will not recapture already-mutated live controls."
-            alsa_write_live_capture_unavailable "empty leftover live snapshot could not be removed" || true
+            alsa_write_live_capture_unavailable "empty leftover live snapshot could not be removed" || return 1
             return 0
         fi
     fi
@@ -3160,7 +3177,7 @@ snapshot_alsa_live_state() {
     fi
     if ! backup_prepare_store 2> /dev/null; then
         log_warn "Could not capture live mixer state to $live_file (backup dir unavailable); uninstall will fall back to the persisted-file snapshot."
-        alsa_write_live_capture_unavailable "backup dir unavailable for live capture" || true
+        alsa_write_live_capture_unavailable "backup dir unavailable for live capture" || return 1
         return 0
     fi
     if sudo alsactl -f "$live_file" store 2> /dev/null && [ -s "$live_file" ]; then
@@ -3174,6 +3191,7 @@ snapshot_alsa_live_state() {
             log_warn "Captured live ALSA mixer state to $live_file but could not remove the stale live-capture-unavailable record $sentinel_file; discarding the just-captured live snapshot so the unavailable outcome stands for this cycle — remove $sentinel_file manually."
             return 0
         fi
+        sudo sync -- "$live_file" "$BACKUP_BASE_DIR" || return 1
         log_info "Captured live ALSA mixer state to $live_file"
         return 0
     fi
@@ -3187,7 +3205,7 @@ snapshot_alsa_live_state() {
         sudo rm -f "$live_file" 2> /dev/null || true
     fi
     log_warn "Could not capture live mixer state to $live_file (alsactl store failed or produced no state; no sound cards?); uninstall will fall back to the persisted-file snapshot; recording this live-capture outcome for the current install cycle — later reinstalls will not recapture already-mutated live controls."
-    alsa_write_live_capture_unavailable "alsactl store failed or produced no state" || true
+    alsa_write_live_capture_unavailable "alsactl store failed or produced no state" || return 1
     return 0
 }
 
@@ -3276,9 +3294,9 @@ snapshot_asound_state() {
         return 1
     fi
     # Persisted snapshot succeeded (the authoritative abort-gate
-    # above): now capture the live controls best-effort. A live
-    # failure never aborts the install.
-    snapshot_alsa_live_state "$live_pre_state" "$live_pre_attr" || true
+    # above): missing controls are tolerated. A captured snapshot
+    # must reach disk before changing controls.
+    snapshot_alsa_live_state "$live_pre_state" "$live_pre_attr" || return 1
 }
 
 fix_mixers() {
@@ -3355,7 +3373,7 @@ except OSError as exc:
     sys.exit(f"Cannot verify override: {exc}")
 attrs = sorted((key, os.getxattr(path, key, follow_symlinks=False))
                for key in os.listxattr(path, follow_symlinks=False)
-               if key.startswith(("user.", "system.posix_acl_")))
+               if key.startswith(("user.", "security.", "system.posix_acl_")))
 digest = hashlib.sha256(repr((st.st_mode, st.st_uid, st.st_gid, attrs)).encode())
 if stat.S_ISREG(st.st_mode):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
@@ -3373,7 +3391,8 @@ if mode != "remove":
     # Only an unprivileged invocation receives the unlink operation.
     if [ "$mode" = remove ]; then
         code+='
-if digest.hexdigest() != expected or not os.path.samestat(st, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+if digest.hexdigest() != expected or not os.path.samestat(st, current) or st.st_ctime_ns != current.st_ctime_ns:
     sys.exit(3)
 os.unlink(name, dir_fd=fd)
 '
@@ -3470,7 +3489,7 @@ deploy_wireplumber() {
     if [ -n "$try_uid" ] && [ -d "$CROS_RUNTIME_DIR_BASE/$try_uid" ]; then
         local -a session_cmd=()
         if [ "$real_user" != "$(id -un)" ]; then session_cmd=(sudo -n -u "$real_user"); fi
-        queried_env="$("${session_cmd[@]}" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)" || xdg_query_rc=$?
+        queried_env="$("${session_cmd[@]}" env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)" || xdg_query_rc=$?
         if [ "$xdg_query_rc" -ne 0 ]; then
             rc=1
             log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
@@ -3495,6 +3514,7 @@ deploy_wireplumber() {
                     *"/../"*) queried_xdg="" ;;
                 esac
                 if [ -z "$queried_xdg" ]; then
+                    rc=1
                     log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
                 else
                     home_real="$(realpath "$home_dir" 2> /dev/null || printf '%s' "$home_dir")"
@@ -3508,12 +3528,14 @@ deploy_wireplumber() {
                         || [ "${xdg_real#"$home_real"/}" != "$xdg_real" ]; then
                         xdg_config_home="$queried_xdg"
                     else
+                        rc=1
                         log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
                     fi
                 fi
             fi
         fi
     else
+        rc=1
         log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
     fi
     local legacy legacy_force recorded_backup recorded_rc=0 post_backup post_rc=0
@@ -4008,6 +4030,22 @@ sys.stdin.buffer.read(1)
 }
 
 main() {
+    # A sourced dispatcher must release the coprocess descriptors on return.
+    (
+        trap audio_unlock_store EXIT
+        audio_dispatch "$@"
+    )
+}
+
+audio_unlock_store() {
+    local pid="${AUDIO_LOCK_PID:-}" input="${AUDIO_LOCK[1]:-}"
+    if [ -n "$pid" ] && [ -n "$input" ]; then
+        exec {input}>&-
+        wait "$pid" || true
+    fi
+}
+
+audio_dispatch() {
     local action="install"
     while [ $# -gt 0 ]; do
         case "$1" in

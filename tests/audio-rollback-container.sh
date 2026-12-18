@@ -6,7 +6,7 @@ if [[ ${GITHUB_ACTIONS:-} != true || ! -f /.dockerenv || $EUID != 0 ]]; then
     echo "Requires a disposable GitHub Actions job container." >&2
     exit 1
 fi
-set -e
+set -Ee
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -2996,6 +2996,65 @@ EOF
 
 test_private_alsa_probes
 
+test_legacy_snapshot_reinstall() {
+    local sandbox target manifest snapshot rc variant
+    sandbox="$(mktemp -d /tmp/rollback-test-legacy.XXXXXX)"
+    TEST_SANDBOXES+=("$sandbox")
+    target="$sandbox/conf.d/file"
+    manifest="$sandbox/manifest/install-manifest.json"
+    snapshot="$sandbox/backups/001"
+    mkdir -p "$sandbox/conf.d" "$sandbox/manifest" "$sandbox/backups"
+    mkdir -m 0700 "$snapshot"
+    echo installed > "$target"
+    cp "$target" "$sandbox/before"
+    printf '{"records":[{"component":"demo","target":"%s","was_existing":true,"backup_path":""}],"services":[]}\n' "$target" > "$manifest"
+    cp "$manifest" "$sandbox/original"
+    for variant in missing escaped; do
+        if [ "$variant" = escaped ]; then
+            mkdir -p "$sandbox/outside$target"
+            ln -s "$sandbox/outside" "$sandbox/backups/000"
+        fi
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out" '
+            source "$1/lib/backup.sh"
+            DRY_RUN=1 backup_file_manifest_aware "$3" other
+        ' "$target")"
+        assert_eq 0 "$rc" "$variant legacy preview"
+        assert_contains "a real reinstall would abort" "$(cat "$sandbox/out")" "$variant legacy warning"
+        assert_file_unchanged "$manifest" "$sandbox/original" "$variant preview preserves manifest"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$3" other
+        ' "$target")"
+        assert_eq 1 "$rc" "$variant legacy reinstall fails"
+        assert_file_unchanged "$manifest" "$sandbox/original" "$variant preserves manifest"
+        assert_file_unchanged "$target" "$sandbox/before" "$variant preserves target"
+    done
+    mkdir -p "$snapshot$(dirname "$target")"
+    echo original > "$snapshot$target"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" other
+    ' "$target")"
+    assert_eq 0 "$rc" "legacy reinstall retries with a confined original"
+
+    # Old writers preserved harmless internal aliases in the recorded suffix.
+    printf '{"records":[{"component":"demo","target":"%s","was_existing":true,"backup_path":"%s"}],"services":[]}\n' \
+        "$target" "$snapshot$sandbox/conf.d/../conf.d/file" > "$manifest"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" demo && rollback_component demo
+    ' "$target")"
+    assert_eq 0 "$rc" "legacy internal alias permits reinstall and rollback"
+    assert_eq original "$(cat "$target")" "legacy alias restores original"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out" '
+        source "$1/lib/backup.sh"
+        sudo() { [ "$2" = true ]; }
+        path_absent "$2/missing"
+    ')"
+    assert_eq 2 "$rc" "failed privileged lstat means unknown"
+}
+
+test_legacy_snapshot_reinstall
 test_user_scoped_records
 test_user_malformed
 test_user_force_refresh_preserves_user

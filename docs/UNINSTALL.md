@@ -550,7 +550,7 @@ install changes (and that uninstall therefore has to restore) is:
   `wireplumber/wireplumber.conf.d/` in `~/.config`, or that user's
   `$XDG_CONFIG_HOME` equivalent when set). `$XDG_CONFIG_HOME` is honored
   only when queryable from the real user's session and inside their home
-  (otherwise a `~/.config` fallback with a warning); uninstall restores by
+  (otherwise a `~/.config` fallback with a warning and a nonzero exit status); uninstall restores by
   the record's owner. If the backup or manifest record fails, the legacy
   file is left in place instead of being removed. Install commits
   `removed=false` together with the baseline backup record, before the
@@ -563,7 +563,7 @@ install changes (and that uninstall therefore has to restore) is:
   an absent file with no usable backup fails loudly with the record
   kept for manual recovery.
 * **ALSA mixer state**: before install changes any mixer state, it captures
-  BOTH the persisted baseline and the live controls. The persisted
+  BOTH the persisted baseline and the live controls. Existing baselines must be nonempty regular files. Inspect and move aside any empty file before installing. The persisted
   `/var/lib/alsa/asound.state` snapshot is required; if the file did not
   exist before install, the record notes that, and uninstall removes the
   file that `alsactl` created. The live controls are captured best-effort
@@ -613,8 +613,10 @@ Uninstall restores, for the records tracked in the manifest:
   keeps a durable `audio-restart-<user>.pending` marker in the backup
   directory until that user's restart succeeds or the user's runtime
   directory is confirmed absent. A failed restart or an unresolvable
-  owner leaves the marker and makes uninstall report incomplete recovery;
-  repair the user's session or account lookup and rerun `--uninstall`.
+  owner leaves the marker and makes uninstall report incomplete recovery.
+  While the marker remains, uninstall defers that owner’s policy restore
+  and retains their wpctl snapshot.
+  Repair the user's session or account lookup and rerun `--uninstall`.
   Friendly descriptions are never used as
   identity. Legacy pre-upgrade sidecars restore by node name when they
   carry one; id-only legacy sidecars fail closed (the stored
@@ -707,7 +709,7 @@ Limits and best-effort steps:
 * **Ownership (brief)**: restored files keep their original owner/group,
   including non-primary groups and intentional root ownership (entry
   modes themselves are preserved via the backup). Only administrators can write to
-  the backup store and its staging directories. This protects directory
+  the backup store and its staging directories. When running with sudo, the store and each parent must be root-owned and must deny group and other writes. A path under a regular user’s home fails this check. This protects directory
   entries from replacement. All new snapshots use root-owned
   timestamp directories with mode `0700`. This prevents the original user
   from editing the saved copy while `cp -a` preserves its owner, group and

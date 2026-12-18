@@ -435,11 +435,11 @@ unit。#42 硬體閘門仍適用於圖形安裝路徑（不適用於 `--uninstal
 * **舊版 per-user WirePlumber 覆寫**：install 會先備份、再移除正在呼叫的使用者（real user）遮蔽系統設定的舊版覆寫檔案（`~/.config` 下
   `wireplumber/wireplumber.conf.d/` 的 `50-avs-rules.conf` 與 `50-avs-chell.conf`，或該使用者設定的
   `$XDG_CONFIG_HOME` 對應目錄）。`$XDG_CONFIG_HOME` 僅在能從該使用者的 session 查詢、且位於其家目錄內時才採用（否則回退至 `~/.config`
-  並發出警告）；uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。Install 會在移除舊版檔案之前，將基準備份記錄與
+  並發出警告，安裝回傳非零狀態）；uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。Install 會在移除舊版檔案之前，將基準備份記錄與
   `removed=false` 一併提交，並僅在移除完成且確認檔案已消失後才標示為已移除——因此交易中途的當機或提交失敗絕不會遺失備份的下落。Uninstall
   時，這種未確認的移除會依目前檔案的狀態調和：檔案仍在則保留（含後續編輯）；檔案已消失則從記錄的備份還原（若 install
   前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會明確失敗並保留記錄以供手動復原。
-* **ALSA 混音器狀態**：install 在變更任何混音器狀態之前，會同時擷取持久化基準與即時控制項。持久化的 `/var/lib/alsa/asound.state`
+* **ALSA 混音器狀態**：install 在變更任何混音器狀態之前，會同時擷取持久化基準與即時控制項。既有基準必須是非空的一般檔案。若為空檔，請先檢查並移至別處再安裝。持久化的 `/var/lib/alsa/asound.state`
   快照為必要項目；若該檔案在 install 前不存在，記錄會註記此事，uninstall 會移除 `alsactl` 建立的檔案。即時控制項為盡力而為地擷取（`alsactl -f
   <live-snapshot> store`）；若某個 install 週期擷取即時控制項失敗，會為該週期留下「即時擷取不可用」記錄，uninstall 只會回退還原持久化基準——絕不會套用
   install 已變更後的即時控制項，之後的 reinstall 也不能重新擷取。若即時快照與持久化基準都不存在，uninstall 會警告目前沒有原始 ALSA
@@ -454,7 +454,7 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
 * 系統的 WirePlumber/UCM 設定（與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
 * 上述正在呼叫的使用者（real user）被移除的舊版 WirePlumber 覆寫（install 確實移除時，依記錄的 owner 還原；若 install 無法移除，uninstall 會保留目前的檔案，而非以記錄的備份覆寫；見下方舊版覆寫限制）；
 * install 前的 ALSA 狀態：若有，優先重新套用 install 前擷取的即時混音器快照（但若該週期的即時擷取已記錄為不可用，則改用持久化基準，殘留的即時快照永遠不會被套用），否則套用持久化的 `/var/lib/alsa/asound.state` 基準（若 install 前該檔案不存在且未擷取到即時快照，則移除 `alsactl` 建立的檔案）；以及
-* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有持久的 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。重啟失敗或無法解析擁有者時會保留標記，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
+* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有持久的 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。重啟失敗或無法解析擁有者時會保留標記及該使用者的 wpctl 快照，延後還原其預設政策，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
 
 限制與盡力而為的還原步驟：
 
@@ -505,7 +505,7 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
   寫入權限應限於管理員，工具不會自行放寬既有權限。
 * **範圍失敗即失敗**：若某筆可歸屬的使用者範圍記錄的家目錄已移動（或 NSS 範圍不再相符），該元件的 uninstall 會回報失敗（非零）、保留記錄，且不會宣稱成功——請修正範圍/NSS 後重新執行 uninstall。
 * **備份**：有記錄的備份存放在備份目錄下（預設 `/var/backups/cros-enablement`；覆寫：`CROS_ENABLEMENT_BACKUP_DIR`——必須與
-  install 時使用的值相同，否則記錄的路徑會被拒絕），uninstall 只會從該目錄下的備份還原。若備份被移動或刪除，受影響的記錄會明確失敗（fail loudly），其 manifest
+  install 時使用的值相同，否則記錄的路徑會被拒絕），uninstall 只會從該目錄下的備份還原。使用 sudo 時，備份目錄及所有上層目錄皆須由 root 擁有，且群組與其他人不得有寫入權，因此不可設在一般使用者的家目錄下。若備份被移動或刪除，受影響的記錄會明確失敗（fail loudly），其 manifest
   記錄會被保留以供手動復原；uninstall 不會默默將這些記錄視為成功。擇一處理：（A）把備份檔案放回去：到
   `/var/lib/cros-enablement/install-manifest.json` 找到該目標的記錄，讀取其 `backup_path`。若記錄有 `backup_path`，先以
   `sudo mkdir -p "$(dirname "$backup_path")"` 建立父目錄鏈，再以 `sudo cp -a <your-copy> "$backup_path"`（`cp
