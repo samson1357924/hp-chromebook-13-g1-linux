@@ -16,6 +16,9 @@ export LOG_FILE="${LOG_FILE:-/tmp/rollback-test.log}"
 PASS=0
 FAIL=0
 
+# Preserve a useful summary if an unexpected setup command aborts the suite.
+trap 'rc=$?; echo "ERROR: command failed at line $LINENO (status $rc)" >&2; echo "rollback tests: $PASS passed, $FAIL failed (aborted)" >&2' ERR
+
 fail() {
     echo "FAIL: $1"
     FAIL=$((FAIL + 1))
@@ -492,8 +495,7 @@ EOF
     # metadata and writable by alice. Root-only (chown/groupadd
     # fixtures); labeled skip otherwise.
     if [ "$(id -u)" != "0" ] || ! id alice > /dev/null 2>&1; then
-        echo "SKIP: case 131 ownership preservation: needs root + real alice account"
-        ok
+        fail "Required coverage unavailable: case 131 ownership preservation: needs root + real alice account"
     else
         local grp_gid=""
         if getent group cros48grp > /dev/null 2>&1; then
@@ -503,8 +505,7 @@ EOF
             grp_gid="$(getent group cros48grp | cut -d: -f3)"
         fi
         if [ -z "$grp_gid" ]; then
-            echo "SKIP: case 131 ownership preservation: cros48grp unavailable"
-            ok
+            fail "Required coverage unavailable: case 131 ownership preservation: cros48grp unavailable"
         else
             # (a) alice:cros48grp original in the alice home.
             sandbox="/tmp/rollback-test-user-owned"
@@ -946,16 +947,14 @@ test_production_default_alsa_prefix() {
     # test marker — skip rather than touch it. The root CI container
     # has no such file, so the fixture is created there.
     if [ -e "$target" ] && ! grep -qxF "$marker" "$target" 2> /dev/null; then
-        echo "SKIP: case 134: $target exists without the $marker test marker; leaving the real file untouched"
-        ok
+        fail "Required coverage unavailable: case 134: $target exists without the $marker test marker; leaving the real file untouched"
         return 0
     fi
     if [ ! -d /var/lib/alsa ]; then
         TEST_CREATED_ALSA_DIR=1
     fi
     if ! sudo mkdir -p /var/lib/alsa 2> /dev/null; then
-        echo "SKIP: case 134: /var/lib/alsa is not writable even via sudo"
-        ok
+        fail "Required coverage unavailable: case 134: /var/lib/alsa is not writable even via sudo"
         return 0
     fi
 
@@ -1030,27 +1029,22 @@ test_user_pw_dir_and_ghost_fallback() {
         TEST_CAROL_DIR_PREEXISTED=1
     fi
     if [ -e "$target" ]; then
-        echo "SKIP: case 135 carol: $target already exists"
-        ok
+        fail "Required coverage unavailable: case 135 carol: $target already exists"
     elif [ "$(id -u)" != "0" ]; then
-        echo "SKIP: case 135 carol: not running as root (useradd unavailable to the suite)"
-        ok
+        fail "Required coverage unavailable: case 135 carol: not running as root (useradd unavailable to the suite)"
     elif id carol > /dev/null 2>&1; then
         if [ "$(getent passwd carol | cut -d: -f6)" = "/var/home/carol" ]; then
             carol_proceed=1
         else
-            echo "SKIP: case 135 carol: pre-existing carol home is not /var/home/carol"
-            ok
+            fail "Required coverage unavailable: case 135 carol: pre-existing carol home is not /var/home/carol"
         fi
     elif ! command -v useradd > /dev/null 2>&1; then
-        echo "SKIP: case 135 carol: useradd unavailable"
-        ok
+        fail "Required coverage unavailable: case 135 carol: useradd unavailable"
     elif useradd -M -d /var/home/carol carol 2> /dev/null; then
         TEST_CREATED_CAROL=1
         carol_proceed=1
     else
-        echo "SKIP: case 135 carol: useradd failed"
-        ok
+        fail "Required coverage unavailable: case 135 carol: useradd failed"
     fi
 
     if [ "$carol_proceed" = "1" ]; then
@@ -1103,14 +1097,11 @@ test_user_pw_dir_and_ghost_fallback() {
     # KeyError fallback prefix /home/ghost999/.
     target="/home/ghost999/g.conf"
     if [ "$(id -u)" != "0" ]; then
-        echo "SKIP: case 135 ghost999: not running as root"
-        ok
+        fail "Required coverage unavailable: case 135 ghost999: not running as root"
     elif id ghost999 > /dev/null 2>&1; then
-        echo "SKIP: case 135 ghost999: account unexpectedly exists (fallback untestable)"
-        ok
+        fail "Required coverage unavailable: case 135 ghost999: account unexpectedly exists (fallback untestable)"
     elif [ -e "$target" ]; then
-        echo "SKIP: case 135 ghost999: $target already exists"
-        ok
+        fail "Required coverage unavailable: case 135 ghost999: $target already exists"
     else
         local gsandbox
         make_test_sandbox
@@ -1258,11 +1249,9 @@ EOF
     # rolls back via the /home/<user> fallback home.
     local atarget="/home/a-1/e.conf"
     if [ "$(id -u)" != "0" ]; then
-        echo "SKIP: case 136 a-1: not running as root"
-        ok
+        fail "Required coverage unavailable: case 136 a-1: not running as root"
     elif [ -e "$atarget" ]; then
-        echo "SKIP: case 136 a-1: $atarget already exists"
-        ok
+        fail "Required coverage unavailable: case 136 a-1: $atarget already exists"
     else
         make_test_sandbox
         sandbox="$LAST_TEST_SANDBOX"
@@ -1703,13 +1692,11 @@ EOF
 # ---------------------------------------------------------------------------
 test_moved_home_scope_retry() {
     if [ "$(id -u)" != "0" ] || ! id alice > /dev/null 2>&1; then
-        echo "SKIP: case 138: needs root + real alice account"
-        ok
+        fail "Required coverage unavailable: case 138: needs root + real alice account"
         return 0
     fi
     if alice_home_has_non_test_content; then
-        echo "SKIP: case 138: /home/alice has non-test content"
-        ok
+        fail "Required coverage unavailable: case 138: /home/alice has non-test content"
         return 0
     fi
     local created_alice=0
@@ -1761,8 +1748,7 @@ test_moved_home_scope_retry() {
         assert_eq "ORIGINAL" "$(cat "$target")" "moved home: retry restores the original under the restored home"
         assert_eq "0" "$(manifest_record_count "$sandbox")" "moved home: record dropped after the successful retry"
     else
-        echo "SKIP: case 138 moved-home leg: usermod -d /var/home/alice failed"
-        ok
+        fail "Required coverage unavailable: case 138 moved-home leg: usermod -d /var/home/alice failed"
         sudo usermod -d "$orig_pw_dir" alice 2> /dev/null || true
         TEST_MOVED_PW_ACTIVE=0
     fi
@@ -2564,8 +2550,7 @@ test_backup_store_integrity_ancestors() {
         return 0
     fi
     if [ "$(id -u)" != "0" ] || ! id alice > /dev/null 2>&1; then
-        echo "SKIP: case 140: needs root + real alice account"
-        ok
+        fail "Required coverage unavailable: case 140: needs root + real alice account"
         return 0
     fi
     local grp_gid=""
@@ -2576,8 +2561,7 @@ test_backup_store_integrity_ancestors() {
         grp_gid="$(getent group cros48grp | cut -d: -f3)"
     fi
     if [ -z "$grp_gid" ]; then
-        echo "SKIP: case 140: cros48grp unavailable"
-        ok
+        fail "Required coverage unavailable: case 140: cros48grp unavailable"
         return 0
     fi
     local alice_uid="" alice_primary_gid=""
@@ -2606,7 +2590,29 @@ test_backup_store_integrity_ancestors() {
     rec_backup="$(python3 -c 'import json,sys; print([x for x in json.load(open(sys.argv[1]))["records"] if x.get("target")==sys.argv[2]][0]["backup_path"])' "$sandbox/manifest/install-manifest.json" "$owned_file")"
     root_backup="$(python3 -c 'import json,sys; print([x for x in json.load(open(sys.argv[1]))["records"] if x.get("target")==sys.argv[2]][0]["backup_path"])' "$sandbox/manifest/install-manifest.json" "$root_file")"
     backup_alice_dir="$(dirname "$(dirname "$(dirname "$(dirname "$rec_backup")")")")"
-    for store_level in "$(dirname "$(dirname "$backup_alice_dir")")" "$(dirname "$backup_alice_dir")" "$backup_alice_dir" "$backup_alice_dir/.config" "$backup_alice_dir/.config/wireplumber" "$backup_alice_dir/.config/wireplumber/conf.d"; do
+    local timestamp_dir
+    timestamp_dir="$(dirname "$(dirname "$backup_alice_dir")")"
+    assert_eq "0:700" "$(stat -c %u:%a "$timestamp_dir")" "case140 user snapshot has a root-private boundary"
+    assert_eq "$alice_uid" "$(sudo -u alice id -u)" "case140 probe runs as unprivileged alice"
+    if ! sudo -u alice test -x "$sandbox/backups"; then
+        fail "case140 probe cannot reach the backup base"
+    elif sudo -u alice python3 -I -c '
+import os, sys
+if os.geteuid() == 0:
+    sys.exit(1)
+try:
+    with open(sys.argv[1], "ab") as stream:
+        stream.write(b"tampered")
+except PermissionError:
+    sys.exit(0)
+sys.exit(1)
+' "$rec_backup"; then
+        ok
+    else
+        fail "case140 expected PermissionError writing the stored baseline as alice"
+    fi
+    assert_eq "OWNED-ORIGINAL" "$(cat "$rec_backup")" "case140 protected baseline content"
+    for store_level in "$(dirname "$backup_alice_dir")" "$backup_alice_dir" "$backup_alice_dir/.config" "$backup_alice_dir/.config/wireplumber" "$backup_alice_dir/.config/wireplumber/conf.d"; do
         assert_eq "0" "$(stat -c %u "$store_level")" "case140 store after backup: $store_level is root uid (independent of source owners)"
         assert_eq "0" "$(stat -c %g "$store_level")" "case140 store after backup: $store_level is root gid (independent of source owners)"
         assert_eq "755" "$(stat -c %a "$store_level")" "case140 store after backup: $store_level keeps mkdir mode 755 (not a source 750/751)"
@@ -2642,6 +2648,7 @@ test_backup_store_integrity_ancestors() {
     assert_eq "0" "$(stat -c %u "$root_file")" "case140 missing parents: restored root-owned file stays root uid via cp -a counterpart (not metadata)"
     assert_eq "0" "$(stat -c %g "$root_file")" "case140 missing parents: restored root-owned file stays root gid via cp -a counterpart (not metadata)"
     assert_eq "640" "$(stat -c %a "$root_file")" "case140 missing parents: restored root-owned file mode 640"
+    assert_eq "644" "$(stat -c %a "$owned_file")" "case140 restored original mode after denied write"
     assert_eq "$alice_uid" "$(stat -c %u "$owned_file")" "case140 missing parents: restored owned file uid from cp -a counterpart"
     assert_eq "$grp_gid" "$(stat -c %g "$owned_file")" "case140 missing parents: restored owned file non-primary gid from cp -a counterpart"
     assert_eq "0" "$(manifest_record_count "$sandbox")" "case140 missing parents: both records dropped after rollback"

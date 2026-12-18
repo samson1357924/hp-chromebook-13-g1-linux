@@ -432,9 +432,22 @@ unit。#42 硬體閘門仍適用於圖形安裝路徑（不適用於 `--uninstal
 
 `./audio/install-audio.sh --uninstall` 會還原 install manifest 中已追蹤的音訊變更，但有以下限制。install 對音訊使用者狀態的變更（因此也是 uninstall 必須還原的項目）包括：
 
-* **舊版 per-user WirePlumber 覆寫**：install 會先備份、再移除正在呼叫的使用者（real user）遮蔽系統設定的舊版覆寫檔案（`~/.config` 下 `wireplumber/wireplumber.conf.d/` 的 `50-avs-rules.conf` 與 `50-avs-chell.conf`，或該使用者設定的 `$XDG_CONFIG_HOME` 對應目錄）。`$XDG_CONFIG_HOME` 僅在能從該使用者的 session 查詢、且位於其家目錄內時才採用（否則回退至 `~/.config` 並發出警告）；uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。Install 會在移除舊版檔案之前，將基準備份記錄與 `removed=false` 一併提交，並僅在移除完成且確認檔案已消失後才標示為已移除——因此交易中途的當機或提交失敗絕不會遺失備份的下落。Uninstall 時，這種未確認的移除會依目前檔案的狀態調和：檔案仍在則保留（含後續編輯）；檔案已消失則從記錄的備份還原（若 install 前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會明確失敗並保留記錄以供手動復原。
-* **ALSA 混音器狀態**：install 在變更任何混音器狀態之前，會同時擷取持久化基準與即時控制項。持久化的 `/var/lib/alsa/asound.state` 快照為必要項目；若該檔案在 install 前不存在，記錄會註記此事，uninstall 會移除 `alsactl` 建立的檔案。即時控制項為盡力而為地擷取（`alsactl -f <live-snapshot> store`）；若某個 install 週期擷取即時控制項失敗，會為該週期留下「即時擷取不可用」記錄，uninstall 只會回退還原持久化基準——絕不會套用 install 已變更後的即時控制項，之後的 reinstall 也不能重新擷取。若即時快照與持久化基準都不存在，uninstall 會警告目前沒有原始 ALSA 基準可重新套用，並讓即時混音器狀態保持不變直到重新開機/登入。
-* **預設 sink pin**：install 在把 SSM4567 sink 釘選為預設輸出之前，會先擷取先前的**已設定（configured）** `wpctl` 預設政策——即 install 變更任何項目之前持久化的 WirePlumber Audio/Sink 選擇（狀態與 node name，或成功觀察到的 unset 未設定狀態）——而不是自動優先順序選擇所挑出的實際生效（effective）sink。若無法擷取已設定的預設值（例如 install 時沒有使用中的 PipeWire session），SSM4567 pin 會被完全略過，uninstall 也不會僅因這次 install 而更動預設 sink（先前已擷取的預設值仍可能被還原）。
+* **舊版 per-user WirePlumber 覆寫**：install 會先備份、再移除正在呼叫的使用者（real user）遮蔽系統設定的舊版覆寫檔案（`~/.config` 下
+  `wireplumber/wireplumber.conf.d/` 的 `50-avs-rules.conf` 與 `50-avs-chell.conf`，或該使用者設定的
+  `$XDG_CONFIG_HOME` 對應目錄）。`$XDG_CONFIG_HOME` 僅在能從該使用者的 session 查詢、且位於其家目錄內時才採用（否則回退至 `~/.config`
+  並發出警告）；uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。Install 會在移除舊版檔案之前，將基準備份記錄與
+  `removed=false` 一併提交，並僅在移除完成且確認檔案已消失後才標示為已移除——因此交易中途的當機或提交失敗絕不會遺失備份的下落。Uninstall
+  時，這種未確認的移除會依目前檔案的狀態調和：檔案仍在則保留（含後續編輯）；檔案已消失則從記錄的備份還原（若 install
+  前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會明確失敗並保留記錄以供手動復原。
+* **ALSA 混音器狀態**：install 在變更任何混音器狀態之前，會同時擷取持久化基準與即時控制項。持久化的 `/var/lib/alsa/asound.state`
+  快照為必要項目；若該檔案在 install 前不存在，記錄會註記此事，uninstall 會移除 `alsactl` 建立的檔案。即時控制項為盡力而為地擷取（`alsactl -f
+  <live-snapshot> store`）；若某個 install 週期擷取即時控制項失敗，會為該週期留下「即時擷取不可用」記錄，uninstall 只會回退還原持久化基準——絕不會套用
+  install 已變更後的即時控制項，之後的 reinstall 也不能重新擷取。若即時快照與持久化基準都不存在，uninstall 會警告目前沒有原始 ALSA
+  基準可重新套用，並讓即時混音器狀態保持不變直到重新開機/登入。
+* **預設 sink pin**：install 在把 SSM4567 sink 釘選為預設輸出之前，會先擷取先前的**已設定（configured）** `wpctl` 預設政策——即
+  install 變更任何項目之前持久化的 WirePlumber Audio/Sink 選擇（狀態與 node name，或成功觀察到的 unset
+  未設定狀態）——而不是自動優先順序選擇所挑出的實際生效（effective）sink。若無法擷取已設定的預設值（例如 install 時沒有使用中的 PipeWire
+  session），SSM4567 pin 會被完全略過，uninstall 也不會僅因這次 install 而更動預設 sink（先前已擷取的預設值仍可能被還原）。
 
 uninstall 會還原 manifest 中已追蹤記錄的項目：
 
@@ -445,12 +458,61 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
 
 限制與盡力而為的還原步驟：
 
-* **舊版覆寫（install 時的遷移範圍）**：僅遷移正在呼叫的使用者的家目錄；uninstall 依記錄的 owner（不限由誰執行）還原已追蹤的舊版記錄；其他使用者未追蹤的檔案不會被觸碰，如有需要請手動移除。（若偵測不到非 root 的 real user，則完全略過舊版清理。）若 install 無法移除舊版覆寫（備份期間變更或移除失敗），記錄會停留在未確認狀態（`removed=false`，在嘗試移除之前已與基準備份一併提交），uninstall 會依目前檔案的狀態調和：檔案仍在則保留，不以記錄的備份覆寫，後續編輯因此得以保留；檔案已消失則從記錄的備份還原（若 install 前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會以非零狀態失敗並保留記錄以供手動復原——請先還原你的檔案副本，再重新執行 uninstall。若其他元件仍共同擁有該記錄，本次 uninstall 只釋放自己的份額，由最後一個擁有者執行調和。
-* **即時 ALSA reload**：uninstall 會以 `alsactl -I -f <file> restore`（no-init-fallback：重新載入失敗絕不會初始化卡片）把 install 前的狀態套用到執行中的卡片，優先使用 install 前擷取的即時快照，否則使用還原後的持久化檔案。即時擷取為盡力而為：若 install 時擷取失敗，會為該 install 週期保留「即時擷取不可用」記錄，uninstall 只會還原持久化基準（install 後殘留的即時快照永遠不會被套用，reinstall 也不會重新擷取已被變更的即時控制項），從未存入該檔案且未被擷取的即時控制項將無法復原。當原始即時擷取不可用且持久化基準也不存在時，uninstall 會明確警告沒有原始 ALSA 基準可重新套用（該警告即表示 install 捨棄的內容已不可復原），並讓即時混音器狀態保持不變直到重新開機/登入。重新載入失敗會被回報為失敗（不是 init fallback），並透過 pending-reapply 標記保持待重試；還原後的持久化檔案（若有還原）也會在下次開機/登入時生效。該標記會在任何 rollback 執行前先行持久化：若標記無法寫入（例如備份目錄不可寫），uninstall 會在還原任何記錄之前中止，manifest 記錄保持完整——請修正備份目錄權限後重新執行 `--uninstall`。若 manifest 損壞且無法從可歸屬的音訊記錄或已擷取的即時快照證明 `asound.state` 的擁有權，不會寫入標記，混音器也不會被觸碰：請修復 install manifest 後重新執行 `--uninstall`；修復後不會從目前（install 後）狀態重新載入任何內容。若 uninstall 被延後（另一筆記錄失敗或共用擁有者仍持有記錄），標記會保留，重新執行 uninstall——在其他記錄修復後、或最後一個擁有者還原時——即可完成重新套用。若持久化檔案在 install 前不存在且未擷取到即時快照，即時混音器狀態在重新開機前不會改變。
-* **即時 `wpctl` 還原需要使用中的 session**：還原的是 install 前的**已設定（configured）**預設政策（持久化的 WirePlumber 政策），不是自動優先順序挑出的實際生效 sink。還原前，uninstall 會在每個持有待還原 `wpctl` sidecar 的擁有者各自的 session 中重啟 PipeWire/WirePlumber（sidecar 擁有者名稱不合法者會被略過並發出警告，不會為此觸碰任何其他使用者的 session）；當音訊 manifest 記錄也一併還原時，正在呼叫者的 session 也會重啟——若該使用者已是 sidecar 擁有者則只重啟一次。重啟只會在他自己的 session 中執行，絕不會以呼叫者的 session 代替其他擁有者，之後還原流程還會短暫等候各擁有者的 session 回應再進行解析。已設定的 sink 僅在其 node name 能唯一解析時才會還原；若它已不存在或有歧義，該步驟會失敗、目前的預設值保持不變，快照會保留以供重試/手動復原（請登入後重新執行 `./audio/install-audio.sh --uninstall`）。若 install 前未設定任何預設值，uninstall 會以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare clear 清除所有種類）清除 install 的 pin，且目前已設定的 sink 不必仍存在；session 無法使用或 Settings 無法解析時仍會 fail-closed 並保留快照。舊版具名 sidecar 依 node name 還原；僅含 id 的舊版 sidecar 會附手動復原說明並 fail-closed——永遠不重用儲存的 session-scoped id，friendly description 也永遠不作為身分依據。若 manifest rollback 本身失敗，ALSA/`wpctl` 還原會延後到重新執行成功為止。已設定的 `node.name` 可能內嵌會跨 session 變化的卡片索引（在 Chell 級硬體上觀察到 `.7` 與 `.22`），因此即使 sink 本身未變，已設定的 sink 也可能在 uninstall 時無法唯一解析——此時該還原會 fail-closed 並保留快照（上述 unset 依索引清除的路徑不受卡片索引影響）。
-* **擁有權（簡述）**：還原的檔案會保留原始 owner/group，包括非主要群組與刻意設定的 root 擁有權（檔案本身的模式則透過備份保留）。備份儲存本身維持由管理員/root 控制：備份不再把備份樹目錄的擁有權交給來源擁有者，使用者無法竄改自己 install 前的備份。取而代之，每筆新記錄會儲存其來源祖先目錄的 `uid`/`gid`/`mode` 中繼資料，還原時重新建立的父目錄會取得記錄中的 owner、group 與模式；已存在的父目錄不會被觸碰。在此中繼資料存在之前寫入的舊版記錄，重新建立父目錄時回退使用備份對應項的 owner（模式不還原）。舊版程式碼留下的備份可能仍位於由使用者擁有的備份祖先目錄下；當不再有舊版記錄後，管理員可以 `sudo chown -R root /var/backups/cros-enablement`（或設定的 `CROS_ENABLEMENT_BACKUP_DIR`）取回儲存控制權。
+* **舊版覆寫（install 時的遷移範圍）**：僅遷移正在呼叫的使用者的家目錄；uninstall 依記錄的
+  owner（不限由誰執行）還原已追蹤的舊版記錄；其他使用者未追蹤的檔案不會被觸碰，如有需要請手動移除。（若偵測不到非 root 的 real user，則完全略過舊版清理。）若 install
+  無法移除舊版覆寫（備份期間變更或移除失敗），記錄會停留在未確認狀態（`removed=false`，在嘗試移除之前已與基準備份一併提交），uninstall
+  會依目前檔案的狀態調和：檔案仍在則保留，不以記錄的備份覆寫，後續編輯因此得以保留；檔案已消失則從記錄的備份還原（若 install
+  前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會以非零狀態失敗並保留記錄以供手動復原——請先還原你的檔案副本，再重新執行 uninstall。若其他元件仍共同擁有該記錄，本次
+  uninstall 只釋放自己的份額，由最後一個擁有者執行調和。
+* **即時 ALSA reload**：uninstall 會以 `alsactl -I -f <file> restore`（no-init-fallback：重新載入失敗絕不會初始化卡片）把
+  install 前的狀態套用到執行中的卡片，優先使用 install 前擷取的即時快照，否則使用還原後的持久化檔案。即時擷取為盡力而為：若 install 時擷取失敗，會為該 install
+  週期保留「即時擷取不可用」記錄，uninstall 只會還原持久化基準（install 後殘留的即時快照永遠不會被套用，reinstall
+  也不會重新擷取已被變更的即時控制項），從未存入該檔案且未被擷取的即時控制項將無法復原。當原始即時擷取不可用且持久化基準也不存在時，uninstall 會明確警告沒有原始 ALSA
+  基準可重新套用（該警告即表示 install 捨棄的內容已不可復原），並讓即時混音器狀態保持不變直到重新開機/登入。重新載入失敗會被回報為失敗（不是 init fallback），並透過
+  pending-reapply 標記保持待重試；還原後的持久化檔案（若有還原）也會在下次開機/登入時生效。該標記會在任何 rollback
+  執行前先行持久化：若標記無法寫入（例如備份目錄不可寫），uninstall 會在還原任何記錄之前中止，manifest 記錄保持完整——請修正備份目錄權限後重新執行 `--uninstall`。若
+  manifest 損壞且無法從可歸屬的音訊記錄或已擷取的即時快照證明 `asound.state` 的擁有權，不會寫入標記，混音器也不會被觸碰：請修復 install manifest 後重新執行
+  `--uninstall`；修復後不會從目前（install 後）狀態重新載入任何內容。若 uninstall 被延後（另一筆記錄失敗或共用擁有者仍持有記錄），標記會保留，重新執行
+  uninstall——在其他記錄修復後、或最後一個擁有者還原時——即可完成重新套用。若持久化檔案在 install 前不存在且未擷取到即時快照，即時混音器狀態在重新開機前不會改變。
+* **即時 `wpctl` 還原需要使用中的 session**：還原的是 install 前的**已設定（configured）**預設政策（持久化的 WirePlumber
+  政策），不是自動優先順序挑出的實際生效 sink。還原前，uninstall 會在每個持有待還原 `wpctl` sidecar 的擁有者各自的 session 中重啟
+  PipeWire/WirePlumber（sidecar 擁有者名稱不合法者會被略過並發出警告，不會為此觸碰任何其他使用者的 session）；當音訊 manifest
+  記錄也一併還原時，正在呼叫者的 session 也會重啟——若該使用者已是 sidecar 擁有者則只重啟一次。重啟只會在他自己的 session 中執行，絕不會以呼叫者的 session
+  代替其他擁有者，之後還原流程還會短暫等候各擁有者的 session 回應再進行解析。已設定的 sink 僅在其 node name
+  能唯一解析時才會還原；若它已不存在或有歧義，該步驟會失敗、目前的預設值保持不變，快照會保留以供重試/手動復原（請登入後重新執行 `./audio/install-audio.sh
+  --uninstall`）。若 install 前未設定任何預設值，uninstall 會以 `wpctl clear-default 0`（Audio/Sink 的 Settings
+  索引，絕不用 bare clear 清除所有種類）清除 install 的 pin，且目前已設定的 sink 不必仍存在；session 無法使用或 Settings 無法解析時仍會
+  fail-closed 並保留快照。舊版具名 sidecar 依 node name 還原；僅含 id 的舊版 sidecar 會附手動復原說明並 fail-closed——永遠不重用儲存的
+  session-scoped id，friendly description 也永遠不作為身分依據。若 manifest rollback 本身失敗，ALSA/`wpctl`
+  還原會延後到重新執行成功為止。已設定的 `node.name` 可能內嵌會跨 session 變化的卡片索引（在 Chell 級硬體上觀察到 `.7` 與 `.22`），因此即使 sink
+  本身未變，已設定的 sink 也可能在 uninstall 時無法唯一解析——此時該還原會 fail-closed 並保留快照（上述 unset 依索引清除的路徑不受卡片索引影響）。
+* **擁有權（簡述）**：還原的檔案會保留原始 owner/group，包括非主要群組與刻意設定的 root 擁有權（檔案本身的模式則透過備份保留）。只有管理員能寫入備份目錄及其暫存目錄，因此一般使用者無法替換目錄項目。
+  所有新備份都放在 root 擁有、模式為 `0700` 的時間戳目錄中。原使用者無法修改備份內容，
+  而 `cp -a` 仍會保留原檔的擁有者、群組與模式供還原。移除前，安裝程式以 root 讀取備份摘要，
+  再以工作階段使用者的身分比對現有覆寫檔。既有備份保留原來的權限。
+  每筆新記錄會儲存其來源祖先目錄的 `uid`/`gid`/`mode`
+  中繼資料，還原時重新建立的父目錄會取得記錄中的 owner、group 與模式；已存在的父目錄不會被觸碰。在此中繼資料存在之前寫入的舊版記錄，重新建立父目錄時回退使用備份對應項的
+  owner（模式不還原）。舊版程式碼留下的備份可能仍位於由使用者擁有的備份祖先目錄下；當不再有舊版記錄後，管理員可以 `sudo chown -R root
+  /var/backups/cros-enablement`（或設定的 `CROS_ENABLEMENT_BACKUP_DIR`）取回儲存控制權。
+* **音訊命令列工具的存取權限**。執行帳號需要備份目錄的讀取及搜尋權限，且必須能逐層進入上層目錄，才能列出復原檔。
+  安裝和解除安裝時，工具會透過 sudo 鎖定專用的 `.audio.lock` 檔案（權限為 `0600`）。
+  鎖定程序使用 `sudo -n`，若 sudo 需要密碼，請先在同一終端機執行 `sudo -v` 完成驗證。
+  若目錄由 root 擁有且權限為 `0700`，請以 root 執行，或請管理員授予執行帳號讀取及搜尋權限。
+  寫入權限應限於管理員，工具不會自行放寬既有權限。
 * **範圍失敗即失敗**：若某筆可歸屬的使用者範圍記錄的家目錄已移動（或 NSS 範圍不再相符），該元件的 uninstall 會回報失敗（非零）、保留記錄，且不會宣稱成功——請修正範圍/NSS 後重新執行 uninstall。
-* **備份**：有記錄的備份存放在備份目錄下（預設 `/var/backups/cros-enablement`；覆寫：`CROS_ENABLEMENT_BACKUP_DIR`——必須與 install 時使用的值相同，否則記錄的路徑會被拒絕），uninstall 只會從該目錄下的備份還原。若備份被移動或刪除，受影響的記錄會明確失敗（fail loudly），其 manifest 記錄會被保留以供手動復原；uninstall 不會默默將這些記錄視為成功。擇一處理：（A）把備份檔案放回去：到 `/var/lib/cros-enablement/install-manifest.json` 找到該目標的記錄，讀取其 `backup_path`。若記錄有 `backup_path`，先以 `sudo mkdir -p "$(dirname "$backup_path")"` 建立父目錄鏈，再以 `sudo cp -a <your-copy> "$backup_path"`（`cp -a` 保留 symlink／模式）把你的副本複製回那個確切的 `backup_path`，然後重新執行 uninstall。若記錄中沒有 `backup_path`（舊版記錄），rollback 會回退到 glob 並選最舊的 `<backup-dir>/*<target>` 匹配項目，請把副本放到 `<backup-dir>/<timestamp><target>`（沿用同層備份的 timestamp；先建立父目錄鏈），或改用選項（B）。在共用記錄上重新執行此元件的 uninstall 只會釋放你的元件，最後一個剩餘的 owner 才會還原（或移除）該檔案；或（B）自行從任何副本還原目標檔案，再編輯 `/var/lib/cros-enablement/install-manifest.json`：編輯前先備份 `install-manifest.json`，並以 `python3 -m json.tool install-manifest.json > /dev/null` 驗證編輯結果（JSON 損壞時 rollback 會明確中止並保留 manifest）。若記錄列出多個 `components`，只從 `components` 清單移除你的元件，並把 `component` 設為第一個剩餘的 owner；只有你是唯一 owner 時才移除整筆記錄。然後重新執行 uninstall。未還原目標檔案就移除記錄（或其中的元件），等同放棄該檔案的 rollback（已安裝的檔案會保留）。
+* **備份**：有記錄的備份存放在備份目錄下（預設 `/var/backups/cros-enablement`；覆寫：`CROS_ENABLEMENT_BACKUP_DIR`——必須與
+  install 時使用的值相同，否則記錄的路徑會被拒絕），uninstall 只會從該目錄下的備份還原。若備份被移動或刪除，受影響的記錄會明確失敗（fail loudly），其 manifest
+  記錄會被保留以供手動復原；uninstall 不會默默將這些記錄視為成功。擇一處理：（A）把備份檔案放回去：到
+  `/var/lib/cros-enablement/install-manifest.json` 找到該目標的記錄，讀取其 `backup_path`。若記錄有 `backup_path`，先以
+  `sudo mkdir -p "$(dirname "$backup_path")"` 建立父目錄鏈，再以 `sudo cp -a <your-copy> "$backup_path"`（`cp
+  -a` 保留 symlink／模式）把你的副本複製回那個確切的 `backup_path`，然後重新執行 uninstall。若記錄中沒有 `backup_path`（舊版記錄），rollback
+  會回退到 glob 並選最舊的 `<backup-dir>/*<target>` 匹配項目，請把副本放到 `<backup-dir>/<timestamp><target>`（沿用同層備份的
+  timestamp；先建立父目錄鏈），或改用選項（B）。在共用記錄上重新執行此元件的 uninstall 只會釋放你的元件，最後一個剩餘的 owner
+  才會還原（或移除）該檔案；或（B）自行從任何副本還原目標檔案，再編輯 `/var/lib/cros-enablement/install-manifest.json`：編輯前先備份
+  `install-manifest.json`，並以 `python3 -m json.tool install-manifest.json > /dev/null` 驗證編輯結果（JSON
+  損壞時 rollback 會明確中止並保留 manifest）。若記錄列出多個 `components`，只從 `components` 清單移除你的元件，並把 `component`
+  設為第一個剩餘的 owner；只有你是唯一 owner 時才移除整筆記錄。然後重新執行 uninstall。未還原目標檔案就移除記錄（或其中的元件），等同放棄該檔案的
+  rollback（已安裝的檔案會保留）。
 
 ---
 
