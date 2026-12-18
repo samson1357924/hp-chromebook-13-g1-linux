@@ -26,7 +26,7 @@ EC_KBD_FOLLOW_SCRIPT="${CROS_EC_KBD_FOLLOW_SCRIPT:-/usr/local/bin/kbd-follow-idl
 EC_ETOOL_BIN="${CROS_EC_ETOOL_BIN:-/usr/local/bin/ectool}"
 EC_UDEV_RULE="${CROS_EC_UDEV_RULE:-/etc/udev/rules.d/60-cros-ec.rules}"
 EC_UDEV_KBD_RULE="${CROS_EC_UDEV_KBD_RULE:-/etc/udev/rules.d/61-chromeos-kbd-backlight.rules}"
-EC_BATTERY_SERVICE="${CROS_EC_BATTERY_SERVICE:-/etc/systemd/system/c640-battery-limit.service}"
+EC_BATTERY_SERVICE="${CROS_EC_BATTERY_SERVICE:-${CROS_BATTERY_LIMIT_UNIT_FILE:-/etc/systemd/system/c640-battery-limit.service}}"
 EC_SLEEP_HOOK="${CROS_EC_SLEEP_HOOK:-/usr/lib/systemd/system-sleep/c640-ec-sleep.sh}"
 EC_BATTERY_DEFAULT="${CROS_EC_BATTERY_DEFAULT:-/etc/default/c640-battery-limit}"
 
@@ -735,13 +735,13 @@ sys.stdout.buffer.write(("TOKEN " + token + "\n").encode() + b"PRESENT:" + data 
         log_error "Battery protection requires flock and timeout. Install util-linux and coreutils before retrying."
         return 1
     fi
-    # A unit file record alone authorizes teardown. Capture the original
-    # service policy before claiming or replacing any battery files.
-    if ! manifest_add_service "c640-battery-limit.service" "ec"; then
+    # Capture now and publish the baseline atomically with unit ownership.
+    if ! manifest_add_service "c640-battery-limit.service" "ec" capture; then
         log_error "Could not record the pre-install state of c640-battery-limit.service in install manifest $MANIFEST_FILE, refusing to enable the service. Battery files unchanged. Check the unit and manifest, then rerun ./ec/install-ec.sh --enable-battery-limit $pct."
         return 1
     fi
 
+    local -x CROS_MANIFEST_DEPLOY_PENDING=1
     # Deploy system-sleep hook for instant resume protection
     if ! backup_file_manifest_aware "$sleep_dst" "ec"; then
         log_error "Install manifest could not be updated for $sleep_dst (corrupt/unreadable manifest?); aborting battery-service install before deploying the resume hook. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-battery-limit $pct."
@@ -754,10 +754,14 @@ sys.stdout.buffer.write(("TOKEN " + token + "\n").encode() + b"PRESENT:" + data 
             log_error "Resume hook not installed to $sleep_dst; partial install — re-run installer or manually: sudo install -D -m 0755 $sleep_src $sleep_dst"
             return 1
         fi
+        if ! manifest_clear_deploy_pending ec "" "" "$sleep_dst" ""; then
+            log_error "Could not commit resume hook ownership; retry after repairing the manifest."
+            return 1
+        fi
         log_success "Installed $sleep_dst (resume hook)"
     fi
 
-    if ! backup_file_manifest_aware "$srv_dst" "ec"; then
+    if ! CROS_MANIFEST_COMMIT_CAPTURED_SERVICE=1 backup_file_manifest_aware "$srv_dst" "ec"; then
         log_error "Install manifest could not be updated for $srv_dst (corrupt/unreadable manifest?); aborting battery-service install before deploying the service unit. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-battery-limit $pct."
         return 1
     fi
@@ -949,6 +953,11 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # envfile_rollback_after_failure instead of leaving the new
         # limit behind a failed install. Cleanup happens only on the
         # success path below.
+        if ! manifest_clear_deploy_pending ec "" c640-battery-limit.service "$srv_dst" "$default_file"; then
+            envfile_rollback_after_failure
+            log_error "Cannot commit battery service ownership. Rollback result ($envfile_rollback_note)."
+            return 1
+        fi
         if ! sudo systemctl daemon-reload; then
             envfile_rollback_after_failure
             log_error "BATTERY_LIMIT=$pct written to $default_file but daemon-reload failed; partial install — re-run installer or manually: sudo systemctl daemon-reload; Rollback result ($envfile_rollback_note)."
@@ -1197,6 +1206,11 @@ uninstall_ec_tools() {
         # treated as not-owned: never mutate on unproven ownership.
         local ec_control="$EC_CONTROL_BIN"
         local repo_control="$ROOT_DIR/scripts/c640-ec-control.sh"
+        local battery_state
+        if ! battery_state="$(manifest_ec_battery_state "$EC_BATTERY_SERVICE")"; then
+            log_error "Cannot verify EC battery ownership; refusing uninstall."
+            return 1
+        fi
         local ownership_out="" ownership_rc=0
         ownership_out="$(manifest_ec_ownership "$EC_CONTROL_BIN" "$EC_BATTERY_SERVICE" 2> /dev/null)" || ownership_rc=$?
         read -r svc_owned util_owned util_file_owned <<< "${ownership_out:-0 0 0}"
@@ -1232,6 +1246,11 @@ uninstall_ec_tools() {
             util_file_owned=0
             log_error "Could not prove EC ownership from $MANIFEST_FILE (malformed/unreadable manifest); leaving the battery service and utility untouched until the manifest is repaired."
         fi
+        case "$battery_state" in
+            managed | legacy) ;;
+            untracked | pending | reloading) svc_owned=0 ;;
+            *) return 1 ;;
+        esac
         # A successful, complete systemd report is the only evidence that
         # allows skipping disable: the unit is absent and neither active nor
         # enabled. Probe errors/unknown states are treated conservatively.
@@ -1454,16 +1473,8 @@ uninstall_ec_tools() {
                 fi
             fi
         fi
-        # Optional kbd follow idle cleanup (user service, not tracked in manifest)
-        local real_user
-        real_user="$(get_real_user)"
-        if [ -n "$real_user" ]; then
-            sudo -u "$real_user" systemctl --user disable --now kbd-backlight-follow-idle.service 2> /dev/null || true
-            local user_sd
-            user_sd="$(getent passwd "$real_user" | cut -d: -f6)/.config/systemd/user/kbd-backlight-follow-idle.service"
-            [ -f "$user_sd" ] && rm -f "$user_sd" 2> /dev/null || true
-            sudo rm -f "$EC_KBD_FOLLOW_SCRIPT" 2> /dev/null || true
-        fi
+        # Keyboard files and user services are scoped to their recorded
+        # owners and restored by rollback_component below.
     fi
 
     # Persist still-pending modes BEFORE rollback consumes records, so a
@@ -1488,12 +1499,18 @@ uninstall_ec_tools() {
     # context also suppresses set -e inside rollback_component, so its
     # cleanup steps still run after an internal failure.
     rollback_component "ec" "c640-battery-limit.service" || rollback_failed=1
+    if [ "${DRY_RUN:-0}" != 1 ] && [ "$manifest_missing" = 0 ] \
+        && ! manifest_verify_component_released ec; then
+        log_error "Unresolved ec file records remain; check manifest ownership and retry."
+        rollback_failed=1
+    fi
     remove_group_membership "plugdev" "$(get_real_user)" "ec" 1 || group_remove_failed=1
 
     if [ "${DRY_RUN:-0}" != "1" ]; then
         local daemon_was_pending="$pending_daemon_reload"
         sudo systemctl daemon-reload || daemon_reload_failed=1
         if [ "$daemon_reload_failed" = "1" ]; then
+            log_warn "Failed to reload systemd during EC uninstall after rollback; retry --uninstall."
             pending_daemon_reload=1
         elif [ "$rollback_failed" = "1" ] && [ "$daemon_was_pending" = "1" ]; then
             # Reload succeeded but rollback failed: keep the mode pending
@@ -1512,7 +1529,6 @@ uninstall_ec_tools() {
             fi
         fi
         # Reload user daemon if kbd follow was enabled
-        sudo -u "$(get_real_user)" systemctl --user daemon-reload 2> /dev/null || true
     fi
     if [ "$disable_failed" = "1" ] || [ "$rollback_failed" = "1" ] || [ "$daemon_reload_failed" = "1" ] || [ "$battery_restore_failed" = "1" ] || [ "$fan_restore_failed" = "1" ] || [ "$pending_battery" = "1" ] || [ "$pending_fan" = "1" ] || [ "$pending_daemon_reload" = "1" ] || [ "$pending_read_failed" = "1" ] || [ "$marker_write_failed" = "1" ] || [ "$group_remove_failed" = "1" ] || [ "$missing_manifest_partial" = "1" ] || [ "$ownership_unproven" = "1" ]; then
         local remediation=""
@@ -1659,9 +1675,10 @@ enable_kbd_follow_idle() {
         return 1
     fi
     syscheck_require_mutation_allowed ec || return 1
+    local unit_name="kbd-backlight-follow-idle.service"
     local src_dir="$SCRIPT_DIR/systemd/user"
     # Fallback to power/systemd/user if ec copy missing (canonical is power/)
-    if [ ! -f "$src_dir/kbd-backlight-follow-idle.service" ] && [ -f "$ROOT_DIR/power/systemd/user/kbd-backlight-follow-idle.service" ]; then
+    if [ ! -f "$src_dir/$unit_name" ] && [ -f "$ROOT_DIR/power/systemd/user/$unit_name" ]; then
         src_dir="$ROOT_DIR/power/systemd/user"
     fi
     local script_src="$SCRIPT_DIR/../power/kbd-follow-idle.sh"
@@ -1670,51 +1687,135 @@ enable_kbd_follow_idle() {
         script_src="$ROOT_DIR/power/kbd-follow-idle.sh"
     fi
     if [ ! -f "$script_src" ]; then
-        log_warn "kbd-follow-idle.sh not found; skip."
-        return 0
+        log_error "kbd-follow-idle.sh not found at $script_src; cannot enable kbd-follow-idle."
+        return 1
+    fi
+    # The unit is required: fail here, before user validation, any
+    # backup/install and the dry-run preview, so a unit missing from
+    # both locations above installs nothing.
+    if [ ! -f "$src_dir/$unit_name" ]; then
+        log_error "User unit $src_dir/$unit_name not found; refusing to enable kbd-follow-idle without it."
+        return 1
     fi
     log_section "Enabling optional keyboard backlight follow-screen-dim (user service)"
     local real_user
-    real_user="$(get_real_user)"
+    # Prefer the invoking user over any SUDO_USER-derived resolution
+    # when not already root; via sudo (EUID=0) keep get_real_user.
+    if [ "$EUID" -ne 0 ]; then
+        real_user="$(id -un)"
+    else
+        real_user="$(get_real_user)"
+    fi
     if [ -z "$real_user" ] || [ "$real_user" = "root" ]; then
-        log_warn "Unable to detect non-root user for kbd-follow-idle user service; skipping (run via sudo from your user)."
-        return 0
+        log_error "Unable to detect non-root user for kbd-follow-idle user service; refusing to enable it (run via sudo from your user)."
+        return 1
+    fi
+    if ! [[ "$real_user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_error "Invalid username '$real_user' for kbd-follow-idle user service; refusing to enable it."
+        return 1
     fi
     if ! id -u "$real_user" > /dev/null 2>&1; then
-        log_warn "User '$real_user' does not exist; skipping kbd-follow-idle."
-        return 0
+        log_error "User '$real_user' does not exist; cannot enable kbd-follow-idle."
+        return 1
     fi
     local user_home
     user_home="$(getent passwd "$real_user" | cut -d: -f6)"
     if [ -z "$user_home" ] || [ ! -d "$user_home" ]; then
-        log_warn "Home for '$real_user' not found; skipping."
-        return 0
-    fi
-    local user_systemd_dir="$user_home/.config/systemd/user"
-    if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Install kbd-follow-idle.sh and enable user service"
-        return 0
-    fi
-    sudo -u "$real_user" mkdir -p "$user_systemd_dir" 2> /dev/null || mkdir -p "$user_systemd_dir" 2> /dev/null || true
-    # Install script to /usr/local/bin (track backup/manifest)
-    if ! backup_file_manifest_aware "$EC_KBD_FOLLOW_SCRIPT" "ec"; then
-        log_error "Install manifest could not be updated for $EC_KBD_FOLLOW_SCRIPT (corrupt/unreadable manifest?); aborting keyboard follow-idle install. Repair $MANIFEST_FILE, then re-run ./ec/install-ec.sh --enable-kbd-follow-idle."
+        log_error "Home for '$real_user' not found; cannot enable kbd-follow-idle."
         return 1
     fi
-    sudo install -D -m 0755 "$script_src" "$EC_KBD_FOLLOW_SCRIPT"
-    # Install user service if present
-    if [ -f "$src_dir/kbd-backlight-follow-idle.service" ]; then
-        sudo -u "$real_user" mkdir -p "$user_systemd_dir"
-        # Use manual cp to user dir (systemd --user)
-        if [ -w "$user_systemd_dir" ]; then
-            cp "$src_dir/kbd-backlight-follow-idle.service" "$user_systemd_dir/" 2> /dev/null || sudo cp "$src_dir/kbd-backlight-follow-idle.service" "$user_systemd_dir/"
-        else
-            sudo -u "$real_user" cp "$src_dir/kbd-backlight-follow-idle.service" "$user_systemd_dir/" 2> /dev/null || true
-        fi
-        sudo -u "$real_user" systemctl --user daemon-reload 2> /dev/null || true
-        sudo -u "$real_user" systemctl --user enable --now kbd-backlight-follow-idle.service 2> /dev/null || log_warn "Enable user service requires re-login: systemctl --user enable --now kbd-backlight-follow-idle.service"
-        log_success "Keyboard follow-idle enabled (opt-in). Disable: systemctl --user disable --now kbd-backlight-follow-idle.service"
+    local user_systemd_dir="$user_home/.config/systemd/user"
+    local unit_dst="$user_systemd_dir/$unit_name"
+    # Hermetic-test seam (default: the real installed path): test-only
+    # seam for tests/ec-kbd-idle-test.sh, stripped by default sudo.
+    local script_dst="${CROS_KBD_FOLLOW_IDLE_SCRIPT:-$EC_KBD_FOLLOW_SCRIPT}"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Back up $unit_dst (user: $real_user), record its service state, install $script_dst and enable $unit_name for $real_user"
+        return 0
     fi
+    # Track the user unit and its pre-existing service state BEFORE
+    # overwriting anything (#47): capture service state first (no manifest
+    # write) so a fail-closed capture never leaves a file ownership record
+    # behind (B1). Create the user systemd dir before committing ownership
+    # so a mkdir failure does not leave prepared-but-undeployed records.
+    # Then back up the unit and commit service+file records in one manifest
+    # transaction marked deploy_pending so a later deployment failure can be
+    # reconciled safely (P2 blocker 1) without regressing B1. Clear pending
+    # only after each file mutation completes / deployment is complete.
+    if ! manifest_add_service_user "$unit_name" "ec" "$real_user" "capture" "$script_dst"; then
+        log_error "Failed to capture pre-existing state of $unit_name for '$real_user'; refusing to overwrite it (no ownership recorded)."
+        return 1
+    fi
+    if ! sudo -u "$real_user" mkdir -p "$user_systemd_dir"; then
+        log_error "Failed to create $user_systemd_dir for '$real_user'."
+        return 1
+    fi
+    CROS_MANIFEST_DEPLOY_PENDING=1
+    export CROS_MANIFEST_COMMIT_CAPTURED_SERVICE=1
+    if ! backup_file_manifest_aware "$unit_dst" "ec" 0 "$real_user"; then
+        unset CROS_MANIFEST_COMMIT_CAPTURED_SERVICE CROS_MANIFEST_DEPLOY_PENDING
+        log_error "Failed to back up/record $unit_dst; refusing to overwrite it (no ownership recorded)."
+        return 1
+    fi
+    unset CROS_MANIFEST_COMMIT_CAPTURED_SERVICE
+    # Install script (track backup/manifest before mutation; record stays
+    # deploy_pending until the script is installed).
+    if ! backup_file_manifest_aware "$script_dst" "ec"; then
+        unset CROS_MANIFEST_DEPLOY_PENDING
+        log_error "Failed to back up/record $script_dst; refusing to overwrite it. A pending deploy record may remain for reconciliation by uninstall."
+        return 1
+    fi
+    if ! sudo install -D -m 0755 "$script_src" "$script_dst"; then
+        unset CROS_MANIFEST_DEPLOY_PENDING
+        log_error "Failed to install $script_dst. A pending deploy record may remain for reconciliation by uninstall."
+        return 1
+    fi
+    # Script content is in place; clear its pending marker before unit
+    # install so only the unit/service remain pending during the next step.
+    if ! manifest_clear_deploy_pending "ec" "" "" "$script_dst" ""; then
+        unset CROS_MANIFEST_DEPLOY_PENDING
+        log_error "Failed to clear deploy_pending for $script_dst after install; refusing to continue with stale pending marker."
+        return 1
+    fi
+    # Install user service (existence checked in the preconditions above)
+    # Install as the owning user: install -D creates the dirs as
+    # that user, replaces a destination symlink itself instead of
+    # following it, and leaves the unit owned by the user. No
+    # root-copy fallback: a failure here fails honestly.
+    if ! sudo -u "$real_user" install -D -m 0644 "$src_dir/$unit_name" "$unit_dst"; then
+        unset CROS_MANIFEST_DEPLOY_PENDING
+        log_error "Failed to install $unit_dst. A pending deploy record may remain for reconciliation by uninstall."
+        return 1
+    fi
+    # Unit file and service definition are deployed; clear pending markers
+    # before enable. If enable fails after this point, rollback sees
+    # normal (non-pending) records and can restore/remove them safely.
+    if ! manifest_clear_deploy_pending "ec" "$real_user" "$unit_name" "$unit_dst" ""; then
+        unset CROS_MANIFEST_DEPLOY_PENDING
+        log_error "Failed to clear deploy_pending for $unit_name/$unit_dst after deployment; refusing to enable/start with stale pending marker."
+        return 1
+    fi
+    unset CROS_MANIFEST_DEPLOY_PENDING
+    # Address the owner's bus explicitly: sudo strips
+    # XDG_RUNTIME_DIR, so set it for the target user's manager;
+    # scrub any inherited DBUS_SESSION_BUS_ADDRESS so it cannot
+    # point at the caller's bus instead.
+    local real_uid
+    real_uid="$(id -u "$real_user" 2> /dev/null)" || real_uid=""
+    if ! [[ "$real_uid" =~ ^[0-9]+$ ]]; then
+        log_error "Cannot determine UID for '$real_user'; cannot enable $unit_name. Tracked files remain in place. A rerun preserves the original rollback baseline."
+        return 1
+    fi
+    local -a user_systemctl=(sudo -u "$real_user" env -u DBUS_SESSION_BUS_ADDRESS "XDG_RUNTIME_DIR=/run/user/$real_uid" systemctl --user)
+    if ! "${user_systemctl[@]}" daemon-reload; then
+        log_error "Failed to reload the user systemd manager for '$real_user'. Ensure '$real_user' is logged in / the user manager is running, then rerun to enable $unit_name. Tracked files remain in place. A rerun preserves the original rollback baseline."
+        return 1
+    fi
+    if ! "${user_systemctl[@]}" enable --now "$unit_name"; then
+        log_error "Failed to enable+start $unit_name for '$real_user'. Ensure '$real_user' is logged in / the user manager is running (check: sudo -u $real_user env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR=/run/user/$real_uid systemctl --user status $unit_name), then rerun. Tracked files remain in place. A rerun preserves the original rollback baseline."
+        return 1
+    fi
+    log_success "Keyboard follow-idle enabled (opt-in). Disable: systemctl --user disable --now kbd-backlight-follow-idle.service"
 }
 
 # Allow the hermetic tests to source the functions without running the CLI.

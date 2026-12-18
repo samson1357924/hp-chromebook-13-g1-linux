@@ -7,7 +7,10 @@
 
 [Unit]
 Description=Keyboard backlight follow screen dim (chromeos::kbd_backlight)
-After=graphical-session.target
+# Deliberately no After= naming the session target (#51): WantedBy=
+# graphical-session.target below already pulls this unit in via the target's
+# Wants; a reciprocal After can create a boot ordering cycle. If pre-session
+# ordering is ever needed, order against graphical-session-pre.target instead.
 PartOf=graphical-session.target
 ConditionEnvironment=XDG_CURRENT_DESKTOP
 

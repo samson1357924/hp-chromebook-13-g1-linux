@@ -6,16 +6,20 @@
 
 執行 `bash setup.sh --uninstall` 會移除本專案安裝的元件。安裝器所變更的檔案
 均備份至 `/var/backups/cros-enablement/`，並以清單
-（`/var/lib/cros-enablement/install-manifest.json`）記錄。還原僅涵蓋
-清單中已記錄的檔案備份與 systemd 服務狀態；服務狀態還原採盡力而為
-（詳見下方限制說明），即使 `systemctl` 失敗記錄仍會被消耗，因此若服務
-未恢復請手動確認。並非整機快照。
+（`/var/lib/cros-enablement/install-manifest.json`）記錄。還原涵蓋
+清單中已記錄的檔案備份與 systemd 服務狀態（詳見下方限制說明）；成功的
+服務狀態記錄會被消耗，若 `systemctl` 動作失敗，該服務記錄會保留在
+manifest 中供重試，且 rollback 會以非零狀態結束，因此若服務未恢復請
+手動確認。並非整機快照。
 
 解除安裝前，請先檢查已記錄的內容：
 
 ```bash
 bash ./scripts/backup-restore.sh --list
 ```
+
+`--list` 只印出每筆記錄舊版的第一個 `component`，不會列出共享檔案的全部擁有者。
+共享檔案請檢查 manifest 中該檔案的 `components` 清單（見下方「共享檔案、升級與降級」）。
 
 請以一般使用者執行解除安裝（腳本內部會使用 `sudo`），或從與安裝時相同
 的帳號執行 `sudo bash setup.sh --uninstall`。腳本透過 `get_real_user()`
@@ -37,29 +41,42 @@ bash setup.sh --uninstall
 
 移除項目：（此順序非執行順序）
 
-1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink；PCM 索引修補會經由清單 rollback）。
+1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink；PCM 索引修補會經由清單 rollback）。 舊版覆寫、混音器狀態及預設輸出請見下方「音訊還原」。
 2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`，並在 rollback 後以
    `systemd-hwdb update` 與 udev trigger 重新產生 hwdb 資料庫。
 3. 移除電源管理調校（logind 設定）。
 4. 移除 EC 工具、電池保護服務（已設定的上限，預設 90%，有效 20-95）與
    `c640-ec-sleep.sh` 睡眠/喚醒鉤子。
-5. 移除圖形修正（nomodeset 移除）。
-   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案（包含已記錄的 `/etc/default/grub`），並停用 `chell-cdclk-fix.service`；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若由 power 持有記錄的共用 modprobe conf）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節標準程序執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線，並讀取 `/var/backups/chell/grubby-before.d/` 下的各 kernel 記錄（絕不重新覆寫兩者），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
-   之後的後備清理還會無條件移除 `/usr/local/bin/chell-cdclk-fix.sh` 與
-   `/etc/systemd/system/chell-cdclk-fix.service`，因此可能刪掉 rollback
-   剛還原的既有副本，或 rollback 因無備份而保留的副本。請確認指令輸出：
-   `bash setup.sh --uninstall` 不會因圖形步驟失敗而失敗或回報錯誤。
+5. 移除圖形修正（nomodeset 移除）：還原清單中已記錄的圖形檔案（包含已記錄的 `/etc/default/grub`）、透過 manifest 服務階段還原 `chell-cdclk-fix.service` 的已記錄 systemd 狀態，且僅在 graphics 是最後擁有者時還原／移除共用 modprobe conf（全自動流程先解除 power 再解除 graphics，因此 graphics 為最後擁有者）。
+   **限制：圖形解除安裝僅還原/移除清單中已記錄的檔案；電源解除安裝亦然，僅 rollback 已記錄的檔案（包括若 power 仍持有共用 modprobe conf 的擁有權）；兩者都不會重新產生 bootloader 設定或 initramfs，且手動的 Fedora BLS/`grubby` 編輯不在清單中。rollback 已還原／移除檔案後，請依 [疑難排解與常見陷阱 FAQ](TROUBLESHOOTING.md) 第 9 節標準程序執行一次最終的成功重新產生與 initramfs 重建（Debian/Ubuntu：`sudo update-grub` + `sudo update-initramfs -u -k all`；Fedora：以 `sudo less /var/backups/chell/grubby-before.txt` 讀取基線，並讀取 `/var/backups/chell/grubby-before.d/` 下的各 kernel 記錄（絕不重新覆寫兩者），僅逐條目還原實際不同的項目／參數（見清單後的還原說明），再執行 `sudo dracut --regenerate-all --force`；openSUSE：`sudo grub2-mkconfig -o /boot/grub2/grub.cfg` + `sudo dracut --regenerate-all --force`；Arch：`sudo grub-mkconfig -o /boot/grub/grub.cfg` + `sudo mkinitcpio -P`；NixOS：還原 `configuration.nix` 中的 `boot.kernelParams`／`boot.extraModprobeConfig` + `sudo nixos-rebuild switch`；systemd-boot：僅從 `/var/backups/chell/systemd-boot/` 還原選定條目（UKI：`bootctl`／原生工具；沒有備份：不得憑空還原）+ 發行版 initramfs 重建），驗證實際啟動條目，並僅在重新產生與重建都成功時才重新開機——在此之前，還原的 `nomodeset` 或 modprobe conf 可能尚未生效。重新開機後請以 `cat /proc/cmdline` 與 `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc` 驗證。**
+   已記錄的 `/usr/local/bin/chell-cdclk-fix.sh` 與
+   `/etc/systemd/system/chell-cdclk-fix.service` 檔案由 rollback 還原／移除。
+   舊版 manifest 若有已記錄且由安裝器建立的單一擁有者 unit 檔案
+   （`was_existing: false`）但沒有符合的服務狀態記錄，解除安裝會在移除檔案前對
+   `chell-cdclk-fix.service` 執行確認式停用／停止；若 teardown 失敗，或
+   manifest／服務狀態格式錯誤、重複、
+   無法讀取或不明確，檔案、記錄與 pending marker 都會保留，解除安裝以非零狀態
+   結束。已記錄的既有 unit 檔案會從備份還原，不直接變更 unit 狀態；manifest
+   仍存在時，未記錄的殘留會保留（可能為已還原的原始檔）。只有真正的舊版殘留
+   （無 manifest、未記錄、不在既有 marker 中）才會在 fallback 移除前使用確認式
+   停用／停止；teardown 失敗時保留檔案。失敗會被回報：若圖形步驟失敗，
+   `bash setup.sh --uninstall` 會以非零狀態結束並記錄
+   `One or more components failed to uninstall; check log.`。
 6. 從清單記錄的檔案備份還原，並還原安裝器曾修改的 systemd 服務啟用/運作
-   狀態（`thermald`、`tlp`、`c640-battery-limit.service` 等）；服務狀態還原採
-   盡力而為，即使 `systemctl` 失敗記錄仍會被消耗，若服務未恢復請手動確認。
-   同時移除安裝器新增的 `plugdev` 成員資格（安裝前已存在的成員資格會被保留）。
+   狀態（`thermald`、`tlp`、`c640-battery-limit.service` 等）；成功的服務狀態
+   記錄會被消耗，若 `systemctl` 動作失敗，該服務記錄會保留在 manifest 中供
+   重試，且 rollback 會以非零狀態結束（若服務未恢復請手動確認）。同時移除
+   安裝器新增的 `plugdev` 成員資格（安裝前已存在的成員資格會被保留）。
 
-   Rollback 僅還原清單中已記錄的檔案備份；通常重裝會保留最早記錄的備份，
-   因此 rollback 還原專案介入前的版本。**例外：**在重新修補已變更的檔案前
-   （例如 `alsa-ucm-conf` 或其他套件升級後、或套件/使用者已取代檔案的 audio
-   UCM/PCM 檔案），安裝器會刷新該備份，rollback 改為還原刷新後較新的套件
-   版本。Rollback 僅涵蓋已記錄的目標與服務狀態；服務狀態還原採盡力而為，
-   即使 `systemctl` 失敗記錄仍會被消耗，若服務未恢復請手動確認。它並非
+   Rollback 僅還原清單中已記錄的檔案備份。非 force 重裝會保留已記錄的備份，
+   因此 rollback 還原該目標首次被追蹤時記錄的版本。**例外：**在重新修補已變更的檔案前
+   （例如 `alsa-ucm-conf` 或其他套件升級後的 audio UCM/PCM 檔案或 symlink 目標、
+   或套件/使用者已取代檔案），安裝器會刷新該備份（force-refresh），rollback
+   改為還原刷新後較新的套件版本，而非首次安裝前的原始檔；對共享檔案而言，
+   最後擁有者還原的就是該已記錄／刷新後的基線。Rollback 僅涵蓋已記錄的
+   目標與服務狀態；成功的服務狀態記錄會被消耗，若 `systemctl` 動作失敗，
+   該服務記錄會保留在 manifest 中供重試，且 rollback 會以非零狀態結束
+   （若服務未恢復請手動確認）。它並非
    無條件的整機快照，未追蹤的副作用不在涵蓋範圍。關於 `plugdev`：僅移除
    呼叫者（`get_real_user`，優先採用 `SUDO_USER`）的成員資格，且僅限該使用者
    就是安裝時記錄的使用者、並由安裝器新增者；安裝前已存在的成員資格會被
@@ -206,10 +223,10 @@ UKI（Type #2 條目）的命令列內建於 `.efi` 映像：不要手動編輯�
 
 ## 單一模組獨立解除安裝
 
-部分檔案在元件間共用（power/graphics 共用的 modprobe conf，以及
-audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元件之下
-（由最先記錄該檔案的安裝器持有記錄（後續非 force 重裝會保留原記錄與備份）），因此單獨解除另一元件時，共用檔案可能
-保留，完整解除安裝的順序會處理這些檔案。
+部分檔案在元件間共用，並透過 manifest 的 `components` 擁有者清單參照計數：
+非最後擁有者的單一模組解除安裝會保留共享檔案（`[KEPT SHARED FILE]`），
+只有最後擁有者會還原或移除它。共享檔案、從舊版單一擁有者 manifest 升級、
+降級，以及圖形服務／殘留行為，請見下方「共享檔案、升級與降級」。
 
 * **僅移除音訊 UCM 設定**：
 
@@ -250,11 +267,190 @@ audio/power 共用的 `50-disable-suspend.conf`），僅記錄於其中一個元
   ./ec/install-ec.sh --uninstall
   ```
 
-* **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；rollback 後請依疑難排解第 9 節執行一次最終的成功 bootloader 重新產生與 initramfs 重建，僅在兩者都成功時才重新開機；共用 modprobe conf 若記錄於 power 之下，可能保留，若 power 之後移除／還原它，請在該之後再次執行重新產生與重建，僅在兩者都成功時才重新開機；Fedora BLS/`grubby` 編輯不在清單中——請依第 9 節僅還原您自己已儲存的變更）：
+* **僅移除圖形修正**（**見上方一鍵解除安裝中的圖形限制**；rollback 後請依疑難排解第 9 節執行一次最終的成功 bootloader 重新產生與 initramfs 重建，僅在兩者都成功時才重新開機；共用 modprobe conf 在 power 仍為擁有者時會保留，僅在 graphics 為最後擁有者時還原／移除——若 power 之後移除／還原它，請在該之後再次執行重新產生與重建，僅在兩者都成功時才重新開機；Fedora BLS/`grubby` 編輯不在清單中——請依第 9 節僅還原您自己已儲存的變更；已記錄服務狀態的還原、保留的殘留與 fail-fast 重試見下方「圖形服務狀態、殘留與安裝失敗」）：
 
   ```bash
   bash ./scripts/fix-graphics.sh --uninstall
   ```
+
+## 共享檔案、升級與降級
+
+兩個檔案由不只一個模組部署，並透過 `/var/lib/cros-enablement/install-manifest.json`
+中的 manifest `components` 擁有者清單參照計數：
+
+* `/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf` — 由 **audio** 與
+  **power** 擁有
+* `/etc/modprobe.d/99-hp-chell-power.conf` — 由 **power** 與 **graphics** 擁有
+
+單一模組解除安裝若不是最後擁有者，會保留共享檔案並記錄
+`[KEPT SHARED FILE]`（例如
+`[KEPT SHARED FILE] <target>: still owned by <owners> after releasing <component>; leaving file in place.`）。
+只有最後一個擁有者的解除安裝才會還原記錄的備份，或在檔案安裝前不存在時將其移除。
+結果與順序無關，全自動 `bash ./setup.sh --uninstall` 也只會還原／移除每個共享檔案
+一次（其順序先解除 power 再解除 graphics，因此 graphics 為 modprobe conf 的最後
+擁有者）。要查看全部擁有者，請檢查 manifest 檔案中該目標記錄的 `components`
+清單；`bash ./scripts/backup-restore.sh --list` 只印出舊版的第一個 `component`，
+不會列出完整擁有者清單。
+
+最後擁有者還原的基線是該筆記錄所記錄的備份（最初為首次安裝備份），但
+force-refresh 重新建立基線會取代已記錄的基線（例如音訊安裝器在套件升級或檔案
+被取代後，會刷新 UCM 檔案與 symlink 目標的備份）——因此 rollback 還原的是
+刷新後的基線，而非必然是首次安裝前的原始檔。
+
+`scripts/backup-restore.sh` 是較低階的 manifest 工具：
+`bash ./scripts/backup-restore.sh --list` 列出記錄與備份，
+`bash ./scripts/backup-restore.sh --rollback [COMP]` 還原單一元件
+（省略時為 `all`）。如上所述，`--list` 只顯示舊版的第一個 `component`；
+共享檔案的全部擁有者請查 manifest 的 `components` 欄位。
+
+**重複或損壞的記錄不會自動合併**：同一目標出現兩筆有效記錄屬於損壞狀態。
+目標查詢、驗證與寫入器會拒絕同一目標的重複記錄；
+`bash ./scripts/backup-restore.sh --list` 仍會列出重複記錄而非拒絕。rollback
+選取該重複目標時，會保留所有重複副本、讓該次 rollback 失敗，並在本次選取的
+副本上寫入 `_rollback_quarantine` 標記（單一模組 rollback 只標記該元件選取的
+副本；其他副本在各自 rollback 前不受影響；漂移的記錄也會以相同方式隔離）。
+若共享擁有權之前的 manifest 含有重複的共享檔案記錄，
+請手動修復——先備份 manifest，只保留一筆具有預期 `components` 擁有者與基線
+的有效記錄、移除重複項，修復完成後才依 rollback 訊息移除
+`_rollback_quarantine` 與 `_canonical_key`——再重試；不要期待系統自動分組或合併。
+
+非空的 `components` 擁有者清單必須以舊版 `component` 欄位開頭；`components`
+未提供或 `[]` 仍與舊版相容。首位擁有者與 `component` 矛盾的記錄屬於格式錯誤／
+損壞狀態：驗證、讀取器、寫入器與全域服務／群組／移除預檢都會拒絕
+（`backup-restore.sh --list` 仍會像其他損壞記錄一樣列出它），rollback 會逐筆
+隔離（依舊版 `component` 或 `all` 歸屬，或原樣保留且不讓不相關元件的 rollback
+失敗），manifest 證據解析則退回舊版 `component`，不信任矛盾清單。請手動修復，
+將 `components[0]` 改為等於 `component` 或移除格式錯誤的清單。
+
+Rollback 的 dry-run 預覽為唯讀，並反映真實的逐筆部分 rollback 政策：結構性
+manifest 損壞保留致命的「不修改任何檔案即失敗」警告；格式錯誤的逐筆欄位（例如
+無效的 `was_existing`、無效的 `_canonical_key`，或建立檔案卻帶備份路徑）會逐筆
+回報歸屬／部分 rollback，格式錯誤的服務記錄會逐筆回報歸屬／部分 rollback，
+群組則以中性措辭說明不受處理。其他有效記錄在真實執行時仍可能被處理並持久化；
+若預覽無法判定結果，會明確標示結果未知，而不會承諾不變更檔案；預覽本身永不
+修改任何內容。
+
+### 從舊版共享擁有權之前升級
+
+共享擁有權之前寫入的 manifest 只在 `component` 列出單一擁有者，即使兩個模組
+都部署過共享檔案，也沒有 `components` 清單。在任何單一模組解除安裝之前，請先
+確實（不要加 `--dry-run`）重跑每個先前安裝過的共享部署模組安裝器：
+
+```bash
+bash ./setup.sh --audio
+bash ./setup.sh --power
+bash ./scripts/fix-graphics.sh   # 或等效的 bash ./setup.sh --graphics
+```
+
+只執行您已安裝的模組；`--dry-run` 不登記任何內容。真正重跑會在 `components`
+登記共享記錄的共同擁有者，且不更動該記錄已記錄的基線備份（共享記錄的共同擁有者
+登記為非 force）。然而音訊重跑仍可能對已變更的 UCM／PCM 或 symlink 目標
+force-refresh 其基線——見上方「一鍵全自動解除安裝」中的 force-refresh 說明——
+因此 rollback 會還原該刷新後的基線，而非原始檔。僅由舊版記錄的擁有者單獨重跑
+（擁有權中立）會讓記錄維持舊版單一擁有者形狀（不會加入 `components`），因此仍必須重跑
+對方安裝器，且在對方完成登記前，惰性補上共同擁有者的後備機制仍然有效。
+rollback 遇到舊版共享記錄時，會依 manifest 中對方模組的其他證據（其他記錄、
+服務或群組）惰性補上共同擁有者，並記錄 `[MATERIALIZED CO-OWNER]`；它仍會要求
+您事後重跑對方安裝器確認擁有權。全自動 `bash ./setup.sh --uninstall` 不需要此調和。
+
+### 降級
+
+降級到舊版 checkout 前，請先用**新版**程式碼執行全自動
+`bash ./setup.sh --uninstall`。舊版只讀第一個擁有者（`component`）：只有由該第一／
+舊版記錄擁有者執行的單一模組解除安裝，才會破壞性地移除／還原仍由其他模組擁有的
+共享檔案——非第一擁有者的解除安裝在舊版配對邏輯下對該記錄為無操作——且舊版
+`manifest_add_entry` 只會替換（而非合併）其寫入的任何記錄（例如 force-refresh／
+直接新增路徑），該處會遺失共同擁有者與基線備份；一般非 force 重跑則因舊版 aware
+early-return 而保留記錄。若已在裝有模組的狀態下降級，請回到新版在那邊執行全自動
+解除安裝；舊版程式碼僅全自動（`all`）解除安裝是安全的最終狀態。
+
+### 圖形服務狀態、殘留與安裝失敗
+
+圖形解除安裝會 rollback 清單中已記錄的檔案（GRUB `nomodeset` 編輯、共用 modprobe
+conf 與已記錄的 CDCLK 腳本／服務），並透過 manifest 服務階段還原已記錄的
+systemd 服務狀態（`was_enabled`/`was_active`），包含 `chell-cdclk-fix.service`。
+已記錄的既有 unit 原始檔、有效且已記錄的服務狀態基線、受 marker 保護的已還原
+原始檔／舊版殘留、共享／其他擁有者記錄或追蹤狀態未知的情況都不會直接
+teardown；直接停用／停止僅用於兩種情況：(1) 舊版 manifest 有已確認由安裝器建立
+的單一擁有者 unit 檔案（`was_existing: false`）但沒有符合的服務記錄——rollback
+消耗檔案記錄前會分開呼叫 `systemctl disable` 與 `systemctl stop`（若嚴格查詢已
+確認 disabled／absent 且 inactive／absent 則不呼叫），並以嚴格查詢確認其為
+disabled／absent 且 inactive／absent 才算成功（失敗、狀態未知，或服務／記錄
+格式錯誤、重複、不明確時，會保留檔案、記錄與 marker 並以非零狀態結束）；
+(2) 真正的舊版殘留（無 manifest、未記錄、不在既有 marker 中）在 fallback 移除前
+使用相同的確認式 teardown，無法確認時不刪除檔案並失敗。manifest 仍存在時，
+未記錄的腳本或 unit 檔案會像已記錄的殘留一樣保留（可能為已還原的原始檔）；
+重複執行 `--uninstall` 為冪等。pending marker 更新會先寫入同目錄的唯一暫存檔、
+設定 0644，成功後才以原子 rename 覆蓋 marker；寫入或替換失敗／中斷會保留先前
+marker，非一般檔案或 symlink 的 marker 路徑會在 rollback 前被拒絕。失敗的嘗試會保留
+pending-uninstall marker（`/var/lib/cros-enablement/graphics-uninstall-pending`），
+讓重試時保留已還原的原始檔。若 manifest 遺失，非空的 marker 會持續保護這些
+檔案，即使多次執行解除安裝也不會清除。由於 marker 無法證明還原已完成，
+每次重試都會以非零狀態結束。請先復原 manifest 再重試。
+
+兩種舊版清理流程都會先檢查 systemd 管理器實際使用的 `UnitPath`、
+unit 的 `FragmentPath` 和標準 unit 目錄。若有同名 unit 或無法完成
+檢查，解除安裝會保留服務狀態與檔案。請先確認原始服務設定並復原其基線記錄，
+再重試。已追蹤的 CDCLK 服務若停用或停止失敗，也會保留 unit 與執行腳本。
+若 rollback 後仍有檔案由 graphics 持有（例如 symlink 指向允許範圍外），
+或最後的 `systemctl daemon-reload` 失敗，圖形解除安裝會回報錯誤。請先修正
+路徑或 systemd 錯誤，再執行 `bash ./scripts/fix-graphics.sh --uninstall`。
+若共用檔案只剩其他元件持有，則視為成功釋放。
+
+`bash ./scripts/fix-graphics.sh` 在沒有已驗證的服務狀態基線時拒絕啟用
+`chell-cdclk-fix.service`：它會在寫入 unit 後執行 `systemctl daemon-reload`、
+擷取 unit 先前狀態，並在呼叫 `systemctl enable` 前確認 install manifest 中
+存在可用且符合的服務狀態記錄。安裝程式會在寫入腳本與 unit 前先檢查新基線，
+只接受 `enabled`、`disabled` 或確認不存在。布林值無法還原 `enabled-runtime`
+等其他狀態，因此會拒絕擷取，既有記錄保持不變。以下情況會 fail-fast：reload 失敗；
+`manifest_add_service` 失敗——例如 manifest 全域驗證拒絕不相關的格式錯誤
+`components` 記錄、存在符合但格式錯誤或重複的服務記錄、systemctl 查詢狀態無法
+判定，或服務記錄寫入失敗（會記錄
+`Could not record chell-cdclk-fix.service state in the install manifest ...`；
+manifest 無法讀取時則可能在更早的 manifest 存取階段以不同的錯誤中止）；擷取後
+檢查發現符合的記錄缺失或不可用；或 `systemctl enable` 失敗／看不到已安裝的 unit
+（`Failed to enable chell-cdclk-fix.service ...`）。reload 與 enable 失敗時的
+`systemctl` stderr 都會保留。腳本會以非零狀態結束且不印出成功訊息。這是刻意的
+應用層政策，而非 systemd 全域的交易式保證：安裝器不會在沒有已儲存基線時呼叫
+`systemctl enable`，讓 rollback 能還原先前的狀態；但失敗的 `systemctl enable`
+可能已部分變更啟用狀態；重跑會保留首次儲存的基線並安全重試。在腳本／unit 檔案
+寫入後才發生的失敗（reload、服務狀態擷取、記錄驗證或啟用）會使它們保持已記錄，
+因此先一般重跑即為正常復原方式；在寫入前的預檢失敗則不會。請修正上方回報的
+manifest／unit／systemd 錯誤後重跑 `bash ./scripts/fix-graphics.sh`（一般重跑會
+在 unit 檔案、服務狀態記錄或啟用狀態缺少時重新進入服務步驟）或
+`bash ./scripts/fix-graphics.sh --install-service`。離線／chroot 環境情況不一：
+狀態查詢或 `daemon-reload` 可能不可用，因此擷取通常會快速失敗，但經由檔案系統的
+啟用仍可能依環境而成功；安裝器會中止，而不會在沒有已擷取基線時啟用，請於首次
+開機且 systemd 正常運作後完成服務步驟，且在安裝器記錄基線前不要手動啟用該
+unit。#42 硬體閘門仍適用於圖形安裝路徑（不適用於 `--uninstall` 或執行期
+`--cycle-dpms*` 路徑）；若要覆寫它，必須明確使用 `--allow-unverified` 旗標或
+`CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`。
+
+---
+
+## 🔊 音訊還原 (Audio)
+
+`./audio/install-audio.sh --uninstall` 會還原 install manifest 中已追蹤的音訊變更，但有以下限制。install 對音訊使用者狀態的變更（因此也是 uninstall 必須還原的項目）包括：
+
+* **舊版 per-user WirePlumber 覆寫**：install 會先備份、再移除正在呼叫的使用者（real user）遮蔽系統設定的舊版覆寫檔案（`~/.config` 下 `wireplumber/wireplumber.conf.d/` 的 `50-avs-rules.conf` 與 `50-avs-chell.conf`，或該使用者設定的 `$XDG_CONFIG_HOME` 對應目錄）。`$XDG_CONFIG_HOME` 僅在能從該使用者的 session 查詢、且位於其家目錄內時才採用（否則回退至 `~/.config` 並發出警告）；uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。Install 會在移除舊版檔案之前，將基準備份記錄與 `removed=false` 一併提交，並僅在移除完成且確認檔案已消失後才標示為已移除——因此交易中途的當機或提交失敗絕不會遺失備份的下落。Uninstall 時，這種未確認的移除會依目前檔案的狀態調和：檔案仍在則保留（含後續編輯）；檔案已消失則從記錄的備份還原（若 install 前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會明確失敗並保留記錄以供手動復原。
+* **ALSA 混音器狀態**：install 在變更任何混音器狀態之前，會同時擷取持久化基準與即時控制項。持久化的 `/var/lib/alsa/asound.state` 快照為必要項目；若該檔案在 install 前不存在，記錄會註記此事，uninstall 會移除 `alsactl` 建立的檔案。即時控制項為盡力而為地擷取（`alsactl -f <live-snapshot> store`）；若某個 install 週期擷取即時控制項失敗，會為該週期留下「即時擷取不可用」記錄，uninstall 只會回退還原持久化基準——絕不會套用 install 已變更後的即時控制項，之後的 reinstall 也不能重新擷取。若即時快照與持久化基準都不存在，uninstall 會警告目前沒有原始 ALSA 基準可重新套用，並讓即時混音器狀態保持不變直到重新開機/登入。
+* **預設 sink pin**：install 在把 SSM4567 sink 釘選為預設輸出之前，會先擷取先前的**已設定（configured）** `wpctl` 預設政策——即 install 變更任何項目之前持久化的 WirePlumber Audio/Sink 選擇（狀態與 node name，或成功觀察到的 unset 未設定狀態）——而不是自動優先順序選擇所挑出的實際生效（effective）sink。若無法擷取已設定的預設值（例如 install 時沒有使用中的 PipeWire session），SSM4567 pin 會被完全略過，uninstall 也不會僅因這次 install 而更動預設 sink（先前已擷取的預設值仍可能被還原）。
+
+uninstall 會還原 manifest 中已追蹤記錄的項目：
+
+* 系統的 WirePlumber/UCM 設定（與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
+* 上述正在呼叫的使用者（real user）被移除的舊版 WirePlumber 覆寫（install 確實移除時，依記錄的 owner 還原；若 install 無法移除，uninstall 會保留目前的檔案，而非以記錄的備份覆寫；見下方舊版覆寫限制）；
+* install 前的 ALSA 狀態：若有，優先重新套用 install 前擷取的即時混音器快照（但若該週期的即時擷取已記錄為不可用，則改用持久化基準，殘留的即時快照永遠不會被套用），否則套用持久化的 `/var/lib/alsa/asound.state` 基準（若 install 前該檔案不存在且未擷取到即時快照，則移除 `alsactl` 建立的檔案）；以及
+* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
+
+限制與盡力而為的還原步驟：
+
+* **舊版覆寫（install 時的遷移範圍）**：僅遷移正在呼叫的使用者的家目錄；uninstall 依記錄的 owner（不限由誰執行）還原已追蹤的舊版記錄；其他使用者未追蹤的檔案不會被觸碰，如有需要請手動移除。（若偵測不到非 root 的 real user，則完全略過舊版清理。）若 install 無法移除舊版覆寫（備份期間變更或移除失敗），記錄會停留在未確認狀態（`removed=false`，在嘗試移除之前已與基準備份一併提交），uninstall 會依目前檔案的狀態調和：檔案仍在則保留，不以記錄的備份覆寫，後續編輯因此得以保留；檔案已消失則從記錄的備份還原（若 install 前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會以非零狀態失敗並保留記錄以供手動復原——請先還原你的檔案副本，再重新執行 uninstall。若其他元件仍共同擁有該記錄，本次 uninstall 只釋放自己的份額，由最後一個擁有者執行調和。
+* **即時 ALSA reload**：uninstall 會以 `alsactl -I -f <file> restore`（no-init-fallback：重新載入失敗絕不會初始化卡片）把 install 前的狀態套用到執行中的卡片，優先使用 install 前擷取的即時快照，否則使用還原後的持久化檔案。即時擷取為盡力而為：若 install 時擷取失敗，會為該 install 週期保留「即時擷取不可用」記錄，uninstall 只會還原持久化基準（install 後殘留的即時快照永遠不會被套用，reinstall 也不會重新擷取已被變更的即時控制項），從未存入該檔案且未被擷取的即時控制項將無法復原。當原始即時擷取不可用且持久化基準也不存在時，uninstall 會明確警告沒有原始 ALSA 基準可重新套用（該警告即表示 install 捨棄的內容已不可復原），並讓即時混音器狀態保持不變直到重新開機/登入。重新載入失敗會被回報為失敗（不是 init fallback），並透過 pending-reapply 標記保持待重試；還原後的持久化檔案（若有還原）也會在下次開機/登入時生效。該標記會在任何 rollback 執行前先行持久化：若標記無法寫入（例如備份目錄不可寫），uninstall 會在還原任何記錄之前中止，manifest 記錄保持完整——請修正備份目錄權限後重新執行 `--uninstall`。若 manifest 損壞且無法從可歸屬的音訊記錄或已擷取的即時快照證明 `asound.state` 的擁有權，不會寫入標記，混音器也不會被觸碰：請修復 install manifest 後重新執行 `--uninstall`；修復後不會從目前（install 後）狀態重新載入任何內容。若 uninstall 被延後（另一筆記錄失敗或共用擁有者仍持有記錄），標記會保留，重新執行 uninstall——在其他記錄修復後、或最後一個擁有者還原時——即可完成重新套用。若持久化檔案在 install 前不存在且未擷取到即時快照，即時混音器狀態在重新開機前不會改變。
+* **即時 `wpctl` 還原需要使用中的 session**：還原的是 install 前的**已設定（configured）**預設政策（持久化的 WirePlumber 政策），不是自動優先順序挑出的實際生效 sink。還原前，uninstall 會在每個持有待還原 `wpctl` sidecar 的擁有者各自的 session 中重啟 PipeWire/WirePlumber（sidecar 擁有者名稱不合法者會被略過並發出警告，不會為此觸碰任何其他使用者的 session）；當音訊 manifest 記錄也一併還原時，正在呼叫者的 session 也會重啟——若該使用者已是 sidecar 擁有者則只重啟一次。重啟只會在他自己的 session 中執行，絕不會以呼叫者的 session 代替其他擁有者，之後還原流程還會短暫等候各擁有者的 session 回應再進行解析。已設定的 sink 僅在其 node name 能唯一解析時才會還原；若它已不存在或有歧義，該步驟會失敗、目前的預設值保持不變，快照會保留以供重試/手動復原（請登入後重新執行 `./audio/install-audio.sh --uninstall`）。若 install 前未設定任何預設值，uninstall 會以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare clear 清除所有種類）清除 install 的 pin，且目前已設定的 sink 不必仍存在；session 無法使用或 Settings 無法解析時仍會 fail-closed 並保留快照。舊版具名 sidecar 依 node name 還原；僅含 id 的舊版 sidecar 會附手動復原說明並 fail-closed——永遠不重用儲存的 session-scoped id，friendly description 也永遠不作為身分依據。若 manifest rollback 本身失敗，ALSA/`wpctl` 還原會延後到重新執行成功為止。已設定的 `node.name` 可能內嵌會跨 session 變化的卡片索引（在 Chell 級硬體上觀察到 `.7` 與 `.22`），因此即使 sink 本身未變，已設定的 sink 也可能在 uninstall 時無法唯一解析——此時該還原會 fail-closed 並保留快照（上述 unset 依索引清除的路徑不受卡片索引影響）。
+* **擁有權（簡述）**：還原的檔案會保留原始 owner/group，包括非主要群組與刻意設定的 root 擁有權（檔案本身的模式則透過備份保留）。備份儲存本身維持由管理員/root 控制：備份不再把備份樹目錄的擁有權交給來源擁有者，使用者無法竄改自己 install 前的備份。取而代之，每筆新記錄會儲存其來源祖先目錄的 `uid`/`gid`/`mode` 中繼資料，還原時重新建立的父目錄會取得記錄中的 owner、group 與模式；已存在的父目錄不會被觸碰。在此中繼資料存在之前寫入的舊版記錄，重新建立父目錄時回退使用備份對應項的 owner（模式不還原）。舊版程式碼留下的備份可能仍位於由使用者擁有的備份祖先目錄下；當不再有舊版記錄後，管理員可以 `sudo chown -R root /var/backups/cros-enablement`（或設定的 `CROS_ENABLEMENT_BACKUP_DIR`）取回儲存控制權。
+* **範圍失敗即失敗**：若某筆可歸屬的使用者範圍記錄的家目錄已移動（或 NSS 範圍不再相符），該元件的 uninstall 會回報失敗（非零）、保留記錄，且不會宣稱成功——請修正範圍/NSS 後重新執行 uninstall。
+* **備份**：有記錄的備份存放在備份目錄下（預設 `/var/backups/cros-enablement`；覆寫：`CROS_ENABLEMENT_BACKUP_DIR`——必須與 install 時使用的值相同，否則記錄的路徑會被拒絕），uninstall 只會從該目錄下的備份還原。若備份被移動或刪除，受影響的記錄會明確失敗（fail loudly），其 manifest 記錄會被保留以供手動復原；uninstall 不會默默將這些記錄視為成功。擇一處理：（A）把備份檔案放回去：到 `/var/lib/cros-enablement/install-manifest.json` 找到該目標的記錄，讀取其 `backup_path`。若記錄有 `backup_path`，先以 `sudo mkdir -p "$(dirname "$backup_path")"` 建立父目錄鏈，再以 `sudo cp -a <your-copy> "$backup_path"`（`cp -a` 保留 symlink／模式）把你的副本複製回那個確切的 `backup_path`，然後重新執行 uninstall。若記錄中沒有 `backup_path`（舊版記錄），rollback 會回退到 glob 並選最舊的 `<backup-dir>/*<target>` 匹配項目，請把副本放到 `<backup-dir>/<timestamp><target>`（沿用同層備份的 timestamp；先建立父目錄鏈），或改用選項（B）。在共用記錄上重新執行此元件的 uninstall 只會釋放你的元件，最後一個剩餘的 owner 才會還原（或移除）該檔案；或（B）自行從任何副本還原目標檔案，再編輯 `/var/lib/cros-enablement/install-manifest.json`：編輯前先備份 `install-manifest.json`，並以 `python3 -m json.tool install-manifest.json > /dev/null` 驗證編輯結果（JSON 損壞時 rollback 會明確中止並保留 manifest）。若記錄列出多個 `components`，只從 `components` 清單移除你的元件，並把 `component` 設為第一個剩餘的 owner；只有你是唯一 owner 時才移除整筆記錄。然後重新執行 uninstall。未還原目標檔案就移除記錄（或其中的元件），等同放棄該檔案的 rollback（已安裝的檔案會保留）。
 
 ---
 
@@ -319,6 +515,11 @@ esac
 `bash setup.sh --uninstall` 時會一併移除。
 
 !!! note
+    EC 解除安裝會還原已追蹤的鍵盤閒置設定檔與使用者服務狀態，
+    保留未追蹤的鍵盤檔案。若 EC 檔案路徑超出允許範圍而被略過，
+    解除安裝會回報失敗並保留該筆記錄。請檢查提示的路徑與符號連結，
+    再執行 `./ec/install-ec.sh --uninstall`。
+
     <!-- markdownlint-disable MD046 -->
     **解除安裝後之狀態還原**：即使是僅安裝工具的情況，也會包含 EC 控制工具；
     它與選用的電池保護服務彼此獨立。就安裝器持有的記錄而言，解除安裝會先

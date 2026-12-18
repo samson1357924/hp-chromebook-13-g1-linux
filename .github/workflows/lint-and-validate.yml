@@ -58,6 +58,9 @@ jobs:
       - name: Run keyd Update Verify Mock Test
         run: bash tests/keyd-update-verify-test.sh
 
+      - name: Run EC kbd-follow-idle Tracking Test
+        run: bash tests/ec-kbd-idle-test.sh
+
       - name: Run Syscheck Gating Test
         run: |
           systemd-hwdb --version

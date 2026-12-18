@@ -60,9 +60,10 @@ a kernel, and never overwrites it.
 
 1. **Graphics**: If you installed via safe graphics, run `bash ./scripts/fix-graphics.sh`
    first to enable `i915` acceleration. Script scope: in its `nomodeset`
-   branch it attempts Debian/Arch GRUB regeneration and a Debian
-   initramfs update, both tolerating failure (`|| true`), before writing
-   the modprobe conf, and `power/install-power.sh` writes the same
+   branch it writes the shared modprobe conf first (a modprobe/dependency
+   failure aborts before the GRUB edit), then attempts Debian/Arch GRUB
+   regeneration and a Debian initramfs update, both tolerating failure
+   (`|| true`), and `power/install-power.sh` writes the same
    modprobe conf with no rebuild
    — so finish manually on every distro, with all files in place first:
    Fedora — save the pre-change baseline once with the block above (a non-empty baseline is never overwritten), then run the guarded Fedora block in §9(a) of the [Troubleshooting & Pitfall Guide](TROUBLESHOOTING.md) to remove `nomodeset`: it saves and verifies the per-kernel record first, changes one explicit entry only, verifies the entry and rebuilds initramfs (one explicit entry only: re-apply after kernel updates; use `--update-kernel=ALL` only if you have your own record of `/etc/kernel/cmdline` and `GRUB_CMDLINE_LINUX`);

@@ -6,16 +6,22 @@
 Files changed by the installers are backed up to
 `/var/backups/cros-enablement/` with a manifest (`install-manifest.json` in
 `/var/lib/cros-enablement/`). Rollback restores the recorded file backups
-and recorded systemd service states on a best-effort basis (see the
-qualified notes below); it is not a whole-system snapshot. Service-state
-records are consumed even if `systemctl` fails, so verify a service manually
-if it did not come back.
+and recorded systemd service states (see the qualified notes below); it is
+not a whole-system snapshot. Successful service-state records are consumed;
+a failed `systemctl` action keeps that service record in the manifest for
+retry and rollback exits nonzero, so verify a service manually if it did not
+come back.
 
 Before uninstalling, inspect what is recorded:
 
 ```bash
 bash ./scripts/backup-restore.sh --list
 ```
+
+`--list` prints each record's legacy first `component`; it does not list all
+owners of a shared file. For a shared file, inspect its `components` list in
+the manifest (see [Shared Files, Upgrades, and
+Downgrades](#shared-files-upgrades-and-downgrades)).
 
 Run uninstall as your normal user (the scripts use `sudo` internally) or
 with `sudo bash setup.sh --uninstall` from the same account you installed
@@ -34,19 +40,22 @@ bash setup.sh --uninstall
 
 Removes: (list order is not execution order)
 
-1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest)
+1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest) See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
 2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
 3. Power tuning (logind settings)
 4. EC utilities, the battery-limit service (configured limit, default 90%,
    valid 20-95) and the `c640-ec-sleep.sh` sleep/resume hook
-5. Graphics fix (nomodeset removal).
+5. Graphics fix (nomodeset removal): rolls back the manifest-recorded
+   graphics files (including a recorded `/etc/default/grub`), restores the
+   recorded systemd state of `chell-cdclk-fix.service`, and restores or
+   removes the shared modprobe conf only when graphics is its last owner (the
+   full sequence uninstalls power before graphics, so graphics is last).
    **Limitation: graphics uninstall restores/removes only the
-   manifest-recorded files (including a recorded `/etc/default/grub`) and
-   disables `chell-cdclk-fix.service`; power uninstall likewise rolls
-   back only recorded files (including the shared modprobe conf if power
-   owns its record); neither regenerates the bootloader configuration or
+   manifest-recorded files; power uninstall likewise rolls
+   back only recorded files (including the shared modprobe conf while power
+   owns a share); neither regenerates the bootloader configuration or
    the initramfs, and manual Fedora BLS/`grubby` edits are not in the
    manifest. After rollback has restored/removed the files, run one
    final successful regeneration and initramfs rebuild per the canonical
@@ -60,31 +69,45 @@ Removes: (list order is not execution order)
    boot entry, and reboot only if regeneration and the rebuild both
    succeeded — until then a restored `nomodeset` or modprobe conf may
    not be active. After reboot verify `cat /proc/cmdline` and `cat /sys/module/i915/parameters/enable_psr /sys/module/i915/parameters/enable_fbc /sys/module/i915/parameters/enable_dc`.**
-   The fallback cleanup afterwards also removes
-   `/usr/local/bin/chell-cdclk-fix.sh` and
-   `/etc/systemd/system/chell-cdclk-fix.service` unconditionally, so it can
-   delete a pre-existing copy that rollback had just restored, or one
-   rollback left intact because no backup was recorded. Check the command
-   output: `bash setup.sh --uninstall` does not fail or report an error if the
+   Tracked `/usr/local/bin/chell-cdclk-fix.sh` and
+   `/etc/systemd/system/chell-cdclk-fix.service` files are restored/removed
+   by rollback. An older manifest with a confirmed single-owner
+   installer-created unit file (`was_existing: false`) but no matching
+   service-state record triggers checked disable/stop of
+   `chell-cdclk-fix.service` before rollback removes the files; if teardown
+   fails, or the manifest/service state is malformed,
+   duplicated, unreadable, or ambiguous, the files, records, and pending
+   marker are retained and uninstall exits nonzero. Pre-existing recorded
+   unit files are restored from backup without directly changing unit state,
+   and an untracked leftover in a present install manifest is kept (it may
+   be a restored original). Only a genuine legacy leftover (no manifest,
+   untracked, not protected by a pre-existing marker) also uses checked
+   disable/stop before fallback removal; a teardown failure retains the
+   files. Failures are reported: `bash setup.sh --uninstall` exits nonzero
+   and logs `One or more components failed to uninstall; check log.` if the
    graphics step fails.
 6. Restores the recorded backups and recorded systemd service states
-   (`thermald`, `tlp`, `c640-battery-limit.service`, ...) on a best-effort
-   basis (records are consumed even if `systemctl` fails, so verify a
-   service manually if it did not come back), and removes
+   (`thermald`, `tlp`, `c640-battery-limit.service`, ...). Successful
+   service-state records are consumed; a failed `systemctl` action keeps that
+   service record in the manifest for retry and makes rollback exit nonzero
+   (verify a service manually if it did not come back). It also removes
    `plugdev` memberships the installer added (memberships that pre-existed
    are kept).
 
-   Rollback restores only the manifest-recorded file backups; normally a
-   reinstall keeps the earliest recorded backup, so rollback restores the
-   pre-project version. **Exception:** before re-patching a changed file
-   (e.g. audio UCM/PCM files after an `alsa-ucm-conf` or other package
-   upgrade, or a package-/user-replaced file) the installer refreshes that
-   backup, so rollback then restores the refreshed, newer package version.
-   Rollback covers only the recorded targets and recorded service states;
-   service-state restoration is best effort: records are consumed even if
-   `systemctl` fails, so verify a service manually if it did not come back.
-   It is not an unconditional whole-system snapshot, and untracked side
-   effects are not covered. For `plugdev`,
+   Rollback restores only the manifest-recorded file backups. A non-force
+   reinstall keeps the recorded backup, so rollback restores the version
+   recorded when that target was first tracked. **Exception:** before
+   re-patching a changed file (e.g. audio UCM/PCM files or symlink targets
+   after an `alsa-ucm-conf` or other package upgrade, or a package-/user-
+   replaced file) the installer refreshes that backup (force-refresh), so
+   rollback then restores the refreshed, newer package version rather than
+   the first-install original; for a shared file, the last owner restores
+   that recorded/refreshed baseline. Rollback covers only the recorded
+   targets and recorded service states; successful service-state records are
+   consumed, while a failed `systemctl` action keeps that service record for
+   retry and makes rollback exit nonzero (verify a service manually if it did
+   not come back). It is not an unconditional whole-system snapshot, and
+   untracked side effects are not covered. For `plugdev`,
    uninstall removes membership only for the invoking user
    (`get_real_user`, preferring `SUDO_USER`), and only if that user is the
    one recorded at install and the installer added the membership (a
@@ -242,12 +265,13 @@ the previous lid policy to be restored.
 
 ## Per-Module
 
-Some files are shared between components (the power/graphics modprobe conf
-and the audio/power `50-disable-suspend.conf`) and are recorded under one
-component — the first installer to record a shared file owns its record (a
-later non-force reinstall keeps the original record/backup) — so per-module
-uninstall of the other component may leave the shared file in place; the
-full-uninstall order handles them.
+Some files are shared between components and are reference-counted through
+the manifest `components` owner list: a non-last owner's single-module
+uninstall leaves the shared file in place (`[KEPT SHARED FILE]`), and only
+the last owner restores or removes it. See [Shared Files, Upgrades, and
+Downgrades](#shared-files-upgrades-and-downgrades) for the shared files,
+upgrades from legacy single-owner manifests, downgrades, and graphics
+service/leftover behavior.
 
 * **Audio only**:
 
@@ -296,16 +320,433 @@ full-uninstall order handles them.
 * **Graphics only** (**see the graphics limitation in the one-click list
   above**; after rollback, run one final successful bootloader
   regeneration and initramfs rebuild per Troubleshooting §9, and
-  reboot only if both succeeded; the shared modprobe conf may remain if it is
-  recorded under power, and if power later removes/restores it, run the
-  regeneration and rebuild again after that and reboot only if both
-  succeeded; Fedora BLS/`grubby`
-  edits are not in the manifest — restore only your own saved changes
-  per §9):
+  reboot only if both succeeded; the shared modprobe conf is kept while
+  power is still an owner and restored/removed only when graphics is the
+  last owner — if power later removes/restores it, run the regeneration and
+  rebuild again after that and reboot only if both succeeded; Fedora
+  BLS/`grubby` edits are not in the manifest — restore only your own saved
+  changes per §9; see [Graphics service state, leftovers, and failed
+  installs](#graphics-service-state-leftovers-and-failed-installs) for
+  recorded service-state restore, kept leftovers, and fail-fast retry):
 
   ```bash
   bash ./scripts/fix-graphics.sh --uninstall
   ```
+
+## Shared Files, Upgrades, and Downgrades
+
+Two files are deployed by more than one module and are reference-counted
+through the manifest `components` owner list in
+`/var/lib/cros-enablement/install-manifest.json`:
+
+* `/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf` — owned by
+  **audio** and **power**
+* `/etc/modprobe.d/99-hp-chell-power.conf` — owned by **power** and
+  **graphics**
+
+Uninstalling one module when it is not the last owner leaves the shared file
+in place and logs `[KEPT SHARED FILE]` (for example
+`[KEPT SHARED FILE] <target>: still owned by <owners> after releasing
+<component>; leaving file in place.`). Only the last owner's uninstall
+restores the recorded backup, or removes the file when it did not exist
+before install. This is order-independent, and the full
+`bash ./setup.sh --uninstall` restores/removes each shared file exactly once
+(its sequence runs power before graphics, so graphics is the last owner of
+the modprobe conf). To see all owners, inspect the `components` list of the
+target's record in the manifest file;
+`bash ./scripts/backup-restore.sh --list` prints only the legacy first
+`component`, not the full owner list.
+
+The baseline restored by the last owner is the record's recorded backup
+(originally the first-install backup), but a force-refresh rebaseline
+replaces the recorded baseline (the audio installer does this for UCM files
+and replaced symlink targets after a package upgrade, for example) — so
+rollback then restores the refreshed baseline, not necessarily the
+first-install original.
+
+`scripts/backup-restore.sh` is the lower-level manifest tool:
+`bash ./scripts/backup-restore.sh --list` lists records and backups, and
+`bash ./scripts/backup-restore.sh --rollback [COMP]` rolls back one component
+(`all` when omitted). As noted above, `--list` shows only the legacy first
+`component`; check the manifest `components` field for every owner of a
+shared file.
+
+**Duplicate or corrupt records are not auto-merged**: two valid records for
+one target are corrupt state. Target lookup, validation, and writers refuse
+duplicate records for a target; `bash ./scripts/backup-restore.sh --list`
+still lists them rather than refusing them. When rollback selects the
+duplicate target it keeps all duplicate copies, fails that rollback, and
+persists a `_rollback_quarantine` marker on the selected copy or copies (a
+single-component rollback marks only the copies selected for that component;
+copies belonging to other components are untouched until their rollback;
+drifted records are quarantined the same way). If a pre-shared-ownership
+manifest contains duplicate
+shared-file records, repair it by hand — back up the manifest, keep one
+valid record with the intended `components` owners and baseline, remove the
+duplicate, and only then remove `_rollback_quarantine` and `_canonical_key`
+(as the rollback message instructs) — then retry; do not expect automatic
+grouping or merging.
+
+A non-empty `components` owner list must start with the legacy `component`
+field; `components` absent or `[]` remains legacy-compatible. A record whose
+first owner contradicts `component` is malformed/corrupt state: validation,
+readers, writers, and the global service/group/remove preflights reject it
+(`backup-restore.sh --list` still lists it like other corrupt records),
+rollback isolates it per record (attributed by its legacy `component` or
+`all`, or kept untouched without failing an unrelated component's rollback),
+and evidence extraction falls back to the legacy `component` rather than
+trusting the contradictory list. Repair it manually by making
+`components[0] == component` or removing the malformed list.
+
+Dry-run rollback preview is read-only and mirrors the real per-record
+partial-rollback policy: structural manifest corruption keeps the fatal
+"fail without modifying any files" warning, while malformed per-record
+fields (for example invalid `was_existing`, invalid `_canonical_key`, or a
+created file with a backup path), malformed service entries, and groups are
+reported per record with attribution/partial-rollback or neutral
+untouched-group wording. Valid siblings may still be processed and persisted
+in a real run; if the preview cannot determine an outcome it says so
+explicitly instead of promising no changes, and the preview never mutates
+anything.
+
+### Upgrading from a pre-shared-ownership install
+
+Manifests written before shared ownership list a single owner in `component`
+and have no `components` list even when both modules deployed the shared
+file. Before any single-module uninstall, re-run each previously installed
+shared-deploying module installer for real (not `--dry-run`):
+
+```bash
+bash ./setup.sh --audio
+bash ./setup.sh --power
+bash ./scripts/fix-graphics.sh   # equivalently: bash ./setup.sh --graphics
+```
+
+Run only the modules you have installed; `--dry-run` registers nothing.
+Re-running for real registers each shared-record co-owner in `components`
+without changing that record's recorded baseline backup (shared-record
+co-owner registration is non-force). However, an audio rerun can still
+force-refresh the baseline of a changed UCM/PCM or symlink target — see the
+force-refresh note in the One-Click Full Uninstall list above — so rollback
+then restores that refreshed baseline, not the original. An
+ownership-neutral rerun by the legacy-recorded owner alone keeps the record
+in its legacy single-owner shape (it does not add `components`), so the
+counterpart installer still has to be re-run and the lazy materialization
+backstop remains available until then. Rollback of
+a legacy shared record lazily materializes a co-owner from other manifest
+evidence of the counterpart module (its other records, services, or groups)
+and logs `[MATERIALIZED CO-OWNER]`; it still asks you to re-run the
+counterpart installer to confirm ownership. A full `bash ./setup.sh --uninstall`
+needs no reconciliation.
+
+### Downgrading
+
+Run the full `bash ./setup.sh --uninstall` with the new code before downgrading
+to an older checkout. Old code reads only the first owner (`component`):
+only a single-module uninstall by that legacy-recorded/first owner
+destructively removes or restores a shared file still owned by other
+modules — a non-first owner's uninstall is a no-op for that record under the
+old matching — and the old `manifest_add_entry` replaces rather than merges
+any record it writes (for example force-refresh or direct-add paths), losing
+co-owners and baselines there, while ordinary non-force reruns under the old
+aware early-return preserve the record. If you have already downgraded with
+modules still installed, return to the new code and run the full uninstall
+there; from old code, only a full (`all`) uninstall is a safe end state.
+
+### Graphics service state, leftovers, and failed installs
+
+Graphics uninstall rolls back manifest-recorded files (the GRUB `nomodeset`
+edit, the shared modprobe conf, and the tracked CDCLK script/service) and
+restores recorded systemd service states (`was_enabled`/`was_active`) through
+the manifest services pass, including `chell-cdclk-fix.service`. No direct
+teardown runs for tracked pre-existing originals, valid recorded baselines,
+marker-protected restored originals/legacy leftovers, shared/other-owner
+records, or unknown trackedness. Instead, checked disable/stop applies in
+two cases: (1) an older manifest with a confirmed installer-created
+single-owner unit file (`was_existing: false`) but no matching service record,
+where separate `systemctl disable` and `systemctl stop` run before rollback
+consumes the file records unless strict queries already confirm
+disabled/absent and inactive/absent, and success requires those strict
+queries to confirm disabled/absent and inactive/absent (failure, unknown state, or
+malformed/duplicate/ambiguous service or record state retains files,
+records, and the marker and exits nonzero); and (2) a genuine legacy leftover
+(no manifest, untracked, not protected by a pre-existing marker), which uses
+the same checked teardown before fallback removal and fails without deleting
+files if teardown cannot be confirmed. A script or unit file that is
+untracked while an install manifest exists is kept in place like a tracked
+leftover (it may be a restored original), and repeated `--uninstall` runs are
+idempotent. Pending-marker updates are written to a unique temporary file in
+the same directory, mode 0644, and atomically renamed over the marker only
+after a successful write; a failed or interrupted rewrite leaves the previous
+marker intact, and a non-regular or symlink marker path is rejected before
+rollback. A failed attempt retains the pending-uninstall marker
+(`/var/lib/cros-enablement/graphics-uninstall-pending`) so a retry leaves
+restored originals in place. If the manifest is missing, a non-empty marker
+continues protecting these files across repeated uninstalls. Each retry exits
+nonzero because the marker cannot prove that restoration finished. Recover
+the manifest before retrying.
+
+Both legacy teardown paths check the manager’s effective `UnitPath`, the
+unit’s `FragmentPath`, and the standard systemd unit directories.
+If a same-name unit exists there or the check fails, uninstall leaves the
+unit and files untouched. Check the original service policy and recover its
+recorded baseline before retrying. A failed stop or disable of a tracked
+CDCLK service also keeps the unit and worker for retry. Graphics uninstall
+returns an error if any file still has a graphics owner after rollback
+(for example, a symlink outside the allowed scope) or if the final
+`systemctl daemon-reload` fails. Correct the path or systemd error and
+rerun `bash ./scripts/fix-graphics.sh --uninstall`. A shared file that now
+belongs only to another component counts as successfully released.
+
+`bash ./scripts/fix-graphics.sh` refuses to enable the
+`chell-cdclk-fix.service` without a verified service-state baseline: it runs
+`systemctl daemon-reload` after writing the unit, captures the unit's prior
+state, and confirms a usable matching service-state record exists in the
+install manifest before calling `systemctl enable`. Before writing either service file,
+the installer checks new baselines for plain `enabled`, `disabled`, or confirmed
+absence. It rejects other policies, including `enabled-runtime`, because
+boolean records cannot restore them. Existing records remain unchanged. It fails fast when the
+reload fails; when `manifest_add_service` fails — for example when the
+manifest's global validation rejects an unrelated malformed `components`
+record, a matching malformed or duplicate service record exists, a systemd
+state query is unclassifiable, or the service-record write fails (it logs
+`Could not record chell-cdclk-fix.service state in the install manifest ...`;
+an unreadable manifest can abort earlier during manifest access with its own
+error); when the post-capture check finds the matching record missing or
+unusable; or when `systemctl enable` fails or cannot see the installed unit
+(`Failed to enable chell-cdclk-fix.service ...`). `systemctl` stderr is
+preserved for reload and enable failures. The script exits nonzero without
+its success line. This is deliberate application policy, not a systemd-wide
+transactional guarantee: the installer does not call `systemctl enable`
+without a saved baseline so rollback can restore the prior state, but a
+failed `systemctl enable` may have partially changed enablement; reruns keep
+the first saved baseline and retry safely. Failures after the script/unit
+files have been written (reload, service-state capture, record verification,
+or enable) leave them tracked, so a plain rerun first is the normal recovery;
+preflight failures before those writes do not. Fix the reported
+manifest/unit/systemd error and rerun `bash ./scripts/fix-graphics.sh` (a
+plain rerun re-enters the service step when the unit file, service-state
+record, or enabled state is missing) or
+`bash ./scripts/fix-graphics.sh --install-service`. Offline/chroot
+environments vary: state queries or `daemon-reload` may be unavailable so
+capture typically fails fast, while filesystem-based enablement may still
+succeed depending on the environment; the installer aborts rather than
+enabling without a captured baseline, so complete the service step on first
+boot with working systemd and do not manually enable the unit before the
+installer records its baseline. The #42 hardware gate still applies to
+graphics install paths (not to `--uninstall` or runtime `--cycle-dpms*`
+paths); overriding it requires the explicit `--allow-unverified` flag or
+`CROS_ENABLEMENT_ALLOW_UNVERIFIED=1`.
+
+## Audio Rollback
+
+`./audio/install-audio.sh --uninstall` restores the audio changes tracked in
+the install manifest, subject to the limits below. Audio user state that
+install changes (and that uninstall therefore has to restore) is:
+
+* **Legacy per-user WirePlumber overrides**: install backs up, then removes,
+  the invoking (real) user's legacy overrides that shadow the system config
+  (`50-avs-rules.conf` and `50-avs-chell.conf` under
+  `wireplumber/wireplumber.conf.d/` in `~/.config`, or that user's
+  `$XDG_CONFIG_HOME` equivalent when set). `$XDG_CONFIG_HOME` is honored
+  only when queryable from the real user's session and inside their home
+  (otherwise a `~/.config` fallback with a warning); uninstall restores by
+  the record's owner. If the backup or manifest record fails, the legacy
+  file is left in place instead of being removed. Install commits
+  `removed=false` together with the baseline backup record, before the
+  legacy file is removed, and marks it removed only after the removal
+  is verified — so a crash or failed commit mid-transaction never loses
+  track of the backup. At uninstall, such an unconfirmed removal is
+  reconciled against the current file: a present file is preserved
+  (including later edits), an absent file is restored from the recorded
+  backup (or simply dropped when it never existed before install), and
+  an absent file with no usable backup fails loudly with the record
+  kept for manual recovery.
+* **ALSA mixer state**: before install changes any mixer state, it captures
+  BOTH the persisted baseline and the live controls. The persisted
+  `/var/lib/alsa/asound.state` snapshot is required; if the file did not
+  exist before install, the record notes that, and uninstall removes the
+  file that `alsactl` created. The live controls are captured best-effort
+  (`alsactl -f <live-snapshot> store`); if that capture fails for an
+  install cycle, a live-capture-unavailable record is stored for that
+  cycle and uninstall falls back to restoring only the persisted
+  baseline — never controls captured after install already mutated
+  them, and a later reinstall does not recapture them either. If
+  neither a live snapshot nor a persisted baseline exists, uninstall
+  warns that no original ALSA baseline is available to reapply and
+  leaves the live mixer unchanged until reboot/login.
+* **Default sink pin**: before pinning the SSM4567 sink as the default,
+  install captures the previous **configured** `wpctl` default policy —
+  the persisted WirePlumber Audio/Sink selection, recorded before install
+  changes anything, as state plus node name (or a successfully observed
+  unset policy) — not the effective sink that automatic priority selection
+  may have picked. If the configured default cannot be captured (for
+  example, no active PipeWire session at install), the SSM4567 pin is
+  skipped entirely and uninstall will not change the default sink on
+  account of that run (an earlier captured default may still be restored).
+
+Uninstall restores, for the records tracked in the manifest:
+
+* the system WirePlumber/UCM configs (files co-owned with other components,
+  e.g. `50-disable-suspend.conf` shared with power, are only released by
+  this uninstall and left in place);
+* the invoking (real) user's legacy WirePlumber overrides listed above
+  (restored by the record's owner when install actually removed them; if
+  install could not remove one, uninstall preserves the current file
+  instead of overwriting it with the recorded backup — see the
+  legacy-overrides limit below);
+* the pre-install ALSA state: the live mixer snapshot captured before
+  install when it exists (preferred — unless this cycle's live capture
+  was recorded unavailable, in which case the persisted baseline is
+  used and any leftover live snapshot is never applied), otherwise the
+  persisted `/var/lib/alsa/asound.state` baseline (or removal of the
+  `alsactl`-created file if none existed before install and no live
+  snapshot was captured); and
+* the previous `wpctl` **configured** default policy, when it was
+  captured: a configured sink is pinned again only if it resolves uniquely
+  by node name, and a captured unset policy clears install's pin with
+  `wpctl clear-default 0` — the Audio/Sink Settings index, never the
+  bare form — regardless of whether the currently configured sink
+  still exists. Before restoring it, uninstall restarts
+  PipeWire/WirePlumber in each sidecar owner's session (see the
+  `wpctl` limit below). Friendly descriptions are never used as
+  identity. Legacy pre-upgrade sidecars restore by node name when they
+  carry one; id-only legacy sidecars fail closed (the stored
+  session-scoped id is never reused) and are kept for manual recovery
+  (`wpctl set-default <live-node-id>` to pin a sink, or
+  `wpctl clear-default 0` to clear the configured Audio/Sink default).
+
+Limits and best-effort steps:
+
+* **Legacy overrides (install-time migration scope)**: only the invoking
+  user's home is migrated at install; uninstall restores tracked legacy
+  records by their recorded owner (whoever runs it); untracked files of
+  other users are not touched — remove them manually if needed. (When no
+  non-root real user is detected, legacy cleanup is skipped entirely.) When
+  install could not remove a legacy override (it changed during backup or
+  removal failed), the record stays unconfirmed (`removed=false`, committed
+  together with the baseline backup before any removal is attempted), and
+  uninstall reconciles it against the current file: a present file is
+  preserved instead of overwritten with the recorded backup, so later
+  edits survive; an absent file is restored from the recorded backup
+  (when it never existed before install, the record is simply dropped);
+  an absent file with no usable backup fails nonzero with the record
+  kept for manual recovery — restore your copy of the file, then re-run
+  uninstall. If other components still co-own the record, this uninstall
+  only releases its share and the last owner performs that reconciliation.
+* **Live ALSA reload**: uninstall reapplies the pre-install state to the
+  running cards with `alsactl -I -f <file> restore` (no-init-fallback: a
+  failed reload never initializes the cards), preferring the live snapshot
+  captured before install and otherwise the restored persisted file. Live
+  capture is best-effort: if it failed at install, a
+  live-capture-unavailable record is kept for that install cycle, only
+  the persisted baseline is restored (a leftover live snapshot from
+  after install is never applied, and a reinstall never recaptures the
+  already-mutated live controls), and live controls that were never
+  saved to that file and were not captured cannot be recovered. When
+  the original live capture was unavailable and no persisted baseline
+  exists either, uninstall warns explicitly that there is no original
+  ALSA baseline to reapply (that warning means exactly that — what
+  install discarded is unrecoverable) and leaves the live mixer
+  unchanged until reboot/login. A failed reload is
+  reported as a failure (not an init fallback) and stays pending via a
+  pending-reapply marker; the restored persisted file (when one was
+  restored) also applies at next boot/login. The marker is persisted
+  before any rollback runs: if it cannot be written (for example the
+  backup directory is not writable), uninstall aborts before rolling
+  back anything, leaving the manifest records intact — fix the
+  backup-directory permissions and re-run `--uninstall`. When the
+  manifest is corrupt and ALSA ownership of `asound.state` cannot be
+  proven from an attributable audio record or a captured live
+  snapshot, no marker is written and the mixer is left untouched:
+  repair the install manifest and re-run `--uninstall`; after the
+  repair, nothing is reloaded from the current (post-install) state.
+  If uninstall is deferred (a
+  sibling record failed or a shared owner still holds the record), the
+  marker is kept and re-running uninstall — after the sibling is fixed, or
+  once the last owner rolls back — completes the reload. If the persisted
+  file did not exist before install and no live snapshot was captured, the
+  live mixer state is unchanged until reboot.
+* **Live `wpctl` restore needs an active session**: the restored value is
+  the pre-install **configured** default (persisted WirePlumber policy),
+  not the effective sink automatic priority selection picked. Before
+  restoring, uninstall restarts PipeWire/WirePlumber in the session of
+  each user who owns a pending `wpctl` sidecar (sidecar owners with an
+  invalid user name are skipped with a warning, and no other session is
+  touched for them); when audio manifest records also roll back, the
+  invoking user's session is restarted as well — once, if that user
+  already owns a sidecar. Restarts happen in each owner's own session
+  only, never in the invoking user's session on another user's behalf,
+  and the restore waits briefly for each owner's session to answer
+  before resolving. A configured
+  sink is restored only when its node name resolves uniquely; if it no
+  longer exists or is ambiguous, that step fails, the current default is
+  left unchanged, and the snapshot is kept for retry/manual recovery (log
+  in and re-run `./audio/install-audio.sh --uninstall`). If nothing was
+  configured before install, uninstall clears install's pin with
+  `wpctl clear-default 0` — the Audio/Sink Settings index, never the
+  bare form — and the currently configured sink need not still exist;
+  an unavailable session or unreadable Settings still fails closed with
+  the snapshot kept. Legacy named
+  sidecars restore by node name; legacy id-only sidecars fail closed with
+  manual-recovery instructions — the stored session-scoped id is never
+  reused, and friendly descriptions are never used as identity. If the
+  manifest rollback itself fails, the ALSA/`wpctl` restores are deferred
+  until a re-run succeeds. Configured `node.name` values may embed card
+  indexes that change across sessions (observed `.7` vs `.22` on
+  Chell-class hardware), so a configured sink can fail to resolve
+  uniquely at uninstall even though it is unchanged — that restore then
+  fails closed and keeps the snapshot (the unset clear-by-index path
+  above is unaffected by card indexes).
+* **Ownership (brief)**: restored files keep their original owner/group,
+  including non-primary groups and intentional root ownership (entry
+  modes themselves are preserved via the backup). The backup store
+  itself stays admin/root-controlled: backups no longer hand backup-tree
+  directories to the source owners, so a user cannot tamper with their
+  own pre-install backup. Instead each new record stores its source
+  ancestors' `uid`/`gid`/`mode` as metadata, and parent directories
+  recreated during restore get that recorded owner, group, and mode;
+  pre-existing parents are never touched. Legacy records written before
+  this metadata existed fall back to the backup counterpart's owner for
+  recreated parents (their modes are not restored). Backups taken by
+  old code may still sit under user-owned backup ancestors; once no
+  legacy records remain, an admin may reclaim the store with
+  `sudo chown -R root /var/backups/cros-enablement` (or the configured
+  `CROS_ENABLEMENT_BACKUP_DIR`).
+* **Scope failures are failures**: if an attributable user-scoped record's
+  home has moved (or NSS scope no longer matches), uninstall of that
+  component reports failure (nonzero), keeps the record, and does not
+  claim success — fix the scope/NSS and re-run uninstall.
+* **Backups**: recorded backups live under the backup directory
+  (`/var/backups/cros-enablement` by default; override:
+  `CROS_ENABLEMENT_BACKUP_DIR` — must match the value used at install, or
+  recorded paths are rejected), and uninstall only restores from backups
+  under that directory. If backups were moved or deleted, the affected
+  records fail loudly and their manifest records are kept for manual
+  recovery; uninstall does not silently succeed for them. Then either:
+  (A) put the backup file back — find the target's record in
+  `/var/lib/cros-enablement/install-manifest.json` and read its
+  `backup_path`. If the record has a `backup_path`, first create its
+  parent chain with `sudo mkdir -p "$(dirname "$backup_path")"`, then
+  copy your copy back with `sudo cp -a <your-copy> "$backup_path"`
+  (`cp -a` preserves symlinks/modes), and re-run uninstall. If no
+  `backup_path` is recorded (legacy record), rollback falls back to
+  the oldest `<backup-dir>/*<target>` glob match, so put the copy at
+  `<backup-dir>/<timestamp><target>` (reusing a sibling backup's
+  timestamp; create the parent chain first), or use option B.
+  Re-running this component's uninstall on a shared record only
+  releases your component; the last remaining owner restores (or
+  removes) the file; or (B) restore the target file yourself from any
+  copy, then edit `/var/lib/cros-enablement/install-manifest.json`:
+  back up `install-manifest.json` before editing and validate the
+  result with `python3 -m json.tool install-manifest.json > /dev/null`
+  (corrupt JSON aborts rollback loudly with the manifest preserved).
+  If the record lists multiple `components`, remove only your
+  component from the `components` list and set `component` to the
+  first remaining owner; remove the whole record only if you are the
+  sole owner. Then re-run uninstall. Removing the record (or your
+  component from it) without restoring the target abandons rollback
+  for that file (the installed file stays).
 
 ## keyd Rollback (optional F1-F10 layer)
 
@@ -384,6 +825,12 @@ need to reapply `setxkbmap` after restarting keyd.
 by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
 
 !!! note
+    EC uninstall restores tracked keyboard idle files and user service state.
+    It leaves untracked keyboard files alone. If rollback
+    skips an EC file outside the allowed paths, uninstall reports failure and
+    keeps its record. Check the reported path and any symlinks before retrying
+    `./ec/install-ec.sh --uninstall`.
+
     <!-- markdownlint-disable MD046 -->
     **State after uninstall**: even a tools-only install includes the EC
     control utility; it is independent of the optional battery-limit service.

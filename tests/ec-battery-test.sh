@@ -5424,8 +5424,8 @@ seed_owned_ec_manifest() {
     # Represent a completed install for owned-uninstall cases: an ec
     # utility file record (pre-existing stub restored from its backup
     # on rollback, so the stub survives for later cases) plus a
-    # disabled+inactive ec service record (proves service ownership
-    # without deferred-restore side effects). Cases seeding their own
+    # originally absent ec service (no original unit exists after reload,
+    # so the manager must confirm absence). Cases seeding their own
     # manifest (or none) do not call this.
     local backup_dir="$CROS_ENABLEMENT_BACKUP_DIR/owned-utility"
     mkdir -p "$backup_dir" "$CROS_ENABLEMENT_MANIFEST_DIR"
@@ -5442,7 +5442,7 @@ data = {
     "services": [{
         "name": "c640-battery-limit.service", "component": "ec",
         "was_enabled": False, "was_active": False,
-        "unit_file_state": "disabled",
+        "unit_file_state": "not-found",
     }],
     "groups": [],
 }
@@ -5465,6 +5465,37 @@ assert_no_battery_unit_verbs() {
     assert_not_contains "systemctl start c640-battery-limit" "$log_content" "$label: no start argv"
     assert_not_contains "systemctl restart c640-battery-limit" "$log_content" "$label: no restart argv"
 }
+
+# A legacy service-only baseline can authorize teardown only if complete,
+# unique and consistent with any matching file record.
+for conflict in foreign pending duplicate; do
+    reset_installer_bat_ok
+    reset_systemctl 1
+    seed_owned_ec_manifest
+    python3 - "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json" "$conflict" << 'PY'
+import json, sys
+mp, conflict = sys.argv[1:]
+with open(mp) as f:
+    data = json.load(f)
+if conflict == "duplicate":
+    data["services"].append(data["services"][0])
+else:
+    data["records"].append({
+        "target": "/etc/systemd/system/c640-battery-limit.service",
+        "component": "power" if conflict == "foreign" else "ec",
+        "was_existing": False, "deploy_pending": conflict == "pending",
+    })
+with open(mp, "w") as f:
+    json.dump(data, f)
+PY
+    before="$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")"
+    : > "$UNINSTALL_CONTROL_LOG"
+    run_uninstaller
+    assert_rc_nonzero "$RUN_RC" "inconsistent battery baseline ($conflict) fails closed"
+    assert_no_battery_unit_verbs "inconsistent battery baseline ($conflict)"
+    assert_eq "" "$(cat "$UNINSTALL_CONTROL_LOG")" "inconsistent battery baseline ($conflict) leaves hardware alone"
+    assert_eq "$before" "$(cat "$CROS_ENABLEMENT_MANIFEST_DIR/install-manifest.json")" "inconsistent battery baseline ($conflict) preserves manifest"
+done
 
 # Failed first capture must not authorize a later teardown of a prior unit.
 reset_installer_bat_ok
@@ -6081,6 +6112,33 @@ if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE
     ok
 else
     fail "uninstall disable-after-stop false/false retry: unit fully disabled+inactive"
+fi
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
+# A failed retry must not swallow residual persistent enablement or
+# silently turn a runtime-only policy into a permanent one.
+prepare_live_policy_rollback true false enabled-runtime
+FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=1
+run_uninstaller
+FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=0
+assert_rc_nonzero "$RUN_RC" "runtime retry: partial disable fails"
+assert_service_manifest_state present "runtime retry: retains service after partial disable"
+: > "$FAKE_SYSTEMCTL_LOG"
+FAKE_SYSTEMCTL_FAIL=disable
+run_uninstaller
+FAKE_SYSTEMCTL_FAIL=""
+assert_rc_nonzero "$RUN_RC" "runtime retry: persistent disable failure is retryable"
+assert_contains "systemctl disable c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "runtime retry: clears residual persistent policy"
+assert_not_contains "disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "runtime retry: no repeat stop"
+assert_service_manifest_state present "runtime retry: retains service after second failure"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "runtime retry: successful reconciliation"
+assert_service_manifest_state absent "runtime retry: consumes verified service"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "runtime retry: prior service must be runtime-enabled only and inactive"
 fi
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 

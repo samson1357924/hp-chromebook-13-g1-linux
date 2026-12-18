@@ -133,7 +133,7 @@ install_power() {
 
     # 3. Deploy i915 / iwlwifi modprobe quirks (anti-blackscreen & ASPM) - Chell verified enable_psr=0 fbc=0 dc=0
     log_step 3 4 "Deploying GPU & Wi-Fi power quirks (anti-blackscreen & ASPM)..."
-    local modprobe_dst="/etc/modprobe.d/99-hp-chell-power.conf"
+    local modprobe_dst="$CHELL_SHARED_MODPROBE_TARGET"
     local modprobe_src="$SCRIPT_DIR/modprobe.d/99-hp-chell-power.conf"
     local modprobe_old="/etc/modprobe.d/99-hp-c640-power.conf"
     if [ -f "$modprobe_src" ]; then
@@ -173,14 +173,14 @@ install_power() {
 
     # 4. Deploy WirePlumber anti-pop configuration
     log_step 4 4 "Deploying WirePlumber anti-pop rule..."
-    local wp_dst="/etc/wireplumber/wireplumber.conf.d/50-disable-suspend.conf"
+    local wp_dst="$CHELL_SHARED_WP_SUSPEND_TARGET"
     local wp_src="$SCRIPT_DIR/wireplumber/50-disable-suspend.conf"
     if [ -f "$wp_src" ]; then
         backup_file_manifest_aware "$wp_dst" "power"
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_dryrun "Install -D -m 0644 $wp_src -> $wp_dst"
         else
-            sudo mkdir -p /etc/wireplumber/wireplumber.conf.d
+            sudo mkdir -p "$(dirname "$wp_dst")"
             sudo install -D -m 0644 "$wp_src" "$wp_dst"
             log_success "Deployed $wp_dst"
         fi
