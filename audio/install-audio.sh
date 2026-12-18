@@ -874,6 +874,11 @@ for r in records:
                 file_only = not stat.S_ISREG(st.st_mode) or not st.st_size
         except PermissionError:
             sys.exit(3)
+        except FileNotFoundError:
+            # Keep ownership evidence, but never replay a vanished source.
+            backup = ""
+        except OSError:
+            sys.exit(2)
     print("true")
     print(was)
     print(backup.replace("\n", " "))
@@ -1247,7 +1252,9 @@ restore_wpctl_default() {
         # Keep this owner's snapshot until the restart obligation clears.
         local pending_restart="$BACKUP_BASE_DIR/audio-restart-$user.pending"
         if [ "${DRY_RUN:-0}" != 1 ] && ! path_absent "$pending_restart"; then
-            log_warn "Deferring wpctl policy restore for $user until the pending session restart completes. Keeping $sidecar for retry."
+            if validate_restart_marker "$pending_restart"; then
+                log_warn "Deferring wpctl policy restore for $user until the pending session restart completes. Keeping $sidecar for retry."
+            fi
             rc=1
             continue
         fi
@@ -1354,8 +1361,8 @@ show_help() {
     echo "  uninstall and left in place), the invoking (real) user's removed legacy"
     echo "  WirePlumber overrides (~/.config/wireplumber/wireplumber.conf.d or the"
     echo "  \$XDG_CONFIG_HOME equivalent; \$XDG_CONFIG_HOME is honored only when"
-    echo "  queryable from the real user's session and inside their home, else"
-    echo "  ~/.config fallback with a warning; uninstall restores by the record's"
+    echo "  queryable from the real user's session and inside their home. An"
+    echo "  uncertain lookup skips migration. Uninstall restores by the record's"
     echo "  owner), BOTH pre-install ALSA states captured before install"
     echo "  changes anything: the persisted /var/lib/alsa/asound.state baseline"
     echo "  (or its recorded absence, so uninstall removes the alsactl-created"
@@ -1677,6 +1684,10 @@ restart_pw_for_users() {
         fi
         pending=0
         if [ -n "$user" ] && ! path_absent "$marker$user.pending"; then
+            if ! validate_restart_marker "$marker$user.pending"; then
+                failed=1
+                continue
+            fi
             pending=1
         fi
         rc=0
@@ -1841,7 +1852,8 @@ alsa_write_reapply_marker() {
         return 1
     fi
     sudo rm -f "$tmp" || log_warn "Remove leftover temporary ALSA journal $tmp manually."
-    # The caller reopens and syncs the journal and verified source together.
+    # Publication alone does not authorize rollback. The caller reopens
+    # and syncs the journal and verified source together, including retries.
     return 0
 }
 
@@ -1969,29 +1981,57 @@ alsa_reapply_from_file() {
 pending_override_owners() {
     local marker owner
     for marker in "$BACKUP_BASE_DIR"/audio-restart-*.pending; do
-        [ -d "$marker" ] && [ ! -L "$marker" ] || continue
+        [ -e "$marker" ] || [ -L "$marker" ] || continue
         owner="${marker##*/audio-restart-}"
         owner="${owner%.pending}"
         if [[ "$owner" =~ ^[a-z_][a-z0-9_-]*$ ]]; then printf '%s\n' "$owner"; fi
     done
 }
 
+validate_restart_marker() {
+    local marker="$1" kind
+    if ! kind="$(audio_read_probe '
+import os, stat, sys
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except PermissionError:
+    sys.exit(3)
+except OSError:
+    sys.exit(2)
+print("directory" if stat.S_ISDIR(mode) else "invalid")
+' "$marker")"; then
+        kind=unknown
+    fi
+    case "$kind" in
+        directory) return 0 ;;
+        invalid) log_warn "Invalid restart marker $marker. Inspect it and move it aside manually, then recreate an empty marker directory at that path before retrying --uninstall." ;;
+        *) log_warn "Cannot verify restart marker $marker. Check backup directory access and retry --uninstall." ;;
+    esac
+    return 1
+}
+
 clear_override_restart_owner() {
     local owner="$1" marker="$BACKUP_BASE_DIR/audio-restart-$1.pending"
     [ "${DRY_RUN:-0}" != 1 ] || return 0
     [[ "$owner" =~ ^[a-z_][a-z0-9_-]*$ ]] || return 1
-    if [ -d "$marker" ] && [ ! -L "$marker" ]; then
-        sudo rmdir "$marker" || {
-            log_warn "PipeWire/WirePlumber restart succeeded for $owner, but its pending marker could not be cleared ($marker); retry --uninstall."
-            return 1
-        }
-    fi
+    validate_restart_marker "$marker" || return 1
+    sudo rmdir "$marker" || {
+        log_warn "Could not clear restart marker $marker for $owner. Check its permissions and contents before retrying --uninstall."
+        return 1
+    }
 }
 
 uninstall_audio() {
     log_section "Uninstalling Chell AVS Audio Configs"
     local rc=0 restore_rc=0 alsa_rc=0 pre_asound="absent" pre_attr="false" pre_removed="absent" pre_shared="false" removed_false_suppress=0 marker_pre=0 sentinel_pre=0 live_available=0 marker_needed=0 marker_reason="" live_file="" marker_file="" sentinel_file="" post_asound="absent" need_wp_restart=0 audio_rec_rc=0 pending_source="" alsa_live_orphan=0 alsa_uncertain=0 alsa_clear_failed=0 cleanup_marker_removed=1 cleanup_live_gone=1 tol_attr="false" tol_was="absent" tol_backup="" uncertain_warn="Cannot determine ALSA ownership for asound.state (manifest corrupt/unreadable and no attributable audio asound record, live snapshot, or recorded backup evidence); mixer untouched — repair the install manifest and re-run --uninstall." sidecar_owners="" restart_users="" real_user_for_restart="" audio_records_trigger=0
     local absent_rc=0 legacy_mixer="" preview_unknown=0
+    # Sourced callers can bypass the CLI lock. Never treat an unreadable
+    # directory as an empty set of restart markers and saved policies.
+    if { [ ! -r "$BACKUP_BASE_DIR" ] || [ ! -x "$BACKUP_BASE_DIR" ]; } && ! path_absent "$BACKUP_BASE_DIR"; then
+        log_warn "Cannot enumerate recovery markers at $BACKUP_BASE_DIR. Check read and search access before retrying --uninstall."
+        [ "${DRY_RUN:-0}" = 1 ] && return 0
+        return 1
+    fi
     manifest_path_absent || absent_rc=$?
     if [ "$absent_rc" -eq 2 ]; then
         if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -2286,7 +2326,7 @@ uninstall_audio() {
         if [ "$journal_rc" = 3 ] && [ "${DRY_RUN:-0}" = 1 ]; then
             preview_unknown=1
         elif [ "$journal_rc" != 0 ]; then
-            log_warn "Cannot verify pending ALSA source. Keep $marker_file and restore the original snapshot manually before retrying --uninstall."
+            log_warn "Cannot verify pending ALSA source. Keep $marker_file and restore the original snapshot manually before retrying --uninstall. The published journal has not passed its sync check."
             return 1
         else
             audio_sync_snapshot "$marker_file" ${pending_source:+"$pending_source"} || return 1
@@ -2477,11 +2517,10 @@ uninstall_audio() {
             [ -n "$owner" ] || continue
             backup_prepare_store || return 1
             local restart_dir="$BACKUP_BASE_DIR/audio-restart-$owner.pending"
-            if [ -L "$restart_dir" ]; then
-                log_error "Refusing symlink restart marker $restart_dir"
-                return 1
-            elif [ ! -d "$restart_dir" ]; then
+            if path_absent "$restart_dir"; then
                 sudo mkdir "$restart_dir" || return 1
+            else
+                validate_restart_marker "$restart_dir" || return 1
             fi
             audio_sync_snapshot "$restart_dir" || return 1
         done <<< "$override_owners"
@@ -3312,7 +3351,7 @@ snapshot_asound_state() {
     fi
     # Flush the snapshot tree and manifest, including newly created parents.
     if [ "${DRY_RUN:-0}" != 1 ] && ! sudo sync -f -- "$BACKUP_BASE_DIR" "$MANIFEST_FILE"; then
-        log_error "Could not sync the persisted ALSA backup and manifest."
+        log_error "Could not sync the persisted ALSA backup and manifest. Published recovery data may be incomplete. Verify the original against a trusted copy before retrying."
         return 1
     fi
     # Persisted snapshot succeeded (the authoritative abort-gate
@@ -3471,7 +3510,8 @@ deploy_wireplumber() {
     # remove). The config dir resolves the real user's
     # XDG_CONFIG_HOME (queried from that user's manager environment
     # via systemctl --user show-environment; strictly validated)
-    # and falls back to ~/.config. Each legacy file is backed up
+    # and uses ~/.config only when the query confirms it is unset.
+    # Each legacy file is backed up
     # first via backup_file_manifest_aware (%N-precision timestamp
     # under $BACKUP_BASE_DIR, so same-second installs cannot
     # overwrite) with a user-scoped manifest record (user=$real_user,
@@ -3479,7 +3519,7 @@ deploy_wireplumber() {
     # it with the owner's uid/gid instead of losing the user's
     # settings (#48). If the backup or the manifest record fails, the
     # legacy file is left in place.
-    local real_user home_dir xdg_config_home try_uid queried_xdg home_real xdg_real
+    local real_user home_dir xdg_config_home try_uid home_real xdg_real
     real_user="$(get_real_user)"
     if [ -z "$real_user" ] || [ "$real_user" = "root" ]; then
         log_warn "  Skipping legacy per-user WirePlumber cleanup: no non-root real user (real_user='${real_user:-<empty>}')."
@@ -3487,19 +3527,17 @@ deploy_wireplumber() {
     fi
     log_info "Migrating only $real_user's WirePlumber overrides; other users are untouched."
     home_dir="$(getent passwd "$real_user" | cut -d: -f6)"
-    if [ -z "$home_dir" ]; then
-        home_dir="/home/$real_user"
+    if [[ "$home_dir" != /* || "$home_dir" = / ]]; then
+        log_warn "Could not determine the home directory for $real_user. Leaving per-user overrides untouched."
+        return 1
     fi
     xdg_config_home="$home_dir/.config"
     try_uid="$(id -u "$real_user" 2> /dev/null || true)"
     case "$try_uid" in
         '' | *[!0-9]*) try_uid="" ;;
     esac
-    # Any skipped/failed/rejected query falls back to ~/.config but
-    # MUST warn: a custom XDG_CONFIG_HOME would then not be migrated
-    # (silent fallback claims a clean migration that never happened).
-    # No warn only when the query succeeds AND finds no line — that
-    # is the default-`~/.config` case. The query is the user
+    # Only a successful query without an XDG_CONFIG_HOME line permits
+    # the default location. Query the user
     # manager's own environment (`systemctl --user
     # show-environment`, canonical for the session): a `printenv`
     # under `sudo -u` would only reflect sudo's PAM session, whose
@@ -3507,61 +3545,36 @@ deploy_wireplumber() {
     # it could miss an XDG_CONFIG_HOME the user manager carries.
     # show-environment prints one NAME=value line per variable, so
     # take the first exact `XDG_CONFIG_HOME=` prefix match.
-    local xdg_query_rc=0 queried_env="" xdg_env_line="" xdg_found=0
+    local queried_env="" xdg_env_line=""
+    local xdg_warning="Could not determine $real_user's XDG_CONFIG_HOME. Leaving per-user overrides untouched. Verify the session and retry --install."
     if [ -n "$try_uid" ] && [ -d "$CROS_RUNTIME_DIR_BASE/$try_uid" ]; then
         local -a session_cmd=()
         if [ "$real_user" != "$(id -un)" ]; then session_cmd=(sudo -n -u "$real_user"); fi
-        queried_env="$("${session_cmd[@]}" env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)" || xdg_query_rc=$?
-        if [ "$xdg_query_rc" -ne 0 ]; then
-            rc=1
-            log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
-        else
-            while IFS= read -r xdg_env_line; do
-                case "$xdg_env_line" in
-                    XDG_CONFIG_HOME=*)
-                        queried_xdg="${xdg_env_line#XDG_CONFIG_HOME=}"
-                        xdg_found=1
-                        break
-                        ;;
-                esac
-            done <<< "$queried_env"
-            if [ "$xdg_found" != "1" ]; then
-                : # Legitimately unset in the user session: ~/.config is correct.
-            else
-                case "$queried_xdg" in
-                    /*) ;;
-                    *) queried_xdg="" ;;
-                esac
-                case "/$queried_xdg/" in
-                    *"/../"*) queried_xdg="" ;;
-                esac
-                if [ -z "$queried_xdg" ]; then
-                    rc=1
-                    log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
-                else
-                    home_real="$(realpath "$home_dir" 2> /dev/null || printf '%s' "$home_dir")"
-                    xdg_real="$(realpath -m "$queried_xdg" 2> /dev/null || printf '%s' "$queried_xdg")"
-                    # Accept ONLY under the realpath'd home (aligns with
-                    # the lib/backup.sh writer scope check): an
-                    # owned-by-user XDG dir outside the home would be
-                    # rejected by the writer and abort the legacy backup,
-                    # so do not select it here.
-                    if [ "$xdg_real" = "$home_real" ] \
-                        || [ "${xdg_real#"$home_real"/}" != "$xdg_real" ]; then
-                        xdg_config_home="$queried_xdg"
-                    else
-                        rc=1
-                        log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
-                    fi
-                fi
-            fi
+        if ! queried_env="$("${session_cmd[@]}" env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)"; then
+            log_warn "$xdg_warning"
+            return 1
         fi
+        while IFS= read -r xdg_env_line; do
+            case "$xdg_env_line" in
+                XDG_CONFIG_HOME=*)
+                    xdg_config_home="${xdg_env_line#XDG_CONFIG_HOME=}"
+                    break
+                    ;;
+            esac
+        done <<< "$queried_env"
     elif [ -n "$try_uid" ] && path_absent "$CROS_RUNTIME_DIR_BASE/$try_uid"; then
         log_warn "  No runtime session for $real_user. Deferring per-user WirePlumber migration. Re-run --install after login."
         return "$rc"
     else
-        rc=1
-        log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
+        log_warn "$xdg_warning"
+        return 1
+    fi
+    if [[ "$xdg_config_home" != /* || "/$xdg_config_home/" == */../* ]] \
+        || ! home_real="$(realpath -m -- "$home_dir")" \
+        || ! xdg_real="$(realpath -m -- "$xdg_config_home")" \
+        || [[ "$home_real" = / || ("$xdg_real" != "$home_real" && "$xdg_real" != "$home_real/"*) ]]; then
+        log_warn "$xdg_warning"
+        return 1
     fi
     local legacy legacy_force recorded_backup recorded_rc=0 post_backup post_rc=0
     local tracked_rc=0 removed_readback="" removed_readback_rc=0

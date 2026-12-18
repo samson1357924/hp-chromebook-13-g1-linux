@@ -858,15 +858,26 @@ def verify_backup_snapshot(base, candidate):
     # tree. For older traversable layouts check every exposed entry,
     # including descendants of a saved directory, without following links.
     stack = [candidate]
+    seen = 0
+    limit = 100000
     while stack:
         path = stack.pop()
+        seen += 1
+        if seen > limit:
+            print(f"Backup snapshot verification exceeds {limit} entries; secure the timestamp directory or recover manually.", file=sys.stderr)
+            refuse(candidate)
         st = os.lstat(path)
         if private or stat.S_ISLNK(st.st_mode):
             continue
         if st.st_uid not in trusted or st.st_mode & 0o022:
             refuse(path)
         if stat.S_ISDIR(st.st_mode):
-            stack.extend(os.path.join(path, name) for name in os.listdir(path))
+            with os.scandir(path) as children:
+                for child in children:
+                    if seen + len(stack) >= limit:
+                        print(f"Backup snapshot verification exceeds {limit} entries; secure the timestamp directory or recover manually.", file=sys.stderr)
+                        refuse(candidate)
+                    stack.append(child.path)
     return candidate
 
 def legacy_backup_candidates(base, target):
@@ -994,12 +1005,18 @@ try:
     os.lstat(sys.argv[1])
 except FileNotFoundError:
     print("absent")
+except NotADirectoryError:
+    print("not-directory")
 else:
     print("present")
 ' "$path" 2> /dev/null)" || return 2
         case "$presence" in
             absent) return 0 ;;
             present) return 1 ;;
+            not-directory)
+                log_error "Cannot inspect $path: an ancestor is not a directory."
+                return 2
+                ;;
             *) return 2 ;;
         esac
     fi
@@ -1009,6 +1026,10 @@ else:
     # and it must hold for every ancestor, not just the immediate parent.
     parent="$(dirname "$path")"
     while :; do
+        if { [ -e "$parent" ] || [ -L "$parent" ]; } && [ ! -d "$parent" ]; then
+            log_error "Cannot inspect $path: an ancestor is not a directory."
+            return 2
+        fi
         if [ -d "$parent" ] && [ ! -x "$parent" ]; then
             return 2
         fi
@@ -2477,6 +2498,8 @@ while True:
             st = os.stat(cursor)
         except UnicodeEncodeError as e:
             print(f"Warning: ancestor {cursor!r} for backup of {target!r} is not encodable as UTF-8: {e}; skipping its ancestor metadata", file=sys.stderr)
+        except FileNotFoundError:
+            pass  # Missing ancestors have no metadata to preserve.
         except OSError as e:
             print(f"Warning: could not stat ancestor {cursor!r} for backup of {target!r}: {e}; skipping its ancestor metadata", file=sys.stderr)
         else:
