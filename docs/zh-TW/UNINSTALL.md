@@ -454,7 +454,7 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
 * 系統的 WirePlumber/UCM 設定（與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
 * 上述正在呼叫的使用者（real user）被移除的舊版 WirePlumber 覆寫（install 確實移除時，依記錄的 owner 還原；若 install 無法移除，uninstall 會保留目前的檔案，而非以記錄的備份覆寫；見下方舊版覆寫限制）；
 * install 前的 ALSA 狀態：若有，優先重新套用 install 前擷取的即時混音器快照（但若該週期的即時擷取已記錄為不可用，則改用持久化基準，殘留的即時快照永遠不會被套用），否則套用持久化的 `/var/lib/alsa/asound.state` 基準（若 install 前該檔案不存在且未擷取到即時快照，則移除 `alsactl` 建立的檔案）；以及
-* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
+* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有持久的 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。重啟失敗或無法解析擁有者時會保留標記，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
 
 限制與盡力而為的還原步驟：
 
@@ -489,11 +489,15 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
 * **擁有權（簡述）**：還原的檔案會保留原始 owner/group，包括非主要群組與刻意設定的 root 擁有權（檔案本身的模式則透過備份保留）。只有管理員能寫入備份目錄及其暫存目錄，因此一般使用者無法替換目錄項目。
   所有新備份都放在 root 擁有、模式為 `0700` 的時間戳目錄中。原使用者無法修改備份內容，
   而 `cp -a` 仍會保留原檔的擁有者、群組與模式供還原。移除前，安裝程式以 root 讀取備份摘要，
-  再以工作階段使用者的身分比對現有覆寫檔。既有備份保留原來的權限。
+  再以工作階段使用者的身分比對現有覆寫檔。
   每筆新記錄會儲存其來源祖先目錄的 `uid`/`gid`/`mode`
   中繼資料，還原時重新建立的父目錄會取得記錄中的 owner、group 與模式；已存在的父目錄不會被觸碰。在此中繼資料存在之前寫入的舊版記錄，重新建立父目錄時回退使用備份對應項的
-  owner（模式不還原）。舊版程式碼留下的備份可能仍位於由使用者擁有的備份祖先目錄下；當不再有舊版記錄後，管理員可以 `sudo chown -R root
-  /var/backups/cros-enablement`（或設定的 `CROS_ENABLEMENT_BACKUP_DIR`）取回儲存控制權。
+  owner（模式不還原）。
+* **升級舊版備份**。若舊備份仍開放原使用者修改，或上層目錄不安全，重新安裝與還原會拒絕使用。
+  建立備份目錄無法證明舊備份未被竄改。請先停止其他寫入，與可信原檔比對內容，
+  確認備份根目錄和專用時間戳目錄都是 root 擁有的實體目錄，且路徑各層不允許其他使用者改寫。
+  僅對該時間戳目錄執行 `sudo chmod 0700 -- /path/to/timestamp` 再重試。
+  保留備份項目的原始擁有權。若無法驗證路徑或內容，請從可信媒體復原備份。
 * **音訊命令列工具的存取權限**。執行帳號需要備份目錄的讀取及搜尋權限，且必須能逐層進入上層目錄，才能列出復原檔。
   安裝和解除安裝時，工具會透過 sudo 鎖定專用的 `.audio.lock` 檔案（權限為 `0600`）。
   鎖定程序使用 `sudo -n`，若 sudo 需要密碼，請先在同一終端機執行 `sudo -v` 完成驗證。

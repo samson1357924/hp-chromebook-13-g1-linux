@@ -726,6 +726,7 @@ def checked_target(data, mp, target, code):
     reject_non_object_records(data, mp, code)
     key = _target_key_safe(target)
     if key is None or _path_unusable(target):
+        print(f"Error: target path unusable (invalid or unencodable path): {target!r}", file=sys.stderr)
         sys.exit(code)
     matches = [r for r in data.get("records", []) if _record_matches_key(r, key)]
     if len(matches) > 1 or any(not valid_record(r) or _record_drifted(r) for r in matches):
@@ -796,6 +797,64 @@ def _matches_user_prefixes(path, literals, hatch):
     return False
 
 
+class UnsafeBackupSnapshot(PermissionError):
+    pass
+
+def verify_backup_snapshot(base, candidate):
+    # Old stores may expose cp -a copies to their original owners.
+    # Never change ownership or modes during a read, including preview.
+    def refuse(path):
+        msg = (f"Unsafe backup snapshot at {path!r}. Verify the original against a trusted copy, "
+               "then secure its dedicated root-owned timestamp directory with chmod 0700 "
+               "or recover from a trusted backup. See docs/UNINSTALL.md.")
+        print(msg, file=sys.stderr)
+        raise UnsafeBackupSnapshot(msg)
+
+    base = os.path.normpath(base)
+    if (not os.path.isabs(base) or base == "/" or not candidate.startswith(base + "/")
+            or ".." in candidate.split("/")):
+        refuse(candidate)
+    # Use the same administrator model as backup_prepare_store. A reader
+    # running as an ordinary user cannot vouch for that user in a root store.
+    owner = os.lstat(base).st_uid
+    if owner not in (0, os.geteuid()):
+        refuse(base)
+    trusted = (0, owner)
+    cursor = "/"
+    for part in base.strip("/").split("/"):
+        cursor = os.path.join(cursor, part)
+        st = os.lstat(cursor)
+        sticky = cursor != base and st.st_mode & stat.S_ISVTX
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid not in trusted
+                or (st.st_mode & 0o022 and not sticky)):
+            refuse(cursor)
+
+    parts = os.path.relpath(candidate, base).split("/")
+    private = False
+    for index, part in enumerate(parts[:-1]):
+        cursor = os.path.join(cursor, part)
+        st = os.lstat(cursor)
+        if not stat.S_ISDIR(st.st_mode):
+            refuse(cursor)
+        if not private and (st.st_uid not in trusted or st.st_mode & 0o022):
+            refuse(cursor)
+        if index == 0 and not st.st_mode & 0o077:
+            private = True
+
+    # A private timestamp protects the original metadata of the whole
+    # tree. For older traversable layouts check every exposed entry,
+    # including descendants of a saved directory, without following links.
+    stack = [candidate]
+    while stack:
+        path = stack.pop()
+        st = os.lstat(path)
+        if private or stat.S_ISLNK(st.st_mode):
+            continue
+        if st.st_uid not in trusted or st.st_mode & 0o022:
+            refuse(path)
+        if stat.S_ISDIR(st.st_mode):
+            stack.extend(os.path.join(path, name) for name in os.listdir(path))
+
 def legacy_backup_candidates(base, target):
     # glob silently treats unsearchable timestamp roots as no matches.
     # Probe each literal candidate so permission errors remain uncertainty.
@@ -804,19 +863,28 @@ def legacy_backup_candidates(base, target):
         roots = sorted(os.listdir(base))
     except FileNotFoundError:
         return []
-    found = []
+    base_real = os.path.realpath(base)
     for root in roots:
         # Match the historical glob("*") behavior used by real rollback:
         # hidden staging directories are never backup candidates.
         if root.startswith("."):
             continue
-        candidate = os.path.join(base, root, target.lstrip("/"))
+        candidate = os.path.join(base, root, target.strip("/"))
+        parent, name = os.path.split(candidate)
+        # Resolve parents before inspecting the leaf. File rollback may
+        # restore a symlink itself, even though mixer replay cannot use it.
+        if name in ("", ".", "..") or not os.path.normpath(
+                os.path.join(os.path.realpath(parent), name)).startswith(base_real + os.sep):
+            print(f"  [FAILED] legacy backup {candidate} is outside the backup directory {base}; skipping it.", file=sys.stderr)
+            continue
         try:
             os.lstat(candidate)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        found.append(candidate)
-    return found
+        verify_backup_snapshot(base, candidate)
+        # All consumers choose the same oldest confined original.
+        return [candidate]
+    return []
 
 def preserve_audio_override(rec):
     return rec.get("removed") is True and (
@@ -1151,6 +1219,15 @@ if not matching:
     sys.exit(1)
 rec = matching[0]
 if not rec.get("backup_path"):
+    if rec.get("was_existing"):
+        try:
+            legacy_backup_candidates(backup_base, rec["target"])
+        except UnsafeBackupSnapshot:
+            sys.exit(2)
+        except PermissionError:
+            sys.exit(3)
+        except OSError:
+            sys.exit(2)
     sys.exit(1)
 candidate = rec["backup_path"]
 # Same containment as rollback (parent-resolved strictly-inside, basename
@@ -1165,6 +1242,16 @@ base_real = os.path.realpath(backup_base)
 parent_real = os.path.realpath(os.path.dirname(stripped) or ".")
 candidate_real = os.path.normpath(os.path.join(parent_real, base_name))
 if not candidate_real.startswith(base_real + os.sep):
+    sys.exit(2)
+try:
+    verify_backup_snapshot(backup_base, stripped)
+except FileNotFoundError:
+    pass  # Caller distinguishes a missing recorded path from no record.
+except UnsafeBackupSnapshot:
+    sys.exit(2)
+except PermissionError:
+    sys.exit(3)
+except OSError:
     sys.exit(2)
 print(stripped)
 sys.exit(0)
@@ -1354,7 +1441,8 @@ if not user_in_scope(target, eff):
     sys.exit(f"Error: target {target!r} is outside the home of user {eff!r}; refusing to back up")
 ' "$MANIFEST_FILE" "$target" "$user" "$force" "${CROS_ENABLEMENT_ALLOWED_PREFIXES:-}" || return 1
     fi
-    backup_file "$target" || return 1
+    # Optional $7 pins an already classified original through staging.
+    backup_file "$target" "${7:-}" || return 1
     if [ -n "${BACKUP_LAST_PATH:-}" ]; then existed=1; fi
     # Ancestor metadata for the baseline write: an explicit non-empty
     # $6 overrides the capture from backup_file; otherwise the captured
@@ -2250,6 +2338,10 @@ backup_file() {
 
     local absence=0
     path_absent "$target" || absence=$?
+    if { [ "${2:-}" = absent ] && [ "$absence" -ne 0 ]; } || { [ "${2:-}" = regular ] && [ "$absence" -ne 1 ]; }; then
+        log_error "Baseline changed before backup of $target."
+        return 1
+    fi
     if [ "$absence" -eq 2 ]; then
         log_error "Cannot verify whether $target exists; refusing to skip its backup."
         return 1
@@ -2266,24 +2358,33 @@ backup_file() {
                 return 1
                 ;;
         esac
+        # Normalize only the stored suffix. Keep the original source path
+        # for cp and the manifest because its parents can be symlinks.
+        local snapshot_suffix="$target"
         case "/$target/" in
             */../*)
-                if ! python3 -c '
+                if ! snapshot_suffix="$(python3 -c '
 import sys
-depth = 0
+parts = []
 for part in sys.argv[1].split("/"):
-    if part not in ("", "."):
-        depth += -1 if part == ".." else 1
-        if depth < 0:
+    if part == "..":
+        if not parts:
             sys.exit(1)
-sys.exit(0 if depth else 1)
-' "$target"; then
+        parts.pop()
+    elif part not in ("", "."):
+        parts.append(part)
+if not parts:
+    sys.exit(1)
+# Preserve trailing newlines across shell command substitution.
+print("/" + "/".join(parts) + ".")
+' "$target")"; then
                     log_error "Refusing to back up $target: backup path is outside the backup base."
                     return 1
                 fi
+                snapshot_suffix="${snapshot_suffix%.}"
                 ;;
         esac
-        local backup_path="$BACKUP_BASE_DIR/$timestamp$target"
+        local backup_path="$BACKUP_BASE_DIR/$timestamp$snapshot_suffix"
         if ! _backup_path_is_confined "$backup_path"; then
             local quoted_backup_path="" quoted_target=""
             printf -v quoted_backup_path '%q' "$backup_path"
@@ -2389,7 +2490,7 @@ print(json.dumps(entries))
             BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
-        staging_path="$staging_root$target"
+        staging_path="$staging_root$snapshot_suffix"
         if ! sudo mkdir -p "$(dirname "$staging_path")"; then
             sudo rm -rf -- "$staging_root"
             log_error "Failed to create staging directory for $target; refusing to continue without a backup."
@@ -2402,6 +2503,15 @@ print(json.dumps(entries))
             log_error "Failed to back up $target; refusing to overwrite the original without a backup."
             BACKUP_LAST_PATH=""
             BACKUP_LAST_ANCESTORS_JSON=""
+            return 1
+        fi
+        if [ "${2:-}" = regular ] && ! sudo python3 -c '
+import os, stat, sys
+st = os.lstat(sys.argv[1])
+sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_size else 1)
+' "$staging_path"; then
+            sudo rm -rf -- "$staging_root"
+            log_error "Staged backup of $target is not a nonempty regular file."
             return 1
         fi
         # Publish atomically under a fresh root: the timestamp can collide
@@ -2433,7 +2543,7 @@ print(json.dumps(entries))
             fi
             backup_root="$timestamp.$n"
         done
-        backup_path="$BACKUP_BASE_DIR/$backup_root$target"
+        backup_path="$BACKUP_BASE_DIR/$backup_root$snapshot_suffix"
         if ! sudo python3 -c '
 import os, sys
 os.umask(0o022)
@@ -3028,7 +3138,7 @@ def preview_find_backup(rec, target):
         if not containment_ok(recorded):
             return None
         try:
-            os.lstat(recorded)
+            verify_backup_snapshot(backup_base, recorded)
         except FileNotFoundError:
             return None
         return recorded
@@ -3554,7 +3664,12 @@ def find_backup(rec, target):
         if not containment_ok(recorded_backup):
             print(f"  [FAILED] recorded backup {recorded_backup} is outside the backup directory {backup_base}; ignoring it and keeping record.", file=sys.stderr)
             return None
-        return recorded_backup if os.path.lexists(recorded_backup) else None
+        try:
+            verify_backup_snapshot(backup_base, recorded_backup)
+        except OSError as e:
+            print(f"  [FAILED] cannot verify recorded backup {recorded_backup!r} ({type(e).__name__}); keeping record.", file=sys.stderr)
+            return None
+        return recorded_backup
     # Escape glob metacharacters: a target like /etc/foo[1] must not match
     # the backup of /etc/foo1.
     legacy_target = target.rstrip("/") or "/"

@@ -21,6 +21,8 @@
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 INSTALLER="$REPO_ROOT/audio/install-audio.sh"
+# Manual legacy fixtures emulate a non-writable system backup store.
+umask 022
 
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/audio-uninstall-test.XXXXXX")"
 trap 'rm -rf "$SANDBOX"' EXIT
@@ -943,6 +945,66 @@ SEED_EOF
     assert_contains "outcome for this record is unknown" "$SANDBOX/private-preview.out" "private legacy backup leaves preview unknown"
     chmod 700 "$SANDBOX/backups/private"
 fi
+
+# R6: both journal preparation and rollback must skip an older escape.
+reset_sandbox
+outside="$SANDBOX/escaped"
+good="$BACKUP_BASE_DIR/20260102_000000"
+mkdir -p "$outside$(dirname "$ASOUND_STATE")" "$good$(dirname "$ASOUND_STATE")"
+ln -s "$outside" "$BACKUP_BASE_DIR/20260101_000000"
+mkfifo "$outside$ASOUND_STATE"
+printf 'saved\n' > "$good$ASOUND_STATE"
+printf 'current\n' > "$ASOUND_STATE"
+printf '{"records":[{"target":"%s","component":"audio","was_existing":true}]}\n' "$ASOUND_STATE" > "$MANIFEST_FILE"
+assert_eq "$good$ASOUND_STATE" "$(manifest_asound_tolerant_evidence "$ASOUND_STATE" | sed -n '3p')" "R6 journal skips outside candidate"
+ALSACTL_FAIL_RESTORE=1 uninstall_audio > "$SANDBOX/legacy-r6.out" 2>&1
+assert_eq 1 "$?" "R6 injected mixer failure keeps the journal"
+assert_eq saved "$(cat "$ASOUND_STATE")" "R6 rollback selects the same confined file"
+assert_eq "$good$ASOUND_STATE" "$(alsa_journal_source read)" "R6 retry journal uses the restored original"
+assert_success test -p "$outside$ASOUND_STATE"
+
+# A dry-run without privilege must not label a private original as lost,
+# promise to remove the marker, or schedule an unverified mixer replay.
+if [ "$(id -u)" -ne 0 ]; then
+    chmod 000 "$good"
+    DRY_RUN=1 uninstall_audio > "$SANDBOX/indeterminate.out" 2>&1
+    assert_eq 0 "$?" "R6 private journal preview remains nonfatal"
+    assert_contains "indeterminate" "$DRYRUN_LOG" "R6 private journal preview reports uncertainty"
+    assert_success test -s "$ALSA_MARKER"
+    chmod 700 "$good"
+    DRY_RUN=1 uninstall_audio > "$SANDBOX/verified.out" 2>&1
+    assert_eq 0 "$?" "R6 readable journal preview succeeds"
+    assert_contains "Would run alsactl -I -f $good$ASOUND_STATE" "$DRYRUN_LOG" "R6 readable journal names the exact source"
+fi
+
+reset_sandbox
+mkdir -p "$good$(dirname "$ASOUND_STATE")"
+: > "$good$ASOUND_STATE"
+printf 'current\n' > "$ASOUND_STATE"
+printf '{"records":[{"target":"%s","component":"audio","was_existing":true}]}\n' "$ASOUND_STATE" > "$MANIFEST_FILE"
+uninstall_audio > "$SANDBOX/file-only.out" 2>&1
+assert_eq 1 "$?" "R6 unavailable mixer replay is reported"
+assert_success test -f "$ASOUND_STATE"
+assert_success test ! -s "$ASOUND_STATE"
+assert_contains "file rollback only" "$WARN_LOG" "R6 legacy empty baseline supports file restoration"
+assert_no_call "alsactl -I" "R6 no mixer replay from empty file"
+
+# A tracked, already removed override must never prompt during preview.
+reset_sandbox
+printf 'saved override\n' > "$BACKUP_BASE_DIR/override"
+printf '{"records":[{"target":"%s","component":"audio","user":"alice","removed":true,"was_existing":true,"backup_path":"%s"}]}\n' "$LEGACY_CHELL" "$BACKUP_BASE_DIR/override" > "$MANIFEST_FILE"
+DRY_RUN=1 deploy_wireplumber > "$SANDBOX/legacy-preview.out" 2>&1
+assert_eq 0 "$?" "R6 absent override can be previewed"
+assert_call_present "sudo -n python3 -I -c" "R6 saved override verification uses noninteractive credentials"
+assert_no_call "sudo python3 -I -c" "R6 saved override preview cannot prompt"
+
+# A type change after validation cannot publish an invalid snapshot.
+reset_sandbox
+: > "$ASOUND_STATE"
+backup_file_manifest_aware "$ASOUND_STATE" audio 0 "" "" "" regular > "$SANDBOX/stage.out" 2>&1
+assert_eq 1 "$?" "R6 invalid staged content rejected"
+assert_success test ! -e "$MANIFEST_FILE"
+assert_eq "" "$(ls -A "$BACKUP_BASE_DIR")" "R6 refused snapshot leaves no timestamp or staging copy"
 
 # Legacy preview must match real rollback's non-hidden timestamp glob: a
 # hidden staging directory is not a complete backup candidate.
@@ -5300,6 +5362,30 @@ TEST_REAL_USER=bob uninstall_audio
 assert_eq 0 "$?" "R5 retry succeeds"
 assert_eq 1 "$(restart_count 1000)" "R5 consumed owner restarted"
 assert_eq "" "$(pending_override_owners)" "R5 owner cleared"
+
+# R6-3: a distinct override owner survives a failed restart after its
+# manifest record is consumed, then retries from the durable owner marker.
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+restart_backup="$SANDBOX/backups/restart-retry$LEGACY_CHELL"
+mkdir -p "$(dirname "$restart_backup")"
+printf 'RESTART-ORIGINAL\n' > "$restart_backup"
+cat > "$MANIFEST_FILE" << SEED_EOF
+{"version":"2.0","records":[{"target":"$LEGACY_CHELL","component":"audio","components":["audio"],"user":"alice","was_existing":true,"removed":true,"backup_path":"$restart_backup"}],"services":[],"groups":[]}
+SEED_EOF
+TEST_REAL_USER=bob SYSTEMCTL_FAIL=1 DRY_RUN=0 uninstall_audio > "$SANDBOX/r6-restart-fail.out" 2>&1
+assert_eq "1" "$?" "R6-3 failed owner restart reports incomplete recovery"
+assert_eq "0" "$(manifest_count)" "R6-3 file record may be consumed after successful file rollback"
+assert_eq "RESTART-ORIGINAL" "$(cat "$LEGACY_CHELL")" "R6-3 original override restored before restart attempt"
+assert_eq "alice" "$(pending_override_owners)" "R6-3 failed restart retains durable owner marker"
+assert_contains "restart remains pending for retry" "$WARN_LOG" "R6-3 failure explains durable retry"
+: > "$CALL_LOG"
+TEST_REAL_USER=bob DRY_RUN=0 uninstall_audio > "$SANDBOX/r6-restart-retry.out" 2>&1
+assert_eq "0" "$?" "R6-3 retry succeeds after session restart recovers"
+assert_eq "1" "$(restart_count 1000)" "R6-3 retry restarted the retained owner"
+assert_eq "0" "$(restart_count 1001)" "R6-3 retry never substitutes the invoker's session"
+assert_eq "" "$(pending_override_owners)" "R6-3 successful restart clears only the owner's marker"
+
 # ---------------------------------------------------------------------------
 assert_eq "ok" "$(
     python3 - "$INSTALLER" << 'PY'
