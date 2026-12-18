@@ -1822,7 +1822,19 @@ systemctl_query_state_ex() {
         printf 'unknown\t\n'
         return 0
     fi
-    out="$(timeout "$timeout_s" systemctl "$verb" "$unit" 2> /dev/null)" || rc=$?
+    local retries=0
+    while true; do
+        rc=0
+        out="$(timeout "$timeout_s" systemctl "$verb" "$unit" 2> /dev/null)" || rc=$?
+        case "$unit:$verb:$rc:$out" in
+            c640-battery-limit.service:is-active:3:activating | c640-battery-limit.service:is-active:3:deactivating)
+                [ "$retries" -lt 6 ] || break
+                retries=$((retries + 1))
+                sleep 1
+                ;;
+            *) break ;;
+        esac
+    done
     out="${out%%$'\n'*}"
     # Match Python _token(): strip whitespace and CR from the first line.
     out="${out#"${out%%[![:space:]]*}"}"
@@ -1846,6 +1858,11 @@ systemctl_query_state_ex() {
         case "$rc:$out" in
             0:active) state=active ;;
             3:inactive) state=inactive ;;
+            3:failed)
+                if [ "$unit" = c640-battery-limit.service ]; then
+                    state=inactive
+                fi
+                ;;
             # A transition cannot establish a stable pre-install policy.
             3:activating | 3:deactivating) state=unknown ;;
             4:inactive) state=absent ;;

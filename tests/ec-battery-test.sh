@@ -14,6 +14,7 @@
 #   bash tests/ec-battery-test.sh
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+umask 022
 
 if [ "$(id -u)" -eq 0 ]; then
     echo "FAIL: ec-battery-test.sh must run as a regular user, not root (fake sysfs write-failure semantics rely on 444 permissions)" >&2
@@ -380,7 +381,7 @@ fi
 # Unknown verbs fail like real systemctl (rc 1, stderr message);
 # the smoke fake agrees (contract test pins both).
 case "$cmd" in
-    daemon-reload | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
+    daemon-reload | reset-failed | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
     *)
         echo "Unknown command verb '$cmd'." >&2
         exit 1
@@ -569,7 +570,7 @@ case "$cmd" in
         exit 0
         ;;
     enable)
-        touch "$state/present"
+        [ -e "$state/present" ] || exit 1
         if [ "$runtime" -eq 1 ] || [ "${FAKE_SYSTEMCTL_RUNTIME_ONLY:-0}" = 1 ]; then
             touch "$state/runtime-enabled"
         else
@@ -582,10 +583,12 @@ case "$cmd" in
         exit 0
         ;;
     restart)
+        [ -e "$state/present" ] || exit 1
         bump_gen
         exit 0
         ;;
     start)
+        [ -e "$state/present" ] || exit 1
         if [ ! -e "$state/active" ]; then
             bump_gen
             if [ "${FAKE_UNINSTALL_LIVE_POLICY:-0}" = "1" ]; then
@@ -633,7 +636,15 @@ case "$cmd" in
         fi
         exit 0
         ;;
+    reset-failed)
+        rm -f "$state/failed"
+        exit 0
+        ;;
     is-active)
+        if [ -e "$state/failed" ]; then
+            echo failed
+            exit 3
+        fi
         if [ -e "$state/active" ]; then
             if [ "$quiet" -eq 0 ]; then
                 echo active
@@ -1277,17 +1288,23 @@ run_control() {
     RUN_OUT="$(cat "$SANDBOX/run.out" 2> /dev/null || true)"
 }
 
+mkdir -p "$SANDBOX/noallow/scripts" "$SANDBOX/noallow/shadow"
+printf '#!/bin/sh\nexit 99\n' > "$SANDBOX/noallow/shadow/ectool"
+chmod +x "$SANDBOX/noallow/shadow/ectool"
+ln -s "$REPO_ROOT/lib" "$SANDBOX/noallow/lib"
+sed -e "s|/usr/local/bin/ectool|$STUB_BIN/ectool|g" -e "s|/usr/bin/ectool|$SANDBOX/missing|g" \
+    "$REPO_ROOT/scripts/c640-ec-control.sh" > "$SANDBOX/noallow/scripts/control"
 run_control_no_allow() {
     # Seam-gate variant: C640_ALLOW_SEAMS is unset in this subshell
     # only (the harness-global export in the parent is untouched).
     RUN_RC=0
     (
-        export PATH="$STUB_BIN:$PATH"
+        export PATH="$SANDBOX/noallow/shadow:$STUB_BIN:$PATH"
         export C640_BAT0_DIR="$BAT_DIR"
         export C640_AC_DIR="$AC_DIR_FIX"
         export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
         unset C640_ALLOW_SEAMS
-        bash "$REPO_ROOT/scripts/c640-ec-control.sh" "$@"
+        bash "$SANDBOX/noallow/scripts/control" "$@"
     ) > "$SANDBOX/run.out" 2>&1 || RUN_RC=$?
     RUN_OUT="$(cat "$SANDBOX/run.out" 2> /dev/null || true)"
 }
@@ -1319,7 +1336,7 @@ start_daemon_no_allow() {
         export C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
         export C640_DAEMON_INTERVAL_S="$2"
         unset C640_ALLOW_SEAMS
-        exec bash "$REPO_ROOT/scripts/c640-ec-control.sh" battery-daemon "$1"
+        exec bash "$SANDBOX/noallow/scripts/control" battery-daemon "$1"
     ) > "$3" 2>&1 &
     DAEMON_PID=$!
 }
@@ -1608,6 +1625,10 @@ contract_run_missing_matrix() {
     contract_step "is-active-battery-missing" "$bin" is-active c640-battery-limit.service
     contract_step "is-enabled-battery-missing" "$bin" is-enabled c640-battery-limit.service
     contract_step "show-battery-missing" "$bin" show c640-battery-limit.service -p LoadState -p ActiveState -p UnitFileState
+    local verb
+    for verb in enable start restart; do
+        contract_step "$verb-battery-missing" "$bin" "$verb" c640-battery-limit.service
+    done
     contract_step "cat-battery-missing" "$bin" cat c640-battery-limit.service
 }
 
@@ -1654,6 +1675,9 @@ assert_contains "is-active-missing|rc=4|out=inactive" "$contract_hermetic_result
 assert_contains "is-enabled-missing|rc=4|out=not-found" "$contract_hermetic_results" "contract pin: is-enabled missing rc4 (real)"
 assert_contains "is-active-battery-missing|rc=4|out=inactive" "$contract_hermetic_results" "contract pin: is-active battery-missing rc4 (real; present-inactive is rc3)"
 assert_contains "is-enabled-battery-missing|rc=4|out=not-found" "$contract_hermetic_results" "contract pin: is-enabled battery-missing rc4 (real)"
+for verb in enable start restart; do
+    assert_contains "$verb-battery-missing|rc=1|" "$contract_hermetic_results" "contract missing $verb"
+done
 assert_contains "show-battery-missing|rc=0|out=LoadState=not-found~ActiveState=inactive~UnitFileState=" "$contract_hermetic_results" "contract pin: show battery-missing not-found/inactive/empty"
 assert_contains "daemon-reload-count|count=1" "$contract_hermetic_results" "contract pin: daemon-reload recorded (count)"
 assert_contains "is-enabled-runtime|rc=0|out=enabled-runtime" "$contract_hermetic_results" "contract pin: enable --runtime is runtime-only"
@@ -1719,6 +1743,7 @@ assert_line_exact "StartLimitIntervalSec=60" "$UNIT_CONTENT" "unit StartLimitInt
 assert_line_exact "StartLimitBurst=5" "$UNIT_CONTENT" "unit StartLimitBurst=5 bounds crash-churn"
 assert_line_exact "TimeoutStopSec=30s" "$UNIT_CONTENT" "unit TimeoutStopSec=30s backstop"
 assert_line_exact "RuntimeDirectory=c640-battery-limit" "$UNIT_CONTENT" "unit provisions the battery-limit runtime directory"
+assert_line_exact "RuntimeDirectoryMode=0700" "$UNIT_CONTENT" "runtime lock directory is root-only"
 unit_section="$(sed -n '/^\[Unit\]/,/^\[Service\]/p' "$UNIT_FILE")"
 service_section="$(sed -n '/^\[Service\]/,/^\[Install\]/p' "$UNIT_FILE")"
 assert_line_exact "StartLimitIntervalSec=60" "$unit_section" "unit StartLimitIntervalSec=60 in [Unit] section"
@@ -2038,7 +2063,7 @@ assert_hook_invalid() {
     run_hook post
     assert_rc_eq 0 "$HOOK_RC" "hook ${label}: rc0 despite invalid value"
     assert_eq "" "$(hook_log)" "hook ${label}: skips battery-eval"
-    assert_contains "invalid BATTERY_LIMIT '${value}'" "$HOOK_ERR" "hook ${label}: stderr warning names the value"
+    assert_contains "invalid BATTERY_LIMIT" "$HOOK_ERR" "hook ${label}: stderr warning"
 }
 
 assert_hook_invalid "garbage abc" "abc"
@@ -2057,7 +2082,7 @@ printf 'BATTERY_LIMIT=$(touch %s)\n' "$HOOK_MARKER" > "$HOOK_FAKE_DEFAULT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook command-substitution value: rc0"
 assert_eq "" "$(hook_log)" "hook command-substitution value: skips battery-eval"
-assert_contains '$(touch' "$HOOK_ERR" "hook command-substitution value: warning names the value"
+assert_not_contains '$(touch' "$HOOK_ERR" "hook command-substitution value: warning omits untrusted syntax"
 if [ ! -e "$HOOK_MARKER" ]; then
     ok
 else
@@ -2130,7 +2155,7 @@ printf 'BATTERY_LIMIT=100\n' > "$HOOK_FAKE_DEFAULT"
 run_hook post
 assert_rc_eq 0 "$HOOK_RC" "hook live-edit invalid limit: rc0"
 assert_eq "" "$(hook_log)" "hook live-edit invalid limit: no evaluation while daemon retains 85"
-assert_contains "invalid BATTERY_LIMIT '100'" "$HOOK_ERR" "hook live-edit invalid limit: warning names value"
+assert_contains "invalid BATTERY_LIMIT" "$HOOK_ERR" "hook live-edit invalid limit: warning"
 assert_eq "systemctl is-active --quiet c640-battery-limit.service" "$(hook_systemctl_log)" "hook live-edit invalid limit: daemon still active, no stop/restart"
 
 # A concurrently stopping service owns the lock and must win.
@@ -4014,21 +4039,17 @@ stop_daemon
 assert_rc_eq 0 "$RUN_RC" "stage5 seam-gate daemon: TERM exits 0"
 
 # Seam gate (b): without allow, a bogus C640_ECTOOL_BIN is ignored
-# and the PATH stub ectool is used (contrast the allow=1 missing
+# and the fixed ectool wins over a PATH shadow (contrast the allow=1 missing
 # cases above, e.g. the existing fan-silent missing case, rc != 0).
 reset_bat
 FAKE_ECTOOL_MODE=ok
 C640_ECTOOL_BIN="/nonexistent"
 run_control_no_allow fan-silent
-assert_rc_eq 0 "$RUN_RC" "stage5 seam-gate fan-silent: rc0 via PATH stub (seam ignored)"
+assert_rc_eq 0 "$RUN_RC" "stage5 seam-gate fan-silent: rc0 via fixed stub (seam ignored)"
 assert_contains "Fan set to 0% duty" "$RUN_OUT" "stage5 seam-gate fan-silent: success via stub"
-assert_contains "fanduty 0" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "stage5 seam-gate fan-silent: PATH stub invoked"
+assert_contains "fanduty 0" "$(cat "$FAKE_ECTOOL_LOG" 2> /dev/null || true)" "stage5 seam-gate fan-silent: fixed stub invoked"
 
-# sudo-branch ectool canonicalization: ectool exists ONLY in a custom
-# PATH directory, and the sudo stub re-resolves commands under a
-# secure_path (/usr/bin:/bin) lacking that directory. check_ectool must
-# record the absolute PATH resolution so run_ec's sudo branch executes
-# the custom ectool instead of failing to find a bare "ectool".
+# A custom PATH entry is usable only through an explicit test seam.
 reset_bat
 CUSTOM_ECTOOL_BIN_DIR="$SANDBOX/custom-ectool-bin"
 SECURE_SUDO_BIN_DIR="$SANDBOX/secure-sudo-bin"
@@ -4059,7 +4080,7 @@ RUN_OUT="$(
         export PATH="$CUSTOM_ECTOOL_BIN_DIR:$SECURE_SUDO_BIN_DIR:/usr/bin:/bin"
         export C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
         export C640_ALLOW_SEAMS=1 C640_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
-        unset C640_ECTOOL_BIN
+        export C640_ECTOOL_BIN=ectool
         bash "$REPO_ROOT/scripts/c640-ec-control.sh" fan-auto
     ) 2>&1
 )" || RUN_RC=$?
@@ -4073,7 +4094,7 @@ RUN_OUT="$(
         export PATH="$CUSTOM_ECTOOL_BIN_DIR:$SECURE_SUDO_BIN_DIR:/usr/bin:/bin"
         export C640_BAT0_DIR="$BAT_DIR" C640_AC_DIR="$AC_DIR_FIX" C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
         export C640_ALLOW_SEAMS=1 C640_SYSTEMCTL_BIN="$STUB_BIN/systemctl"
-        unset C640_ECTOOL_BIN
+        export C640_ECTOOL_BIN=ectool
         bash "$REPO_ROOT/scripts/c640-ec-control.sh" battery-full
     ) 2>&1
 )" || RUN_RC=$?
@@ -4126,6 +4147,18 @@ export C640_ALLOW_SEAMS=1
 # keeps only plain (unexported) C640_* assignments for helpers
 # that read $BAT_DIR & friends in this shell; nothing leaks into
 # installer child processes, which set every seam explicitly.
+# shellcheck disable=SC1090
+source <(sed -n '/^envfile_classify() {/,/^}/p' "$REPO_ROOT/ec/install-ec.sh")
+for unsafe_key in PATH LD_PRELOAD GCONV_PATH GLIBC_TUNABLES BASH_ENV C640_ALLOW_SEAMS C640_ECTOOL_BIN; do
+    ENVFILE_CONTENT=" $unsafe_key =/tmp/untrusted" envfile_classify
+    assert_contains "unsafe service environment key $unsafe_key" "$ENVFILE_REJECT" "reject privileged environment override"
+done
+
+for hidden_assignment in $'# comment\rLD_PRELOAD=/tmp/untrusted' $'NOTE=ok\rBASH_ENV=/tmp/untrusted'; do
+    ENVFILE_CONTENT="$hidden_assignment" envfile_classify
+    assert_contains "embedded CR" "$ENVFILE_REJECT" "reject assignment hidden after a carriage return"
+done
+
 reset_installer_bat_ok() {
     reset_bat
     set_cap 50
@@ -4136,6 +4169,19 @@ reset_installer_bat_ok() {
     C640_KBLIGHT_DIR="$KBLIGHT_DIR_FIX"
     : > "$FAKE_EC_CONTROL_LOG"
 }
+
+reset_installer_bat_ok
+reset_systemctl 0
+touch "$FAKE_SYSTEMCTL_STATE_DIR/failed"
+printf 'BATTERY_LIMIT=abc\n' > "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+run_installer_battery 85
+assert_rc_eq 0 "$RUN_RC" "installer repairs failed daemon"
+assert_contains "reset-failed" "$(cat "$FAKE_SYSTEMCTL_LOG")" "installer clears start limit"
+reset_systemctl 0
+chmod 0666 "$FAKE_SYSTEMCTL_ROOT/etc/default/c640-battery-limit"
+run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer rejects writable EnvironmentFile"
+assert_contains "unsafe EnvironmentFile" "$RUN_OUT" "unsafe file diagnostic"
 
 reset_installer_bat_ok
 reset_systemctl 1
@@ -4185,6 +4231,17 @@ assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer zero InvocationID: advisory not invoked"
 assert_envfile_exact "BATTERY_LIMIT=90" "installer zero InvocationID: previous EnvFile restored"
 
+assert_replacement_preserved() {
+    local label="$1" expected_restarts="$2" recovery_path
+    assert_contains "Left the replacement service" "$RUN_OUT" "$label: concurrent restart disclosed"
+    assert_envfile_exact "BATTERY_LIMIT=85" "$label: policy left in place"
+    assert_eq "$expected_restarts" "$(restart_count)" "$label: no compensating restart"
+    assert_not_contains "systemctl stop " "$(cat "$FAKE_SYSTEMCTL_LOG")" "$label: no compensating stop"
+    assert_not_contains "systemctl disable " "$(cat "$FAKE_SYSTEMCTL_LOG")" "$label: no compensating disable"
+    recovery_path="$(sed -n 's/.*RECOVERY COPY retained at \([^;]*\);.*/\1/p' <<< "$RUN_OUT" | head -n 1)"
+    assert_eq "BATTERY_LIMIT=90" "$(cat "$recovery_path" 2> /dev/null)" "$label: recovery copy retains previous policy"
+}
+
 # Tier2: manager InvocationID changes during the publication-poll
 # window (FAKE_SYSTEMCTL_INVOCATION_CHANGE_AFTER wired): the
 # captured generation stops matching verify polls, so the installer
@@ -4199,7 +4256,7 @@ assert_contains "effective limit" "$RUN_OUT" "installer invocation-change during
 assert_contains "missing, invalid, or changed" "$RUN_OUT" "installer invocation-change during poll: changed-generation diagnostic"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer invocation-change during poll: no success banner"
 assert_eq "" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer invocation-change during poll: advisory not invoked"
-assert_envfile_exact "BATTERY_LIMIT=90" "installer invocation-change during poll: previous EnvFile restored"
+assert_replacement_preserved "installer invocation-change during poll" 1
 
 # Tier3 #8: same-limit re-enable (85 -> 85) on an active daemon
 # restarts anyway (pinned: no same-limit shortcut in the installer).
@@ -4356,11 +4413,15 @@ assert_eq "00000000000000000000000000000001" "$(cat "$FAKE_RUNTIME_ROOT/invocati
 
 # The advisory is not the final verification point: reject a manager
 # generation change or service stop that races while it is running.
-for advisory_race in invocation service-stop; do
+for advisory_race in invocation newly-started service-stop; do
     reset_installer_bat_ok
     reset_systemctl 1
     case "$advisory_race" in
         invocation) FAKE_ADVISORY_CHANGE_INVOCATION=1 ;;
+        newly-started)
+            reset_systemctl 0
+            FAKE_ADVISORY_CHANGE_INVOCATION=1
+            ;;
         service-stop) FAKE_ADVISORY_STOP_SERVICE=1 ;;
     esac
     run_installer_battery 85
@@ -4368,6 +4429,12 @@ for advisory_race in invocation service-stop; do
     assert_contains "effective limit" "$RUN_OUT" "installer post-advisory $advisory_race: actionable diagnostic"
     assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer post-advisory $advisory_race: no success claim"
     assert_contains "c640-ec-control battery-eval 85" "$(cat "$FAKE_EC_CONTROL_LOG" 2> /dev/null || true)" "installer post-advisory $advisory_race: advisory was intercepted"
+    if [ "$advisory_race" != service-stop ]; then
+        expected_restarts=1
+        if [ "$advisory_race" = newly-started ]; then expected_restarts=0; fi
+        assert_replacement_preserved "installer post-advisory $advisory_race" "$expected_restarts"
+        continue
+    fi
     assert_contains "restart issued best-effort so the restored limit can be recaptured; verify with sudo systemctl status c640-battery-limit.service or ./scripts/c640-ec-control.sh status" "$RUN_OUT" "installer post-advisory $advisory_race: restore-restart disclosed (recovery retained through post-advisory verify)"
     assert_envfile_exact "BATTERY_LIMIT=90" "installer post-advisory $advisory_race: previous EnvFile restored"
     assert_eq 2 "$(restart_count)" "installer post-advisory $advisory_race: initial restart + restore-restart"
@@ -4934,15 +5001,14 @@ else
 fi
 assert_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer EnvFile CRLF-valid: generation 2 after restart"
 
-# Embedded CR (not at EOL) in a preserved NOTE value: the line is a
-# safe preserved line verbatim; acceptance is pinned actual.
-printf 'BATTERY_LIMIT=90\nNOTE=a\rb\n' > "$SANDBOX/envfile-seed.bin"
-seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
-run_installer_battery 85
-assert_rc_eq 0 "$RUN_RC" "installer EnvFile embedded CR in NOTE: rc (pinned actual accept)"
-assert_contains "85% Battery protection service and resume hook enabled!" "$RUN_OUT" "installer EnvFile embedded CR in NOTE: success claim"
-assert_contains "$(printf 'NOTE=a\rb')" "$(cat "$env_file" 2> /dev/null || true)" "installer EnvFile embedded CR in NOTE: line preserved verbatim"
-assert_eq 2 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer EnvFile embedded CR in NOTE: generation 2 after restart"
+# A bare CR must not smuggle another assignment into a preserved line.
+for cr_line in $'NOTE=a\rb' $'# comment\rBASH_ENV=/tmp/untrusted'; do
+    printf 'BATTERY_LIMIT=90\n%s\n' "$cr_line" > "$SANDBOX/envfile-seed.bin"
+    seed_envfile_fixture "$SANDBOX/envfile-seed.bin"
+    run_installer_battery 85
+    assert_envfile_reject "installer EnvFile embedded CR"
+    assert_contains "embedded CR" "$RUN_OUT" "installer EnvFile identifies the unsafe separator"
+done
 
 # `export BATTERY_LIMIT=` prefix: the key token ("export
 # BATTERY_LIMIT") fails the key grammar -> R6 refused, byte-identical.
@@ -5352,6 +5418,7 @@ fi
 cat > "$UNINSTALL_TARGET" << 'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "$UNINSTALL_CONTROL_LOG"
+printf "%s\n" "$PATH" > "$UNINSTALL_CONTROL_LOG.path"
 if [ "${UNINSTALL_REAL_FAN_AUTO:-0}" = "1" ] && [ "$1" = "fan-auto" ]; then
     exec env C640_ECTOOL_BIN="${UNINSTALL_MISSING_ECTOOL_BIN:?}" \
         bash "${UNINSTALL_REAL_CONTROL_CLI:?}" "$@"
@@ -5814,7 +5881,7 @@ assert_rc_eq 0 "$RUN_RC" "uninstall T8 control isolation: rc"
 assert_contains "battery-full" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T8 fixed target receives battery restoration"
 assert_contains "fan-auto" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T8 fixed target receives fan restoration"
 assert_not_contains "HOSTILE" "$(cat "$UNINSTALL_CONTROL_LOG")" "uninstall T8 PATH shadow never invoked"
-if [[ ":$UNINSTALL_BIN:$UNINSTALL_SHADOW:/usr/bin:/bin:" == *":/usr/local/bin:"* ]]; then
+if [[ ":$(cat "$UNINSTALL_CONTROL_LOG.path"):" == *":/usr/local/bin:"* ]]; then
     fail "uninstall T8 PATH must exclude /usr/local/bin"
 else
     ok

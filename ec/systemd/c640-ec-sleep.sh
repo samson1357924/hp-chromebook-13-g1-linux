@@ -154,7 +154,7 @@ case "${1}" in
                         ;;
                 esac
                 if [ "${invalid_limit}" -eq 1 ]; then
-                    printf '%s\n' "c640-ec-sleep: invalid BATTERY_LIMIT '${raw}' in /etc/default/c640-battery-limit; skipping resume evaluation so the active daemon remains authoritative" >&2
+                    printf '%s\n' "c640-ec-sleep: invalid BATTERY_LIMIT in /etc/default/c640-battery-limit; skipping resume evaluation so the active daemon remains authoritative" >&2
                 else
                     # Holding this lock across the final active check and
                     # evaluation lets ExecStopPost restore auto afterwards.

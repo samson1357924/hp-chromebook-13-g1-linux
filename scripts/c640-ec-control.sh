@@ -118,15 +118,10 @@ check_ectool() {
         else
             seam_missing=1
         fi
-    elif command -v ectool > /dev/null 2>&1; then
-        # Record the absolute PATH resolution, never the bare name:
-        # run_ec's sudo branch runs under sudo's secure_path, which
-        # may not contain the directory this PATH resolved from.
-        found_bin="$(command -v ectool)"
-    elif [ -x "/usr/local/bin/ectool" ]; then
-        found_bin="/usr/local/bin/ectool"
-    elif [ "$LIB_DIR" = "$ROOT_DIR/lib" ] && [ -x "$ROOT_DIR/ec/bin/ectool" ]; then
-        found_bin="$ROOT_DIR/ec/bin/ectool"
+    elif [ -x /usr/local/bin/ectool ]; then
+        found_bin=/usr/local/bin/ectool
+    elif [ -x /usr/bin/ectool ]; then
+        found_bin=/usr/bin/ectool
     fi
     if [ -n "$found_bin" ]; then
         if [ "$_ECTOOL_STATE" = "missing" ] && [ "$_ECTOOL_WARNED" -eq 1 ]; then
@@ -141,7 +136,7 @@ check_ectool() {
         if [ "$seam_missing" -eq 1 ]; then
             log_warn "ectool binary not found (C640_ECTOOL_BIN=$C640_ECTOOL_BIN)."
         else
-            log_warn "ectool binary not found in PATH."
+            log_warn "ectool binary not found in /usr/local/bin or /usr/bin."
         fi
         log_info "Basic sysfs readings will be used. To enable direct EC controls, run: ./ec/install-ec.sh"
         _ECTOOL_WARNED=1
@@ -448,10 +443,10 @@ _daemon_will_reapply() {
     # change). Deactivating does not count: the daemon is going away.
     local systemctl_bin show_out active_state=""
     systemctl_bin="$(_resolve_systemctl)"
-    if "$systemctl_bin" is-active --quiet c640-battery-limit.service > /dev/null 2>&1; then
+    if timeout 5 "$systemctl_bin" is-active --quiet c640-battery-limit.service > /dev/null 2>&1; then
         return 0
     fi
-    show_out="$("$systemctl_bin" show -p ActiveState --value c640-battery-limit.service 2> /dev/null || true)"
+    show_out="$(timeout 5 "$systemctl_bin" show -p ActiveState --value c640-battery-limit.service 2> /dev/null || true)"
     if printf '%s\n' "$show_out" | grep -q '^ActiveState='; then
         active_state="$(printf '%s\n' "$show_out" | sed -n 's/^ActiveState=//p' | head -n 1)"
     else
@@ -783,7 +778,9 @@ set_battery_full() (
     fi
     _warn_charge_degraded "auto"
     log_success "Battery charge control restored to 100% standard mode (requested auto confirmed by $CHARGE_CONFIRMED_BY)."
-    _warn_daemon_will_reapply
+    if [ "${RUNTIME_DIRECTORY:-}" != "/run/c640-battery-limit" ]; then
+        _warn_daemon_will_reapply
+    fi
     return 0
 )
 

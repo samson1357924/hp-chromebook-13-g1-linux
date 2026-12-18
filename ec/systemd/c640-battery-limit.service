@@ -26,6 +26,7 @@ Type=exec
 # The installer checks both snapshots against the manager's fresh invocation
 # before claiming the requested effective limit is running.
 RuntimeDirectory=c640-battery-limit
+RuntimeDirectoryMode=0700
 # Configurable via /etc/default/c640-battery-limit (BATTERY_LIMIT=85).
 # Fallback 90% if file absent. Override with: echo BATTERY_LIMIT=85 | sudo tee /etc/default/c640-battery-limit
 # After editing that file a RUNNING daemon keeps the limit captured at

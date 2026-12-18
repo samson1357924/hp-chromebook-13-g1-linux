@@ -79,6 +79,11 @@ envfile_classify() {
         lineno=$((lineno + 1))
         # Strip ONE trailing CR (CRLF files).
         line="${line%$'\r'}"
+        # systemd treats a bare CR as a line boundary, even in comments.
+        if [[ "$line" == *$'\r'* ]]; then
+            ENVFILE_REJECT="line $lineno: embedded CR not supported"
+            break
+        fi
         if [[ "$line" == "$bom"* ]]; then
             ENVFILE_REJECT="line $lineno: R2 BOM prefix not supported"
             break
@@ -126,6 +131,13 @@ envfile_classify() {
             ENVFILE_REJECT="line $lineno: R6 invalid key not supported"
             break
         fi
+        # EnvironmentFile also applies to the privileged stop commands.
+        case "$key" in
+            LD_* | GCONV_PATH | GLIBC_TUNABLES | BASH* | ENV | PATH | SHELLOPTS | CDPATH | GLOBIGNORE | IFS | PYTHON* | C640_* | CROS_* | RUNTIME_DIRECTORY | INVOCATION_ID | SYSTEMD_* | DBUS_*)
+                ENVFILE_REJECT="line $lineno: unsafe service environment key $key"
+                break
+                ;;
+        esac
         v="$value_raw"
         while [[ "$v" == [[:blank:]]* ]]; do
             v="${v:1}"
@@ -458,7 +470,7 @@ def generation(path, sync=False):
     local previous_invocation=""
     local previous_invocation_known=0
     local was_active=0
-    local current_invocation=""
+    local current_invocation="" replacement_invocation=""
     local snapshot_state=""
     local publication_attempt=0
 
@@ -471,17 +483,25 @@ def generation(path, sync=False):
         [ "$(systemctl_query_state_ex is-enabled c640-battery-limit.service)" = $'enabled\tenabled' ]
     }
 
+    battery_invocation_matches() {
+        local expected_id="$1" actual_id
+        actual_id="$(systemctl show c640-battery-limit.service -p InvocationID --value 2> /dev/null)" || return 1
+        valid_invocation_id "$actual_id" || return 1
+        if [ "$actual_id" != "$expected_id" ]; then
+            # Once observed, loss of ownership survives later query failures.
+            replacement_invocation="$actual_id"
+            return 1
+        fi
+    }
+
     verify_battery_generation() {
         local expected_id="$1"
-        local actual_id=""
         if ! systemctl is-active --quiet c640-battery-limit.service \
             || ! battery_persistently_enabled; then
             snapshot_state="service is not both active and enabled"
             return 1
         fi
-        if ! actual_id="$(systemctl show c640-battery-limit.service -p InvocationID --value 2> /dev/null)" \
-            || ! valid_invocation_id "$actual_id" \
-            || [ "$actual_id" != "$expected_id" ]; then
+        if ! battery_invocation_matches "$expected_id"; then
             snapshot_state="missing or stale invocation marker (manager InvocationID is missing, invalid, or changed)"
             return 1
         fi
@@ -502,8 +522,7 @@ def generation(path, sync=False):
         fi
         if ! systemctl is-active --quiet c640-battery-limit.service \
             || ! battery_persistently_enabled \
-            || ! actual_id="$(systemctl show c640-battery-limit.service -p InvocationID --value 2> /dev/null)" \
-            || [ "$actual_id" != "$expected_id" ]; then
+            || ! battery_invocation_matches "$expected_id"; then
             snapshot_state="missing or stale invocation marker (service changed during verification)"
             return 1
         fi
@@ -605,6 +624,19 @@ except (ValueError, OSError) as e:
         # The manifest stores the first install baseline. Undo this run
         # against its own live snapshot, including partially failed verbs.
         local restored=0 unit=c640-battery-limit.service state="" service_note=""
+        # A different running invocation may already use the new policy.
+        # Recheck before compensation, including marker/limit failures.
+        if [ -z "$replacement_invocation" ] && valid_invocation_id "$current_invocation"; then
+            battery_invocation_matches "$current_invocation" || true
+        fi
+        if [ -n "$replacement_invocation" ]; then
+            envfile_rollback_note="InvocationID changed to $replacement_invocation. Left the replacement service, boot policy and $default_file untouched. Verify systemctl status $unit before retrying."
+            if [ -n "$envfile_backup" ]; then
+                envfile_rollback_note="$envfile_rollback_note RECOVERY COPY retained at $envfile_backup; compare it with $default_file before manual recovery."
+            fi
+            restore_envfile_traps
+            return 0
+        fi
         if [ "$launch_attempted" = "1" ] && [ "$was_active" = "0" ]; then
             if ! sudo systemctl stop "$unit"; then
                 service_note="; stop failed. Check sudo systemctl status $unit"
@@ -686,6 +718,9 @@ if not stat.S_ISREG(st.st_mode):
 try:
     fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     fst = os.fstat(fd)
+    if fst.st_uid != os.geteuid() or fst.st_mode & 0o022:
+        print("ERROR:unsafe EnvironmentFile ownership or permissions")
+        raise SystemExit(4)
     with os.fdopen(fd, "rb") as f:
         data = f.read()
 except OSError as e:
@@ -704,7 +739,7 @@ for ch in text:
     if cp == 0xFEFF or 0xFDD0 <= cp <= 0xFDEF or (cp & 0xFFFE) == 0xFFFE:
         print("ERROR:unsupported Unicode character U+%04X present" % cp)
         raise SystemExit(7)
-token = "%d %d %d %d %s" % (fst.st_dev, fst.st_ino, len(data), fst.st_mtime_ns, hashlib.sha256(data).hexdigest())
+token = "%d %d %d %d %d %d %d %s" % (fst.st_dev, fst.st_ino, fst.st_uid, fst.st_gid, fst.st_mode, len(data), fst.st_mtime_ns, hashlib.sha256(data).hexdigest())
 sys.stdout.buffer.write(("TOKEN " + token + "\n").encode() + b"PRESENT:" + data + b"\x01")
 ' "$default_file")"; then
         ENVFILE_REJECT="privileged probe/read failed: ${envfile_snapshot:-no diagnostic}"
@@ -875,7 +910,7 @@ try:
 except OSError as e:
     print("ERROR:token recheck failed: " + str(e))
     raise SystemExit(4)
-actual = "%d %d %d %d %s" % (fst.st_dev, fst.st_ino, len(data), fst.st_mtime_ns, hashlib.sha256(data).hexdigest())
+actual = "%d %d %d %d %d %d %d %s" % (fst.st_dev, fst.st_ino, fst.st_uid, fst.st_gid, fst.st_mode, len(data), fst.st_mtime_ns, hashlib.sha256(data).hexdigest())
 if actual != expected:
     print("TOKEN-MISMATCH: target changed since the validated snapshot")
     raise SystemExit(3)
@@ -966,7 +1001,15 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # Read the current state even on a reinstall (the manifest is
         # first-wins). Only change policies we know how to restore.
         prior_enablement="$(systemctl_query_state_ex is-enabled c640-battery-limit.service)"
-        prior_activity="$(systemctl_query_state is-active c640-battery-limit.service)"
+        prior_activity="$(systemctl_query_state_ex is-active c640-battery-limit.service)"
+        if [ "$prior_activity" = $'inactive\tfailed' ]; then
+            if ! sudo systemctl reset-failed c640-battery-limit.service; then
+                envfile_rollback_after_failure
+                log_error "Cannot reset failed battery service. Rollback result ($envfile_rollback_note)."
+                return 1
+            fi
+        fi
+        prior_activity="${prior_activity%%$'\t'*}"
         case "$prior_enablement" in
             $'enabled\tenabled' | $'enabled\tenabled-runtime' | $'disabled\tdisabled' | $'absent\tnot-found')
                 prior_enablement="${prior_enablement#*$'\t'}"
@@ -1041,7 +1084,7 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         else
             snapshot_state="effective-limit snapshot not published yet"
             for ((publication_attempt = 0; publication_attempt < 10; publication_attempt++)); do
-                if verify_battery_generation "$current_invocation"; then
+                if verify_battery_generation "$current_invocation" || [ -n "$replacement_invocation" ]; then
                     break
                 fi
                 sleep 0.25

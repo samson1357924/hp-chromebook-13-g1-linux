@@ -167,7 +167,7 @@ jobs:
           # / is-failed, answered rc 1 like the hermetic fake). Anything else
           # fails with the real unknown-verb rc 1 and message.
           case "$cmd" in
-              daemon-reload | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
+              daemon-reload | reset-failed | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
               *)
                   echo "Unknown command verb '$cmd'." >&2
                   exit 1
@@ -231,6 +231,7 @@ jobs:
               esac
           fi
           case "$cmd" in
+              reset-failed) present || exit 1; exit 0 ;;
               daemon-reload)
                   reload_count=$(cat "$state/daemon-reload-count" 2> /dev/null || echo 0)
                   case "$reload_count" in
@@ -334,6 +335,7 @@ jobs:
                   exit 4
                   ;;
               enable)
+                  present || exit 1
                   if [ "$runtime_flag" -eq 1 ]; then
                       touch "$state/runtime-enabled"
                   else
@@ -346,6 +348,7 @@ jobs:
                   exit 0
                   ;;
               restart | start)
+                  present || exit 1
                   if [ "$cmd" = start ] && [ -e "$state/active" ]; then
                       exit 0
                   fi
