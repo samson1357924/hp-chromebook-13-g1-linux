@@ -5513,6 +5513,9 @@ for svc in phased_services:
             except subprocess.TimeoutExpired:
                 bus_unavailable = True
                 probe_detail = "show-environment timed out after 5s"
+            except OSError as exc:
+                bus_unavailable = True
+                probe_detail = f"could not launch show-environment: {exc}"
         else:
             prefix = ["systemctl"]
             probe_detail = ""
@@ -6119,6 +6122,9 @@ for reload_svc, reload_name, reload_prefix, reload_was_active, desired_enabled, 
             except subprocess.TimeoutExpired:
                 reload_failed = True
                 reload_detail = "show-environment timed out after 5s"
+            except OSError as exc:
+                reload_failed = True
+                reload_detail = f"could not launch show-environment: {exc}"
             if reload_failed:
                 print(f"  [FAILED] systemctl --user show-environment failed for {reload_name} in reload phase (user bus unavailable)" + (f": {reload_detail}" if reload_detail else ""), file=sys.stderr)
                 service_failures += 1
