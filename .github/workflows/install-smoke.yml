@@ -393,7 +393,8 @@ jobs:
             sleep 5
           done
           test "$apt_ok" -eq 1 || exit 1
-          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo
+          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo passwd
+          id alice > /dev/null 2>&1 || useradd -m alice
           python3 --version
           python3.11 --version
           test "$(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" = "3.11"
@@ -413,3 +414,4 @@ jobs:
           printf '%s\n' '#!/bin/bash' 'case "$1" in' '  is-enabled) echo disabled; exit 1;;' '  is-active) echo inactive; exit 3;;' '  is-system-running|is-failed) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
           chmod +x /usr/local/bin/systemctl
           bash tests/rollback-test.sh
+          bash tests/audio-rollback-container.sh
