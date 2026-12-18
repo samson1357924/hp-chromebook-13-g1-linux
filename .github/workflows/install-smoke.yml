@@ -450,8 +450,8 @@ jobs:
               cat)
                   # A masked unit is a symlink to /dev/null. Real
                   # `systemctl cat` reports the mask with rc 0 instead
-                  # of reading /dev/null; follow that so install can
-                  # capture the (disabled/inactive) baseline honestly.
+                  # of reading /dev/null. Let is-enabled report the mask
+                  # so baseline capture can refuse it.
                   if [ -L "$DISK" ] && [ "$(readlink "$DISK")" = "/dev/null" ]; then
                       echo "# $DISK is masked (symlink to /dev/null)"
                       exit 0
@@ -2051,28 +2051,29 @@ jobs:
               sys.exit(1)
           '
           assert_no_staging
-          # S5: masked (symlink to /dev/null) unit. Install replaces the
-          # mask link and captures a disabled/inactive baseline from the
-          # stub's masked is-enabled/is-active answers. Intentionally
-          # install-only: a real systemd keeps the unit masked in its own
-          # state after the disk link is replaced, while this stub derives
-          # enablement from disk, so uninstall assertions would diverge.
+          # S5: a boolean service baseline cannot preserve a mask.
+          # Refuse install before backing up or replacing either file.
           reset_s
           ln -s /dev/null "$UNIT"
-          bash scripts/fix-graphics.sh --install-service
-          test -f "$UNIT"
-          test ! -L "$UNIT"
+          rc=0
+          bash scripts/fix-graphics.sh --install-service > /tmp/s5.out 2>&1 || rc=$?
+          cat /tmp/s5.out
+          if [ "$rc" -eq 0 ]; then
+            echo "::error::S5 --install-service must refuse a masked unit"
+            exit 1
+          fi
+          grep -qF 'Cannot determine enable/active state of chell-cdclk-fix.service' /tmp/s5.out
+          test -L "$UNIT"
+          test "$(readlink "$UNIT")" = /dev/null
+          test ! -e "$WORKER"
+          test ! -L "$WORKER"
           python3 -c '
-          import json, sys
-          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
-          units = [r for r in d.get("records", []) if r.get("component") == "graphics" and r.get("target") == "/etc/systemd/system/chell-cdclk-fix.service"]
-          if len(units) != 1 or units[0].get("was_existing") is not True:
-              print(f"::error::S5 need exactly one unit record was_existing=true: {units}")
-              sys.exit(1)
-          svcs = [s for s in d.get("services", []) if s.get("component") == "graphics"]
-          if len(svcs) != 1 or svcs[0].get("was_enabled") is not False or svcs[0].get("was_active") is not False:
-              print(f"::error::S5 need exactly one service record false/false: {svcs}")
-              sys.exit(1)
+          import json, os, sys
+          p = "/var/lib/cros-enablement/install-manifest.json"
+          if os.path.exists(p):
+              d = json.load(open(p))
+              if d.get("records") or d.get("services"):
+                  sys.exit("::error::S5 must not record file or service baselines")
           '
           assert_no_staging
           rm -f "$UNIT"

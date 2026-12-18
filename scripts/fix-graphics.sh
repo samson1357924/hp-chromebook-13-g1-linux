@@ -14,8 +14,11 @@ GRUB_FILE="${CROS_ENABLEMENT_GRUB_FILE:-/etc/default/grub}"
 CMDLINE_FILE="${CROS_ENABLEMENT_CMDLINE_FILE:-/proc/cmdline}"
 CDCLK_SERVICE_FILE="${CROS_ENABLEMENT_CDCLK_SERVICE_FILE:-/etc/systemd/system/chell-cdclk-fix.service}"
 CDCLK_SCRIPT_FILE="${CROS_ENABLEMENT_CDCLK_SCRIPT_FILE:-/usr/local/bin/chell-cdclk-fix.sh}"
+# Older backup libraries and standalone workers lack the shared constant.
 MODPROBE_CONF="${CROS_GRAPHICS_MODPROBE_CONF:-${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENABLEMENT_MODPROBE_TARGET:-}}}"
-export CHELL_SHARED_MODPROBE_TARGET="$MODPROBE_CONF"
+if [ -n "$MODPROBE_CONF" ]; then
+    export CHELL_SHARED_MODPROBE_TARGET="$MODPROBE_CONF"
+fi
 
 # Resolve syscheck with the same fallback as scripts/c640-ec-control.sh:
 # repo checkout ($ROOT_DIR/lib) first, then the installed layout
@@ -105,11 +108,14 @@ graphics_require_backup_libs() {
     local context="${1:-mutate the system}"
     local missing=""
     local fn
-    for fn in backup_file_manifest_aware manifest_has_target manifest_add_entry manifest_add_service manifest_service_record_state manifest_unit_teardown_state systemctl_query_state rollback_component; do
+    for fn in backup_file_manifest_aware manifest_has_target manifest_add_entry manifest_add_service manifest_service_record_state manifest_unit_teardown_state systemctl_query_state rollback_component "${@:2}"; do
         if [ "$(type -t "$fn" 2> /dev/null)" != "function" ]; then
             missing="$missing $fn"
         fi
     done
+    if [ -z "$MODPROBE_CONF" ]; then
+        missing="$missing CHELL_SHARED_MODPROBE_TARGET"
+    fi
     if [ -n "$missing" ]; then
         log_error "lib/backup.sh helpers unavailable (missing:$missing); refusing to $context from this copy. Re-run from a full repo checkout so backup/manifest tracking is available."
         return 1
@@ -887,7 +893,7 @@ graphics_pending_regen_write() {
                 return 1
             fi
         fi
-        if ! printf '%s\n' "pending" | sudo tee "$pending_tmp" > /dev/null; then
+        if ! sudo tee "$pending_tmp" <<< "pending" > /dev/null; then
             sudo rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending GRUB/boot regeneration in $pending_file; aborting before editing the boot configuration."
             return 1
@@ -991,7 +997,7 @@ graphics_uninstall_provenance_write() {
                 return 1
             fi
         fi
-        if ! printf '%s\n' "managed" | sudo tee "$provenance_tmp" > /dev/null; then
+        if ! sudo tee "$provenance_tmp" <<< "managed" > /dev/null; then
             sudo rm -f "$provenance_tmp" 2> /dev/null || true
             log_error "Failed to record uninstall provenance in $provenance_file; aborting before rollback."
             return 1
@@ -1154,7 +1160,9 @@ graphics_pending_service_state_write() {
                 return 1
             fi
         fi
-        if ! printf '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":%s,"desired_active":%s,"source":"%s","sanitize_delete":%s}\n' "$enabled_json" "$active_json" "$source" "$sanitize_json" | sudo tee "$pending_tmp" > /dev/null; then
+        local journal_json
+        if ! printf -v journal_json '{"version":1,"unit":"chell-cdclk-fix.service","desired_enabled":%s,"desired_active":%s,"source":"%s","sanitize_delete":%s}' "$enabled_json" "$active_json" "$source" "$sanitize_json" \
+            || ! sudo tee "$pending_tmp" <<< "$journal_json" > /dev/null; then
             sudo rm -f "$pending_tmp" 2> /dev/null || true
             log_error "Failed to record pending service-state journal $pending_file; aborting before quiesce/rollback."
             return 1
@@ -1315,6 +1323,7 @@ graphics_regenerate_grub() {
 # Return 0 only when the modprobe target belongs to graphics.
 graphics_modprobe_tracked() {
     local target="$MODPROBE_CONF"
+    [ -n "$target" ] || return 2
     local rc=0
     manifest_has_target "$target" || rc=$?
     [ "$rc" -eq 0 ] || return "$rc"
@@ -1745,7 +1754,7 @@ write_pending_uninstall_marker() {
         rc=1
     fi
     if [ "$rc" -eq 0 ]; then
-        printf '%s\n' "$content" | sudo tee -- "$tmp" > /dev/null 2> /dev/null || rc=$?
+        sudo tee -- "$tmp" <<< "$content" > /dev/null 2> /dev/null || rc=$?
     fi
     if [ "$rc" -eq 0 ]; then
         sudo chmod 0644 -- "$tmp" 2> /dev/null || rc=$?
@@ -2189,6 +2198,42 @@ uninstall_graphics() {
         return 1
     fi
 
+    # Legacy-cleanup eligibility (#60 round-7 P2), opt-in-independent
+    # and computed from PRE-SANITIZE captured values: cleanup may act
+    # only on a positively identified legacy-only first uninstall --
+    # no tombstone, journal, pending regeneration, tracked flag,
+    # graphics record at start, or captured service/unit record.
+    # Anything else may be a retry over restored originals.
+    # Residual: state left by pre-tombstone code in consumed-all form
+    # (no tombstone/journal/marker/records) is indistinguishable from
+    # genuine legacy -- a one-time upgrade residual; new code always
+    # writes the tombstone before any rollback consumption.
+    local legacy_cleanup_eligible=0
+    if [ "$provenance_preexists" = "0" ] && [ "$journal_loaded" = "0" ] && [ "$pending_regen_preexists" = "0" ] && [ "$worker_tracked" = "0" ] && [ "$unit_tracked" = "0" ] && [ "$grub_tracked" = "0" ] && [ "$modprobe_tracked" = "0" ] && [ "$records_at_start_present" = "0" ] && [ "$detector_rc" = "0" ] && [ "$svc_record_present" = "0" ] && [ "$unit_record_present" = "0" ]; then
+        legacy_cleanup_eligible=1
+    fi
+
+    # Validate the tracked unit and all service records before any service
+    # mutation. In particular, a foreign or malformed service entry cannot
+    # be treated as a missing baseline for a created unit.
+    if [ "$unit_tracked" = "1" ]; then
+        local teardown_state_rc=0
+        manifest_unit_teardown_state "$service_file" graphics chell-cdclk-fix.service || teardown_state_rc=$?
+        if [ "$teardown_state_rc" -gt 1 ]; then
+            log_error "Cannot safely determine graphics service teardown state: manifest/service state is ambiguous or corrupt; leaving files and records for retry."
+            return 1
+        fi
+    fi
+
+    # A unit with no original service baseline must not shadow another
+    # systemd definition, including definitions on manager-specific paths.
+    if { [ "$journal_loaded" = 1 ] && [ "$journal_source" != manifest-service-record ]; } \
+        || { [ "$journal_loaded" = 0 ] && [ "$unit_record_present" = 1 ] && [ "$unit_was_existing" = 0 ] \
+            && { [ "$svc_record_present" = 0 ] || ! graphics_vendor_unit_present; }; } \
+        || { [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = 1 ] && [ "$legacy_cleanup_eligible" = 1 ]; }; then
+        graphics_require_unique_unit || return 1
+    fi
+
     # Provenance write #1 (#60 round-7 P2), before the marker write and
     # any rollback: if this invocation is, or may resume, a managed
     # uninstall, record the tombstone now so a later retry can never
@@ -2231,42 +2276,6 @@ uninstall_graphics() {
     # #1 (only when not already a regular file or symlink).
     if { [ "$svc_record_present" = "1" ] || [ "$unit_record_present" = "1" ]; } && [ ! -f "$provenance_file" ] && [ ! -L "$provenance_file" ]; then
         graphics_uninstall_provenance_write || return 1
-    fi
-
-    # Legacy-cleanup eligibility (#60 round-7 P2), opt-in-independent
-    # and computed from PRE-SANITIZE captured values: cleanup may act
-    # only on a positively identified legacy-only first uninstall --
-    # no tombstone, journal, pending regeneration, tracked flag,
-    # graphics record at start, or captured service/unit record.
-    # Anything else may be a retry over restored originals.
-    # Residual: state left by pre-tombstone code in consumed-all form
-    # (no tombstone/journal/marker/records) is indistinguishable from
-    # genuine legacy -- a one-time upgrade residual; new code always
-    # writes the tombstone before any rollback consumption.
-    local legacy_cleanup_eligible=0
-    if [ "$provenance_preexists" = "0" ] && [ "$journal_loaded" = "0" ] && [ "$pending_regen_preexists" = "0" ] && [ "$worker_tracked" = "0" ] && [ "$unit_tracked" = "0" ] && [ "$grub_tracked" = "0" ] && [ "$modprobe_tracked" = "0" ] && [ "$records_at_start_present" = "0" ] && [ "$detector_rc" = "0" ] && [ "$svc_record_present" = "0" ] && [ "$unit_record_present" = "0" ]; then
-        legacy_cleanup_eligible=1
-    fi
-
-    # Validate the tracked unit and all service records before any service
-    # mutation. In particular, a foreign or malformed service entry cannot
-    # be treated as a missing baseline for a created unit.
-    if [ "$unit_tracked" = "1" ]; then
-        local teardown_state_rc=0
-        manifest_unit_teardown_state "$service_file" graphics chell-cdclk-fix.service || teardown_state_rc=$?
-        if [ "$teardown_state_rc" -gt 1 ]; then
-            log_error "Cannot safely determine graphics service teardown state: manifest/service state is ambiguous or corrupt; leaving files and records for retry."
-            return 1
-        fi
-    fi
-
-    # A unit with no original service baseline must not shadow another
-    # systemd definition, including definitions on manager-specific paths.
-    if { [ "$journal_loaded" = 1 ] && [ "$journal_source" != manifest-service-record ]; } \
-        || { [ "$journal_loaded" = 0 ] && [ "$unit_record_present" = 1 ] && [ "$unit_was_existing" = 0 ] \
-            && { [ "$svc_record_present" = 0 ] || ! graphics_vendor_unit_present; }; } \
-        || { [ "${CROS_GRAPHICS_REMOVE_UNTRACKED:-0}" = 1 ] && [ "$legacy_cleanup_eligible" = 1 ]; }; then
-        graphics_require_unique_unit || return 1
     fi
 
     # Preserve the service record until quiesce succeeds: generic rollback
@@ -2498,7 +2507,7 @@ uninstall_graphics() {
         retained_output="$(graphics_retained_graphics_records)" || retained_rc=$?
         if [ "$retained_rc" -eq 0 ] && ! graphics_path_absent "$(graphics_manifest_file)" \
             && [ "$(type -t manifest_verify_component_released)" = function ]; then
-            manifest_verify_component_released graphics || retained_rc=2
+            manifest_verify_component_released graphics || retained_rc=$?
         fi
         if [ "$retained_rc" -eq 1 ] && [ -n "$retained_output" ]; then
             retained_count="$(printf '%s\n' "$retained_output" | grep -c . || true)"
@@ -2528,6 +2537,9 @@ uninstall_graphics() {
         if [ "$rollback_rc" -ne 0 ]; then
             log_error "Rollback of the graphics component failed (rc=$rollback_rc); leaving tracked worker/unit files and manifest records untouched for retry. $rollback_svc_note$rollback_stop_note Fix the manifest/backup problem and re-run --uninstall; the re-run restores the captured state."
             return "$rollback_rc"
+        elif [ "$retained_rc" -eq 1 ] && [ -z "$retained_output" ]; then
+            log_error "Rollback returned success but the manifest still records graphics ownership. Check $svc_manifest_file and re-run --uninstall. $rollback_svc_note$rollback_stop_note"
+            return 1
         elif [ "$retained_rc" -eq 1 ]; then
             log_error "Rollback of the graphics component reported success (rc=0) but retained $retained_count graphics file record(s) outside the rollback scope: $retained_list. Their resolved paths are outside the allowed rollback prefixes (CROS_ENABLEMENT_ALLOWED_PREFIXES=$allowed_prefixes), so the lib skipped those files and kept their records while still returning 0; the graphics rollback is therefore incomplete. The retained files and their manifest records were left untouched, and no daemon-reload, service post-apply, GRUB regeneration, or uninstall completion was performed. $rollback_svc_note$rollback_stop_note Remedy: fix the out-of-scope target (for example replace a retained symlink with a regular file, move its referent into an allowed prefix, or widen CROS_ENABLEMENT_ALLOWED_PREFIXES to include the resolved path), then re-run --uninstall."
             return 1
@@ -2860,6 +2872,7 @@ show_help() {
     echo "                             the opt-in is honoured only on a positively identified legacy-only first uninstall (no managed records, pending journal, pending regeneration, or uninstall provenance); otherwise it is ignored for possibly-restored originals and manual verification is advised"
     echo "                             an interrupted uninstall with a pending service-state journal is resumed on the next --uninstall (graphics-service-state.pending.json in the manifest dir); service-state side effects are at-least-once (a kill after a successful start re-runs quiesce/post-apply), only the enabled/active booleans converge"
     echo "  --dry-run, -n              Preview without modifying system"
+    echo "                             if systemd state is unknown before quiesce, uninstall stops before changing the service or rolling back files. Restore systemd access and retry --uninstall."
     echo "  --allow-unverified         Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1; install paths only)"
     echo "                             Note: if lib/syscheck.sh is missing, install paths fail closed even with --dry-run"
     echo "CROS_GRAPHICS_DISCARD_UNINSTALL_JOURNAL=1  Explicitly discard a pending uninstall journal before installing; install otherwise refuses while one exists (env; install paths; ignored by --dry-run)"
@@ -2911,6 +2924,49 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+# Validate the entry that will be replaced. Resolve the parent only:
+# a final symlink (including a mask) is handled by the per-file guards.
+graphics_install_path_in_scope() {
+    local path="$1" parent resolved prefix
+    local -a prefixes
+    parent="$(realpath -m -- "${path%/*}/")" || return 1
+    resolved="${parent%/}/${path##*/}"
+    read -r -a prefixes <<< "${CROS_ENABLEMENT_ALLOWED_PREFIXES:-/etc/ /usr/ /lib/ /lib64/ /opt/ /var/lib/fprint/}"
+    for prefix in "${prefixes[@]}"; do
+        [[ "$prefix" == /* ]] || continue
+        # Preserve rollback's glob support for sandbox prefixes.
+        # shellcheck disable=SC2053
+        if [[ "$resolved" == "${prefix%/}/"* || ("$prefix" == *[\*\?\[]* && "$resolved" == $prefix) ]]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Runtime workers do not use installer paths. Check effective file names
+# before any install or rollback, including dry-run previews.
+if [[ "$ACTION" != cycle-dpms && "$ACTION" != cycle-dpms-if-needed ]]; then
+    for key in GRUB_FILE CMDLINE_FILE CDCLK_SERVICE_FILE CDCLK_SCRIPT_FILE MODPROBE_CONF; do
+        path="${!key}"
+        # The library guard rejects a missing shared target before mutation.
+        if [[ "$key" == MODPROBE_CONF && -z "$path" ]]; then continue; fi
+        if [[ "$path" != /* || "$path" == */ || "$path/" == */../* || "$path/" == */./* || "$path" =~ [[:cntrl:]] ]]; then
+            printf 'Invalid %s override. Expected an absolute file path without dot components or control characters.\n' "$key" >&2
+            exit 2
+        fi
+        if [[ "$key" == CDCLK_SCRIPT_FILE && ! "$path" =~ ^/[a-zA-Z0-9_./+-]+$ ]]; then
+            printf 'Invalid CDCLK_SCRIPT_FILE override for systemd ExecStart.\n' >&2
+            exit 2
+        fi
+        # CMDLINE_FILE is read-only. Uninstall must still be able to
+        # report retained records if rollback scope changed since install.
+        if [[ "$ACTION" != uninstall && "$key" != CMDLINE_FILE ]] && ! graphics_install_path_in_scope "$path"; then
+            printf 'Invalid %s override outside the allowed rollback prefixes.\n' "$key" >&2
+            exit 2
+        fi
+    done
+fi
+
 case "$ACTION" in
     cycle-dpms)
         if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -2956,7 +3012,7 @@ graphics_require_mutation_allowed || exit 1
 # available from the checkout. Dry-run previews do not call the backup
 # helpers and are allowed to proceed without them.
 if [ "${DRY_RUN:-0}" != "1" ]; then
-    graphics_require_backup_libs "install the graphics configuration" || exit 1
+    graphics_require_backup_libs "install the graphics configuration" register_dependency_if_tracked || exit 1
     # Parse/shape preflight (Stage R4): validate the manifest with
     # the capture helper before the diagnosis and the first backup
     # below (GRUB), for the same current-lib fold reason as in
@@ -3008,12 +3064,9 @@ if [ -n "$cdclk_khz" ] && [ "$cdclk_khz" -gt 0 ] 2> /dev/null; then
 fi
 
 # Register or deploy the shared power/graphics configuration before editing GRUB.
-if ! command -v register_dependency_if_tracked > /dev/null 2>&1; then
-    _graphics_guard_msg="register_dependency_if_tracked unavailable (lib/backup.sh failed to load or is incomplete); aborting before modifying GRUB or ${MODPROBE_CONF:-(unset)}. Repair the checkout and rerun fix-graphics."
-    log_error "$_graphics_guard_msg" || printf 'ERROR: %s\n' "$_graphics_guard_msg" >&2
-    exit 1
-fi
-if [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
+if [ -z "$MODPROBE_CONF" ]; then
+    log_warn "Shared modprobe target unavailable. Skipping i915 preview. A real install requires the current lib/backup.sh."
+elif [ ! -f "$MODPROBE_CONF" ] || ! grep -q "enable_psr=0" "$MODPROBE_CONF" 2> /dev/null; then
     log_info "Configuring i915 tuning in $MODPROBE_CONF..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would backup file: $MODPROBE_CONF (if exists)"
@@ -3061,7 +3114,11 @@ else
     # write failed. Those failures are fatal here — before the GRUB
     # edit — rather than best-effort bookkeeping to warn past.
     register_rc=0
-    register_dependency_if_tracked "$MODPROBE_CONF" graphics || register_rc=$?
+    if [ "${DRY_RUN:-0}" = "1" ] && ! declare -F register_dependency_if_tracked > /dev/null; then
+        log_dryrun "Would check dependency ownership for $MODPROBE_CONF with lib/backup.sh"
+    else
+        register_dependency_if_tracked "$MODPROBE_CONF" graphics || register_rc=$?
+    fi
     if [ "$register_rc" -eq 1 ]; then
         log_info "$MODPROBE_CONF is untracked (user-owned); leaving it unclaimed (graphics did not deploy it)."
     elif [ "$register_rc" -ge 2 ]; then

@@ -587,6 +587,45 @@ assert_file_not_contains "After=gdm.service display-manager.service graphical.ta
 assert_file_contains "WantedBy=graphical.target" "$GRAPHICS_SCRIPT" "#51 unit still WantedBy graphical.target"
 
 # ---------------------------------------------------------------------------
+# Installer paths must reject malformed overrides before privileged probes.
+for override in CROS_ENABLEMENT_GRUB_FILE CROS_ENABLEMENT_CMDLINE_FILE \
+    CROS_ENABLEMENT_CDCLK_SERVICE_FILE CROS_ENABLEMENT_CDCLK_SCRIPT_FILE \
+    CROS_ENABLEMENT_MODPROBE_TARGET CHELL_SHARED_MODPROBE_TARGET CROS_GRAPHICS_MODPROBE_CONF; do
+    reset_stub_log
+    RUN_OUT="$(PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" env -u CHELL_SHARED_MODPROBE_TARGET -u CROS_GRAPHICS_MODPROBE_CONF "$override=relative" bash "$ISOLATED_BIN" --dry-run --uninstall 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 2 "$override rejects relative paths"
+    assert_run_contains "absolute file path" "$override explains invalid path"
+    assert_stub_absent "$override must fail before invoking sudo"
+done
+for invalid_path in / "$SANDBOX/../file" "$SANDBOX/." "$SANDBOX/" $'/tmp/a\nb'; do
+    reset_stub_log
+    RUN_OUT="$(PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" CROS_ENABLEMENT_GRUB_FILE="$invalid_path" bash "$ISOLATED_BIN" --dry-run --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 2 "reject malformed absolute path"
+    assert_run_contains "Invalid GRUB_FILE" "identify malformed GRUB path"
+    assert_stub_absent "malformed absolute path must fail before invoking sudo"
+done
+
+for worker in '/usr/local/bin/a b' '/usr/local/bin/%i' '/usr/local/bin/$arg'; do
+    reset_stub_log
+    RUN_OUT="$(PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" CROS_ENABLEMENT_CDCLK_SCRIPT_FILE="$worker" bash "$ISOLATED_BIN" --dry-run --install-service 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 2 "reject unsafe systemd command"
+    assert_run_contains "ExecStart" "diagnose unsafe worker"
+    assert_stub_absent "invalid worker must fail before invoking sudo"
+done
+mkdir -p "$SANDBOX/scope" "$SANDBOX/outside"
+ln -s "$SANDBOX/outside" "$SANDBOX/scope/alias"
+for dest in "$SANDBOX/outside/file" "$SANDBOX/scope/alias/file"; do
+    reset_stub_log
+    RUN_OUT="$(PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/scope/ /etc/ /usr/" CROS_ENABLEMENT_GRUB_FILE="$dest" bash "$ISOLATED_BIN" --dry-run 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 2 "reject out-of-scope destination"
+    assert_run_contains "Invalid GRUB_FILE override outside" "diagnose out-of-scope destination"
+    assert_stub_absent "invalid destination must fail before invoking sudo"
+done
+
 # 2. Isolated worker runtime (#39): zero libs, cwd=/, stubbed tools
 # ---------------------------------------------------------------------------
 
@@ -682,6 +721,14 @@ assert_run_rc 1 "no-backup default install"
 assert_run_contains "lib/backup.sh helpers unavailable" "no-backup default install"
 assert_stub_absent "no-backup default install invoked stubbed sudo"
 
+reset_stub_log
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" env -u CHELL_SHARED_MODPROBE_TARGET -u CROS_ENABLEMENT_MODPROBE_TARGET -u CROS_GRAPHICS_MODPROBE_CONF bash "$NOBACKUP_BIN" --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "no-backup default dry-run"
+assert_run_contains "Shared modprobe target unavailable" "no-backup preview skips unknown modprobe target"
+assert_run_not_contains "command not found" "no-backup default dry-run"
+assert_stub_absent "no-backup default dry-run invoked stubbed sudo"
+
 # Fully isolated copy: --install-service must fail loudly (syscheck
 # helper missing on a clean system, or tier/backup refusal where an
 # EC lib dir happens to exist) and never reach sudo or a bare
@@ -753,6 +800,8 @@ assert_stub_absent "checkout default --dry-run invoked stubbed sudo"
 
 RC2_ROOT="$SANDBOX/rc2-backup"
 RC2_BIN="$RC2_ROOT/scripts/fix-graphics.sh"
+# The simulated backup library below omits the shared path constants.
+export CHELL_SHARED_MODPROBE_TARGET=/etc/modprobe.d/99-hp-chell-power.conf
 ROLLBACK_STUB_LOG_FILE="$SANDBOX/rollback-stub.log"
 mkdir -p "$RC2_ROOT/scripts" "$RC2_ROOT/lib"
 # The sudo stub logs successful legacy removals without touching the
