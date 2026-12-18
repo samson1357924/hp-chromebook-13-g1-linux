@@ -2103,26 +2103,17 @@ save_or_exit(mp, data)
 
 _manifest_capture_system_service() {
     local mode="$3"
-    local enabled=0 active=0 enabled_state_raw="" enabled_state=""
+    local enabled=0 active=0 enabled_state_raw="" enabled_state="" en_rc=0
     if timeout 10 systemctl cat -- "$1" > /dev/null 2>&1; then
-        enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null || true)"
-        enabled_state_raw="${enabled_state_raw%%$'\n'*}"
-        enabled_state_raw="${enabled_state_raw%%$'\r'*}"
-        case "$enabled_state_raw" in
-            enabled)
+        enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null)" || en_rc=$?
+        case "$en_rc:$enabled_state_raw" in
+            0:enabled)
                 enabled_state="enabled"
                 enabled=1
                 ;;
-            disabled | not-found)
-                enabled_state="disabled"
-                enabled=0
-                ;;
-            static | indirect | generated | transient | masked | masked-runtime | linked | linked-runtime | alias | bad)
-                log_error "Refusing to record service state for $1: unsupported systemd is-enabled state '$enabled_state_raw' (resolve it manually before installing)."
-                return 1
-                ;;
+            1:disabled) enabled_state="disabled" ;;
             *)
-                log_error "Refusing to record service state for $1: unrecognized systemd is-enabled state '${enabled_state_raw:-<empty>}' (refusing before mutation)."
+                log_error "Refusing to record service state for $1: unsupported systemd is-enabled state '${enabled_state_raw:-<empty>}' (rc=$en_rc)."
                 return 1
                 ;;
         esac
@@ -2148,9 +2139,25 @@ _manifest_capture_system_service() {
         fi
         if load_state="$(timeout 10 systemctl show --property=LoadState --value -- "$1" 2> /dev/null)" \
             && [ "$load_state" = "not-found" ]; then
-            enabled_state="disabled"
-            enabled=0
-            active=0
+            # A missing definition can still have a running instance or
+            # enablement links. Match rollback's verified_absence checks.
+            local ac_rc=0 activity=""
+            activity="$(timeout 10 systemctl is-active -- "$1" 2> /dev/null)" || ac_rc=$?
+            enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null)" || en_rc=$?
+            case "$ac_rc:$activity" in
+                3:inactive | 4:inactive) ;;
+                *)
+                    log_error "Cannot confirm inactivity of missing unit $1; refusing to record service state."
+                    return 1
+                    ;;
+            esac
+            case "$en_rc:$enabled_state_raw" in
+                1:disabled | 1:not-found | 4:not-found | 1:) enabled_state="disabled" ;;
+                *)
+                    log_error "Cannot confirm disabled state of missing unit $1; refusing to record service state."
+                    return 1
+                    ;;
+            esac
         else
             log_error "Refusing to record service state for $1: systemctl cat failed but unit LoadState is '${load_state:-<unknown>}' (not a verified-absent unit); refusing before mutation."
             return 1

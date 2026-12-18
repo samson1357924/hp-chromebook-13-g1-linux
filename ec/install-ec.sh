@@ -561,6 +561,10 @@ enable_kbd_follow_idle() {
         return 1
     fi
     log_section "Enabling optional keyboard backlight follow-screen-dim (user service)"
+    if ! command -v timeout > /dev/null 2>&1; then
+        log_error "Cannot enable kbd-follow-idle without the timeout command."
+        return 1
+    fi
     local real_user
     # Prefer the invoking user over any SUDO_USER-derived resolution
     # when not already root; via sudo (EUID=0) keep get_real_user.
@@ -588,6 +592,9 @@ enable_kbd_follow_idle() {
         log_error "Home lookup failed or timed out for '$real_user'; cannot enable kbd-follow-idle."
         return 1
     fi
+    while [[ "$user_home" == */ && "$user_home" != / ]]; do
+        user_home="${user_home%/}"
+    done
     if [ "${user_home##*/}" != "$real_user" ]; then
         log_error "Unsupported home for '$real_user': final directory name must match the username."
         return 1
