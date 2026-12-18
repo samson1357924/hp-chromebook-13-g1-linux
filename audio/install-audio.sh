@@ -974,6 +974,14 @@ parse_wpctl_sidecar() {
     return 0
 }
 
+audio_sync_snapshot() {
+    [ "${DRY_RUN:-0}" != 1 ] || return 0
+    if ! sudo sync -- "$@" "$BACKUP_BASE_DIR"; then
+        log_error "Published recovery data is visible but sync failed for $*. Verify the original before retrying."
+        return 1
+    fi
+}
+
 snapshot_wpctl_default() {
     # $1=captured configured-default state ("configured"|"unset")
     # $2=configured node.name (required, single-line, iff configured;
@@ -1048,6 +1056,7 @@ snapshot_wpctl_default() {
         fi
         manifest_has_audio_records || audio_rc=$?
         if [ "$audio_rc" -ne 1 ]; then
+            audio_sync_snapshot "$sidecar" || return 1
             log_info "Keeping first wpctl default snapshot: $sidecar"
             return 0
         fi
@@ -1086,7 +1095,7 @@ snapshot_wpctl_default() {
         sudo rm -f "$tmpfile" 2> /dev/null || true
         return 1
     fi
-    sudo sync -- "$sidecar" "$BACKUP_BASE_DIR" || return 1
+    audio_sync_snapshot "$sidecar" || return 1
     WPCTL_SIDECAR_CREATED=1
     WPCTL_SIDECAR_PATH="$sidecar"
 }
@@ -1237,7 +1246,7 @@ restore_wpctl_default() {
         # A later retry may change the policy when it restarts this session.
         # Keep this owner's snapshot until the restart obligation clears.
         local pending_restart="$BACKUP_BASE_DIR/audio-restart-$user.pending"
-        if [ "${DRY_RUN:-0}" != 1 ] && { [ -e "$pending_restart" ] || [ -L "$pending_restart" ]; }; then
+        if [ "${DRY_RUN:-0}" != 1 ] && ! path_absent "$pending_restart"; then
             log_warn "Deferring wpctl policy restore for $user until the pending session restart completes. Keeping $sidecar for retry."
             rc=1
             continue
@@ -1656,7 +1665,7 @@ restart_pw_for_users() {
     # attempt retains that owner's durable marker and fails uninstall;
     # a successful restart or a verified absent runtime directory clears
     # only that owner's marker. Dry-run previews one line per user.
-    local user rc=0 failed=0 marker="$BACKUP_BASE_DIR/audio-restart-"
+    local user pending rc=0 failed=0 marker="$BACKUP_BASE_DIR/audio-restart-"
     for user in "$@"; do
         if [ "${DRY_RUN:-0}" = "1" ]; then
             if [ -n "$user" ]; then
@@ -1666,22 +1675,26 @@ restart_pw_for_users() {
             fi
             continue
         fi
+        pending=0
+        if [ -n "$user" ] && ! path_absent "$marker$user.pending"; then
+            pending=1
+        fi
         rc=0
         restart_pw_for_user "$user" || rc=$?
         case "$rc" in
             0)
-                if [ -n "$user" ] && [ -d "$marker$user.pending" ] && [ ! -L "$marker$user.pending" ]; then
+                if [ "$pending" = 1 ]; then
                     clear_override_restart_owner "$user" || failed=1
                 fi
                 ;;
             3)
                 log_info "No runtime session exists for $user; no PipeWire/WirePlumber restart is owed."
-                if [ -n "$user" ] && [ -d "$marker$user.pending" ] && [ ! -L "$marker$user.pending" ]; then
+                if [ "$pending" = 1 ]; then
                     clear_override_restart_owner "$user" || failed=1
                 fi
                 ;;
             2)
-                if [ -n "$user" ] && [ -d "$marker$user.pending" ] && [ ! -L "$marker$user.pending" ]; then
+                if [ "$pending" = 1 ]; then
                     log_warn "Could not resolve or safely address PipeWire/WirePlumber session for $user; the restart remains pending for retry."
                     failed=1
                 else
@@ -1689,7 +1702,7 @@ restart_pw_for_users() {
                 fi
                 ;;
             *)
-                if [ -n "$user" ] && [ -d "$marker$user.pending" ] && [ ! -L "$marker$user.pending" ]; then
+                if [ "$pending" = 1 ]; then
                     log_warn "Could not restart PipeWire/WirePlumber for $user; the restart remains pending for retry."
                     failed=1
                 elif [ -n "$user" ]; then
@@ -1828,22 +1841,22 @@ alsa_write_reapply_marker() {
         return 1
     fi
     sudo rm -f "$tmp" || log_warn "Remove leftover temporary ALSA journal $tmp manually."
-    sudo sync -- "$marker" "$BACKUP_BASE_DIR" || return 1
+    # The caller reopens and syncs the journal and verified source together.
+    return 0
 }
 
 alsa_write_live_capture_unavailable() {
     # $1=reason — persist the live-capture-unavailable sentinel
     # (see alsa_live_capture_unavailable_path). Existence-only
     # semantics, first-write-wins, modelled on
-    # alsa_write_reapply_marker. Best-effort: a failure warns that
-    # the outcome could not be recorded and returns 1; install
-    # still continues (the persisted snapshot + manifest record
-    # are already durable and remain the authoritative gate while
-    # the record exists). Dry-run only previews (rc=0); callers
+    # alsa_write_reapply_marker. A failure blocks mixer changes.
+    # Dry-run only previews (rc=0). Callers
     # additionally avoid invoking this in dry-run.
     local reason="${1:-live capture failed}" sentinel ts
     sentinel="$(alsa_live_capture_unavailable_path)"
     if [ -e "$sentinel" ] || [ -L "$sentinel" ]; then
+        [ -f "$sentinel" ] && [ ! -L "$sentinel" ] || return 1
+        audio_sync_snapshot "$sentinel" || return 1
         return 0
     fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -1867,7 +1880,7 @@ alsa_write_live_capture_unavailable() {
         return 1
     fi
     sudo rm -f "$tmp" || true
-    sudo sync -- "$sentinel" "$BACKUP_BASE_DIR" || return 1
+    audio_sync_snapshot "$sentinel" || return 1
     return 0
 }
 
@@ -2275,6 +2288,8 @@ uninstall_audio() {
         elif [ "$journal_rc" != 0 ]; then
             log_warn "Cannot verify pending ALSA source. Keep $marker_file and restore the original snapshot manually before retrying --uninstall."
             return 1
+        else
+            audio_sync_snapshot "$marker_file" ${pending_source:+"$pending_source"} || return 1
         fi
     fi
     if [ "$absent_rc" -eq 0 ]; then
@@ -2468,6 +2483,7 @@ uninstall_audio() {
             elif [ ! -d "$restart_dir" ]; then
                 sudo mkdir "$restart_dir" || return 1
             fi
+            audio_sync_snapshot "$restart_dir" || return 1
         done <<< "$override_owners"
     fi
     override_owners="$(
@@ -3094,6 +3110,7 @@ snapshot_alsa_live_state() {
     fi
     if [ "$live_nonempty" = "1" ]; then
         if [ "$stale_context" != "1" ]; then
+            audio_sync_snapshot "$live_file" || return 1
             log_info "Keeping first live ALSA mixer snapshot: $live_file"
             return 0
         fi
@@ -3191,7 +3208,7 @@ snapshot_alsa_live_state() {
             log_warn "Captured live ALSA mixer state to $live_file but could not remove the stale live-capture-unavailable record $sentinel_file; discarding the just-captured live snapshot so the unavailable outcome stands for this cycle — remove $sentinel_file manually."
             return 0
         fi
-        sudo sync -- "$live_file" "$BACKUP_BASE_DIR" || return 1
+        audio_sync_snapshot "$live_file" || return 1
         log_info "Captured live ALSA mixer state to $live_file"
         return 0
     fi
@@ -3291,6 +3308,11 @@ snapshot_asound_state() {
     if [ "$recorded_state" = absent ]; then expected="$baseline_type"; fi
     if ! backup_file_manifest_aware "$ASOUND_STATE" "audio" 0 "" "" "" "$expected"; then
         log_error "Failed to snapshot ALSA state $ASOUND_STATE; refusing to mutate mixer state without a rollback snapshot."
+        return 1
+    fi
+    # Flush the snapshot tree and manifest, including newly created parents.
+    if [ "${DRY_RUN:-0}" != 1 ] && ! sudo sync -f -- "$BACKUP_BASE_DIR" "$MANIFEST_FILE"; then
+        log_error "Could not sync the persisted ALSA backup and manifest."
         return 1
     fi
     # Persisted snapshot succeeded (the authoritative abort-gate
@@ -3534,6 +3556,9 @@ deploy_wireplumber() {
                 fi
             fi
         fi
+    elif [ -n "$try_uid" ] && path_absent "$CROS_RUNTIME_DIR_BASE/$try_uid"; then
+        log_warn "  No runtime session for $real_user. Deferring per-user WirePlumber migration. Re-run --install after login."
+        return "$rc"
     else
         rc=1
         log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"

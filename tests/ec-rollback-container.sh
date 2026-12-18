@@ -2900,6 +2900,25 @@ JSON
     assert_eq "needs_reload" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); s=d.get("services",[]); print(s[0].get("rollback_phase","") if s else "")' "$sandbox2/manifest/install-manifest.json")" "enable-after-restore/missing-backup: service record pending phase C"
     assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records", [])))' "$sandbox2/manifest/install-manifest.json")" "enable-after-restore/missing-backup: file record kept"
 
+    # Retry while the missing backup belongs to a shared unit whose first
+    # owner differs from the service owner. Phase C must check both owners.
+    python3 - "$sandbox2/manifest/install-manifest.json" << 'PY_SHARED'
+import json, sys
+path = sys.argv[1]
+with open(path) as stream:
+    data = json.load(stream)
+data["records"][0].update(component="other", components=["other", "demo"])
+with open(path, "w") as stream:
+    json.dump(data, stream)
+PY_SHARED
+    local shared_snippet="${snippet/rollback_component \"demo\"/rollback_component all}"
+    : > "$sandbox2/systemctl.log"
+    rc="$(run_sandboxed_capture "$sandbox2" "$sandbox2/shared.txt" "$shared_snippet" "$target2")"
+    assert_eq "1" "$rc" "shared missing backup: rollback fails"
+    assert_contains "matching unit file record is still pending; skipping phase C" "$(cat "$sandbox2/shared.txt")" "shared missing backup: secondary owner blocks reload"
+    if grep -q 'daemon-reload' "$sandbox2/systemctl.log"; then fail "shared missing backup: unexpected reload"; else ok; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox2/manifest/install-manifest.json")" "shared missing backup: service retained"
+
     # Repair backup and retry: should converge against restored definition.
     cat > "$sandbox2/backups/manual/demo.service" << 'UNIT'
 [Unit]
@@ -2910,7 +2929,7 @@ ExecStart=/bin/true
 WantedBy=restored.target
 UNIT
     : > "$sandbox2/systemctl.log"
-    rc="$(run_sandboxed_capture "$sandbox2" "$sandbox2/out2.txt" "$snippet" "$target2")"
+    rc="$(run_sandboxed_capture "$sandbox2" "$sandbox2/out2.txt" "$shared_snippet" "$target2")"
     assert_eq "0" "$rc" "enable-after-restore/missing-backup: retry succeeds after backup repair"
     assert_eq "WantedBy=restored.target" "$(grep '^WantedBy=' "$target2")" "enable-after-restore/missing-backup: restored definition after retry"
     assert_contains "daemon-reload-saw:WantedBy=restored.target" "$(cat "$sandbox2/systemctl.log")" "enable-after-restore/missing-backup: reload sees restored definition on retry"
@@ -2937,7 +2956,7 @@ case "$cmd" in
   cat) exit 1 ;;
   show-environment) exit 0 ;;
   show) echo "not-found"; exit 0 ;;
-  is-active) exit 3 ;;
+  is-active) echo inactive; exit 3 ;;
   is-enabled) echo "not-found"; exit 1 ;;
   *) exit 0 ;;
 esac

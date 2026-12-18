@@ -169,7 +169,7 @@ jobs:
           # / is-failed, answered rc 1 like the hermetic fake). Anything else
           # fails with the real unknown-verb rc 1 and message.
           case "$cmd" in
-              daemon-reload | reset-failed | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
+              daemon-reload | reset-failed | show-environment | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
               *)
                   echo "Unknown command verb '$cmd'." >&2
                   exit 1
@@ -233,6 +233,7 @@ jobs:
               esac
           fi
           case "$cmd" in
+              show-environment) exit 0 ;;
               reset-failed) present || exit 1; exit 0 ;;
               daemon-reload)
                   reload_count=$(cat "$state/daemon-reload-count" 2> /dev/null || echo 0)

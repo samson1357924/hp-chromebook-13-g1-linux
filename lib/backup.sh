@@ -1013,7 +1013,11 @@ def legacy_backup_candidates(base, target):
             os.lstat(candidate)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        candidate = verify_backup_snapshot(base, candidate)
+        try:
+            candidate = verify_backup_snapshot(base, candidate)
+        except UnsafeBackupSnapshot:
+            print("A newer snapshot may exist but cannot substitute for the oldest original.", file=sys.stderr)
+            raise
         # All consumers choose the same oldest confined original.
         return [candidate]
     return []
@@ -1377,7 +1381,8 @@ sys.exit(1)
 }
 
 manifest_recorded_backup() {
-    # $1=target; prints the recorded backup_path and returns 0 when the
+    # $1=target, optional $2=require-original for reinstall.
+    # Prints the recorded backup_path and returns 0 when the
     # target is tracked with exactly one valid record carrying a non-empty
     # backup_path inside BACKUP_BASE_DIR. Returns 1 when there is no record
     # or no recorded path (legacy), 2 when the manifest cannot be trusted
@@ -1420,7 +1425,7 @@ if not matching:
     sys.exit(1)
 rec = matching[0]
 if not rec.get("backup_path"):
-    if rec.get("was_existing"):
+    if rec.get("was_existing") and sys.argv[4] == "require-original":
         try:
             if not legacy_backup_candidates(backup_base, rec["target"]):
                 print("No confined legacy backup found. Restore the original before reinstalling.", file=sys.stderr)
@@ -1458,7 +1463,7 @@ except OSError:
     sys.exit(2)
 print(stripped)
 sys.exit(0)
-' "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR")" || rc=$?
+' "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR" "${2:-}")" || rc=$?
     case "$rc" in
         0)
             printf '%s\n' "$out"
@@ -1577,7 +1582,7 @@ backup_file_manifest_aware() {
         # and target untouched (was_existing must not flip). Recovery is
         # manual (restore the backup) or an explicit force refresh.
         local recorded_backup="" bp_rc=0 absent_rc=0
-        recorded_backup="$(manifest_recorded_backup "$target")" || bp_rc=$?
+        recorded_backup="$(manifest_recorded_backup "$target" require-original)" || bp_rc=$?
         if [ "$bp_rc" -eq 0 ] && [ -n "$recorded_backup" ]; then
             # A root-owned 0700 backup tree is invisible to an unprivileged
             # caller, so path_absent probes via sudo -n; 1 (exists) and 2
@@ -2258,32 +2263,60 @@ save_or_exit(mp, data)
 
 _manifest_capture_system_service() {
     local mode="$3"
-    local enabled=0 active=0 enabled_state="" enabled_query unit_file_state active_state
-    enabled_query="$(systemctl_query_state_ex is-enabled "$1")"
-    unit_file_state="${enabled_query#*$'\t'}"
-    case "$enabled_query" in
-        $'enabled\tenabled' | $'enabled\tenabled-runtime')
-            enabled_state=enabled
-            enabled=1
-            ;;
-        $'disabled\tdisabled' | $'absent\tnot-found') enabled_state=disabled ;;
-        *)
-            log_error "Refusing to record service state for $1: unsupported systemd is-enabled state '$unit_file_state'."
+    local enabled=0 active=0 enabled_state="" enabled_query unit_file_state="" active_state
+    if timeout 10 systemctl cat -- "$1" > /dev/null 2>&1; then
+        enabled_query="$(systemctl_query_state_ex is-enabled "$1")"
+        unit_file_state="${enabled_query#*$'\t'}"
+        case "$enabled_query" in
+            $'enabled\tenabled' | $'enabled\tenabled-runtime')
+                enabled_state=enabled
+                enabled=1
+                ;;
+            $'disabled\tdisabled') enabled_state=disabled ;;
+            *)
+                log_error "Refusing to record service state for $1: unsupported systemd is-enabled state '$unit_file_state'."
+                return 1
+                ;;
+        esac
+        active_state="$(systemctl_query_state is-active "$1")"
+        case "$active_state" in
+            active) active=1 ;;
+            inactive | absent) ;;
+            *)
+                log_error "Cannot determine active state of $1; refusing to record service state."
+                return 1
+                ;;
+        esac
+    else
+        local probe_err="" probe_rc=0 load_state="" ac_rc=0 activity="" en_rc=0 enabled_state_raw=""
+        probe_err="$(timeout 10 systemctl show-environment 2>&1 > /dev/null)" || probe_rc=$?
+        if [ "$probe_rc" -ne 0 ]; then
+            log_error "Refusing to record service state for $1: cannot query systemd manager (show-environment failed${probe_err:+: $probe_err}); refusing before mutation."
             return 1
-            ;;
-    esac
-    active_state="$(systemctl_query_state is-active "$1")"
-    case "$active_state" in
-        active) active=1 ;;
-        inactive | absent) ;;
-        *)
-            log_error "Cannot determine active state of $1; refusing to record service state."
+        fi
+        if ! load_state="$(timeout 10 systemctl show --property=LoadState --value -- "$1" 2> /dev/null)" || [ "$load_state" != not-found ]; then
+            log_error "Refusing to record service state for $1: systemctl cat failed but unit LoadState is '${load_state:-<unknown>}' (not a verified-absent unit); refusing before mutation."
             return 1
-            ;;
-    esac
-    if [ "$unit_file_state" = not-found ] && [ "$active" = 1 ]; then
-        log_error "Inconsistent active/absent states for $1."
-        return 1
+        fi
+        activity="$(timeout 10 systemctl is-active -- "$1" 2> /dev/null)" || ac_rc=$?
+        enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null)" || en_rc=$?
+        case "$ac_rc:$activity" in
+            3:inactive | 4:inactive) ;;
+            *)
+                log_error "Cannot confirm inactivity of missing unit $1; refusing to record service state."
+                return 1
+                ;;
+        esac
+        case "$en_rc:$enabled_state_raw" in
+            1:disabled | 1:not-found | 4:not-found | 1:)
+                enabled_state=disabled
+                unit_file_state=not-found
+                ;;
+            *)
+                log_error "Cannot confirm disabled state of missing unit $1; refusing to record service state."
+                return 1
+                ;;
+        esac
     fi
     CROS_CAPTURED_SVC_UNIT_FILE_STATE="$unit_file_state"
     # Export captured state for atomic commit callers (B4/B1).

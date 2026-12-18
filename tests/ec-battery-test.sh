@@ -381,7 +381,7 @@ fi
 # Unknown verbs fail like real systemctl (rc 1, stderr message);
 # the smoke fake agrees (contract test pins both).
 case "$cmd" in
-    daemon-reload | reset-failed | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
+    daemon-reload | reset-failed | show-environment | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
     *)
         echo "Unknown command verb '$cmd'." >&2
         exit 1
@@ -450,6 +450,7 @@ if [ "$user_manager" -eq 1 ] || { [ -n "$unit" ] && [ "$is_battery_unit" -ne 1 ]
     esac
 fi
 case "$cmd" in
+    show-environment) exit 0 ;;
     daemon-reload)
         reload_count=$(cat "$state/daemon-reload-count" 2> /dev/null || echo 0)
         case "$reload_count" in
@@ -1581,6 +1582,7 @@ contract_run_matrix() {
     local cstate="$2"
     local reload_count=0
     contract_results=""
+    contract_step "show-environment" "$bin" show-environment
     contract_step "is-active-inactive" "$bin" is-active c640-battery-limit.service
     contract_step "is-enabled-disabled" "$bin" is-enabled c640-battery-limit.service
     contract_step "show-props" "$bin" show c640-battery-limit.service -p LoadState -p ActiveState -p UnitFileState
@@ -1669,6 +1671,7 @@ if cmp -s "$SANDBOX/contract-hermetic.txt" "$SANDBOX/contract-smoke.txt"; then
 else
     fail "contract: hermetic vs smoke fake matrix mismatch: $(diff -u "$SANDBOX/contract-hermetic.txt" "$SANDBOX/contract-smoke.txt" 2> /dev/null | sed -n '1,40p')"
 fi
+assert_contains "show-environment|rc=0|out=|err=" "$contract_hermetic_results" "contract pin: manager query succeeds"
 assert_contains "is-active-inactive|rc=3|out=inactive" "$contract_hermetic_results" "contract pin: is-active inactive rc3 (real)"
 assert_contains "is-enabled-disabled|rc=1|out=disabled" "$contract_hermetic_results" "contract pin: is-enabled disabled rc1 (real)"
 assert_contains "is-active-missing|rc=4|out=inactive" "$contract_hermetic_results" "contract pin: is-active missing rc4 (real)"
@@ -4932,7 +4935,7 @@ else
     fail "installer F2 I10 tee-fail tmp: EnvFile must be byte-identical (original intact)"
 fi
 assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I10 tee-fail tmp: systemctl generation unchanged"
-if grep -Ev '^systemctl (is-enabled|is-active|show) ' "$FAKE_SYSTEMCTL_LOG"; then
+if grep -Ev '^systemctl ((is-enabled|is-active|show|cat) |show-environment$)' "$FAKE_SYSTEMCTL_LOG"; then
     fail "installer F2 I10 tee-fail tmp: only baseline queries allowed"
 else
     ok
@@ -5165,7 +5168,7 @@ assert_contains "readback verification failed" "$RUN_OUT" "installer F2 readback
 assert_contains "original bytes and mode restored" "$RUN_OUT" "installer F2 readback failure existing: restoration claimed"
 if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then ok; else fail "installer F2 readback failure existing: exact bytes restored"; fi
 assert_eq "640" "$(stat -c %a "$env_file")" "installer F2 readback failure existing: original mode restored"
-if grep -Ev '^systemctl (is-enabled|is-active|show) ' "$FAKE_SYSTEMCTL_LOG"; then fail "installer F2 readback failure existing: only baseline queries allowed"; else ok; fi
+if grep -Ev '^systemctl ((is-enabled|is-active|show|cat) |show-environment$)' "$FAKE_SYSTEMCTL_LOG"; then fail "installer F2 readback failure existing: only baseline queries allowed"; else ok; fi
 assert_no_envfile_temps "installer F2 readback failure existing"
 
 # A failed restore retains the exact backup location for manual recovery.
@@ -5205,7 +5208,7 @@ FAKE_SUDO_READBACK_FAIL=0
 assert_rc_nonzero "$RUN_RC" "installer F2 readback failure absent: rc"
 assert_contains "previous absence restored" "$RUN_OUT" "installer F2 readback failure absent: absence restored"
 if [ ! -e "$env_file" ]; then ok; else fail "installer F2 readback failure absent: newly created file removed"; fi
-if grep -Ev '^systemctl (is-enabled|is-active|show) ' "$FAKE_SYSTEMCTL_LOG"; then fail "installer F2 readback failure absent: only baseline queries allowed"; else ok; fi
+if grep -Ev '^systemctl ((is-enabled|is-active|show|cat) |show-environment$)' "$FAKE_SYSTEMCTL_LOG"; then fail "installer F2 readback failure absent: only baseline queries allowed"; else ok; fi
 assert_no_envfile_temps "installer F2 readback failure absent"
 
 # Post-write restore failure (daemon-reload): the rollback move of

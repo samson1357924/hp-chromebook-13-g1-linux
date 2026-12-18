@@ -260,6 +260,7 @@ cat > "$SANDBOX/bin/getent" << 'EOF'
 #!/bin/sh
 if [ "${1:-}" = "passwd" ]; then
     case "${STUB_HOME:-}" in
+        trailing) echo "alice:x:1000:1000::$SANDBOX/home/alice///:"; exit 0 ;;
         slow) sleep 7 ;;
         mismatch) echo "alice:x:1000:1000::$SANDBOX/home:"; exit 0 ;;
     esac
@@ -716,6 +717,11 @@ for fault in slow mismatch; do
     assert_eq "1" "$?" "S9: reject $fault home lookup"
     if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S9: $fault home deployed script"; fi
 done
+
+reset_sandbox
+STUB_HOME=trailing DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/home.out" 2>&1
+assert_eq 0 "$?" "S9: accept trailing slashes on user home"
+assert_eq "$ALICE_UNIT" "$(manifest_field "$ALICE_UNIT" target)" "S9: record normalized user unit"
 
 # Scenario 10a: divergent seams, non-root runner preference — EUID!=0
 # selects `id -un` (alice) over get_real_user (root), so the enable
@@ -1280,13 +1286,36 @@ done
 
 # A failed manager query may leave partial stdout behind.
 reset_sandbox
-STUB_IS_ENABLED_OUTPUT='' STUB_IS_ENABLED_RC=1 STUB_ABSENCE_RC=1 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/failed-show.out" 2>&1
+STUB_FAIL_SYSTEM_VERB=cat STUB_IS_ENABLED_OUTPUT='' STUB_IS_ENABLED_RC=1 STUB_ABSENCE_RC=1 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/failed-show.out" 2>&1
 assert_eq 1 "$?" "failed LoadState with not-found output cannot establish absence"
 assert_eq "[]" "$(manifest_services)" "failed LoadState leaves no baseline"
-STUB_IS_ENABLED_OUTPUT='' STUB_IS_ENABLED_RC=1 STUB_ABSENCE_RC=0 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/absent.out" 2>&1
+STUB_FAIL_SYSTEM_VERB=cat STUB_IS_ENABLED_OUTPUT='' STUB_IS_ENABLED_RC=1 STUB_ABSENCE_RC=0 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/absent.out" 2>&1
 assert_eq 0 "$?" "successful LoadState confirms absence"
 assert_eq 0 "$CROS_CAPTURED_SVC_WAS_ENABLED" "verified absent service was disabled"
 assert_eq 0 "$CROS_CAPTURED_SVC_WAS_ACTIVE" "verified absent service was inactive"
+
+# systemd v252 can return rc=1 with empty stdout for an absent unit.
+for load_rc in 0 1; do
+    STUB_FAIL_SYSTEM_VERB=cat STUB_ABSENCE_RC="$load_rc" STUB_IS_ENABLED_OUTPUT="" STUB_IS_ENABLED_RC=1 \
+        manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/empty.out" 2>&1
+    assert_eq "$load_rc" "$?" "empty is-enabled requires successful LoadState verification (rc=$load_rc)"
+done
+for conflict in active enabled unknown; do
+    reset_sandbox
+    mkdir -p "$SANDBOX/state/system"
+    if [ "$conflict" = unknown ]; then
+        export STUB_IS_ENABLED_OUTPUT=disabled STUB_IS_ENABLED_RC=124
+    else
+        : > "$SANDBOX/state/system/$conflict"
+    fi
+    STUB_FAIL_SYSTEM_VERB=cat STUB_ABSENCE_RC=0 manifest_add_service c640-battery-limit.service ec > "$SANDBOX/conflict.out" 2>&1
+    assert_eq 1 "$?" "missing definition with $conflict state refuses capture"
+    assert_eq "[]" "$(manifest_services)" "$conflict leaves no service ownership"
+done
+reset_sandbox
+STUB_IS_ENABLED_OUTPUT=enabled STUB_IS_ENABLED_RC=1 manifest_add_service c640-battery-limit.service ec > "$SANDBOX/conflict.out" 2>&1
+assert_eq 1 "$?" "loaded definition rejects enabled token with failed status"
+assert_eq "[]" "$(manifest_services)" "failed status leaves no service ownership"
 
 reset_sandbox
 manifest_add_service c640-battery-limit.service ec
