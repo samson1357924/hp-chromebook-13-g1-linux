@@ -22,6 +22,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 INSTALLER="$REPO_ROOT/ec/install-ec.sh"
 
+# Keep sandbox backups private even under a group-writable login umask.
+umask 077
 SANDBOX="$(mktemp -d "${TMPDIR:-/tmp}/ec-kbd-idle-test.XXXXXX")"
 if [ -z "${SANDBOX:-}" ] || [ ! -d "$SANDBOX" ]; then
     echo "FAIL: mktemp did not create a sandbox directory (SANDBOX='${SANDBOX:-}')" >&2
@@ -117,6 +119,13 @@ mkdir -p "$SANDBOX/bin" "$SANDBOX/bin-ec" "$SANDBOX/backups" "$SANDBOX/manifest"
 cat > "$SANDBOX/bin/sudo" << 'EOF'
 #!/bin/sh
 printf 'sudo %s\n' "$*" >> "$SANDBOX/sudo.log"
+if [ "${STUB_FAIL_CLEAR:-}" = 1 ]; then
+    case "${3:-}" in
+        *"mp, comp, user, svc_name, t1, t2 ="*)
+            echo "injected failure before clearing deploy_pending" >&2
+            exit 1 ;;
+    esac
+fi
 target_user=""
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -237,6 +246,10 @@ EOF
 cat > "$SANDBOX/bin/getent" << 'EOF'
 #!/bin/sh
 if [ "${1:-}" = "passwd" ]; then
+    case "${STUB_HOME:-}" in
+        slow) sleep 7 ;;
+        mismatch) echo "alice:x:1000:1000::$SANDBOX/home:"; exit 0 ;;
+    esac
     case "${2:-}" in
         alice) printf 'alice:x:1000:1000::%s/home/alice:\n' "$SANDBOX"; exit 0 ;;
         root) printf 'root:x:0:0::%s/home/root:\n' "$SANDBOX"; exit 0 ;;
@@ -353,7 +366,7 @@ print("NORECORD")
 }
 
 manifest_services() {
-    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", [])))' \
+    python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])).get("services", []), sort_keys=True))' \
         "$SANDBOX/manifest/install-manifest.json" 2> /dev/null || echo "[]"
 }
 
@@ -675,6 +688,13 @@ if [ ! -e "$ALICE_UNIT" ]; then ok; else fail "S9: invalid-username enable creat
 if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S9: invalid-username enable creates no helper script"; fi
 
 # ---------------------------------------------------------------------------
+for fault in slow mismatch; do
+    reset_sandbox
+    STUB_HOME="$fault" DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/home.out" 2>&1
+    assert_eq "1" "$?" "S9: reject $fault home lookup"
+    if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S9: $fault home deployed script"; fi
+done
+
 # Scenario 10a: divergent seams, non-root runner preference — EUID!=0
 # selects `id -un` (alice) over get_real_user (root), so the enable
 # succeeds for alice. Pins the EUID!=0 preference: always using
@@ -780,6 +800,15 @@ if printf '%s' "$svc_json" | grep -qF 'state_unknown'; then fail "S12: known cap
 if [ -f "$ALICE_UNIT" ] && [ -f "$SCRIPT_DST" ]; then ok; else fail "S12: tracked unit+script remain installed after the enable failure"; fi
 svc_before="$(manifest_services)"
 unset STUB_FAIL_USER_VERB
+# Simulate a legacy record. Rerun must restore the missing metadata.
+python3 - "$MANIFEST_FILE" << 'PYTHON'
+import json, sys
+data = json.load(open(sys.argv[1]))
+for field in ("required_targets", "enabled_state"):
+    del data["services"][0][field]
+with open(sys.argv[1], "w") as f:
+    json.dump(data, f)
+PYTHON
 # Mutate stub service state to disabled+inactive: a broken dedup
 # recapture on rerun would now yield F/F, so the svc_json equality
 # assert below genuinely pins the first-wins T/T record.
@@ -1006,9 +1035,9 @@ cat > "$MANIFEST_FILE" << JSON
   "services": []
 }
 JSON
-CROS_MANIFEST_FAIL_CLEAR_DEPLOY_PENDING=1 DRY_RUN=0 manifest_clear_deploy_pending "ec" "" "" "$HOOK_TARGET" "" > "$SANDBOX/s14d-inject.out" 2>&1
+STUB_FAIL_CLEAR=1 DRY_RUN=0 manifest_clear_deploy_pending "ec" "" "" "$HOOK_TARGET" "" > "$SANDBOX/s14d-inject.out" 2>&1
 rc=$?
-unset CROS_MANIFEST_FAIL_CLEAR_DEPLOY_PENDING
+unset STUB_FAIL_CLEAR
 assert_eq "1" "$rc" "S14d: injection fails closed"
 hook_pending=$(
     python3 - "$MANIFEST_FILE" "$HOOK_TARGET" << 'PY'
@@ -1025,9 +1054,9 @@ assert_eq "1" "$hook_pending" "S14d: injection leaves pending marker intact"
 # ---------------------------------------------------------------------------
 reset_sandbox
 export SUDO_USER=alice
-CROS_MANIFEST_FAIL_CLEAR_DEPLOY_PENDING=1 DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable14e.out" 2>&1
+STUB_FAIL_CLEAR=1 DRY_RUN=0 enable_kbd_follow_idle > "$SANDBOX/enable14e.out" 2>&1
 rc=$?
-unset CROS_MANIFEST_FAIL_CLEAR_DEPLOY_PENDING
+unset STUB_FAIL_CLEAR
 assert_eq "1" "$rc" "S14e: marker-clear failure aborts install"
 assert_not_contains "enable --now $UNIT_NAME" "$SANDBOX/systemctl.log" "S14e: no enable --now on clear failure"
 assert_contains "injected failure before clearing deploy_pending" "$SANDBOX/enable14e.out" "S14e: reports clear failure"

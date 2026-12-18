@@ -588,3 +588,22 @@ esac
     且僅限安裝器新增者（安裝前已存在的會保留），並且
     `/etc/udev/rules.d/` 沒有其他規則仍引用 `GROUP="plugdev"` 時才移除。
     `/dev/cros_ec` 會維持 `0660` 權限直到裝置重新插拔或重新開機。
+
+### 復原中斷的鍵盤背光安裝
+
+選用服務要求帳號符合 `^[a-z_][a-z0-9_-]*$`，且家目錄最後一層名稱須與帳號相同。
+請以原帳號登入，確認 systemd 使用者管理程式可用後再復原。
+
+檔案標有 `deploy_pending` 代表部署結果尚未確認。若安裝前已有該檔案，或新建的目標仍存在，
+解除安裝會保留紀錄，單獨重試無法解決。請先核對目標與原始備份、另存本機修改並排除錯誤，
+以相同選項重跑 `./ec/install-ec.sh --enable-kbd-follow-idle`，再執行
+`./ec/install-ec.sh --uninstall`。
+
+手動復原前，請停止其他安裝程序並複製 manifest 和備份。逐一確認部署檔案與安裝器版本一致、
+既有檔案的原始備份完整、服務所屬帳號與 unit 正確後，才可從對應紀錄移除 `deploy_pending`。
+保留所有安裝前狀態欄位。若無法確認，請保留標記。
+
+未追蹤的舊版 unit 會當成既有檔案備份。解除安裝可能還原已啟用的
+`kbd-backlight-follow-idle.service`，同時移除新安裝的輔助腳本。
+請用 `systemctl --user cat kbd-backlight-follow-idle.service` 檢查 `ExecStart` 路徑。
+若腳本不存在，請還原腳本或執行 `systemctl --user disable --now kbd-backlight-follow-idle.service`。

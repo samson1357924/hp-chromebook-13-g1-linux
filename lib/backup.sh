@@ -3407,7 +3407,14 @@ if svc_name:
         if pending:
             print(f"Error: service record for {svc_name} (component {svc_comp}{user_suffix}) has pending rollback phase {pending!r}; complete the previous uninstall/rollback before reinstalling. If rollback was completed manually, repair or remove the record, then rerun.", file=sys.stderr)
             sys.exit(1)
-        # Dedup hit: first record wins.
+        # Upgrade legacy metadata without recapturing the original baseline.
+        if svc_user and svc_required_targets:
+            deps = existing_svc.get("required_targets", []) + svc_required_targets
+            existing_svc["required_targets"] = list(dict.fromkeys(deps))
+            existing_svc.setdefault("enabled_state", "enabled" if existing_svc["was_enabled"] else "disabled")
+            if service_metadata_problem(existing_svc):
+                print(f"Error: invalid legacy metadata for {svc_name}", file=sys.stderr)
+                sys.exit(1)
         print(f"Note: service record for {svc_name} (component {svc_comp}{user_suffix}) already exists; keeping the first record (first record wins) and ignoring the newly captured state.", file=sys.stderr)
     else:
         if svc_unknown == "1":
@@ -3536,7 +3543,7 @@ manifest_clear_deploy_pending() {
         return 1
     fi
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
-mp, comp, user, svc_name, t1, t2, fail_inject = sys.argv[1:8]
+mp, comp, user, svc_name, t1, t2 = sys.argv[1:7]
 targets = [t for t in (t1, t2) if t]
 data = load_for_write_or_exit(mp)
 validate_records_components_global(data, mp, 1)
@@ -3568,11 +3575,8 @@ if errors:
     sys.exit(1)
 if not changed:
     sys.exit(0)
-if fail_inject == "1":
-    print(f"Error: injected failure before clearing deploy_pending for component {comp!r}", file=sys.stderr)
-    sys.exit(1)
 save_or_exit(mp, data)
-' "$MANIFEST_FILE" "$comp" "$user" "$svc_name" "$t1" "$t2" "${CROS_MANIFEST_FAIL_CLEAR_DEPLOY_PENDING:-0}" || return 1
+' "$MANIFEST_FILE" "$comp" "$user" "$svc_name" "$t1" "$t2" || return 1
 }
 
 manifest_ec_battery_state() {
@@ -5323,22 +5327,20 @@ for svc in phased_services:
             # Per-user unit (#47): address the owner bus explicitly:
             # sudo strips XDG_RUNTIME_DIR, so set it via env for the
             # target user manager.
+            # Run the first and only UID lookup out of process. A direct
+            # NSS call in the rollback process has no time bound.
             uid = None
             try:
-                uid = pwd.getpwnam(svc_user).pw_uid
-            except KeyError:
-                try:
-                    id_result = subprocess.run(["id", "-u", svc_user], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=5)
-                except subprocess.TimeoutExpired:
-                    id_result = None
-                if id_result is not None and id_result.returncode == 0:
-                    try:
-                        uid = int(id_result.stdout.strip()) if id_result.stdout.strip().isdecimal() else None
-                    except ValueError:
-                        uid = None
+                lookup = subprocess.run(["id", "-u", svc_user], stdout=subprocess.PIPE,
+                                        stderr=subprocess.DEVNULL, timeout=5)
+                value = lookup.stdout.strip()
+                if lookup.returncode == 0 and value.isdigit() and len(value) <= 10 and int(value) < 4294967295:
+                    uid = int(value)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
             if uid is None:
-                # Neither a missing NSS result nor an id failure proves
-                # deletion. Keep the record and its dependencies retryable.
+                # Lookup failure cannot distinguish a deleted account from
+                # a transient outage. Keep its dependencies retryable.
                 print(f"  [FAILED] cannot determine UID for user {svc_user!r} for {name}; retaining service record and wants links. Restore user lookup or reconcile the account manually.", file=sys.stderr)
                 service_failures += 1
                 continue
@@ -5723,7 +5725,7 @@ for rec_index, rec in enumerate(records):
         print(f"Processing rollback for: {target} (component: {display_comp})")
         _base = os.path.basename(target.rstrip("/")) if isinstance(target, str) and target else ""
         _rec_user_key = rec_user if isinstance(rec_user, str) and rec_user else None
-        if _base and (display_comp, _rec_user_key, _base) in kept_service_units:
+        if _base and any((owner, _rec_user_key, _base) in kept_service_units for owner in owners):
             print(f"  [FAILED] {target}: matching service record for {_base} (component {display_comp}) is still pending rollback; keeping file and record for retry.", file=sys.stderr)
             remaining_records.append(rec)
             failures += 1
@@ -5770,7 +5772,7 @@ for rec_index, rec in enumerate(records):
             state = "exists" if present else "missing"
             print(
                 f"  [FAILED] {target}: deploy-pending file record has unverified deployment outcome "
-                f"(was_existing={str(bool(was_existing)).lower()}, target_{state}); leaving file untouched and keeping record for manual reconciliation.",
+                f"(was_existing={str(bool(was_existing)).lower()}, target_{state}); leaving file untouched and keeping record for manual reconciliation. Verify the file and backup, then rerun the original install with the same options before uninstalling. See docs/UNINSTALL.md.",
                 file=sys.stderr,
             )
             remaining_records.append(rec)
@@ -5915,15 +5917,14 @@ for _rr in remaining_records:
     if not isinstance(_rr, dict):
         continue
     _rt = _rr.get("target")
-    _rc = _rr.get("component")
-    if not isinstance(_rt, str) or not _rt or not isinstance(_rc, str) or not _rc:
+    if not isinstance(_rt, str) or not _rt:
         continue
     _ru = _rr.get("user")
     if not isinstance(_ru, str) or not _ru:
         _ru = None
     _base = os.path.basename(_rt.rstrip("/"))
     if _base:
-        unresolved_unit_files.add((_rc, _ru, _base))
+        unresolved_unit_files.update((owner, _ru, _base) for owner in components_owners(_rr))
 for reload_svc, reload_name, reload_prefix, reload_was_active, desired_enabled, is_user_svc in reload_candidates:
     try:
         svc_comp = reload_svc.get("component")

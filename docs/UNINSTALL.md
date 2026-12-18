@@ -856,3 +856,28 @@ by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
     `/etc/udev/rules.d/` still references `GROUP="plugdev"`. `/dev/cros_ec`
     keeps its `0660` permissions until the device is replugged or the system
     reboots.
+
+### Recovering an interrupted keyboard idle installation
+
+The opt-in service requires a username matching `^[a-z_][a-z0-9_-]*$` and a
+home directory whose final name matches that username. Log in as the same
+user and check that the user systemd manager is available.
+
+A file marked `deploy_pending` has an unconfirmed deployment. Uninstall
+keeps the record if the file existed before installation or a new target
+still exists. Retrying uninstall alone cannot resolve this. Check the target
+and original backup, save local edits, fix the reported error, then rerun
+`./ec/install-ec.sh --enable-kbd-follow-idle` with the same options before
+retrying `./ec/install-ec.sh --uninstall`.
+
+For manual recovery, stop concurrent installers and copy the manifest and
+backups first. Only remove `deploy_pending` from matching records after
+verifying each deployed file against the installer version, confirming
+any original backup is intact and checking the service belongs to that
+user and unit. Preserve all baseline fields. If unsure, keep the markers.
+
+Older untracked units are backed up as existing files. Uninstall may
+restore an enabled `kbd-backlight-follow-idle.service` while removing
+a newly installed helper. Check `systemctl --user cat kbd-backlight-follow-idle.service`
+and its `ExecStart` path. If the helper is missing, restore it or run
+`systemctl --user disable --now kbd-backlight-follow-idle.service`.
