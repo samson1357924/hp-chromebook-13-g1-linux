@@ -866,7 +866,7 @@ def verify_backup_snapshot(base, candidate):
 
     base = os.path.normpath(base)
     if (not os.path.isabs(base) or base == "/" or not candidate.startswith(base + "/")
-            or ".." in candidate.split("/")):
+            or os.path.basename(candidate) in ("", ".", "..")):
         refuse(candidate)
     # Use the same administrator model as backup_prepare_store. A reader
     # running as an ordinary user cannot vouch for that user in a root store.
@@ -883,17 +883,30 @@ def verify_backup_snapshot(base, candidate):
                 or (st.st_mode & 0o022 and not sticky)):
             refuse(cursor)
 
-    parts = os.path.relpath(candidate, base).split("/")
+    # Walk the original spelling before normalization. Legacy aliases may
+    # backtrack within a timestamp, never out of it or through a symlink.
+    parts = candidate[len(base) + 1:].split("/")
     private = False
-    for index, part in enumerate(parts[:-1]):
+    depth = 0
+    for part in parts[:-1]:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if depth <= 1:
+                refuse(candidate)
+            cursor = os.path.dirname(cursor)
+            depth -= 1
+            continue
+        depth += 1
         cursor = os.path.join(cursor, part)
         st = os.lstat(cursor)
         if not stat.S_ISDIR(st.st_mode):
             refuse(cursor)
         if not private and (st.st_uid not in trusted or st.st_mode & 0o022):
             refuse(cursor)
-        if index == 0 and not st.st_mode & 0o077:
+        if depth == 1 and not st.st_mode & 0o077:
             private = True
+    candidate = os.path.join(cursor, parts[-1])
 
     # A private timestamp protects the original metadata of the whole
     # tree. For older traversable layouts check every exposed entry,
@@ -908,6 +921,7 @@ def verify_backup_snapshot(base, candidate):
             refuse(path)
         if stat.S_ISDIR(st.st_mode):
             stack.extend(os.path.join(path, name) for name in os.listdir(path))
+    return candidate
 
 def legacy_backup_candidates(base, target):
     # glob silently treats unsearchable timestamp roots as no matches.
@@ -935,7 +949,7 @@ def legacy_backup_candidates(base, target):
             os.lstat(candidate)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        verify_backup_snapshot(base, candidate)
+        candidate = verify_backup_snapshot(base, candidate)
         # All consumers choose the same oldest confined original.
         return [candidate]
     return []
@@ -1022,11 +1036,22 @@ path_absent() {
         return 1
     fi
     if sudo -n true 2> /dev/null; then
-        # A working root probe is authoritative.
-        if sudo -n test -e "$path" 2> /dev/null || sudo -n test -L "$path" 2> /dev/null; then
-            return 1
-        fi
-        return 0
+        # A sudo or I/O failure must never look like proven absence.
+        local presence
+        presence="$(sudo -n python3 -c '
+import os, sys
+try:
+    os.lstat(sys.argv[1])
+except FileNotFoundError:
+    print("absent")
+else:
+    print("present")
+' "$path" 2> /dev/null)" || return 2
+        case "$presence" in
+            absent) return 0 ;;
+            present) return 1 ;;
+            *) return 2 ;;
+        esac
     fi
     # Without a working sudo probe, any unsearchable ancestor may still
     # hide the path; never call that absent. Proving absence of a KNOWN
@@ -1275,7 +1300,9 @@ rec = matching[0]
 if not rec.get("backup_path"):
     if rec.get("was_existing"):
         try:
-            legacy_backup_candidates(backup_base, rec["target"])
+            if not legacy_backup_candidates(backup_base, rec["target"]):
+                print("No confined legacy backup found. Restore the original before reinstalling.", file=sys.stderr)
+                sys.exit(2)
         except UnsafeBackupSnapshot:
             sys.exit(2)
         except PermissionError:
@@ -1298,7 +1325,7 @@ candidate_real = os.path.normpath(os.path.join(parent_real, base_name))
 if not candidate_real.startswith(base_real + os.sep):
     sys.exit(2)
 try:
-    verify_backup_snapshot(backup_base, stripped)
+    stripped = verify_backup_snapshot(backup_base, stripped)
 except FileNotFoundError:
     pass  # Caller distinguishes a missing recorded path from no record.
 except UnsafeBackupSnapshot:
@@ -3882,7 +3909,7 @@ def preview_find_backup(rec, target):
         if not containment_ok(recorded):
             return None
         try:
-            verify_backup_snapshot(backup_base, recorded)
+            recorded = verify_backup_snapshot(backup_base, recorded)
         except FileNotFoundError:
             return None
         return recorded
@@ -4597,7 +4624,7 @@ def find_backup(rec, target):
             print(f"  [FAILED] recorded backup {recorded_backup} is outside the backup directory {backup_base}; ignoring it and keeping record.", file=sys.stderr)
             return None
         try:
-            verify_backup_snapshot(backup_base, recorded_backup)
+            recorded_backup = verify_backup_snapshot(backup_base, recorded_backup)
         except OSError as e:
             print(f"  [FAILED] cannot verify recorded backup {recorded_backup!r} ({type(e).__name__}); keeping record.", file=sys.stderr)
             return None

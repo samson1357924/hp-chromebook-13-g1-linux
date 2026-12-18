@@ -4,6 +4,7 @@ on:
   push:
     branches: [ main, master ]
     paths:
+      - 'audio/**'
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
       - 'scripts/backup-restore.sh'
@@ -15,6 +16,7 @@ on:
   pull_request:
     branches: [ main, master ]
     paths:
+      - 'audio/**'
       - 'ec/**'
       - 'scripts/c640-ec-control.sh'
       - 'scripts/backup-restore.sh'

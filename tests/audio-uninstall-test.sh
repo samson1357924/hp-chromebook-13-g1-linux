@@ -268,6 +268,7 @@ printf 'systemctl %s XDG_RUNTIME_DIR=%s\n' "$*" "${XDG_RUNTIME_DIR:-}" >> "$CALL
 show_environment=0
 for arg in "$@"; do
     if [ "$arg" = "show-environment" ]; then
+        [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] || exit 1
         show_environment=1
         : > "$SANDBOX/show-environment-queried"
         break
@@ -1205,7 +1206,7 @@ if [ "$(id -u)" = "0" ]; then
     assert_eq "$rules_backup_uid" "$(stat -c %u "$LEGACY_RULES")" "restored legacy file carries the backup counterpart uid"
     assert_eq "$rules_backup_gid" "$(stat -c %g "$LEGACY_RULES")" "T17: restored legacy file carries the backup counterpart gid"
 else
-    ok
+    echo "SKIP: ownership assertions require root"
 fi
 assert_eq "ORIGINAL-STATE" "$(cat "$ASOUND_STATE")" "uninstall restores the pre-install asound.state"
 assert_exact_line "-I -f $ALSA_LIVE restore" "$SANDBOX/alsactl.log" "A: uninstall reapplies via alsactl -I -f <live snapshot> restore (-I always, explicit -f)"
@@ -2633,7 +2634,7 @@ export TEST_XDG_CONFIG_HOME=/etc
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/t13-bob.out" 2>&1
 t13_rc=$?
 unset TEST_REAL_USER TEST_XDG_CONFIG_HOME
-assert_eq "0" "$t13_rc" "T13 bob: deploy succeeds for TEST_REAL_USER=bob"
+assert_eq "1" "$t13_rc" "T13 bob: out-of-home XDG reports partial failure"
 assert_contains "falling back to ~/.config/wireplumber" "$WARN_LOG" "XDG /etc: out-of-home rejection is warned about (folded into T13 bob)"
 if [ ! -e "$LEGACY_CHELL_BOB" ]; then ok; else fail "T13 bob: bob legacy migrated"; fi
 assert_file_cmp "$SANDBOX/expected-alice" "$LEGACY_CHELL" "T13 bob: alice legacy untouched"
@@ -2686,10 +2687,12 @@ printf 'XDG-V\n' > "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.c
 printf 'XDG-V\n' > "$SANDBOX/expected-xdg"
 printf 'CONFIG-V\n' > "$LEGACY_CHELL"
 printf 'CONFIG-V\n' > "$SANDBOX/expected-config"
+export DBUS_SESSION_BUS_ADDRESS=wrong-session
 export TEST_XDG_CONFIG_HOME="$XDG_FAKE_HOME"
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg.out" 2>&1
 xdg_rc=$?
 unset TEST_XDG_CONFIG_HOME
+unset DBUS_SESSION_BUS_ADDRESS
 assert_eq "0" "$xdg_rc" "XDG: deploy succeeds with an in-home XDG_CONFIG_HOME"
 if [ -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG: systemctl --user show-environment stub path was queried (stub touched the marker file)"; fi
 assert_call_present "systemctl --user show-environment" "XDG: show-environment queried through the sudo stub (CALL_LOG)"
@@ -2714,6 +2717,12 @@ if grep -qF "Could not determine" "$WARN_LOG"; then fail "XDG unset: no fallback
 if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG unset: ~/.config legacy file migrated"; fi
 assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG unset: ~/.config record carries user=alice"
 
+reset_sandbox
+export TEST_XDG_CONFIG_HOME=relative
+DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-relative.out" 2>&1
+assert_eq "1" "$?" "XDG relative: fallback reports partial failure"
+unset TEST_XDG_CONFIG_HOME
+
 # Scenario XDG runtime-absent: the strict uid/runtime gating skips
 # the query entirely — fallback to ~/.config WITH a warning, and
 # the show-environment marker is never touched.
@@ -2724,7 +2733,7 @@ printf 'CONFIG-V\n' > "$SANDBOX/expected-config"
 rm -rf "$CROS_RUNTIME_DIR_BASE/1000"
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-noruntime.out" 2>&1
 xdg_noruntime_rc=$?
-assert_eq "0" "$xdg_noruntime_rc" "XDG runtime-absent: deploy still succeeds via the ~/.config fallback"
+assert_eq "1" "$xdg_noruntime_rc" "XDG runtime-absent: fallback reports partial failure"
 if [ ! -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG runtime-absent: show-environment not queried when the runtime dir is absent (strict gating)"; fi
 assert_contains "Could not determine" "$WARN_LOG" "XDG runtime-absent: fallback is warned about"
 if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG runtime-absent: ~/.config legacy file migrated via fallback"; fi
@@ -5289,6 +5298,11 @@ fi
 # Wiring: snapshot/restore calls stay in the right order in the CLI paths
 # Exercise the CLI dispatcher with a separate open file description holding
 # the private lock. Distinct exit codes identify the first operation reached.
+(
+    uninstall_audio() { return 0; }
+    main --uninstall && main --uninstall
+)
+assert_eq 0 "$?" "Sourced main releases the lock before returning"
 reset_sandbox
 run_locked_cli() (
     check_avs_modules_local() { exit 41; }
@@ -5373,18 +5387,29 @@ printf 'RESTART-ORIGINAL\n' > "$restart_backup"
 cat > "$MANIFEST_FILE" << SEED_EOF
 {"version":"2.0","records":[{"target":"$LEGACY_CHELL","component":"audio","components":["audio"],"user":"alice","was_existing":true,"removed":true,"backup_path":"$restart_backup"}],"services":[],"groups":[]}
 SEED_EOF
+printf '%s\n' configured alsa_output.test-analog-stereo > "$SIDECAR"
+write_wpctl_default_fixtures "63" "alsa_output.test-analog-stereo" "OldSink"
+seed_wpctl_configured_state "1000" "alsa_output.test-ssm4567" "" ""
 TEST_REAL_USER=bob SYSTEMCTL_FAIL=1 DRY_RUN=0 uninstall_audio > "$SANDBOX/r6-restart-fail.out" 2>&1
 assert_eq "1" "$?" "R6-3 failed owner restart reports incomplete recovery"
 assert_eq "0" "$(manifest_count)" "R6-3 file record may be consumed after successful file rollback"
 assert_eq "RESTART-ORIGINAL" "$(cat "$LEGACY_CHELL")" "R6-3 original override restored before restart attempt"
 assert_eq "alice" "$(pending_override_owners)" "R6-3 failed restart retains durable owner marker"
 assert_contains "restart remains pending for retry" "$WARN_LOG" "R6-3 failure explains durable retry"
+assert_no_call "wpctl set-default" "R7 pending restart defers policy"
+if [ -f "$SIDECAR" ]; then ok; else fail "R7 pending owner keeps policy"; fi
+rm -f "$MANIFEST_FILE"
+TEST_REAL_USER=bob SYSTEMCTL_FAIL=1 DRY_RUN=0 uninstall_audio > "$SANDBOX/r7-no-manifest.out" 2>&1
+assert_eq "1" "$?" "R7 unavailable restart without manifest still fails"
+if [ -f "$SIDECAR" ]; then ok; else fail "R7 manifest-free recovery keeps policy"; fi
 : > "$CALL_LOG"
 TEST_REAL_USER=bob DRY_RUN=0 uninstall_audio > "$SANDBOX/r6-restart-retry.out" 2>&1
 assert_eq "0" "$?" "R6-3 retry succeeds after session restart recovers"
 assert_eq "1" "$(restart_count 1000)" "R6-3 retry restarted the retained owner"
 assert_eq "0" "$(restart_count 1001)" "R6-3 retry never substitutes the invoker's session"
 assert_eq "" "$(pending_override_owners)" "R6-3 successful restart clears only the owner's marker"
+assert_exact_line "set-default 63" "$SANDBOX/wpctl.log" "R7 successful retry restores policy"
+if [ ! -e "$SIDECAR" ]; then ok; else fail "R7 restored policy clears sidecar"; fi
 
 # ---------------------------------------------------------------------------
 assert_eq "ok" "$(
