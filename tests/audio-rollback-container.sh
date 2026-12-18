@@ -2593,6 +2593,25 @@ test_backup_store_integrity_ancestors() {
     local timestamp_dir
     timestamp_dir="$(dirname "$(dirname "$backup_alice_dir")")"
     assert_eq "0:700" "$(stat -c %u:%a "$timestamp_dir")" "case140 user snapshot has a root-private boundary"
+    # Simulate an upgrade with an exposed, user-owned original. Reinstall
+    # and rollback must both refuse it until the administrator verifies
+    # the original and protects the dedicated timestamp directory.
+    chmod 0755 "$timestamp_dir"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before-upgrade"
+    if ! sudo -u alice test -w "$rec_backup"; then fail "case140 old layout must expose the saved override to alice"; fi
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/upgrade.out" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" audio 0 alice
+    ' "$owned_file")"
+    assert_eq 1 "$rc" "case140 first-wins refuses an exposed backup"
+    assert_contains "Unsafe backup snapshot" "$(cat "$sandbox/upgrade.out")" "case140 identifies the unsafe upgrade"
+    if cmp -s "$sandbox/before-upgrade" "$sandbox/manifest/install-manifest.json"; then ok; else fail "case140 failed upgrade rewrote manifest"; fi
+    assert_eq "OWNED-ORIGINAL" "$(cat "$rec_backup")" "case140 verify trusted original before migration"
+    chmod 0700 "$timestamp_dir"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" audio 0 alice
+    ' "$owned_file"
     assert_eq "$alice_uid" "$(sudo -u alice id -u)" "case140 probe runs as unprivileged alice"
     if ! sudo -u alice test -x "$sandbox/backups"; then
         fail "case140 probe cannot reach the backup base"
@@ -2798,6 +2817,14 @@ json.dump(d, open(mp, "w"), indent=2)
 EOF
     assert_eq "ABSENT" "$(manifest_ancestor_entry "$sandbox" "$target" "/home/alice/.config")" "case140 legacy leg: hand-seeded record carries no ancestors field"
     printf 'CUSTOM\n' | sudo tee "$target" > /dev/null
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/unsafe-legacy.out" '
+        source "$1/lib/backup.sh"
+        rollback_component audio
+    ')"
+    assert_eq 1 "$rc" "case140 unsafe legacy ancestors prevent rollback"
+    assert_eq "CUSTOM" "$(cat "$target")" "case140 unsafe legacy snapshot leaves the live file intact"
+    assert_eq "OWNED-ORIGINAL" "$(cat "$legacy_backup")" "case140 verify trusted legacy content before migration"
+    chmod 0700 "$sandbox/backups/manual"
     sudo rm -rf /home/alice/.config
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
@@ -2903,6 +2930,13 @@ for r in json.load(open(mp)).get("records", []):
 print(False)
 ' "$sandbox/manifest/install-manifest.json" "$norm_target")"
     assert_eq "True" "$norm_check" "case140 normpath: manifest ancestor entries contain no //, /./ or /../ segments"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before-reuse"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/reuse.out" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$3" audio 0 alice
+    ' "$norm_target")"
+    assert_eq 0 "$rc" "case140 normpath: first-wins can verify and reuse the stored copy"
+    if cmp -s "$sandbox/before-reuse" "$sandbox/manifest/install-manifest.json"; then ok; else fail "case140 normpath: reuse replaced the original record"; fi
     _r35_cleanup_fixture
 
     if [ "$TEST_CREATED_CROS48GRP" = "1" ]; then
@@ -2910,6 +2944,57 @@ print(False)
         TEST_CREATED_CROS48GRP=0
     fi
 }
+
+# Use real credentials in this disposable container. Only the test driver
+# is readable by alice; the original and saved ALSA file are root-private.
+test_private_alsa_probes() {
+    make_test_sandbox
+    local sandbox="$LAST_TEST_SANDBOX" result
+    id alice > /dev/null
+    chmod 755 "$sandbox"
+    mkdir -m 700 "$sandbox/alsa" "$sandbox/backups/private"
+    mkdir "$sandbox/audio" "$sandbox/lib"
+    cp "$REPO_ROOT/audio/install-audio.sh" "$sandbox/audio/"
+    cp "$REPO_ROOT"/lib/*.sh "$sandbox/lib/"
+    : > "$sandbox/alsa/asound.state"
+    printf 'original\n' > "$sandbox/backups/private/original"
+    cat > "$sandbox/probe" << 'EOF'
+#!/usr/bin/env bash
+set -e
+cd "$(dirname "$0")"
+export LOG_FILE=/dev/null CROS_ENABLEMENT_MANIFEST_DIR="$PWD/manifest" CROS_ENABLEMENT_BACKUP_DIR="$PWD/backups" CROS_ASOUND_STATE_FILE="$PWD/alsa/asound.state"
+# shellcheck source=audio/install-audio.sh
+source "$PWD/audio/install-audio.sh"
+case "$1" in
+    prepare)
+        alsa_journal_source prepare persisted true unavailable "$BACKUP_BASE_DIR/private/original" > "$(alsa_reapply_pending_path)"
+        ;;
+    invalid)
+        test "$EUID" = 0
+        if snapshot_asound_state; then exit 1; fi
+        ;;
+    preview)
+        DRY_RUN=1 uninstall_audio
+        ;;
+esac
+EOF
+    if sudo -u alice test -e "$sandbox/alsa/asound.state"; then
+        fail "private ALSA source unexpectedly accessible to alice"
+    else
+        ok
+    fi
+    bash "$sandbox/probe" invalid > "$sandbox/invalid.log" 2>&1
+    bash "$sandbox/probe" prepare
+    bash "$sandbox/probe" preview > "$sandbox/verified.log" 2>&1
+    assert_contains "Unsupported ALSA baseline" "$(cat "$sandbox/invalid.log")" "private empty source refused before recording"
+    if [ ! -e "$sandbox/manifest/install-manifest.json" ]; then ok; else fail "invalid ALSA baseline created a record"; fi
+    assert_contains "Would run alsactl -I -f $sandbox/backups/private/original" "$(cat "$sandbox/verified.log")" "privileged private journal preview"
+    result="$(sudo -u alice bash "$sandbox/probe" preview 2>&1)"
+    assert_contains "indeterminate" "$result" "unavailable credentials leave journal status unknown"
+    if [ -s "$sandbox/backups/alsa-reapply-pending" ]; then ok; else fail "preview consumed ALSA marker"; fi
+}
+
+test_private_alsa_probes
 
 test_user_scoped_records
 test_user_malformed

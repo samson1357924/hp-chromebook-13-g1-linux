@@ -609,7 +609,13 @@ Uninstall restores, for the records tracked in the manifest:
   bare form — regardless of whether the currently configured sink
   still exists. Before restoring it, uninstall restarts
   PipeWire/WirePlumber in each sidecar owner's session (see the
-  `wpctl` limit below). Friendly descriptions are never used as
+  `wpctl` limit below). For every recorded override owner, uninstall
+  keeps a durable `audio-restart-<user>.pending` marker in the backup
+  directory until that user's restart succeeds or the user's runtime
+  directory is confirmed absent. A failed restart or an unresolvable
+  owner leaves the marker and makes uninstall report incomplete recovery;
+  repair the user's session or account lookup and rerun `--uninstall`.
+  Friendly descriptions are never used as
   identity. Legacy pre-upgrade sidecars restore by node name when they
   carry one; id-only legacy sidecars fail closed (the stored
   session-scoped id is never reused) and are kept for manual recovery
@@ -707,16 +713,21 @@ Limits and best-effort steps:
   from editing the saved copy while `cp -a` preserves its owner, group and
   mode for restoration. The installer reads the backup as root and compares
   its digest with the live override as the session user before removal.
-  Existing backups keep their previous permissions. Each new record stores its source
+  Each new record stores its source
   ancestors' `uid`/`gid`/`mode` as metadata, and parent directories
   recreated during restore get that recorded owner, group, and mode;
   pre-existing parents are never touched. Legacy records written before
   this metadata existed fall back to the backup counterpart's owner for
-  recreated parents (their modes are not restored). Backups taken by
-  old code may still sit under user-owned backup ancestors; once no
-  legacy records remain, an admin may reclaim the store with
-  `sudo chown -R root /var/backups/cros-enablement` (or the configured
-  `CROS_ENABLEMENT_BACKUP_DIR`).
+  recreated parents (their modes are not restored).
+* **Upgrading older snapshots.** Reinstall and rollback refuse exposed
+  user-owned or writable originals and unsafe backup ancestors. Preparing
+  the store cannot establish whether an existing copy was edited. Stop
+  other writers, verify the snapshot against a trusted original and check
+  that the store and dedicated timestamp directory are real, root-owned
+  directories with no writable path components for other users. Protect
+  that timestamp directory alone with `sudo chmod 0700 -- /path/to/timestamp`,
+  then retry. Leave saved entries and their ownership intact. If the path
+  or contents cannot be verified, recover the snapshot from trusted media.
 * **Audio CLI access**. The invoking account needs read and search
   permissions on the backup directory and search access through its
   parents to discover recovery files. The CLI uses sudo to hold a private
