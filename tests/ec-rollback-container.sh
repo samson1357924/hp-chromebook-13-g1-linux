@@ -937,8 +937,7 @@ print("%d:%s" % (len(svcs), ",".join(users)))
 # ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
-# 112. ghost user service record (#70 Phase 2): pwd KeyError AND the id
-#     fallback fails. Unrelated files still converge while the user
+# 112. ghost user service record (#70 Phase 2): UID resolution fails. Unrelated files still converge while the user
 #     service baseline remains available across retries.
 test_user_service_ghost_user() {
     local sandbox="/tmp/rollback-test-usersvc-ghost"
@@ -1364,6 +1363,37 @@ test_user_service_exact_uid_rollback() {
     assert_eq "ORIGINAL" "$(cat "$target")" "exact uid rollback: existing unit file restored"
     assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "exact uid rollback: service record dropped"
     assert_eq "0" "$(manifest_record_count "$sandbox")" "exact uid rollback: file record dropped"
+    rm -rf "$sandbox"
+}
+
+test_user_service_bounded_uid_lookup() {
+    # root is known to NSS, so any initial in-process lookup would bypass
+    # both injected failures. No user manager may be contacted in either case.
+    local sandbox rc fault
+    sandbox="$(mktemp -d /tmp/rollback-test-uid.XXXXXX)"
+    mkdir -p "$sandbox/manifest" "$sandbox/backups"
+    write_user_service_stubs "$sandbox"
+    printf '%s\n' '{"records":[],"services":[{"name":"uid-check.service","component":"demo","user":"root","was_enabled":false,"was_active":false}]}' > "$sandbox/manifest/install-manifest.json"
+    for fault in timeout unavailable; do
+        if [ "$fault" = timeout ]; then
+            # Without a timeout this would succeed and consume the record.
+            printf '%s\n' '#!/usr/bin/env python3' 'import time' 'time.sleep(8)' 'print(0)' > "$sandbox/stub/id"
+        else
+            # Hide the system id only inside the Python rollback process.
+            # An invalid executable alone would allow a PATH fallback.
+            printf '#!/bin/sh\nPATH=/nonexistent exec "%s" "$@"\n' "$(command -v python3)" > "$sandbox/stub/python3"
+            chmod +x "$sandbox/stub/python3"
+        fi
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" STUB_SYSTEMCTL_LOG="$2/systemctl.log"
+            source "$1/lib/backup.sh"
+            rollback_component demo
+        ')"
+        assert_eq 1 "$rc" "UID resolver $fault fails rollback"
+        assert_contains "cannot determine UID" "$(cat "$sandbox/out.txt")" "UID resolver $fault is retryable"
+        assert_eq 1 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox/manifest/install-manifest.json")" "UID resolver $fault preserves the service"
+        if [ ! -s "$sandbox/systemctl.log" ]; then ok; else fail "UID resolver $fault contacted a user manager"; fi
+    done
     rm -rf "$sandbox"
 }
 
@@ -2518,6 +2548,7 @@ test_user_service_bool_validation
 test_user_service_wants_cleanup
 test_user_service_daemon_reload
 test_user_service_rollback_mixed
+test_user_service_bounded_uid_lookup
 test_user_service_exact_uid_rollback
 test_user_service_action_failure
 test_user_service_bus_down_rerun
@@ -3184,6 +3215,24 @@ JSON
     assert_eq "1" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records",[])))' "$sandbox/manifest/install-manifest.json")" "system cat ambiguous loadstate: file record kept"
 }
 
+test_pending_shared_unit_all_owners() {
+    local sandbox target rc
+    sandbox="$(mktemp -d /tmp/rollback-test-shared-unit.XXXXXX)"
+    mkdir -p "$sandbox/manifest" "$sandbox/stub"
+    target="$sandbox/demo.service"
+    echo installed > "$target"
+    cat > "$sandbox/manifest/install-manifest.json" << JSON
+{"version":"2.0","records":[{"target":"$target","component":"other","components":["other","demo"],"was_existing":false,"backup_path":""}],"services":[{"name":"demo.service","component":"demo","was_enabled":false,"was_active":false,"enabled_state":"disabled","deploy_pending":true}],"groups":[]}
+JSON
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component all
+    ')"
+    assert_eq "1" "$rc" "pending shared unit: rollback all fails closed"
+    if [ -f "$target" ]; then ok; else fail "pending shared unit: file retained"; fi
+    assert_eq "1" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox/manifest/install-manifest.json")" "pending shared unit: service retained"
+}
+
 test_deploy_pending_reconciliation_b3() {
     local sandbox target backup rc
     sandbox="$(mktemp -d /tmp/rollback-test-b3.XXXXXX)"
@@ -3264,6 +3313,7 @@ EOF
     assert_eq "0" "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(len(d.get("records",[])))' "$sandbox3/manifest/install-manifest.json")" "B3 pending new file already gone: record dropped"
 }
 
+test_pending_shared_unit_all_owners
 test_deploy_pending_reconciliation_b3
 test_manifest_add_service_absent_baseline
 test_system_service_verified_absent_converges

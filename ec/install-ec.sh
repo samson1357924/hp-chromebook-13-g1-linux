@@ -1745,7 +1745,7 @@ enable_kbd_follow_idle() {
     # Prefer the invoking user over any SUDO_USER-derived resolution
     # when not already root; via sudo (EUID=0) keep get_real_user.
     if [ "$EUID" -ne 0 ]; then
-        real_user="$(id -un)"
+        real_user="$(timeout -k 2s 5s id -un)" || real_user=""
     else
         real_user="$(get_real_user)"
     fi
@@ -1754,17 +1754,22 @@ enable_kbd_follow_idle() {
         return 1
     fi
     if ! [[ "$real_user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
-        log_error "Invalid username '$real_user' for kbd-follow-idle user service; refusing to enable it."
+        log_error "Invalid username '$real_user' for kbd-follow-idle user service; expected ^[a-z_][a-z0-9_-]*$."
         return 1
     fi
-    if ! id -u "$real_user" > /dev/null 2>&1; then
-        log_error "User '$real_user' does not exist; cannot enable kbd-follow-idle."
+    if ! timeout -k 2s 5s id -u "$real_user" > /dev/null 2>&1; then
+        log_error "User '$real_user' lookup failed or timed out; cannot enable kbd-follow-idle."
         return 1
     fi
     local user_home
-    user_home="$(getent passwd "$real_user" | cut -d: -f6)"
+    user_home="$(timeout -k 2s 5s getent passwd "$real_user")" || user_home=""
+    user_home="$(cut -d: -f6 <<< "$user_home")"
     if [ -z "$user_home" ] || [ ! -d "$user_home" ]; then
-        log_error "Home for '$real_user' not found; cannot enable kbd-follow-idle."
+        log_error "Home lookup failed or timed out for '$real_user'; cannot enable kbd-follow-idle."
+        return 1
+    fi
+    if [ "${user_home##*/}" != "$real_user" ]; then
+        log_error "Unsupported home for '$real_user': final directory name must match the username."
         return 1
     fi
     local user_systemd_dir="$user_home/.config/systemd/user"
@@ -1844,7 +1849,7 @@ enable_kbd_follow_idle() {
     # scrub any inherited DBUS_SESSION_BUS_ADDRESS so it cannot
     # point at the caller's bus instead.
     local real_uid
-    real_uid="$(id -u "$real_user" 2> /dev/null)" || real_uid=""
+    real_uid="$(timeout -k 2s 5s id -u "$real_user" 2> /dev/null)" || real_uid=""
     if ! [[ "$real_uid" =~ ^[0-9]+$ ]]; then
         log_error "Cannot determine UID for '$real_user'; cannot enable $unit_name. Tracked files remain in place. A rerun preserves the original rollback baseline."
         return 1

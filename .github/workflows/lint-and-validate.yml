@@ -117,6 +117,11 @@ jobs:
       - name: Run Bot Unit Tests
         run: PYTHONPATH=github_bot/src python3 -m unittest discover -s github_bot/tests -v
 
+      - name: Run Graphics Installed-Layout Test
+        run: bash tests/graphics-installed-test.sh
+      - name: Run graphics regeneration test
+        run: bash tests/graphics-regen-test.sh
+
   hardware-configs:
     name: Validate hwdb, udev & keyd
     runs-on: ubuntu-latest

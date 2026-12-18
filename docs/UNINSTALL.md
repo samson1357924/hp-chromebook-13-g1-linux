@@ -550,7 +550,7 @@ install changes (and that uninstall therefore has to restore) is:
   `wireplumber/wireplumber.conf.d/` in `~/.config`, or that user's
   `$XDG_CONFIG_HOME` equivalent when set). `$XDG_CONFIG_HOME` is honored
   only when queryable from the real user's session and inside their home
-  (otherwise a `~/.config` fallback with a warning); uninstall restores by
+  (otherwise a `~/.config` fallback with a warning and a nonzero exit status); uninstall restores by
   the record's owner. If the backup or manifest record fails, the legacy
   file is left in place instead of being removed. Install commits
   `removed=false` together with the baseline backup record, before the
@@ -563,7 +563,7 @@ install changes (and that uninstall therefore has to restore) is:
   an absent file with no usable backup fails loudly with the record
   kept for manual recovery.
 * **ALSA mixer state**: before install changes any mixer state, it captures
-  BOTH the persisted baseline and the live controls. The persisted
+  BOTH the persisted baseline and the live controls. Existing baselines must be nonempty regular files. Inspect and move aside any empty file before installing. The persisted
   `/var/lib/alsa/asound.state` snapshot is required; if the file did not
   exist before install, the record notes that, and uninstall removes the
   file that `alsactl` created. The live controls are captured best-effort
@@ -609,7 +609,15 @@ Uninstall restores, for the records tracked in the manifest:
   bare form — regardless of whether the currently configured sink
   still exists. Before restoring it, uninstall restarts
   PipeWire/WirePlumber in each sidecar owner's session (see the
-  `wpctl` limit below). Friendly descriptions are never used as
+  `wpctl` limit below). For every recorded override owner, uninstall
+  keeps a durable `audio-restart-<user>.pending` marker in the backup
+  directory until that user's restart succeeds or the user's runtime
+  directory is confirmed absent. A failed restart or an unresolvable
+  owner leaves the marker and makes uninstall report incomplete recovery.
+  While the marker remains, uninstall defers that owner’s policy restore
+  and retains their wpctl snapshot.
+  Repair the user's session or account lookup and rerun `--uninstall`.
+  Friendly descriptions are never used as
   identity. Legacy pre-upgrade sidecars restore by node name when they
   carry one; id-only legacy sidecars fail closed (the stored
   session-scoped id is never reused) and are kept for manual recovery
@@ -701,22 +709,27 @@ Limits and best-effort steps:
 * **Ownership (brief)**: restored files keep their original owner/group,
   including non-primary groups and intentional root ownership (entry
   modes themselves are preserved via the backup). Only administrators can write to
-  the backup store and its staging directories. This protects directory
+  the backup store and its staging directories. When running with sudo, the store and each parent must be root-owned and must deny group and other writes. A path under a regular user’s home fails this check. This protects directory
   entries from replacement. All new snapshots use root-owned
   timestamp directories with mode `0700`. This prevents the original user
   from editing the saved copy while `cp -a` preserves its owner, group and
   mode for restoration. The installer reads the backup as root and compares
   its digest with the live override as the session user before removal.
-  Existing backups keep their previous permissions. Each new record stores its source
+  Each new record stores its source
   ancestors' `uid`/`gid`/`mode` as metadata, and parent directories
   recreated during restore get that recorded owner, group, and mode;
   pre-existing parents are never touched. Legacy records written before
   this metadata existed fall back to the backup counterpart's owner for
-  recreated parents (their modes are not restored). Backups taken by
-  old code may still sit under user-owned backup ancestors; once no
-  legacy records remain, an admin may reclaim the store with
-  `sudo chown -R root /var/backups/cros-enablement` (or the configured
-  `CROS_ENABLEMENT_BACKUP_DIR`).
+  recreated parents (their modes are not restored).
+* **Upgrading older snapshots.** Reinstall and rollback refuse exposed
+  user-owned or writable originals and unsafe backup ancestors. Preparing
+  the store cannot establish whether an existing copy was edited. Stop
+  other writers, verify the snapshot against a trusted original and check
+  that the store and dedicated timestamp directory are real, root-owned
+  directories with no writable path components for other users. Protect
+  that timestamp directory alone with `sudo chmod 0700 -- /path/to/timestamp`,
+  then retry. Leave saved entries and their ownership intact. If the path
+  or contents cannot be verified, recover the snapshot from trusted media.
 * **Audio CLI access**. The invoking account needs read and search
   permissions on the backup directory and search access through its
   parents to discover recovery files. The CLI uses sudo to hold a private
@@ -915,3 +928,28 @@ by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
     kept) and no other rule in `/etc/udev/rules.d/` still references
     `GROUP="plugdev"`. `/dev/cros_ec` keeps its `0660` permissions until the
     device is replugged or the system reboots.
+
+### Recovering an interrupted keyboard idle installation
+
+The opt-in service requires a username matching `^[a-z_][a-z0-9_-]*$` and a
+home directory whose final name matches that username. Log in as the same
+user and check that the user systemd manager is available.
+
+A file marked `deploy_pending` has an unconfirmed deployment. Uninstall
+keeps the record if the file existed before installation or a new target
+still exists. Retrying uninstall alone cannot resolve this. Check the target
+and original backup, save local edits, fix the reported error, then rerun
+`./ec/install-ec.sh --enable-kbd-follow-idle` with the same options before
+retrying `./ec/install-ec.sh --uninstall`.
+
+For manual recovery, stop concurrent installers and copy the manifest and
+backups first. Only remove `deploy_pending` from matching records after
+verifying each deployed file against the installer version, confirming
+any original backup is intact and checking the service belongs to that
+user and unit. Preserve all baseline fields. If unsure, keep the markers.
+
+Older untracked units are backed up as existing files. Uninstall may
+restore an enabled `kbd-backlight-follow-idle.service` while removing
+a newly installed helper. Check `systemctl --user cat kbd-backlight-follow-idle.service`
+and its `ExecStart` path. If the helper is missing, restore it or run
+`systemctl --user disable --now kbd-backlight-follow-idle.service`.
