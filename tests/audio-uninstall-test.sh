@@ -193,6 +193,7 @@ cmd="${1:-}"
 case "$cmd" in
     sync)
         if [ -n "${FAIL_SYNC_PATH:-}" ] && [ "${3:-}" = "$FAIL_SYNC_PATH" ]; then exit 1; fi
+        if [ "${FAIL_SYNC_FS:-}" = 1 ] && [ "${2:-}" = -f ]; then exit 1; fi
         ;;
     cp)
         if [ -n "${SUDO_CP_FAIL:-}" ]; then
@@ -962,6 +963,68 @@ printf 'INSTALLED\n' > "$LEGACY_CHELL"
 assert_success rollback_component audio
 if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "installed user file not removed"; fi
 assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "successful retry releases removal record"
+
+# Recovery diagnostics: malformed restart markers must not silently clear
+# the obligation or allow a policy change, even without a manifest.
+for marker_type in file symlink; do
+    reset_sandbox
+    restart_marker="$BACKUP_BASE_DIR/audio-restart-alice.pending"
+    if [ "$marker_type" = file ]; then
+        printf 'unexpected\n' > "$restart_marker"
+    else
+        ln -s missing "$restart_marker"
+        printf '%s\n' configured alsa_output.test-analog-stereo > "$SIDECAR"
+    fi
+    uninstall_audio > "$SANDBOX/invalid-marker.out" 2>&1
+    assert_eq 1 "$?" "$marker_type marker: incomplete uninstall"
+    assert_contains "recreate an empty marker directory" "$WARN_LOG" "$marker_type marker: manual recovery guidance"
+    assert_eq alice "$(pending_override_owners)" "$marker_type marker: retained for inspection"
+    assert_no_call "set-default" "$marker_type marker: no policy change"
+    assert_no_call "systemctl --user restart" "$marker_type marker: no restart"
+done
+
+if ((EUID != 0)); then
+    reset_sandbox
+    mkdir "$BACKUP_BASE_DIR/audio-restart-alice.pending"
+    chmod 000 "$BACKUP_BASE_DIR"
+    uninstall_audio > "$SANDBOX/hidden-marker.out" 2>&1
+    hidden_marker_rc=$?
+    chmod 755 "$BACKUP_BASE_DIR"
+    assert_eq 1 "$hidden_marker_rc" "hidden marker directory blocks sourced uninstall"
+    assert_contains "Cannot enumerate recovery markers" "$WARN_LOG" "hidden marker access guidance"
+    assert_eq alice "$(pending_override_owners)" "hidden marker retained"
+fi
+
+# A directory visible to this process is insufficient without a successful
+# privileged lstat. An inconclusive probe must retain the obligation.
+reset_sandbox
+restart_marker="$BACKUP_BASE_DIR/audio-restart-alice.pending"
+mkdir "$restart_marker"
+(
+    audio_read_probe() { return 2; }
+    restart_pw_for_users alice
+)
+assert_eq 1 "$?" "unknown restart marker blocks session work"
+assert_contains "Cannot verify restart marker" "$WARN_LOG" "unknown marker explains access recovery"
+assert_no_call "systemctl --user restart" "unknown marker defers restart"
+assert_success test -d "$restart_marker"
+assert_success clear_override_restart_owner alice
+assert_call_present "os.lstat(sys.argv[1]).st_mode" "marker type verified by privileged lstat before clearing"
+
+reset_sandbox
+printf 'BASELINE\n' > "$ASOUND_STATE"
+FAIL_SYNC_FS=1 snapshot_asound_state > "$SANDBOX/fs-sync.out" 2>&1
+assert_eq 1 "$?" "failed snapshot filesystem sync blocks install"
+assert_contains "Verify the original against a trusted copy" "$SANDBOX/fs-sync.out" "filesystem sync error explains recovery"
+assert_eq BASELINE "$(cat "$ASOUND_STATE")" "sync error leaves ALSA baseline intact"
+
+# Simulate a candidate vanishing between enumeration and the final lstat.
+printf '{"records":[{"target":"%s","component":"audio","was_existing":true}]}\n' "$ASOUND_STATE" > "$MANIFEST_FILE"
+vanished_evidence="$(
+    _MANIFEST_PY_HELPERS+=$'\ndef legacy_backup_candidates(base, target):\n    return [os.path.join(base, "vanished")]\n'
+    manifest_asound_tolerant_evidence "$ASOUND_STATE"
+)"
+assert_eq $'true\ntrue' "$vanished_evidence" "vanished backup preserves ownership evidence without a replay path"
 
 # Canonical aliases must agree with the rollback manifest key.
 reset_sandbox
@@ -2688,16 +2751,16 @@ printf 'BOB-V\n' > "$LEGACY_CHELL_BOB"
 printf 'BOB-V\n' > "$SANDBOX/expected-bob"
 export TEST_REAL_USER=bob
 # Folded in (XDG /etc): an out-of-home XDG_CONFIG_HOME is rejected
-# and bob's ~/.config is migrated via the fallback, with a warning.
+# and neither user's default directory is changed.
 export TEST_XDG_CONFIG_HOME=/etc
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/t13-bob.out" 2>&1
 t13_rc=$?
 unset TEST_REAL_USER TEST_XDG_CONFIG_HOME
 assert_eq "1" "$t13_rc" "T13 bob: out-of-home XDG reports partial failure"
-assert_contains "falling back to ~/.config/wireplumber" "$WARN_LOG" "XDG /etc: out-of-home rejection is warned about (folded into T13 bob)"
-if [ ! -e "$LEGACY_CHELL_BOB" ]; then ok; else fail "T13 bob: bob legacy migrated"; fi
+assert_contains "Leaving per-user overrides untouched" "$WARN_LOG" "XDG /etc: out-of-home rejection is warned about (folded into T13 bob)"
+assert_file_cmp "$SANDBOX/expected-bob" "$LEGACY_CHELL_BOB" "T13 bob: bob legacy untouched"
 assert_file_cmp "$SANDBOX/expected-alice" "$LEGACY_CHELL" "T13 bob: alice legacy untouched"
-assert_eq "bob" "$(manifest_field "$LEGACY_CHELL_BOB" user)" "T13 bob: bob record carries user=bob"
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL_BOB" user)" "T13 bob: no guessed record"
 assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "T13 bob: no alice record created"
 # One getent assert documenting the stub passwd format the deploy
 # code parses (field 6 = home); bob/ghost variants added no coverage
@@ -2777,9 +2840,13 @@ if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG unset: ~/.config legacy fil
 assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG unset: ~/.config record carries user=alice"
 
 reset_sandbox
+mkdir -p "$LEGACY_DIR"
+printf 'CONFIG-V\n' > "$LEGACY_CHELL"
 export TEST_XDG_CONFIG_HOME=relative
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-relative.out" 2>&1
-assert_eq "1" "$?" "XDG relative: fallback reports partial failure"
+assert_eq "1" "$?" "XDG relative: reports partial failure"
+assert_eq "CONFIG-V" "$(cat "$LEGACY_CHELL")" "XDG relative: default file untouched"
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "XDG relative: no guessed record"
 unset TEST_XDG_CONFIG_HOME
 
 # Scenario XDG runtime-absent: the strict uid/runtime gating skips
@@ -2800,8 +2867,7 @@ assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "offline override 
 
 # Scenario XDG systemctl-fail: the show-environment query itself fails
 # (SYSTEMCTL_FAIL=1) — the stub touches the marker on attempt before
-# failing, so the query was attempted — falling back to ~/.config
-# with a warning; the custom XDG file is NOT migrated.
+# failing. Both possible configuration locations must remain intact.
 reset_sandbox
 XDG_FAKE_HOME="$FAKE_HOME/xdg-config"
 mkdir -p "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d" "$LEGACY_DIR"
@@ -2816,10 +2882,10 @@ xdg_sysfail_rc=$?
 unset TEST_XDG_CONFIG_HOME SYSTEMCTL_FAIL
 assert_eq "1" "$xdg_sysfail_rc" "XDG systemctl-fail: deploy reports partial failure when show-environment fails"
 if [ -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG systemctl-fail: show-environment was queried (stub touched the marker file on attempt, before failing)"; fi
-assert_contains "falling back" "$WARN_LOG" "XDG systemctl-fail: fallback after failed query is warned about"
-if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG systemctl-fail: ~/.config legacy file migrated via fallback"; fi
+assert_contains "Leaving per-user overrides untouched" "$WARN_LOG" "XDG systemctl-fail: deferred migration explained"
+assert_file_cmp "$SANDBOX/expected-config" "$LEGACY_CHELL" "XDG systemctl-fail: default override preserved"
 assert_file_cmp "$SANDBOX/expected-xdg" "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" "XDG systemctl-fail: custom XDG legacy file NOT migrated (left in place)"
-assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG systemctl-fail: ~/.config record carries user=alice"
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "XDG systemctl-fail: no guessed record"
 assert_eq "NORECORD" "$(manifest_field "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" user)" "XDG systemctl-fail: no XDG record created"
 
 # ---------------------------------------------------------------------------

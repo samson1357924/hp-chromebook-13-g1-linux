@@ -552,9 +552,10 @@ install changes (and that uninstall therefore has to restore) is:
   only when queryable from the real user's session and inside their home
   directory. When the user's runtime directory is confirmed absent,
   installation proceeds offline and leaves per-user overrides untouched.
-  Rerun `--install` after login to migrate them. A failed session query
-  or rejected path triggers a `~/.config` fallback, a warning and a nonzero
-  exit status. Uninstall restores files by the record's owner. If the backup or manifest record fails, the legacy
+  Rerun `--install` after login to migrate them. The installer uses
+  `~/.config` only when the session query confirms the variable is unset.
+  A failed query or rejected path leaves per-user overrides untouched,
+  warns and returns a nonzero exit status. Uninstall restores files by the record's owner. If the backup or manifest record fails, the legacy
   file is left in place instead of being removed. If the owner cannot
   read a security attribute needed to verify the backup, migration also
   leaves the original in place and reports incomplete recovery.
@@ -623,6 +624,9 @@ Uninstall restores, for the records tracked in the manifest:
   directory until that user's restart succeeds or the user's runtime
   directory is confirmed absent. A failed restart or an unresolvable
   owner leaves the marker and makes uninstall report incomplete recovery.
+  A valid restart marker is an empty directory. If a file or symlink
+  occupies that path, have an administrator inspect it, move it aside
+  and recreate the empty directory as root before retrying `--uninstall`.
   While the marker remains, uninstall defers that owner’s policy restore
   and retains their wpctl snapshot. Even after the marker clears, an
   offline owner with a saved wpctl policy needs to log in before recovery
