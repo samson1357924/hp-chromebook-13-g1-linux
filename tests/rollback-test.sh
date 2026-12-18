@@ -2822,9 +2822,30 @@ seed_legacy_original() {
     printf 'ORIGINAL\n' > "$original"
 }
 
+make_reinstall_sandbox() {
+    if [ "$EUID" -eq 0 ]; then
+        make_sandbox "$1"
+        return
+    fi
+    # The privileged writer rejects user-owned ancestors. Create a private
+    # store beneath a trusted /tmp parent and grant the runner access only
+    # to fixture inputs and logs. Register cleanup before any setup step.
+    local dir
+    dir="$(as_root mktemp -d /tmp/rollback-test-XXXXXX)" || return 1
+    CLEANUP_DIRS+=("$dir")
+    as_root mkdir -m 700 "$dir/backups" || return 1
+    as_root install -d -m 700 -o "$EUID" "$dir/etc" "$dir/manifest" "$dir/stub" || return 1
+    local file
+    for file in manifest.before out.txt log.txt; do
+        as_root install -m 600 -o "$EUID" /dev/null "$dir/$file" || return 1
+    done
+    as_root chmod 711 "$dir" || return 1
+    printf -v "$1" '%s' "$dir"
+}
+
 test_reinstall_missing_backup_fails_closed() {
     local sandbox manifest target bp1 bp2 rc
-    make_sandbox sandbox
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2835,14 +2856,14 @@ test_reinstall_missing_backup_fails_closed() {
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     '
     bp1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
-    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "first install creates one backup"
+    assert_eq "1" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "first install creates one backup"
 
     # backup intact: reinstall keeps it
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     '
-    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reinstall with an intact backup creates no new backup"
+    assert_eq "1" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reinstall with an intact backup creates no new backup"
     assert_eq "$bp1" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")" "reinstall keeps the recorded backup path"
 
     # provably deleted backup: reinstall FAILS CLOSED instead of
@@ -2857,7 +2878,7 @@ test_reinstall_missing_backup_fails_closed() {
     if [ "$rc" -ne 0 ]; then ok; else fail "reinstall with a deleted recorded backup must fail (rc=$rc)"; fi
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "failed reinstall leaves the manifest byte-identical"
     assert_eq "CUSTOM" "$(cat "$target")" "failed reinstall leaves the target untouched"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "failed reinstall creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "failed reinstall creates no new backup"
     assert_contains "refusing to re-baseline" "$(cat "$sandbox/out.txt")" "re-baseline refusal is reported"
 
     # rollback afterwards must still fail and keep the record (no fake success)
@@ -2870,7 +2891,7 @@ test_reinstall_missing_backup_fails_closed() {
     assert_eq "CUSTOM" "$(cat "$target")" "failed rollback leaves the target"
 
     # target ALSO missing: the record must not flip to was_existing=false
-    make_sandbox sandbox
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2908,7 +2929,7 @@ test_reinstall_missing_backup_fails_closed() {
     ')"
     if [ "$rc" -ne 0 ]; then ok; else fail "a failing recorded-backup reader must abort the reinstall (rc=$rc)"; fi
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "reader error leaves the manifest unchanged"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reader error creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reader error creates no new backup"
 
     # dry-run: warn "would refuse", preview only, rc 0
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
@@ -2919,10 +2940,10 @@ test_reinstall_missing_backup_fails_closed() {
     assert_eq "0" "$rc" "dry-run with a missing backup previews (rc=0)"
     assert_contains "would refuse" "$(cat "$sandbox/out.txt")" "dry-run warns that a real run would refuse"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "dry-run leaves the manifest unchanged"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "dry-run creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "dry-run creates no new backup"
 
     # force=1 (explicit opt-in) still refreshes the baseline
-    make_sandbox sandbox
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2940,7 +2961,7 @@ test_reinstall_missing_backup_fails_closed() {
     ')"
     assert_eq "0" "$rc" "force refresh still succeeds"
     bp2="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
-    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ "$(cat "$bp2")" = "CUSTOM" ]; then
+    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ "$(as_root cat "$bp2")" = "CUSTOM" ]; then
         ok
     else
         fail "force refresh must record the current CUSTOM content as the new baseline"
@@ -2952,7 +2973,7 @@ test_reinstall_missing_backup_fails_closed() {
     assert_eq "CUSTOM" "$(cat "$target")" "rollback after force refresh restores the refreshed baseline"
 
     # A legacy existing-file record also needs a recoverable original.
-    make_sandbox sandbox
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2968,7 +2989,8 @@ d = json.load(open(mp))
 del d["records"][0]["backup_path"]
 json.dump(d, open(mp, "w"), indent=2)
 EOF
-    as_root rm -rf "$sandbox/backups"
+    as_root rm -rf -- "$sandbox/backups"
+    as_root mkdir -m 700 "$sandbox/backups" || return 1
     cp "$manifest" "$sandbox/manifest.before"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
@@ -2977,7 +2999,7 @@ EOF
     assert_eq "1" "$rc" "missing legacy original blocks reinstall"
     assert_contains "No confined legacy backup" "$(cat "$sandbox/out.txt")" "missing legacy backup diagnosed"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "legacy record reinstall leaves the manifest untouched"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "legacy record reinstall creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "legacy record reinstall creates no new backup"
 
     # An INTACT backup hidden behind a root-owned 0700 tree must not look
     # missing: -e as the user is false, so the sudo -n probe decides.
@@ -2985,7 +3007,7 @@ EOF
     if [ "$(id -u)" -eq 0 ]; then
         skip "permission-hidden recorded backup cases (root bypasses DAC)"
     else
-        make_sandbox sandbox
+        make_reinstall_sandbox sandbox || return 1
         manifest="$sandbox/manifest/install-manifest.json"
         target="$sandbox/etc/demo.conf"
         mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2994,8 +3016,12 @@ EOF
             source "$1/lib/backup.sh"
             backup_file_manifest_aware "$2/etc/demo.conf" "demo"
         '
-        as_root chown root:root "$sandbox/backups"
-        as_root chmod 700 "$sandbox/backups"
+        bp1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")" || return 1
+        if [ -n "$bp1" ] && [ ! -e "$bp1" ] && as_root test -f "$bp1"; then
+            ok
+        else
+            fail "DAC fixture must hide an intact backup from the unprivileged caller"
+        fi
         cp "$manifest" "$sandbox/manifest.before"
         run_sandboxed "$sandbox" '
             source "$1/lib/backup.sh"
@@ -3004,16 +3030,18 @@ EOF
         assert_file_unchanged "$manifest" "$sandbox/manifest.before" "hidden but intact recorded backup is kept"
         assert_eq "1" "$(as_root find "$sandbox/backups" -type f | wc -l)" "hidden but intact recorded backup is not duplicated"
 
-        # Without a usable sudo probe the absence is unknown: keep, never
-        # re-baseline over a possibly intact original.
+        # Without a usable privileged reader, fail closed before merging
+        # ownership. Never re-baseline over a possibly intact original.
         mkdir -p "$sandbox/stub"
         printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
         chmod +x "$sandbox/stub/sudo"
-        run_sandboxed "$sandbox" '
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
             export PATH="$2/stub:$PATH"
             source "$1/lib/backup.sh"
             backup_file_manifest_aware "$2/etc/demo.conf" "demo"
-        '
+        ')"
+        assert_eq 1 "$rc" "unreadable backup without sudo refuses reinstall"
+        assert_contains "Cannot trust the recorded backup path" "$(cat "$sandbox/out.txt")" "unprivileged reader reports unknown backup"
         assert_file_unchanged "$manifest" "$sandbox/manifest.before" "unprovable backup absence keeps the record"
         assert_eq "1" "$(as_root find "$sandbox/backups" -type f | wc -l)" "unprovable backup absence creates no new backup"
     fi
