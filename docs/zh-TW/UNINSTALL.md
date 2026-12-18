@@ -434,8 +434,9 @@ unit。#42 硬體閘門仍適用於圖形安裝路徑（不適用於 `--uninstal
 
 * **舊版 per-user WirePlumber 覆寫**：install 會先備份、再移除正在呼叫的使用者（real user）遮蔽系統設定的舊版覆寫檔案（`~/.config` 下
   `wireplumber/wireplumber.conf.d/` 的 `50-avs-rules.conf` 與 `50-avs-chell.conf`，或該使用者設定的
-  `$XDG_CONFIG_HOME` 對應目錄）。`$XDG_CONFIG_HOME` 僅在能從該使用者的 session 查詢、且位於其家目錄內時才採用（否則回退至 `~/.config`
-  並發出警告，安裝回傳非零狀態）；uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。Install 會在移除舊版檔案之前，將基準備份記錄與
+  `$XDG_CONFIG_HOME` 對應目錄）。`$XDG_CONFIG_HOME` 僅在能從該使用者的 session 查詢、且位於其家目錄內時才採用。
+  確認使用者的 runtime 目錄不存在時，安裝程式會繼續安裝系統設定，保留個人覆寫檔。請登入後重新執行 `--install` 完成遷移。
+  若查詢失敗或路徑不符，則回退至 `~/.config` 並發出警告，安裝回傳非零狀態。uninstall 依記錄的 owner 還原。若備份或 manifest 記錄失敗，該檔案會保留在原處，不會被移除。Install 會在移除舊版檔案之前，將基準備份記錄與
   `removed=false` 一併提交，並僅在移除完成且確認檔案已消失後才標示為已移除——因此交易中途的當機或提交失敗絕不會遺失備份的下落。Uninstall
   時，這種未確認的移除會依目前檔案的狀態調和：檔案仍在則保留（含後續編輯）；檔案已消失則從記錄的備份還原（若 install
   前本就不存在則直接丟棄記錄）；檔案已消失但備份不可用時，會明確失敗並保留記錄以供手動復原。
@@ -454,7 +455,7 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
 * 系統的 WirePlumber/UCM 設定（與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
 * 上述正在呼叫的使用者（real user）被移除的舊版 WirePlumber 覆寫（install 確實移除時，依記錄的 owner 還原；若 install 無法移除，uninstall 會保留目前的檔案，而非以記錄的備份覆寫；見下方舊版覆寫限制）；
 * install 前的 ALSA 狀態：若有，優先重新套用 install 前擷取的即時混音器快照（但若該週期的即時擷取已記錄為不可用，則改用持久化基準，殘留的即時快照永遠不會被套用），否則套用持久化的 `/var/lib/alsa/asound.state` 基準（若 install 前該檔案不存在且未擷取到即時快照，則移除 `alsactl` 建立的檔案）；以及
-* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有持久的 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。重啟失敗或無法解析擁有者時會保留標記及該使用者的 wpctl 快照，延後還原其預設政策，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
+* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。若已有 wpctl 快照，即使標記已清除，仍需該使用者登入後重試才能完成還原。重啟失敗或無法解析擁有者時會保留標記及該使用者的 wpctl 快照，延後還原其預設政策，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
 
 限制與盡力而為的還原步驟：
 
@@ -470,7 +471,7 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
   也不會重新擷取已被變更的即時控制項），從未存入該檔案且未被擷取的即時控制項將無法復原。當原始即時擷取不可用且持久化基準也不存在時，uninstall 會明確警告沒有原始 ALSA
   基準可重新套用（該警告即表示 install 捨棄的內容已不可復原），並讓即時混音器狀態保持不變直到重新開機/登入。重新載入失敗會被回報為失敗（不是 init fallback），並透過
   pending-reapply 標記保持待重試；還原後的持久化檔案（若有還原）也會在下次開機/登入時生效。該標記會在任何 rollback
-  執行前先行持久化：若標記無法寫入（例如備份目錄不可寫），uninstall 會在還原任何記錄之前中止，manifest 記錄保持完整——請修正備份目錄權限後重新執行 `--uninstall`。若
+  執行前寫入並同步。再次使用復原檔案時，安裝與解除安裝程式會重新檢查同步結果。這些檢查無法保證斷電後能完整復原。若發生儲存裝置錯誤，請先與可信原檔比對後再重試。若標記無法寫入（例如備份目錄不可寫），uninstall 會在還原任何記錄之前中止，manifest 記錄保持完整——請修正備份目錄權限後重新執行 `--uninstall`。若
   manifest 損壞且無法從可歸屬的音訊記錄或已擷取的即時快照證明 `asound.state` 的擁有權，不會寫入標記，混音器也不會被觸碰：請修復 install manifest 後重新執行
   `--uninstall`；修復後不會從目前（install 後）狀態重新載入任何內容。若 uninstall 被延後（另一筆記錄失敗或共用擁有者仍持有記錄），標記會保留，重新執行
   uninstall——在其他記錄修復後、或最後一個擁有者還原時——即可完成重新套用。若持久化檔案在 install 前不存在且未擷取到即時快照，即時混音器狀態在重新開機前不會改變。
@@ -489,7 +490,7 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
 * **擁有權（簡述）**：還原的檔案會保留原始 owner/group，包括非主要群組與刻意設定的 root 擁有權（檔案本身的模式則透過備份保留）。只有管理員能寫入備份目錄及其暫存目錄，因此一般使用者無法替換目錄項目。
   所有新備份都放在 root 擁有、模式為 `0700` 的時間戳目錄中。原使用者無法修改備份內容，
   而 `cp -a` 仍會保留原檔的擁有者、群組與模式供還原。移除前，安裝程式以 root 讀取備份摘要，
-  再以工作階段使用者的身分比對現有覆寫檔。
+  再以工作階段使用者的身分比對現有覆寫檔。若該使用者無法讀取驗證所需的安全性屬性，會保留原檔並回報遷移未完成。
   每筆新記錄會儲存其來源祖先目錄的 `uid`/`gid`/`mode`
   中繼資料，還原時重新建立的父目錄會取得記錄中的 owner、group 與模式；已存在的父目錄不會被觸碰。在此中繼資料存在之前寫入的舊版記錄，重新建立父目錄時回退使用備份對應項的
   owner（模式不還原）。

@@ -2816,6 +2816,12 @@ test_backup_timestamp_collision() {
 # 43. reinstall fast path verifies the recorded backup still exists: a
 #     deleted backup is refreshed, an intact one is kept
 # ---------------------------------------------------------------------------
+seed_legacy_original() {
+    local original="$1/backups/20240101_000000$2"
+    mkdir -p "$(dirname "$original")"
+    printf 'ORIGINAL\n' > "$original"
+}
+
 test_reinstall_missing_backup_fails_closed() {
     local sandbox manifest target bp1 bp2 rc
     make_sandbox sandbox
@@ -2945,8 +2951,7 @@ test_reinstall_missing_backup_fails_closed() {
     '
     assert_eq "CUSTOM" "$(cat "$target")" "rollback after force refresh restores the refreshed baseline"
 
-    # legacy record without backup_path keeps the old keep-the-backup
-    # behavior even when the glob backup is gone (manifest byte-identical)
+    # A legacy existing-file record also needs a recoverable original.
     make_sandbox sandbox
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
@@ -2965,10 +2970,12 @@ json.dump(d, open(mp, "w"), indent=2)
 EOF
     as_root rm -rf "$sandbox/backups"
     cp "$manifest" "$sandbox/manifest.before"
-    run_sandboxed "$sandbox" '
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
-    '
+    ')"
+    assert_eq "1" "$rc" "missing legacy original blocks reinstall"
+    assert_contains "No confined legacy backup" "$(cat "$sandbox/out.txt")" "missing legacy backup diagnosed"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "legacy record reinstall leaves the manifest untouched"
     assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "legacy record reinstall creates no new backup"
 
@@ -4288,6 +4295,10 @@ EOF
         fix_mixers() { return 0; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
+        CROS_RUNTIME_DIR_BASE="$sb/run"
+        mkdir -p "$CROS_RUNTIME_DIR_BASE/1000"
+        id() { if [[ "$*" == "-u testuser" ]]; then echo 1000; else command id "$@"; fi; }
+        restart_pw_for_user() { return 3; }
         getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home/testuser" ;; esac; }
         WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
         WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
@@ -11277,6 +11288,7 @@ test_writer_merge_retain_noop() {
     target="$sandbox/etc/legacy.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
     echo "CUSTOM" > "$target"
+    seed_legacy_original "$sandbox" "$target"
     python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
 import json, sys
 mp, target = sys.argv[1:3]
@@ -11304,6 +11316,7 @@ EOF
     make_sandbox sandbox
     target="$sandbox/etc/empty.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    seed_legacy_original "$sandbox" "$target"
     echo "CUSTOM" > "$target"
     python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
 import json, sys
@@ -12095,6 +12108,7 @@ EOF
     )"
     assert_eq "$expected" "$preserved" "#114: unrelated malformed records/services/groups preserved after innocent add"
 
+    seed_legacy_original "$sandbox" "$sandbox/etc/shared.conf"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/shared.conf" "power"
@@ -15332,7 +15346,7 @@ while [ $# -gt 0 ]; do
         *) break ;;
     esac
 done
-if [ "${1:-}" = "python3" ]; then
+if [[ ${1:-} == python3 && $* == *'refresh_mode = sys.argv[7]'* ]]; then
     echo "stub sudo: simulated manifest write failure" >&2
     exit 1
 fi
@@ -16451,6 +16465,7 @@ for r in d["records"]:
         r["components"] = ["graphics"]
 json.dump(d, open(mp, "w"), indent=2)
 EOF
+    seed_legacy_original "$sandbox" "$grub_file"
 
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
     assert_eq "0" "$rc" "GRUB-corrupt retry: rc=0 after record fix"

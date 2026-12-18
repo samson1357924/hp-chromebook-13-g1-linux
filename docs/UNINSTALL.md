@@ -550,9 +550,14 @@ install changes (and that uninstall therefore has to restore) is:
   `wireplumber/wireplumber.conf.d/` in `~/.config`, or that user's
   `$XDG_CONFIG_HOME` equivalent when set). `$XDG_CONFIG_HOME` is honored
   only when queryable from the real user's session and inside their home
-  (otherwise a `~/.config` fallback with a warning and a nonzero exit status); uninstall restores by
-  the record's owner. If the backup or manifest record fails, the legacy
-  file is left in place instead of being removed. Install commits
+  directory. When the user's runtime directory is confirmed absent,
+  installation proceeds offline and leaves per-user overrides untouched.
+  Rerun `--install` after login to migrate them. A failed session query
+  or rejected path triggers a `~/.config` fallback, a warning and a nonzero
+  exit status. Uninstall restores files by the record's owner. If the backup or manifest record fails, the legacy
+  file is left in place instead of being removed. If the owner cannot
+  read a security attribute needed to verify the backup, migration also
+  leaves the original in place and reports incomplete recovery. Install commits
   `removed=false` together with the baseline backup record, before the
   legacy file is removed, and marks it removed only after the removal
   is verified — so a crash or failed commit mid-transaction never loses
@@ -610,12 +615,14 @@ Uninstall restores, for the records tracked in the manifest:
   still exists. Before restoring it, uninstall restarts
   PipeWire/WirePlumber in each sidecar owner's session (see the
   `wpctl` limit below). For every recorded override owner, uninstall
-  keeps a durable `audio-restart-<user>.pending` marker in the backup
+  keeps an `audio-restart-<user>.pending` marker in the backup
   directory until that user's restart succeeds or the user's runtime
   directory is confirmed absent. A failed restart or an unresolvable
   owner leaves the marker and makes uninstall report incomplete recovery.
   While the marker remains, uninstall defers that owner’s policy restore
-  and retains their wpctl snapshot.
+  and retains their wpctl snapshot. Even after the marker clears, an
+  offline owner with a saved wpctl policy needs to log in before recovery
+  can finish. Uninstall reports incomplete recovery until then.
   Repair the user's session or account lookup and rerun `--uninstall`.
   Friendly descriptions are never used as
   identity. Legacy pre-upgrade sidecars restore by node name when they
@@ -660,7 +667,11 @@ Limits and best-effort steps:
   reported as a failure (not an init fallback) and stays pending via a
   pending-reapply marker; the restored persisted file (when one was
   restored) also applies at next boot/login. The marker is persisted
-  before any rollback runs: if it cannot be written (for example the
+  before any rollback runs. The installer and uninstaller retry failed
+  sync checks when reusing recovery files. These checks do not guarantee
+  atomic recovery across power loss. After a storage error, verify the
+  original against a trusted copy before retrying. If the marker cannot
+  be written (for example the
   backup directory is not writable), uninstall aborts before rolling
   back anything, leaving the manifest records intact — fix the
   backup-directory permissions and re-run `--uninstall`. When the

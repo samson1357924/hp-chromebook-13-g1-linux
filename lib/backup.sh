@@ -895,7 +895,11 @@ def legacy_backup_candidates(base, target):
             os.lstat(candidate)
         except (FileNotFoundError, NotADirectoryError):
             continue
-        candidate = verify_backup_snapshot(base, candidate)
+        try:
+            candidate = verify_backup_snapshot(base, candidate)
+        except UnsafeBackupSnapshot:
+            print("A newer snapshot may exist but cannot substitute for the oldest original.", file=sys.stderr)
+            raise
         # All consumers choose the same oldest confined original.
         return [candidate]
     return []
@@ -1201,7 +1205,8 @@ sys.exit(1)
 }
 
 manifest_recorded_backup() {
-    # $1=target; prints the recorded backup_path and returns 0 when the
+    # $1=target, optional $2=require-original for reinstall.
+    # Prints the recorded backup_path and returns 0 when the
     # target is tracked with exactly one valid record carrying a non-empty
     # backup_path inside BACKUP_BASE_DIR. Returns 1 when there is no record
     # or no recorded path (legacy), 2 when the manifest cannot be trusted
@@ -1244,7 +1249,7 @@ if not matching:
     sys.exit(1)
 rec = matching[0]
 if not rec.get("backup_path"):
-    if rec.get("was_existing"):
+    if rec.get("was_existing") and sys.argv[4] == "require-original":
         try:
             if not legacy_backup_candidates(backup_base, rec["target"]):
                 print("No confined legacy backup found. Restore the original before reinstalling.", file=sys.stderr)
@@ -1282,7 +1287,7 @@ except OSError:
     sys.exit(2)
 print(stripped)
 sys.exit(0)
-' "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR")" || rc=$?
+' "$MANIFEST_FILE" "$target" "$BACKUP_BASE_DIR" "${2:-}")" || rc=$?
     case "$rc" in
         0)
             printf '%s\n' "$out"
@@ -1401,7 +1406,7 @@ backup_file_manifest_aware() {
         # and target untouched (was_existing must not flip). Recovery is
         # manual (restore the backup) or an explicit force refresh.
         local recorded_backup="" bp_rc=0 absent_rc=0
-        recorded_backup="$(manifest_recorded_backup "$target")" || bp_rc=$?
+        recorded_backup="$(manifest_recorded_backup "$target" require-original)" || bp_rc=$?
         if [ "$bp_rc" -eq 0 ] && [ -n "$recorded_backup" ]; then
             # A root-owned 0700 backup tree is invisible to an unprivileged
             # caller, so path_absent probes via sudo -n; 1 (exists) and 2

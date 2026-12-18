@@ -191,6 +191,9 @@ while [ $# -gt 0 ]; do
 done
 cmd="${1:-}"
 case "$cmd" in
+    sync)
+        if [ -n "${FAIL_SYNC_PATH:-}" ] && [ "${3:-}" = "$FAIL_SYNC_PATH" ]; then exit 1; fi
+        ;;
     cp)
         if [ -n "${SUDO_CP_FAIL:-}" ]; then
             if [ "$SUDO_CP_FAIL" = "1" ]; then
@@ -2724,7 +2727,7 @@ assert_eq "1" "$?" "XDG relative: fallback reports partial failure"
 unset TEST_XDG_CONFIG_HOME
 
 # Scenario XDG runtime-absent: the strict uid/runtime gating skips
-# the query entirely — fallback to ~/.config WITH a warning, and
+# the query entirely and defers per-user migration with a warning, and
 # the show-environment marker is never touched.
 reset_sandbox
 mkdir -p "$LEGACY_DIR"
@@ -2733,11 +2736,11 @@ printf 'CONFIG-V\n' > "$SANDBOX/expected-config"
 rm -rf "$CROS_RUNTIME_DIR_BASE/1000"
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-noruntime.out" 2>&1
 xdg_noruntime_rc=$?
-assert_eq "1" "$xdg_noruntime_rc" "XDG runtime-absent: fallback reports partial failure"
-if [ ! -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG runtime-absent: show-environment not queried when the runtime dir is absent (strict gating)"; fi
-assert_contains "Could not determine" "$WARN_LOG" "XDG runtime-absent: fallback is warned about"
-if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG runtime-absent: ~/.config legacy file migrated via fallback"; fi
-assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG runtime-absent: ~/.config record carries user=alice"
+assert_eq "0" "$xdg_noruntime_rc" "XDG runtime-absent: offline deployment succeeds"
+if [ ! -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG runtime-absent: unexpected session query"; fi
+assert_contains "Deferring per-user" "$WARN_LOG" "XDG runtime-absent: migration deferred"
+assert_file_cmp "$SANDBOX/expected-config" "$LEGACY_CHELL" "offline override untouched"
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "offline override not recorded"
 
 # Scenario XDG systemctl-fail: the show-environment query itself fails
 # (SYSTEMCTL_FAIL=1) — the stub touches the marker on attempt before
@@ -3137,7 +3140,7 @@ if [ ! -e "$SIDECAR" ]; then ok; else fail "T15a SSM-not-found: sidecar still ab
 # T15b: restart-refused (restarted=0). Capture succeeds first
 # (runtime dir present), then the step-1 hook removes alice's
 # runtime dir — CROS_RUNTIME_DIR_BASE/<uid> is absent at step 4, so
-# restart_pw_for_user refuses (rc=2) and the pin is skipped: the
+# restart_pw_for_user confirms no session (rc=3) and the pin is skipped: the
 # just-created sidecar must be discarded, not linger.
 reset_sandbox
 printf 'S0\n' > "$ASOUND_STATE"
@@ -3528,6 +3531,13 @@ if [ ! -e "$ALSA_MARKER" ]; then ok; else fail "C3: marker gone after the succes
 reset_sandbox
 seed_asound_and_wp
 export STUB_APPLIED_STATE="$STUB_APPLIED"
+for attempt in publish retry; do
+    FAIL_SYNC_PATH="$ALSA_MARKER" DRY_RUN=0 uninstall_audio > "$SANDBOX/c4-$attempt.out" 2>&1
+    assert_eq "1" "$?" "C4 $attempt: sync failure blocks rollback"
+    assert_contains "sync failed" "$SANDBOX/c4-$attempt.out" "C4 $attempt: durability error reported"
+    assert_eq "True" "$(manifest_field "$ASOUND_STATE" was_existing)" "C4 $attempt: original record retained"
+    if [ -s "$ALSA_MARKER" ]; then ok; else fail "C4 $attempt: marker kept"; fi
+done
 DRY_RUN=0 uninstall_audio > "$SANDBOX/c4-uninstall1.out" 2>&1
 c4_rc=$?
 assert_eq "1" "$c4_rc" "C4 persisted-only: uninstall #1 fails rc=1 on the missing WP backup"
