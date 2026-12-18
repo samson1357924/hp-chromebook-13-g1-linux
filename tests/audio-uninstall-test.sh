@@ -917,6 +917,52 @@ except Exception:
 ' "$SANDBOX/manifest/install-manifest.json"
 }
 
+# User restores publish a pinned regular file or a symlink. A directory
+# at the destination must survive and leave its record available for retry.
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+printf 'ORIGINAL\n' > "$LEGACY_RULES"
+chmod 0640 "$LEGACY_RULES"
+touch -m -d @1609459200 "$LEGACY_RULES"
+ln -s missing.conf "$LEGACY_CHELL"
+assert_success backup_file_manifest_aware "$LEGACY_RULES" audio 0 alice
+assert_success backup_file_manifest_aware "$LEGACY_CHELL" audio 0 alice
+rm "$LEGACY_RULES" "$LEGACY_CHELL"
+mkdir "$LEGACY_RULES"
+printf 'KEEP\n' > "$LEGACY_RULES/child"
+if rollback_component audio > "$SANDBOX/fd-first.log" 2>&1; then fail "user directory conflict must fail"; else ok; fi
+assert_eq "KEEP" "$(cat "$LEGACY_RULES/child")" "user directory preserved"
+assert_eq "alice" "$(manifest_field "$LEGACY_RULES" user)" "user restore record retained"
+assert_eq "missing.conf" "$(readlink "$LEGACY_CHELL")" "dangling link restored independently"
+rm "$LEGACY_RULES/child"
+rmdir "$LEGACY_RULES"
+assert_success rollback_component audio
+assert_eq "ORIGINAL" "$(cat "$LEGACY_RULES")" "regular file restored after retry"
+assert_eq "640" "$(stat -c %a "$LEGACY_RULES")" "regular restore preserves mode"
+assert_eq "1609459200" "$(stat -c %Y "$LEGACY_RULES")" "regular restore preserves mtime"
+assert_eq "" "$(find "$LEGACY_DIR" -name '.rollback-*' -print)" "private staging directories cleaned"
+
+# With no original, remove only the installed leaf. Never follow a
+# replacement link or recursively delete a replacement directory.
+reset_sandbox
+mkdir -p "$LEGACY_DIR"
+assert_success backup_file_manifest_aware "$LEGACY_RULES" audio 0 alice
+assert_success backup_file_manifest_aware "$LEGACY_CHELL" audio 0 alice
+printf 'KEEP\n' > "$SANDBOX/outside"
+ln -s "$SANDBOX/outside" "$LEGACY_RULES"
+mkdir "$LEGACY_CHELL"
+printf 'CHILD\n' > "$LEGACY_CHELL/child"
+if rollback_component audio > "$SANDBOX/fd-remove.log" 2>&1; then fail "directory replacement blocks removal"; else ok; fi
+assert_eq "KEEP" "$(cat "$SANDBOX/outside")" "user unlink preserves link referent"
+if [ ! -L "$LEGACY_RULES" ]; then ok; else fail "installed symlink not removed"; fi
+assert_eq "CHILD" "$(cat "$LEGACY_CHELL/child")" "user unlink never removes a directory"
+assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "directory conflict keeps removal record"
+mv "$LEGACY_CHELL" "$LEGACY_DIR/saved"
+printf 'INSTALLED\n' > "$LEGACY_CHELL"
+assert_success rollback_component audio
+if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "installed user file not removed"; fi
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "successful retry releases removal record"
+
 # Canonical aliases must agree with the rollback manifest key.
 reset_sandbox
 printf 'S0\n' > "$SANDBOX/backups/asound-backup.state"
@@ -1414,6 +1460,16 @@ t5a_rc=$?
 assert_eq "0" "$t5a_rc" "T5a: no-manifest uninstall with sidecar succeeds"
 assert_exact_line "set-default 63" "$SANDBOX/wpctl.log" "T5a: set-default resolves the sidecar node name to its renumbered id"
 if [ ! -e "$SIDECAR" ]; then ok; else fail "T5a: sidecar removed after successful restore"; fi
+
+# A lone dangling sidecar is still recovery evidence and must surface as
+# unreadable, even when there is no manifest or other recovery state.
+reset_sandbox
+ln -s missing-snapshot "$SIDECAR"
+DRY_RUN=0 uninstall_audio > "$SANDBOX/t5a-dangling.out" 2>&1
+assert_eq 1 "$?" "T5a dangling: uninstall reports incomplete recovery"
+assert_contains "unreadable wpctl default sidecar" "$WARN_LOG" "T5a dangling: recovery problem reported"
+if [ -L "$SIDECAR" ]; then ok; else fail "T5a dangling: sidecar retained"; fi
+assert_no_call "set-default" "T5a dangling: no policy change"
 
 # ---------------------------------------------------------------------------
 # Scenario T5b: corrupt manifest + sidecar -> uninstall fails before
