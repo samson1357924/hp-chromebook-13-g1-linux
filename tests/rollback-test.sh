@@ -19035,6 +19035,88 @@ test_graphics_uninstall_recorded_teardown_retry() {
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
+test_backup_scope_boundaries() {
+    local sandbox rc
+    make_sandbox sandbox
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/scope.out" '
+        set -e
+        source "$1/lib/backup.sh"
+        root="$2/home/testscope"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$root/"
+        mkdir -p "$root/private"
+        chmod 700 "$root" "$root/private"
+        target="$root/private/original"
+        echo original > "$target"
+        manifest_add_entry "$root" system 0 ""
+        DRY_RUN=1 rollback_component system
+        rollback_component system
+        test -f "$target"
+
+        # Fail before copying an out-of-home source, even if orphan
+        # cleanup would otherwise hide evidence of the attempted copy.
+        echo outside > "$2/outside"
+        (
+            called="$2/called"
+            backup_file() { touch "$called"; }
+            if backup_file_manifest_aware "$2/outside" audio 0 testscope; then exit 1; fi
+        )
+        test ! -e "$2/called"
+        umask 000
+        backup_file_manifest_aware "$target" audio 0 testscope true
+        umask 022
+        test "$(stat -c %a "$BACKUP_BASE_DIR")" = 755
+        test "$(stat -c %a "$(dirname "$BACKUP_LAST_PATH")")" = 755
+        test "$(stat -c %a "${BACKUP_LAST_PATH%"$target"}")" = 700
+        # An omitted user inherits the record scope during force-refresh.
+        backup_file_manifest_aware "$target" audio 1 "" true
+        test "$(stat -c %a "${BACKUP_LAST_PATH%"$target"}")" = 700
+        backup_file "$2/outside"
+        test "$(stat -c %a "${BACKUP_LAST_PATH%"$2/outside"}")" = 700
+        manifest_add_entry "$target" other 1 "" 0
+        echo recreated > "$target"
+        rollback_component audio
+        DRY_RUN=1 rollback_component other
+        rollback_component other
+        test "$(cat "$target")" = recreated
+
+        backup_file_manifest_aware "$target" audio 0 testscope true
+        manifest_add_entry "$target" audio 1 "$BACKUP_LAST_PATH"
+        grep -q ancestors "$MANIFEST_FILE"
+        rm -rf "$2/home"
+        rollback_component audio
+        test "$(cat "$target")" = recreated
+        if [ "$EUID" = 0 ]; then
+            test "$(stat -c %a "$root")" = 700
+            test "$(stat -c %a "$root/private")" = 700
+        fi
+        DRY_RUN=1 manifest_set_removed_flag "$target" audio true
+        rc=0
+        DRY_RUN=1 manifest_add_entry "$target" audio 1 "" 0 testscope 1 || rc=$?
+        test "$rc" = 3
+        entry="{\"path\":\"$root\",\"uid\":0,\"gid\":0}"
+        for bad in "[$entry,$entry]" "[${entry/$root/$root/}]" "[${entry/$root/$2/outside}]"; do
+            for preview in 0 1; do
+                if DRY_RUN=$preview manifest_add_entry "$target" audio 1 "" 0 testscope 0 true "$bad"; then exit 1; fi
+            done
+        done
+        mkdir "$2/unsafe"
+        chmod 777 "$2/unsafe"
+        if BACKUP_BASE_DIR="$2/unsafe" backup_file "$target"; then exit 1; fi
+        if BACKUP_BASE_DIR="$2/unsafe/child" backup_prepare_store; then exit 1; fi
+        test ! -e "$2/unsafe/child"
+        ln -s "$BACKUP_BASE_DIR" "$2/alias"
+        if BACKUP_BASE_DIR="$2/alias/child" backup_prepare_store; then exit 1; fi
+        test ! -e "$BACKUP_BASE_DIR/child"
+        if BACKUP_BASE_DIR=/ _backup_path_is_confined "$target"; then exit 1; fi
+    ')"
+    if [ "$rc" != 0 ]; then cat "$sandbox/scope.out"; fi
+    assert_eq 0 "$rc" "scope root, metadata validation and shared recreation"
+    assert_contains "would be skipped as out-of-scope" "$(cat "$sandbox/scope.out")" "preview protects prefix root"
+    assert_contains "preserve recreated override" "$(cat "$sandbox/scope.out")" "preview preserves override after release"
+    assert_contains "No removed flag change" "$(cat "$sandbox/scope.out")" "preview flags an absent owner as a no-op"
+}
+
+run_test test_backup_scope_boundaries
 run_test test_restore_existing
 run_test test_remove_new_file
 run_test test_double_install
