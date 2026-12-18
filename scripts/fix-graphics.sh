@@ -1843,9 +1843,9 @@ uninstall_graphics() {
         if [ "$dry_records_rc" -ne 0 ] || [ "$dry_capture_rc" -ne 0 ] || printf '%s\n' "$dry_capture" | grep -qx 'svc_record=1'; then
             dryrun_preserve_suffix="(legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification)"
         fi
-        # Existence probe only: a dry run never reads, parses, writes or
-        # clears the journal (so a malformed journal cannot abort a
-        # preview), it only mentions that a real run would resume.
+        # The preview reads the manifest above to determine eligibility.
+        # Only check whether the separate recovery journal exists so a
+        # malformed journal cannot abort the preview. Leave both untouched.
         if graphics_pending_service_state_exists; then
             dryrun_ownership_line="$dryrun_ownership_line; would also complete a pending interrupted uninstall recorded in $(graphics_pending_service_state_file)"
         fi

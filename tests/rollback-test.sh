@@ -18587,6 +18587,17 @@ test_graphics_real_uninstall_old_manifest_teardown_failure_retry_stateful() {
 
     rm -f "$sandbox/systemd/disable_fail" "$sandbox/systemd/stop_fail"
     : > "$sandbox/systemd/calls.log"
+    # A real stop failure left recovery state. Even after systemd recovers,
+    # retry must wait for the missing manifest before touching the service.
+    mv "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.saved"
+    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/lost.txt" --uninstall)"
+    assert_eq "1" "$rc" "#212: lost manifest after failed teardown leaves restoration unknown"
+    assert_contains "cannot verify restoration without the manifest" "$(cat "$sandbox/lost.txt")" "#212: marker alone cannot prove restoration"
+    assert_eq "" "$(graphics_service_mutations "$sandbox")" "#212: lost manifest blocks further service changes"
+    assert_eq "OLD SCRIPT" "$(cat "$script_file")" "#212: unrestored worker retained"
+    assert_eq "OLD SERVICE" "$(cat "$service_file")" "#212: unrestored unit retained"
+    if [ -s "$marker" ]; then ok; else fail "#212: lost manifest keeps pending paths"; fi
+    mv "$sandbox/manifest.saved" "$sandbox/manifest/install-manifest.json"
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
     assert_eq "0" "$rc" "#212: retry after clearing teardown failures rc=0"
     assert_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#212: retry reports success"
@@ -18877,7 +18888,7 @@ test_graphics_uninstall_remaining_ownership() {
 EOF
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
     assert_eq "1" "$rc" "retained graphics ownership fails uninstall"
-    assert_contains "retained" "$(cat "$sandbox/out.txt")" "scope failure names retained ownership"
+    assert_contains "retained 1 graphics file record(s) outside the rollback scope: $retained." "$(cat "$sandbox/out.txt")" "scope failure names only the retained graphics target"
     assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "scope skip suppresses success"
     assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$released")" "properly released co-owner is not counted"
     if [ -f "$marker" ] && [ -L "$retained" ]; then ok; else fail "scope skip retains marker and symlink"; fi
@@ -18909,7 +18920,6 @@ test_graphics_uninstall_alternate_unit() {
     assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before" "ambiguous unit keeps all records"
     assert_eq "LOCAL" "$(cat "$sandbox/etc/systemd/system/chell-cdclk-fix.service")" "ambiguous unit keeps local file"
     assert_eq "WORKER" "$(cat "$sandbox/usr-local-bin/chell-cdclk-fix.sh")" "ambiguous unit keeps worker"
-    if [ -f "$sandbox/manifest/graphics-uninstall-pending" ]; then ok; else fail "ambiguous unit keeps marker"; fi
     mv "$sandbox/vendor" "$sandbox/custom"
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
     assert_eq "1" "$rc" "custom UnitPath blocks teardown"
@@ -18918,11 +18928,14 @@ test_graphics_uninstall_alternate_unit() {
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
     assert_eq "1" "$rc" "foreign FragmentPath blocks teardown"
     assert_eq "" "$(graphics_service_mutations "$sandbox")" "custom units untouched"
-    rm "$sandbox/manifest/install-manifest.json"
-    rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
-    assert_eq "1" "$rc" "lost manifest after failed teardown leaves restoration unknown"
-    assert_contains "cannot verify restoration" "$(cat "$sandbox/out.txt")" "marker alone cannot prove restoration"
-    assert_eq "WORKER" "$(cat "$sandbox/usr-local-bin/chell-cdclk-fix.sh")" "unrestored worker retained"
+    local marker
+    for marker in graphics-uninstall-pending graphics-uninstall-provenance.pending graphics-service-state.pending.json graphics-regen.pending graphics-initramfs-regen.pending; do
+        if [ ! -e "$sandbox/manifest/$marker" ] && [ ! -L "$sandbox/manifest/$marker" ]; then
+            ok
+        else
+            fail "ambiguous unit preflight must not create $marker"
+        fi
+    done
 }
 
 test_graphics_legacy_absence() {

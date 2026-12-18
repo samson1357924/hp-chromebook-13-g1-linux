@@ -810,6 +810,7 @@ mkdir -p "$RC2_ROOT/scripts" "$RC2_ROOT/lib"
 sed '/^graphics_path_absent() {/a\
     case "$1" in /usr/local/bin/chell-cdclk-fix.sh | /etc/systemd/system/chell-cdclk-fix.service) return 0 ;; esac
 ' "$GRAPHICS_SCRIPT" > "$RC2_BIN"
+assert_file_contains '/usr/local/bin/chell-cdclk-fix.sh | /etc/systemd/system/chell-cdclk-fix.service) return 0 ;; esac' "$RC2_BIN" "legacy absence stub injected into graphics_path_absent"
 chmod +x "$RC2_BIN"
 cp "$REPO_ROOT/lib/logger.sh" "$REPO_ROOT/lib/syscheck.sh" "$RC2_ROOT/lib/"
 cat > "$RC2_ROOT/lib/backup.sh" << 'EOF'
