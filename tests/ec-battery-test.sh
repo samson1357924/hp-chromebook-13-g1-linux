@@ -711,6 +711,11 @@ case "$cmd" in
             cat "$root/etc/systemd/system/$u"
             exit 0
         fi
+        # The seeded unit can be available before an /etc override exists.
+        if [ "$is_battery_unit" = 1 ] && [ -f "$state/present" ]; then
+            printf '[Unit]\nDescription=Seeded battery service\n[Service]\nExecStart=/bin/true\n'
+            exit 0
+        fi
         echo "No files found for $u." >&2
         exit 1
         ;;
@@ -1588,7 +1593,7 @@ contract_run_matrix() {
     contract_step "show-props" "$bin" show c640-battery-limit.service -p LoadState -p ActiveState -p UnitFileState
     contract_step "show-active-value" "$bin" show -p ActiveState --value c640-battery-limit.service
     contract_step "show-invocation-inactive" "$bin" show c640-battery-limit.service -p InvocationID --value
-    contract_step "cat-present" "$bin" cat c640-battery-limit.service
+    contract_step "cat-present" "$bin" cat -- c640-battery-limit.service
     contract_step "cat-missing" "$bin" cat no-such-unit.service
     contract_step "is-active-missing" "$bin" is-active no-such-unit.service
     contract_step "is-enabled-missing" "$bin" is-enabled no-such-unit.service
@@ -1631,12 +1636,16 @@ contract_run_missing_matrix() {
     for verb in enable start restart; do
         contract_step "$verb-battery-missing" "$bin" "$verb" c640-battery-limit.service
     done
-    contract_step "cat-battery-missing" "$bin" cat c640-battery-limit.service
+    contract_step "cat-battery-missing" "$bin" cat -- c640-battery-limit.service
+    # Installer fixtures seed a loaded definition without an /etc copy.
+    touch "$2/present"
+    contract_step "show-seeded" "$bin" show --property=LoadState --value -- c640-battery-limit.service
+    contract_step "cat-seeded" "$bin" cat -- c640-battery-limit.service
 }
 
 # Battery-missing phase first, in both sandboxes.
 reset_systemctl 0 0 0
-contract_run_missing_matrix "$STUB_BIN/systemctl"
+contract_run_missing_matrix "$STUB_BIN/systemctl" "$FAKE_SYSTEMCTL_STATE_DIR"
 printf '%s' "$contract_results" > "$SANDBOX/contract-hermetic.txt"
 
 reset_systemctl 0 0 1
@@ -1656,7 +1665,7 @@ export FAKE_SYSTEMCTL_ROOT="$SMOKE_CONTRACT_ROOT"
 # Battery-missing phase: fresh smoke state, unit file not seeded yet.
 rm -rf "$SMOKE_CONTRACT_STATE" "$SMOKE_CONTRACT_RUNTIME"
 mkdir -p "$SMOKE_CONTRACT_STATE"
-contract_run_missing_matrix "$SMOKE_CONTRACT_BIN/systemctl"
+contract_run_missing_matrix "$SMOKE_CONTRACT_BIN/systemctl" "$SMOKE_CONTRACT_STATE"
 printf '%s' "$contract_results" > "$SANDBOX/contract-smoke.txt"
 # Present phase: seed the unit file and restart from fresh state so
 # generation/daemon-reload counts match the hermetic main matrix.
@@ -1671,6 +1680,10 @@ if cmp -s "$SANDBOX/contract-hermetic.txt" "$SANDBOX/contract-smoke.txt"; then
 else
     fail "contract: hermetic vs smoke fake matrix mismatch: $(diff -u "$SANDBOX/contract-hermetic.txt" "$SANDBOX/contract-smoke.txt" 2> /dev/null | sed -n '1,40p')"
 fi
+assert_contains "cat-battery-missing|rc=1|out=|err=No files found" "$contract_hermetic_results" "contract pin: absent definition is unreadable"
+assert_contains "show-seeded|rc=0|out=loaded|err=" "$contract_hermetic_results" "contract pin: seeded unit is loaded"
+assert_contains "cat-seeded|rc=0|out=[Unit]~Description=Seeded battery service" "$contract_hermetic_results" "contract pin: seeded definition is readable"
+assert_contains "cat-present|rc=0|out=[Unit]~Description=contract fixture" "$contract_hermetic_results" "contract pin: installed definition takes precedence"
 assert_contains "show-environment|rc=0|out=|err=" "$contract_hermetic_results" "contract pin: manager query succeeds"
 assert_contains "is-active-inactive|rc=3|out=inactive" "$contract_hermetic_results" "contract pin: is-active inactive rc3 (real)"
 assert_contains "is-enabled-disabled|rc=1|out=disabled" "$contract_hermetic_results" "contract pin: is-enabled disabled rc1 (real)"

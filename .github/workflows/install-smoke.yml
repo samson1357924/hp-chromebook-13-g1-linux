@@ -142,7 +142,7 @@ jobs:
           if [ "$unit_base" = "c640-battery-limit" ]; then
               is_battery_unit=1
           fi
-          present() { [ -f /etc/systemd/system/c640-battery-limit.service ]; }
+          present() { [ -f /etc/systemd/system/c640-battery-limit.service ] || [ -f "$state/present" ]; }
           run_execstop() {
               local ef="/etc/systemd/system/c640-battery-limit.service"
               local line="" util="" target=""
@@ -411,6 +411,10 @@ jobs:
                   f="/etc/systemd/system/$u"
                   if [ -f "$f" ]; then
                       cat "$f"
+                      exit 0
+                  fi
+                  if [ "$is_battery_unit" = 1 ] && [ -f "$state/present" ]; then
+                      printf '[Unit]\nDescription=Seeded battery service\n[Service]\nExecStart=/bin/true\n'
                       exit 0
                   fi
                   echo "No files found for $u." >&2
