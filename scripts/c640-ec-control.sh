@@ -59,7 +59,7 @@ BATTERY_EVAL_FAIL_REASON=""
 BATTERY_EVAL_DEGRADED_REASON=""
 AC_STATE="unknown"
 
-# Bound every ectool invocation with timeout(1) when available (m5): a
+# Bound every ectool invocation with timeout(1) (m5): a
 # hung ectool (blocked on /dev/cros_ec) must fail the chargecontrol call
 # instead of hanging the daemon, the sleep hook, or an interactive
 # command. The production bound is generous; tests may shorten it via
@@ -153,8 +153,7 @@ check_ectool() {
 
 # Run ectool without sudo if /dev/cros_ec is writable via uaccess/plugdev.
 # Bounded by timeout(1) (TERM at ECTOOL_TIMEOUT_S, KILL after a 2s grace)
-# when available (m5); timeout expiry is an ordinary ectool failure for
-# callers. Without timeout(1) the call is unbounded, as before.
+# Missing timeout or timeout expiry is an ordinary ectool failure.
 # Sysfs charge_behaviour writes (set_sysfs_charge_behaviour) are NOT
 # timeout-wrapped: they are synchronous kernel/driver writes through
 # echo/sudo tee, and killing sudo tee mid-write (or a password prompt)
@@ -167,10 +166,9 @@ run_ec() {
         else
             sudo timeout -k 2s "${ECTOOL_TIMEOUT_S}s" "$ECTOOL_BIN" "$@"
         fi
-    elif [ -w "/dev/cros_ec" ]; then
-        "$ECTOOL_BIN" "$@"
     else
-        sudo "$ECTOOL_BIN" "$@"
+        log_error "Cannot run ectool safely without timeout." >&2
+        return 1
     fi
 }
 

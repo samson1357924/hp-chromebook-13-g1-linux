@@ -636,7 +636,7 @@ except (ValueError, OSError) as e:
             elif sudo systemctl restart "$unit"; then
                 envfile_rollback_note="$envfile_rollback_note; restart issued best-effort so the restored limit can be recaptured; verify with sudo systemctl status c640-battery-limit.service or ./scripts/c640-ec-control.sh status"
             else
-                envfile_rollback_note="$envfile_rollback_note; best-effort restart to recapture the restored limit FAILED — restart manually: sudo systemctl restart c640-battery-limit"
+                envfile_rollback_note="$envfile_rollback_note; best-effort restart to recapture the restored limit FAILED — fix the service error and rerun ./ec/install-ec.sh --enable-battery-limit $pct"
             fi
         fi
         restore_envfile_traps
@@ -728,6 +728,17 @@ sys.stdout.buffer.write(("TOKEN " + token + "\n").encode() + b"PRESENT:" + data 
     fi
     if [ -n "$ENVFILE_REJECT" ]; then
         log_error "Refusing to edit $default_file: unsupported EnvironmentFile construct or probe failure ($ENVFILE_REJECT); battery protection was not enabled and the file was not modified. Resolve the reported access/type/content problem, then re-run ./ec/install-ec.sh --enable-battery-limit $pct. Symlink targets are not modified."
+        return 1
+    fi
+
+    if ! command -v flock > /dev/null || ! command -v timeout > /dev/null; then
+        log_error "Battery protection requires flock and timeout. Install util-linux and coreutils before retrying."
+        return 1
+    fi
+    # A unit file record alone authorizes teardown. Capture the original
+    # service policy before claiming or replacing any battery files.
+    if ! manifest_add_service "c640-battery-limit.service" "ec"; then
+        log_error "Could not record the pre-install state of c640-battery-limit.service in install manifest $MANIFEST_FILE, refusing to enable the service. Battery files unchanged. Check the unit and manifest, then rerun ./ec/install-ec.sh --enable-battery-limit $pct."
         return 1
     fi
 
@@ -832,11 +843,14 @@ print(generation(sys.argv[1], sync=True))
         local envfile_token_check=""
         if ! envfile_token_check="$(sudo python3 -c '
 import errno, hashlib, os, stat, sys
-p, expected = sys.argv[1], sys.argv[2]
+p, expected, tmp = sys.argv[1:4]
 try:
     st = os.lstat(p)
 except OSError as e:
     if e.errno == errno.ENOENT and expected == "absent":
+        # link never replaces a concurrently created destination.
+        os.link(tmp, p)
+        os.unlink(tmp)
         raise SystemExit(0)
     if e.errno == errno.ENOENT:
         print("TOKEN-MISMATCH: file existed at snapshot but is now absent")
@@ -861,18 +875,14 @@ actual = "%d %d %d %d %s" % (fst.st_dev, fst.st_ino, len(data), fst.st_mtime_ns,
 if actual != expected:
     print("TOKEN-MISMATCH: target changed since the validated snapshot")
     raise SystemExit(3)
-' "$default_file" "$envfile_token")"; then
+# Keep the check and rename in one process. POSIX has no conditional
+# replacement by inode, so external writers must still avoid this window.
+os.replace(tmp, p)
+' "$default_file" "$envfile_token" "$envfile_tmp")"; then
             [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
             cleanup_envfile_backup "$envfile_backup_dir"
             restore_envfile_traps
-            log_error "BATTERY_LIMIT=$pct not written to $default_file: the file changed since it was validated (${envfile_token_check:-token recheck failed}); refusing to overwrite the changed file, which this installer did not modify. Re-run ./ec/install-ec.sh --enable-battery-limit $pct."
-            return 1
-        fi
-        if ! sudo mv "$envfile_tmp" "$default_file"; then
-            [ -n "$envfile_tmp" ] && sudo rm -f "$envfile_tmp" 2> /dev/null || true
-            cleanup_envfile_backup "$envfile_backup_dir"
-            restore_envfile_traps
-            log_error "BATTERY_LIMIT=$pct not written to $default_file: atomic replacement failed; the original file was not modified. Resolve the filesystem error and rerun ./ec/install-ec.sh --enable-battery-limit $pct."
+            log_error "BATTERY_LIMIT=$pct not written to $default_file: publication failed or the file changed since it was validated (${envfile_token_check:-token recheck failed}); inspect the saved file before retrying. Re-run ./ec/install-ec.sh --enable-battery-limit $pct."
             return 1
         fi
         envfile_tmp=""
@@ -939,15 +949,6 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # envfile_rollback_after_failure instead of leaving the new
         # limit behind a failed install. Cleanup happens only on the
         # success path below.
-        # Record pre-install service state BEFORE enabling: the
-        # manifest is first-record-wins, so was_enabled/was_active
-        # must snapshot the state before this install enables the
-        # unit, or rollback would restore the wrong state.
-        if ! manifest_add_service "c640-battery-limit.service" "ec"; then
-            envfile_rollback_after_failure
-            log_error "Could not record the pre-install state of c640-battery-limit.service in install manifest $MANIFEST_FILE (unreadable unit or corrupt/unreadable manifest?); refusing to enable the service because rollback could not restore its prior state. Repair the manifest/unit, then re-run ./ec/install-ec.sh --enable-battery-limit $pct. Rollback result ($envfile_rollback_note)."
-            return 1
-        fi
         if ! sudo systemctl daemon-reload; then
             envfile_rollback_after_failure
             log_error "BATTERY_LIMIT=$pct written to $default_file but daemon-reload failed; partial install — re-run installer or manually: sudo systemctl daemon-reload; Rollback result ($envfile_rollback_note)."
@@ -978,7 +979,7 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         # new limit. No restart is issued if this enable fails.
         if ! sudo systemctl enable c640-battery-limit.service; then
             envfile_rollback_after_failure
-            log_error "BATTERY_LIMIT=$pct written to $default_file but service not enabled; enable manually: sudo systemctl enable c640-battery-limit; Rollback result ($envfile_rollback_note)."
+            log_error "BATTERY_LIMIT=$pct written to $default_file but service not enabled; fix the service error and rerun ./ec/install-ec.sh --enable-battery-limit $pct; Rollback result ($envfile_rollback_note)."
             return 1
         fi
         # Ensure service reads the new limit. The daemon captures
@@ -1000,13 +1001,13 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
             fi
             if ! sudo systemctl restart c640-battery-limit.service; then
                 envfile_rollback_after_failure
-                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; restart manually: sudo systemctl restart c640-battery-limit; Rollback result ($envfile_rollback_note)."
+                log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not restarted with the new limit; fix the service error and rerun ./ec/install-ec.sh --enable-battery-limit $pct; Rollback result ($envfile_rollback_note)."
                 return 1
             fi
             daemon_launched_with_new_limit=1
         elif ! sudo systemctl enable --now c640-battery-limit.service; then
             envfile_rollback_after_failure
-            log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; start manually: sudo systemctl enable --now c640-battery-limit; Rollback result ($envfile_rollback_note)."
+            log_error "BATTERY_LIMIT=$pct written to $default_file but daemon not started with the new limit; fix the service error and rerun ./ec/install-ec.sh --enable-battery-limit $pct; Rollback result ($envfile_rollback_note)."
             return 1
         else
             daemon_launched_with_new_limit=1
@@ -1052,6 +1053,17 @@ sys.stdout.buffer.write(b"PRESENT:" + data + b"\x01")
         if ! verify_battery_generation "$current_invocation"; then
             envfile_rollback_after_failure
             log_error "The effective limit could not be verified after advisory evaluation ($snapshot_state); refusing to claim it is running. Check systemctl cat c640-battery-limit.service and its drop-ins, then inspect journalctl -u c640-battery-limit. Rollback result ($envfile_rollback_note)."
+            return 1
+        fi
+        if ! sudo python3 -c "$generation_helper"'
+try:
+    sys.exit(0 if generation(sys.argv[1]) == sys.argv[2] else 1)
+except (ValueError, OSError) as e:
+    print(e, file=sys.stderr)
+    sys.exit(1)
+' "$default_file" "$published_token"; then
+            restore_envfile_traps
+            log_error "Daemon running at ${pct}%, but $default_file changed or became unreadable. Next-start limit unverified. Inspect the saved file before restarting.${envfile_backup:+ RECOVERY COPY retained at $envfile_backup; compare before recovery.}"
             return 1
         fi
         # Final hard verify passed: only now is the recovery copy
@@ -1373,6 +1385,12 @@ uninstall_ec_tools() {
             else
                 log_info "$ec_control is absent; skipping battery-full and fan-auto restoration (safe for repeated uninstall or after the utility has been removed)."
             fi
+        elif [ -z "$restore_skip_reason" ] && [ "$svc_owned" != "1" ] && [ "$unit_confirmed_absent" != "1" ] \
+            && { [ "$load_state" != loaded ] || [ "$active_state" != inactive ] || [ -z "$unit_file_state" ] || [ "$unit_file_state" = __unknown__ ]; }; then
+            # Keep both modes and the executor together for a safe retry,
+            # as for an active untracked daemon. Do not consume file records.
+            log_error "EC utilities partially removed. Untracked battery service could not be proven inactive. Check systemctl status c640-battery-limit.service and rerun uninstall when inactive. Restoration deferred and records retained."
+            return 1
         elif [ "$restore_skip_reason" = "untracked-active" ]; then
             untracked_service_left=1
             log_warn "c640-battery-limit.service is not installer-owned and is active; skipping battery-full/fan-auto restoration because the untracked running daemon remains authoritative and would immediately override it. Leaving it untouched; to finish a pending restoration: stop it manually (sudo systemctl stop c640-battery-limit.service — stop only, do not disable a deliberately restored prior service), then sudo ./scripts/c640-ec-control.sh battery-full and sudo ./scripts/c640-ec-control.sh fan-auto, then rerun uninstall. To remove an untracked service entirely instead: sudo systemctl disable --now c640-battery-limit.service, then the same battery-full/fan-auto commands."

@@ -4234,7 +4234,7 @@ FAKE_SYSTEMCTL_FAIL=restart
 run_installer_battery 85
 assert_rc_nonzero "$RUN_RC" "installer restart-fail injection: rc"
 assert_contains "daemon not restarted with the new limit" "$RUN_OUT" "installer restart-fail injection: honest error"
-assert_contains "restart manually: sudo systemctl restart c640-battery-limit" "$RUN_OUT" "installer restart-fail injection: manual restart hint"
+assert_contains "fix the service error and rerun ./ec/install-ec.sh --enable-battery-limit 85" "$RUN_OUT" "installer restart-fail injection: manual restart hint"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer restart-fail injection: no success claim"
 assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer restart-fail injection: generation unchanged"
 assert_eq 1 "$(restart_count)" "installer restart-fail injection: exactly the failed restart (no restore-restart; daemon never launched with new limit)"
@@ -4286,7 +4286,7 @@ FAKE_SYSTEMCTL_FAIL=enable
 run_installer_battery 85
 assert_rc_nonzero "$RUN_RC" "installer enable-fail injection: rc"
 assert_contains "service not enabled" "$RUN_OUT" "installer enable-fail injection: honest not-enabled error"
-assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RUN_OUT" "installer enable-fail injection: manual enable hint"
+assert_contains "fix the service error and rerun ./ec/install-ec.sh --enable-battery-limit 85" "$RUN_OUT" "installer enable-fail injection: manual enable hint"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer enable-fail injection: no success claim"
 assert_eq 0 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer enable-fail injection: generation unchanged"
 assert_eq 0 "$(restart_count)" "installer enable-fail injection: no restart issued"
@@ -4518,7 +4518,7 @@ FAKE_SYSTEMCTL_FAIL=enable
 run_installer_battery 85
 assert_rc_nonzero "$RUN_RC" "installer active+disabled enable-fail: rc"
 assert_contains "service not enabled" "$RUN_OUT" "installer active+disabled enable-fail: honest error"
-assert_contains "enable manually: sudo systemctl enable c640-battery-limit" "$RUN_OUT" "installer active+disabled enable-fail: manual enable hint"
+assert_contains "fix the service error and rerun ./ec/install-ec.sh --enable-battery-limit 85" "$RUN_OUT" "installer active+disabled enable-fail: manual enable hint"
 assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer active+disabled enable-fail: no success claim"
 assert_eq 0 "$(restart_count)" "installer active+disabled enable-fail: no restart issued"
 assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer active+disabled enable-fail: generation unchanged"
@@ -4560,22 +4560,20 @@ assert_envfile_exact "BATTERY_LIMIT=90" "installer daemon-reload-fail: previous 
 assert_no_envfile_leftovers "installer daemon-reload-fail"
 FAKE_SYSTEMCTL_FAIL=""
 
-# Post-write manifest-record failure: the EnvFile write already
-# happened, so the failure must roll it back (previous contents
-# restored) instead of leaving the new limit behind a failed install.
+# Failed baseline capture must leave the original files untouched.
 reset_installer_bat_ok
 reset_systemctl 1
 FAKE_SYSTEMCTL_FAIL=is-enabled
 run_installer_battery 85
 FAKE_SYSTEMCTL_FAIL=""
-assert_rc_nonzero "$RUN_RC" "installer manifest-record-fail after write: rc"
-assert_contains "Could not record the pre-install state" "$RUN_OUT" "installer manifest-record-fail after write: honest error"
-assert_contains "original bytes and mode restored" "$RUN_OUT" "installer manifest-record-fail after write: EnvFile rollback disclosed"
-assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer manifest-record-fail after write: no success claim"
-assert_envfile_exact "BATTERY_LIMIT=90" "installer manifest-record-fail after write: previous EnvFile restored"
-assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer manifest-record-fail after write: generation unchanged"
-assert_eq 0 "$(restart_count)" "installer manifest-record-fail after write: no restart issued"
-assert_no_envfile_leftovers "installer manifest-record-fail after write"
+assert_rc_nonzero "$RUN_RC" "installer manifest-record-fail before deployment: rc"
+assert_contains "Could not record the pre-install state" "$RUN_OUT" "installer manifest-record-fail before deployment: honest error"
+assert_contains "Battery files unchanged" "$RUN_OUT" "installer manifest-record-fail before deployment: no deployment disclosed"
+assert_not_contains "Battery protection service and resume hook enabled!" "$RUN_OUT" "installer manifest-record-fail before deployment: no success claim"
+assert_envfile_exact "BATTERY_LIMIT=90" "installer manifest-record-fail before deployment: previous EnvFile restored"
+assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer manifest-record-fail before deployment: generation unchanged"
+assert_eq 0 "$(restart_count)" "installer manifest-record-fail before deployment: no restart issued"
+assert_no_envfile_leftovers "installer manifest-record-fail before deployment"
 
 # Absent previous EnvFile + daemon-reload failure after the write:
 # rollback must remove the newly written file (absence restored).
@@ -4865,10 +4863,10 @@ else
     fail "installer F2 I10 tee-fail tmp: EnvFile must be byte-identical (original intact)"
 fi
 assert_eq 1 "$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || echo missing)" "installer F2 I10 tee-fail tmp: systemctl generation unchanged"
-if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then
-    ok
+if grep -Ev '^systemctl (is-enabled|is-active|show) ' "$FAKE_SYSTEMCTL_LOG"; then
+    fail "installer F2 I10 tee-fail tmp: only baseline queries allowed"
 else
-    fail "installer F2 I10 tee-fail tmp: systemctl argv log must be unchanged (empty)"
+    ok
 fi
 tmp_leftovers="$(find "$FAKE_SYSTEMCTL_ROOT/etc/default" -maxdepth 2 \( -name '*.c640-tmp.*' -o -name '*.c640-backup.*' \) -print 2> /dev/null || true)"
 if [ -z "${tmp_leftovers:-}" ]; then
@@ -5099,7 +5097,7 @@ assert_contains "readback verification failed" "$RUN_OUT" "installer F2 readback
 assert_contains "original bytes and mode restored" "$RUN_OUT" "installer F2 readback failure existing: restoration claimed"
 if cmp -s "$SANDBOX/envfile-before.bin" "$env_file"; then ok; else fail "installer F2 readback failure existing: exact bytes restored"; fi
 assert_eq "640" "$(stat -c %a "$env_file")" "installer F2 readback failure existing: original mode restored"
-if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 readback failure existing: systemctl log empty"; fi
+if grep -Ev '^systemctl (is-enabled|is-active|show) ' "$FAKE_SYSTEMCTL_LOG"; then fail "installer F2 readback failure existing: only baseline queries allowed"; else ok; fi
 assert_no_envfile_temps "installer F2 readback failure existing"
 
 # A failed restore retains the exact backup location for manual recovery.
@@ -5139,7 +5137,7 @@ FAKE_SUDO_READBACK_FAIL=0
 assert_rc_nonzero "$RUN_RC" "installer F2 readback failure absent: rc"
 assert_contains "previous absence restored" "$RUN_OUT" "installer F2 readback failure absent: absence restored"
 if [ ! -e "$env_file" ]; then ok; else fail "installer F2 readback failure absent: newly created file removed"; fi
-if [ ! -s "$FAKE_SYSTEMCTL_LOG" ]; then ok; else fail "installer F2 readback failure absent: systemctl log empty"; fi
+if grep -Ev '^systemctl (is-enabled|is-active|show) ' "$FAKE_SYSTEMCTL_LOG"; then fail "installer F2 readback failure absent: only baseline queries allowed"; else ok; fi
 assert_no_envfile_temps "installer F2 readback failure absent"
 
 # Post-write restore failure (daemon-reload): the rollback move of
@@ -5244,6 +5242,15 @@ FAKE_SYSTEMCTL_RUNTIME_ONLY=1 run_installer_battery 85
 assert_rc_nonzero "$RUN_RC" "installer refuses runtime-only enablement"
 assert_not_contains "Battery protection service and resume hook enabled" "$RUN_OUT" "runtime-only enablement has no success banner"
 assert_eq disabled "$("$STUB_BIN/systemctl" is-enabled c640-battery-limit.service)" "runtime-only attempt undone"
+
+reset_installer_bat_ok
+reset_systemctl 1
+FAKE_ADVISORY_EDIT_ENVFILE=1 run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "installer live edit: rejected"
+assert_contains "Daemon running at 85%" "$RUN_OUT" "installer live edit: running limit"
+assert_contains "Next-start limit unverified" "$RUN_OUT" "installer live edit: persistence uncertain"
+assert_contains "RECOVERY COPY retained" "$RUN_OUT" "installer live edit: recovery available"
+assert_envfile_exact "BATTERY_LIMIT=79" "installer live edit: administrator edit preserved"
 
 # The administrator rewrites the published file during the advisory check.
 # Neither restoration by replacement nor removal may destroy that edit.
@@ -5444,6 +5451,38 @@ with open(mp, "w", encoding="utf-8") as f:
 PY
     export CROS_ENABLEMENT_ALLOWED_PREFIXES="$FAKE_SYSTEMCTL_ROOT/etc/ $SANDBOX/installed/"
 }
+
+assert_no_battery_unit_verbs() {
+    # $1=label. The fake systemctl argv log must contain no
+    # disable/stop/start/restart for the battery unit (daemon-reload
+    # and probes are allowed). Used by pending-retry fixtures to prove
+    # the restored service is left completely untouched.
+    local label="$1"
+    local log_content=""
+    log_content="$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)"
+    assert_not_contains "systemctl disable" "$log_content" "$label: no disable argv"
+    assert_not_contains "systemctl stop c640-battery-limit" "$log_content" "$label: no stop argv"
+    assert_not_contains "systemctl start c640-battery-limit" "$log_content" "$label: no start argv"
+    assert_not_contains "systemctl restart c640-battery-limit" "$log_content" "$label: no restart argv"
+}
+
+# Failed first capture must not authorize a later teardown of a prior unit.
+reset_installer_bat_ok
+reset_systemctl 1
+prior_unit="$FAKE_SYSTEMCTL_ROOT/etc/systemd/system/c640-battery-limit.service"
+echo ORIGINAL > "$prior_unit"
+FAKE_SYSTEMCTL_FAIL=is-enabled run_installer_battery 85
+assert_rc_nonzero "$RUN_RC" "failed capture: install refused"
+assert_eq ORIGINAL "$(cat "$prior_unit")" "failed capture: original unit preserved"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_no_battery_unit_verbs "failed capture: no teardown"
+assert_eq ORIGINAL "$(cat "$prior_unit")" "failed capture: uninstall leaves original unit intact"
+if [ -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "failed capture: original service must stay enabled and active"
+fi
 
 # Capture systemd's non-quiet `is-enabled` output through the real
 # manifest_add_service, then simulate the installer's later persistent enable.
@@ -6074,20 +6113,6 @@ done
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMELINE
 
-assert_no_battery_unit_verbs() {
-    # $1=label. The fake systemctl argv log must contain no
-    # disable/stop/start/restart for the battery unit (daemon-reload
-    # and probes are allowed). Used by pending-retry fixtures to prove
-    # the restored service is left completely untouched.
-    local label="$1"
-    local log_content=""
-    log_content="$(cat "$FAKE_SYSTEMCTL_LOG" 2> /dev/null || true)"
-    assert_not_contains "systemctl disable" "$log_content" "$label: no disable argv"
-    assert_not_contains "systemctl stop c640-battery-limit" "$log_content" "$label: no stop argv"
-    assert_not_contains "systemctl start c640-battery-limit" "$log_content" "$label: no start argv"
-    assert_not_contains "systemctl restart c640-battery-limit" "$log_content" "$label: no restart argv"
-}
-
 assert_pending_modes() {
     # $1=expected modes ("battery fan daemon_reload" subset/order) $2=label
     local expected="$1" label="$2" actual=""
@@ -6152,6 +6177,24 @@ unset FAKE_UNINSTALL_LIVE_POLICY UNINSTALL_POSTSTOP_BATTERY_FAIL UNINSTALL_TIMEL
 : > "$UNINSTALL_REPO_CONTROL_LOG"
 retry_gen_before="$(cat "$FAKE_SYSTEMCTL_STATE_DIR/gen" 2> /dev/null || true)"
 retry_inv_before="$(cat "$FAKE_RUNTIME_ROOT/invocation" 2> /dev/null || true)"
+for probe in failed incomplete activating deactivating; do
+    case "$probe" in
+        failed) FAKE_SYSTEMCTL_SHOW_FAIL=1 run_uninstaller ;;
+        incomplete) FAKE_SYSTEMCTL_SHOW_OMIT_UNIT_FILE_STATE=1 run_uninstaller ;;
+        *)
+            rm -f "$FAKE_SYSTEMCTL_STATE_DIR/active"
+            touch "$FAKE_SYSTEMCTL_STATE_DIR/$probe"
+            run_uninstaller
+            rm -f "$FAKE_SYSTEMCTL_STATE_DIR/$probe"
+            touch "$FAKE_SYSTEMCTL_STATE_DIR/active"
+            ;;
+    esac
+    assert_rc_nonzero "$RUN_RC" "pending retry $probe: partial"
+    assert_contains "could not be proven inactive" "$RUN_OUT" "pending retry $probe: deferred"
+    assert_no_battery_unit_verbs "pending retry $probe"
+    assert_eq "" "$(cat "$UNINSTALL_REPO_CONTROL_LOG" "$UNINSTALL_CONTROL_LOG")" "pending retry $probe: no hardware changes"
+    assert_pending_modes battery "pending retry $probe: retained"
+done
 run_uninstaller
 assert_rc_nonzero "$RUN_RC" "uninstall pending retry active restored daemon: rc"
 assert_contains "partially removed" "$RUN_OUT" "uninstall pending retry active restored daemon: partial status"

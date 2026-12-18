@@ -176,7 +176,8 @@ case "${1}" in
                             if command -v timeout > /dev/null 2>&1; then
                                 C640_BATTERY_EVAL_INTERNAL=1 timeout -k 2s 10s /usr/local/bin/c640-ec-control battery-eval "${limit}" || eval_rc=$?
                             else
-                                C640_BATTERY_EVAL_INTERNAL=1 /usr/local/bin/c640-ec-control battery-eval "${limit}" || eval_rc=$?
+                                echo "c640-ec-sleep: timeout unavailable, skipping battery evaluation" >&2
+                                eval_rc=127
                             fi
                             if [ "${eval_rc}" -ne 0 ]; then
                                 # Surface failures to the journal, but never fail the hook.
