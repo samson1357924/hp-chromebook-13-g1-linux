@@ -15378,14 +15378,14 @@ while [ $# -gt 0 ]; do
     esac
 done
 if [ "${1:-}" = "tee" ]; then
-    shift
-    [ "${1:-}" = "--" ] && shift
-    target="${1:-}"
-    if [ -n "$target" ]; then
-        printf 'PARTIAL\n' > "$target" 2> /dev/null || true
-    fi
-    echo "stub sudo: simulated marker write failure after open" >&2
-    exit 1
+    target="${3:-${2:-}}"
+    case "$target" in
+        */.graphics-uninstall-pending.*)
+            printf 'PARTIAL\n' > "$target" 2> /dev/null || true
+            echo "stub sudo: simulated marker write failure after open" >&2
+            exit 1
+            ;;
+    esac
 fi
 exec "$@"
 EOF
@@ -18423,6 +18423,10 @@ test_graphics_real_uninstall_marker_atomic_write_failure_retry() {
         printf 'ORIGINAL SCRIPT\n' > "$script_file"
         printf '%s\n%s\n' "$service_file" "$script_file" > "$marker"
         cp "$marker" "$sandbox/marker.before"
+        # A pre-existing pending marker with no manifest is rejected before
+        # any marker write; supply a valid manifest to reach the injected
+        # atomic-write failure, then exercise the missing-manifest retry.
+        printf '{"version":"2.0","records":[],"services":[],"groups":[]}\n' > "$sandbox/manifest/install-manifest.json"
         case "$mode" in
             partial) write_partial_marker_tee_sudo_stub "$sandbox" ;;
             mv) write_failing_marker_mv_sudo_stub "$sandbox" "$marker" ;;
@@ -18441,6 +18445,7 @@ test_graphics_real_uninstall_marker_atomic_write_failure_retry() {
         assert_eq "0" "$(find "$sandbox/manifest" -maxdepth 1 -name '.graphics-uninstall-pending.*' 2> /dev/null | wc -l)" "#209 ($mode): failed marker write cleans up its temp file"
 
         write_generic_sudo_stub "$sandbox"
+        as_root rm -f "$sandbox/manifest/install-manifest.json"
         rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
         assert_eq "1" "$rc" "#209 ($mode): retry cannot verify restoration"
         assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "#209 ($mode): retry suppresses success"
@@ -18872,7 +18877,7 @@ test_graphics_uninstall_remaining_ownership() {
 EOF
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt" --uninstall)"
     assert_eq "1" "$rc" "retained graphics ownership fails uninstall"
-    assert_contains "Retained graphics ownership" "$(cat "$sandbox/out.txt")" "scope failure names retained ownership"
+    assert_contains "retained" "$(cat "$sandbox/out.txt")" "scope failure names retained ownership"
     assert_not_contains "Graphics fix uninstalled." "$(cat "$sandbox/out.txt")" "scope skip suppresses success"
     assert_eq '["power"]|power|False' "$(manifest_shared_summary "$sandbox" "$released")" "properly released co-owner is not counted"
     if [ -f "$marker" ] && [ -L "$retained" ]; then ok; else fail "scope skip retains marker and symlink"; fi

@@ -422,6 +422,15 @@ jobs:
               done
               exit 137
           fi
+          # Inject query failures only after rollback restores the sentinel
+          # unit or removes a fresh-install unit. Pre-quiesce queries must
+          # remain truthful so the post-apply paths are actually exercised.
+          if { [ "$verb" = is-enabled ] || [ "$verb" = is-active ]; } && \
+              { { [ -f "$STATE/fail-query-restored" ] && cmp -s /tmp/svc-unit.expected "$DISK"; } || \
+                { [ -f "$STATE/fail-query-absent" ] && [ ! -e "$DISK" ]; }; }; then
+              echo "stub systemd post-rollback query failure: $verb" >&2
+              exit 1
+          fi
           # "start"/"restart" handle their own fail-<verb> checks in
           # the case below (start must no-op rc0 when already active,
           # before fail-start is consulted).
@@ -1264,13 +1273,12 @@ jobs:
               print(f"::error::manifest graphics service record mismatch (want exactly one chell-cdclk-fix.service true/true): {svcs}")
               sys.exit(1)
           '
-          # Arm unconditional query errors: the post-apply file is
+          # Arm query errors after rollback: the post-apply file is
           # present, so disable/enable/start still run, but the
           # verification queries fail (exit 1, empty stdout), which
           # must classify as unknown, retain the journal, and fail
           # the uninstall instead of clearing the journal.
-          : > /tmp/systemctl-state/fail-is-enabled
-          : > /tmp/systemctl-state/fail-is-active
+          : > /tmp/systemctl-state/fail-query-restored
           if bash scripts/fix-graphics.sh --uninstall > /tmp/svc-postapply-query-fail.out 2>&1; then
             echo "::error::graphics --uninstall must fail when post-apply verification queries fail"
             exit 1
@@ -1305,7 +1313,7 @@ jobs:
           cmp /tmp/svc-worker.expected /usr/local/bin/chell-cdclk-fix.sh
           # Clear the query errors: the retry verifies enabled+active
           # and clears the journal.
-          rm -f /tmp/systemctl-state/fail-is-enabled /tmp/systemctl-state/fail-is-active
+          rm -f /tmp/systemctl-state/fail-query-restored
           rm -f /tmp/systemctl-state/exec.log
           bash scripts/fix-graphics.sh --uninstall
           cmp /tmp/svc-unit.expected /etc/systemd/system/chell-cdclk-fix.service
@@ -1351,12 +1359,11 @@ jobs:
               sys.exit(1)
           '
           test -e /tmp/systemctl-state/graphical.target.wants/chell-cdclk-fix.service
-          # Arm unconditional query errors: rollback removes the
+          # Arm query errors after rollback removes the
           # installer unit, but the present/absent selection queries
           # then classify as unknown, so the uninstall must fail,
           # retain the journal, and remove nothing further.
-          : > /tmp/systemctl-state/fail-is-enabled
-          : > /tmp/systemctl-state/fail-is-active
+          : > /tmp/systemctl-state/fail-query-absent
           if bash scripts/fix-graphics.sh --uninstall > /tmp/svc-absent-query-fail.out 2>&1; then
             echo "::error::graphics --uninstall must fail when absent-unit selection queries fail"
             exit 1
@@ -1390,7 +1397,7 @@ jobs:
           # Clear the query errors: the retry confirms the absent
           # pair (is-enabled absent, is-active absent) and clears
           # the journal with the unit still absent.
-          rm -f /tmp/systemctl-state/fail-is-enabled /tmp/systemctl-state/fail-is-active
+          rm -f /tmp/systemctl-state/fail-query-absent
           bash scripts/fix-graphics.sh --uninstall
           test ! -e /etc/systemd/system/chell-cdclk-fix.service
           test ! -e /usr/local/bin/chell-cdclk-fix.sh

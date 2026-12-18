@@ -14,7 +14,7 @@ GRUB_FILE="${CROS_ENABLEMENT_GRUB_FILE:-/etc/default/grub}"
 CMDLINE_FILE="${CROS_ENABLEMENT_CMDLINE_FILE:-/proc/cmdline}"
 CDCLK_SERVICE_FILE="${CROS_ENABLEMENT_CDCLK_SERVICE_FILE:-/etc/systemd/system/chell-cdclk-fix.service}"
 CDCLK_SCRIPT_FILE="${CROS_ENABLEMENT_CDCLK_SCRIPT_FILE:-/usr/local/bin/chell-cdclk-fix.sh}"
-MODPROBE_CONF="${CROS_GRAPHICS_MODPROBE_CONF:-${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENABLEMENT_MODPROBE_TARGET:-/etc/modprobe.d/99-hp-chell-power.conf}}}"
+MODPROBE_CONF="${CROS_GRAPHICS_MODPROBE_CONF:-${CHELL_SHARED_MODPROBE_TARGET:-${CROS_ENABLEMENT_MODPROBE_TARGET:-}}}"
 export CHELL_SHARED_MODPROBE_TARGET="$MODPROBE_CONF"
 
 # Resolve syscheck with the same fallback as scripts/c640-ec-control.sh:
@@ -1817,15 +1817,21 @@ uninstall_graphics() {
 
     if [ "${DRY_RUN:-0}" = "1" ]; then
         local dryrun_ownership_line="Would stop/disable/re-apply chell-cdclk-fix.service only if positive graphics service ownership is proven (service record, fresh-install unit record, or an eligible CROS_GRAPHICS_REMOVE_UNTRACKED=1 legacy cleanup with no unit record on a positively identified legacy-only first uninstall); otherwise the service is left completely untouched (including pending-regeneration retries)"
-        # Existence-only provenance probe (#60 round-7 P2): a dry run
-        # writes nothing, but its preserve preview must not suggest
-        # the legacy opt-in when a provenance tombstone shows a
-        # previously managed uninstall may have restored originals.
-        # (Preview suffix is provenance-gated only; full eligibility
-        # additionally needs journal/records/tracked absence, which
-        # a real run recomputes.)
+        # Existing recovery state disqualifies an initial legacy cleanup.
+        # Keep probes read-only and never claim eligibility on uncertainty.
         local dryrun_preserve_suffix="(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)"
-        if graphics_uninstall_provenance_exists; then
+        if graphics_uninstall_provenance_exists || graphics_pending_service_state_exists \
+            || graphics_pending_regen_exists || graphics_pending_regen_exists initramfs-regen \
+            || ! graphics_path_absent "${MANIFEST_DIR:-}/graphics-uninstall-pending"; then
+            dryrun_preserve_suffix="(legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification)"
+        fi
+        # The four path probes below do not cover unrelated graphics
+        # records or a service-only manifest. Both rule out legacy cleanup;
+        # unknown or malformed manifest state must not suggest it either.
+        local dry_records_rc=0 dry_capture_rc=0 dry_capture=""
+        graphics_retained_graphics_records > /dev/null || dry_records_rc=$?
+        dry_capture="$(graphics_capture_manifest_service_state "$(graphics_manifest_file)" "$service_file")" || dry_capture_rc=$?
+        if [ "$dry_records_rc" -ne 0 ] || [ "$dry_capture_rc" -ne 0 ] || printf '%s\n' "$dry_capture" | grep -qx 'svc_record=1'; then
             dryrun_preserve_suffix="(legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification)"
         fi
         # Existence probe only: a dry run never reads, parses, writes or
@@ -1854,6 +1860,9 @@ uninstall_graphics() {
             manifest_has_target "$service_file" || unit_rc=$?
             manifest_has_target "$grub_file" || grub_rc=$?
             graphics_modprobe_tracked || modprobe_rc=$?
+            if [ "$worker_rc" != 1 ] || [ "$unit_rc" != 1 ] || [ "$grub_rc" != 1 ] || [ "$modprobe_rc" != 1 ]; then
+                dryrun_preserve_suffix="(legacy cleanup not eligible here: previously managed paths may be present; a real run would preserve and advise manual verification)"
+            fi
             if [ "$modprobe_rc" -eq 0 ]; then
                 dryrun_preserve_suffix="(legacy cleanup not eligible: managed modprobe ownership requires preservation)"
             fi
@@ -2260,39 +2269,21 @@ uninstall_graphics() {
         graphics_require_unique_unit || return 1
     fi
 
-    # Sanitize-delete a contradictory service record (Stage R2,
-    # finding 2): a service record captured against a unit record
-    # that says the unit was originally absent (was_existing=0)
-    # with no vendor unit present can only be installer-created
-    # enablement snapshotted by a buggy reinstall (the lib cat-gate
-    # left no record on the fresh install, then the reinstall
-    # recorded the installer unit's own enabled/active state).
-    # Deleting it here, after capture validation and before
-    # ownership derivation/quiesce/rollback (the pending-regen
-    # marker above already persists on this abort), lets the
-    # fresh-install derivation below supply the true original
-    # disabled/inactive end-state instead of the perpetual
-    # re-enable of a removed unit. A vendor unit makes the record
-    # genuine original state, so it is kept (svc precedence).
-    # On a journal retry this step is SKIPPED entirely: the first run
-    # already applied the deletion when sanitize_delete=true, or the
-    # condition was false when the journal was written, so re-deriving
-    # from a (possibly consumed) manifest must never undo it.
+    # Preserve the service record until quiesce succeeds: generic rollback
+    # relies on it to keep a still-running unit and worker on failure. The
+    # journal makes a deferred deletion recoverable across interruption.
+    local svc_remove_after_quiesce=0
     if [ "$journal_loaded" = "0" ] && [ "$svc_record_present" = "1" ] && [ "$unit_record_present" = "1" ] && [ "$unit_was_existing" = "0" ] && ! graphics_vendor_unit_present; then
-        if ! graphics_remove_service_record; then
-            log_error "manifest corrupt/unremovable contradictory service record for chell-cdclk-fix.service in $svc_manifest_file (unit was originally absent, was_existing=0, no vendor unit); cannot remove it safely, aborting before quiesce/rollback. Fix the manifest manually and re-run --uninstall."
-            return 1
-        fi
         svc_record_present=0
         svc_was_enabled=0
         svc_was_active=0
         svc_sanitized_fresh=1
-        log_info "Removed contradictory service record for originally-absent unit (was_existing=0, no vendor unit) from $svc_manifest_file before rollback; the fresh-install unit record now derives the original disabled/inactive end-state."
+        svc_remove_after_quiesce=1
     elif [ "$journal_loaded" = "1" ]; then
-        if [ "$journal_sanitize_delete" = "1" ]; then
-            log_info "Skipping sanitize-delete of a contradictory service record: the pending journal records that the deletion was already applied on the interrupted run ($journal_file)."
+        if [ "$journal_sanitize_delete" = "1" ] && [ "$svc_record_present" = "1" ]; then
+            svc_remove_after_quiesce=1
         else
-            log_info "Skipping sanitize-delete of a contradictory service record: the sanitize condition was false when the pending journal was written ($journal_file)."
+            log_info "Skipping sanitize-delete on journal replay; no pending deletion remains."
         fi
     fi
 
@@ -2442,6 +2433,15 @@ uninstall_graphics() {
         fi
     else
         log_info "Skipping quiesce of chell-cdclk-fix.service before graphics rollback: no positive ownership (source: $desired_source); the service is left completely untouched (not stopped or disabled)."
+    fi
+
+    if [ "$svc_remove_after_quiesce" = "1" ]; then
+        if ! graphics_remove_service_record; then
+            log_error "Cannot remove the contradictory service record after quiesce; keeping rollback records and journal for retry."
+            return 1
+        fi
+        svc_record_present=0
+        log_info "Removed contradictory service record for originally-absent unit after quiesce."
     fi
 
     # Sanitize the captured service record before rollback: when a
@@ -2598,7 +2598,9 @@ uninstall_graphics() {
     # interruption, not that the current files are safe to delete.
     # Reconcile the service below, but report any unfinished file work.
     local legacy_leftover=0
-    if [ "$journal_source" = "explicit-legacy-cleanup" ]; then
+    # The journal source is populated only on resume. Verify first-run
+    # removals too before retiring an otherwise reconciled service journal.
+    if [ "${journal_source:-$desired_source}" = "explicit-legacy-cleanup" ]; then
         local leftover
         for leftover in "$installed_script" "$service_file"; do
             if ! graphics_path_absent "$leftover"; then

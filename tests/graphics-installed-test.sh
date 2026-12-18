@@ -755,7 +755,13 @@ RC2_ROOT="$SANDBOX/rc2-backup"
 RC2_BIN="$RC2_ROOT/scripts/fix-graphics.sh"
 ROLLBACK_STUB_LOG_FILE="$SANDBOX/rollback-stub.log"
 mkdir -p "$RC2_ROOT/scripts" "$RC2_ROOT/lib"
-cp "$GRAPHICS_SCRIPT" "$RC2_BIN"
+# The sudo stub logs successful legacy removals without touching the
+# machine. Model the resulting absence only for the two host paths.
+# The legacy retry fixtures use actual temporary files and real lstat.
+sed '/^graphics_path_absent() {/a\
+    case "$1" in /usr/local/bin/chell-cdclk-fix.sh | /etc/systemd/system/chell-cdclk-fix.service) return 0 ;; esac
+' "$GRAPHICS_SCRIPT" > "$RC2_BIN"
+chmod +x "$RC2_BIN"
 cp "$REPO_ROOT/lib/logger.sh" "$REPO_ROOT/lib/syscheck.sh" "$RC2_ROOT/lib/"
 cat > "$RC2_ROOT/lib/backup.sh" << 'EOF'
 MANIFEST_DIR="${CROS_ENABLEMENT_MANIFEST_DIR:-/var/lib/cros-enablement}"
@@ -2556,7 +2562,7 @@ assert_run_contains "duplicate" "9p duplicate rc4 wording"
 assert_run_contains "aborting before rollback" "9p duplicate record abort wording"
 assert_rollback_absent "9p duplicate records must abort before rollback"
 assert_stub_absent "9p duplicate records must abort before any systemctl/sudo call (no service mutations)"
-assert_pending_marker_exists "9p marker written before capture persists on capture abort"
+assert_pending_marker_absent "9p capture abort precedes regeneration marker write"
 assert_journal_absent "9p capture abort happens before derivation/journal write"
 if cmp -s "$SANDBOX/before-9p.json" "$MANIFEST_JSON_FILE"; then
     ok
@@ -2607,7 +2613,7 @@ assert_run_contains "duplicate" "9q duplicate rc4 wording"
 assert_run_contains "aborting before rollback" "9q duplicate record abort wording"
 assert_rollback_absent "9q duplicate records must abort before rollback"
 assert_stub_absent "9q duplicate records must abort before any systemctl/sudo call (no service mutations)"
-assert_pending_marker_exists "9q marker written before capture persists on capture abort"
+assert_pending_marker_absent "9q capture abort precedes regeneration marker write"
 assert_journal_absent "9q capture abort happens before derivation/journal write"
 if cmp -s "$SANDBOX/before-9q.json" "$MANIFEST_JSON_FILE"; then
     ok
@@ -2657,7 +2663,7 @@ assert_run_contains "duplicate" "9r duplicate rc4 wording"
 assert_run_contains "aborting before rollback" "9r malformed-second abort wording"
 assert_rollback_absent "9r valid-first/malformed-second must abort before rollback"
 assert_stub_absent "9r valid-first/malformed-second must abort before any systemctl/sudo call"
-assert_pending_marker_exists "9r marker written before capture persists on capture abort"
+assert_pending_marker_absent "9r capture abort precedes regeneration marker write"
 assert_journal_absent "9r capture abort happens before derivation/journal write"
 if cmp -s "$SANDBOX/before-9r.json" "$MANIFEST_JSON_FILE"; then
     ok
@@ -2707,7 +2713,7 @@ assert_run_contains "duplicate" "9s duplicate rc4 wording"
 assert_run_contains "aborting before rollback" "9s malformed-first abort wording"
 assert_rollback_absent "9s malformed-first/valid-second must abort before rollback"
 assert_stub_absent "9s malformed-first/valid-second must abort before any systemctl/sudo call"
-assert_pending_marker_exists "9s marker written before capture persists on capture abort"
+assert_pending_marker_absent "9s capture abort precedes regeneration marker write"
 assert_journal_absent "9s capture abort happens before derivation/journal write"
 if cmp -s "$SANDBOX/before-9s.json" "$MANIFEST_JSON_FILE"; then
     ok
@@ -2763,7 +2769,7 @@ assert_run_contains "aborting before rollback" "9t duplicate record abort wordin
 assert_run_not_contains "Skipping sanitize-delete" "9t sanitize-skip log not reached on precapture abort"
 assert_rollback_absent "9t pending-journal duplicate must abort before rollback"
 assert_stub_absent "9t pending-journal duplicate must abort before any systemctl/sudo call"
-assert_pending_marker_exists "9t marker written before capture persists on capture abort"
+assert_pending_marker_absent "9t capture abort precedes regeneration marker write"
 assert_journal_exists "9t pre-existing journal retained on precapture abort"
 if cmp -s "$SANDBOX/journal-before-9t.json" "$JOURNAL_FILE"; then
     ok
@@ -2824,7 +2830,7 @@ assert_run_contains "aborting before rollback" "9u duplicate record abort wordin
 assert_run_not_contains "Removed contradictory service record" "9u sanitize-delete removal must not run on precapture abort"
 assert_rollback_absent "9u duplicate records must abort before rollback"
 assert_stub_absent "9u duplicate records must abort before any systemctl/sudo call"
-assert_pending_marker_exists "9u marker written before capture persists on capture abort"
+assert_pending_marker_absent "9u capture abort precedes regeneration marker write"
 assert_journal_absent "9u capture abort happens before derivation/journal write"
 if cmp -s "$SANDBOX/before-9u.json" "$MANIFEST_JSON_FILE"; then
     ok
@@ -3002,6 +3008,28 @@ RUN_RC=$?
 assert_run_rc 0 "10b second uninstall"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10b second uninstall must not enable"
 assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10b second uninstall must not start"
+
+# 10b retry: a failed stop leaves the contradictory active record in the
+# manifest. The journal must drive its deletion after a successful retry,
+# without re-inserting or starting that stale active baseline.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active fail-stop
+seed_manifest_legacy_contradictory
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "10b stop failure preserves service record"
+assert_manifest_svc_record true true "10b stop failure retains contradictory service record for safe rollback"
+assert_journal_values false false fresh-install-default true "10b stop failure retains deletion journal"
+assert_rollback_absent "10b stop failure prevents rollback"
+rm -f "$STUB_SYSTEMCTL_STATE/fail-stop"
+reset_stub_log
+RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "10b retry after stop failure completes"
+assert_manifest_svc_absent "10b retry does not reinsert contradictory record"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10b retry does not re-enable contradictory service"
+assert_stub_not_contains "systemctl start chell-cdclk-fix.service" "10b retry does not start contradictory service"
+assert_journal_absent "10b retry clears deletion journal"
 
 # 10c Legacy contradictory record + rollback failure: the
 #     rollback-failure path must upsert the sanitized false/false
@@ -3586,6 +3614,28 @@ assert_run_rc 0 "11g verified absence resolves obligation"
 assert_journal_absent "11g journal cleared after verified absence"
 assert_provenance_exists "11g provenance remains"
 
+# 11h. The initial opt-in leaves a worker behind even though service
+# reconciliation succeeds and the untracked unit is already absent.
+reset_rc2_state
+seed_systemctl_state unit-exists enabled active
+seed_manifest_json << 'JSON'
+{"version":"2.0","records":[],"services":[],"groups":[]}
+JSON
+printf 'worker\n' > "$SANDBOX/legacy-worker"
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 STUB_SUDO_FAIL_PATTERN="rm -f $SANDBOX/legacy-worker" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$legacy_copy" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "11h first worker removal fails"
+assert_run_contains "Failed to remove untracked $SANDBOX/legacy-worker" "11h injected worker failure"
+assert_run_contains "Interrupted legacy cleanup incomplete: $SANDBOX/legacy-worker" "11h first run verifies leftovers"
+assert_journal_exists "11h preserved obligation on first failure"
+reset_stub_log
+RUN_OUT="$(CROS_GRAPHICS_REMOVE_UNTRACKED=1 MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$legacy_copy" --uninstall 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "11h retry cannot silently abandon cleanup"
+assert_stub_not_contains "rm -f $SANDBOX/legacy-" "11h retry never deletes an ambiguous leftover"
+assert_journal_exists "11h retry preserves journal"
+rm -f "$SANDBOX/legacy-worker"
+
 # Shared-only ownership conservatively blocks legacy cleanup on both runs.
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
@@ -3702,10 +3752,10 @@ assert_file_not_contains "chmod 644 \"\$MODPROBE_CONF\"" "$GRAPHICS_SCRIPT" "R2 
 assert_file_not_contains "\"\$SCRIPT_DIR/fix-graphics.sh\" \"\$installed_script\"" "$GRAPHICS_SCRIPT" "R2 no direct worker install into destination"
 
 atomic_mv_count="$(grep -c 'sudo mv -fT' "$GRAPHICS_SCRIPT")"
-if [ "$atomic_mv_count" -eq 5 ]; then
+if [ "$atomic_mv_count" -eq 6 ]; then
     ok
 else
-    fail "Stage B expected 5 sudo mv -fT call sites (2 atomic writers + 3 journal/marker/provenance sudo branches), got $atomic_mv_count"
+    fail "Stage B expected 6 sudo mv -fT call sites (2 atomic writers + 4 journal/marker/provenance sudo branches), got $atomic_mv_count"
 fi
 # Journal/marker writers (Stage 3): every pending rename is -fT (2
 # direct + 2 sudo) so a directory-symlink destination is replaced
@@ -3835,11 +3885,11 @@ if [ "$svc_present_e_count" -eq 1 ]; then
 else
     fail "selection: expected exactly 1 'if [ -e \"\$service_file\" ]; then' present test (dangling falls through to manager queries), got $svc_present_e_count"
 fi
-quiesce_absent_e_count="$(grep -cE 'if \[ ! -e "\$service_file" \]; then' "$GRAPHICS_SCRIPT" || true)"
+quiesce_absent_e_count="$(grep -cF 'if [ ! -e "$service_file" ] && [ "$quiesce_en_state" = "absent" ]' "$GRAPHICS_SCRIPT" || true)"
 if [ "$quiesce_absent_e_count" -eq 1 ]; then
     ok
 else
-    fail "quiesce: expected exactly 1 'if [ ! -e \"\$service_file\" ]; then' absent-proof test (dangling allowed), got $quiesce_absent_e_count"
+    fail "quiesce: expected exactly 1 absent-file and manager-state proof (dangling allowed), got $quiesce_absent_e_count"
 fi
 service_file_l_count="$(grep -F '[ -L "$service_file" ]' "$GRAPHICS_SCRIPT" | grep -cvE '^[[:space:]]*#' || true)"
 if [ "$service_file_l_count" -eq 1 ]; then
@@ -4277,11 +4327,9 @@ else
 fi
 assert_manifest_svc_absent "14g svc record consumed and not reinserted after retry"
 
-# 14h Post-apply wrong-token rc0: is-enabled answers "disabled"
-#     with rc0, which is not a documented rc+token pair, so the
-#     classification is unknown (never enabled) and the positive
-#     desired branch must fail and retain the journal. The old
-#     rc-only check accepted rc0 as enabled.
+# 14h Wrong-token rc0: is-enabled answers "disabled" with rc0.
+#     Pre-quiesce verification classifies that pair as unknown and
+#     refuses mutation while retaining the service journal.
 reset_rc2_state
 seed_systemctl_state unit-exists enabled active
 seed_manifest_graphics_active
@@ -4289,7 +4337,8 @@ printf 'disabled\n0\n' > "$STUB_SYSTEMCTL_STATE/token-is-enabled"
 RUN_OUT="$(MANIFEST_HAS_TARGET_WORKER_RC=0 MANIFEST_HAS_TARGET_UNIT_RC=0 MANIFEST_HAS_TARGET_GRUB_RC=0 STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall 2>&1)"
 RUN_RC=$?
 assert_run_rc 1 "14h postapply-wrong-token-rc0 uninstall fails"
-assert_run_contains "state='unknown'" "14h unknown classification logged for wrong rc+token pair"
+assert_run_contains "is-enabled=unknown" "14h unknown classification logged for wrong rc+token pair"
+assert_rollback_absent "14h unknown pre-quiesce state prevents rollback"
 assert_run_not_contains "Graphics fix uninstalled" "14h no success claim on wrong-token verification"
 assert_journal_exists "14h journal retained on wrong-token verification"
 assert_journal_values true true manifest-service-record false "14h journal retained with true/true"
@@ -5421,6 +5470,15 @@ assert_stub_absent "16g corrupt-manifest uninstall dry-run invoked stubbed sudo"
 assert_rollback_absent "16g corrupt-manifest uninstall dry-run invoked rollback"
 if [ -f "$PROVENANCE_FILE" ] && [ "$(cat "$PROVENANCE_FILE")" = "keep-me" ]; then ok; else fail "16g corrupt-manifest uninstall dry-run provenance sentinel must be unchanged"; fi
 
+# A service journal alone disqualifies the legacy cleanup suggestion.
+reset_rc2_state
+seed_journal 0 0 explicit-legacy-cleanup 0
+RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+RUN_RC=$?
+assert_run_rc 0 "journal-only uninstall preview"
+assert_run_not_contains "(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)" "journal-only preview refuses cleanup"
+assert_journal_exists "journal-only preview preserves journal"
+
 # Preview independent pending boot obligations without mutating markers.
 reset_rc2_state
 seed_manifest_json << 'JSON'
@@ -5430,6 +5488,7 @@ touch "$CROS_ENABLEMENT_MANIFEST_DIR/graphics-initramfs-regen.pending"
 RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "initramfs-only uninstall preview"
+assert_run_not_contains "(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)" "initramfs-only preview refuses cleanup"
 assert_run_contains "Would regenerate initramfs for pending regeneration" "initramfs-only preview reports pending"
 assert_run_not_contains "Would regenerate GRUB/boot configuration for pending" "initramfs-only preview does not claim pending GRUB"
 RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --dry-run 2>&1)"
@@ -5440,6 +5499,7 @@ touch "$PENDING_REGEN_FILE"
 RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "both markers uninstall preview"
+assert_run_not_contains "(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)" "pending GRUB preview refuses cleanup"
 assert_run_contains "Would regenerate initramfs for pending regeneration" "both markers preview initramfs"
 assert_run_contains "Would regenerate GRUB/boot configuration for pending regeneration" "both markers preview GRUB"
 assert_run_not_contains "Would regenerate GRUB/boot configuration only if" "both markers avoid conditional GRUB fallback"
@@ -5447,5 +5507,25 @@ assert_pending_marker_exists "both markers preserve GRUB marker"
 if [ -f "$CROS_ENABLEMENT_MANIFEST_DIR/graphics-initramfs-regen.pending" ]; then ok; else fail "both markers preserve initramfs marker"; fi
 
 echo ""
+# Service-only and unrelated graphics file records also block the opt-in.
+for dry_case in service record; do
+    reset_rc2_state
+    if [ "$dry_case" = service ]; then
+        seed_manifest_json << 'JSON'
+{"version":"2.0","records":[],"services":[{"name":"chell-cdclk-fix.service","component":"graphics","was_enabled":false,"was_active":false}],"groups":[]}
+JSON
+    else
+        seed_manifest_json << 'JSON'
+{"version":"2.0","records":[{"target":"/etc/other-graphics.conf","component":"graphics","was_existing":false}],"services":[],"groups":[]}
+JSON
+    fi
+    RUN_OUT="$(MANIFEST_HAS_TARGET_RC=1 STUB_STATE_DIR="$RC2_STATE_DIR" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --uninstall --dry-run 2>&1)"
+    RUN_RC=$?
+    assert_run_rc 0 "$dry_case-only dry-run preview"
+    assert_run_not_contains "(remove only with CROS_GRAPHICS_REMOVE_UNTRACKED=1)" "$dry_case-only preview does not suggest opt-in"
+    assert_run_contains "legacy cleanup not eligible" "$dry_case-only preview reports ineligibility"
+    assert_rollback_absent "$dry_case-only preview does not roll back"
+done
+
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1

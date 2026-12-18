@@ -84,7 +84,7 @@ export PATH="$sandbox/bin:$PATH"
 export CROS_ENABLEMENT_MANIFEST_DIR="$sandbox/manifest"
 export CROS_ENABLEMENT_BACKUP_DIR="$sandbox/backups"
 export CROS_GRAPHICS_MODPROBE_CONF="$sandbox/modprobe"
-MODPROBE_CONF="$CROS_GRAPHICS_MODPROBE_CONF"
+export MODPROBE_CONF="$CROS_GRAPHICS_MODPROBE_CONF"
 # Source the library plus just the function under test.
 source "$root/lib/backup.sh"
 python3 - "$root/scripts/fix-graphics.sh" "$sandbox/tracked" << 'PYCODE'
