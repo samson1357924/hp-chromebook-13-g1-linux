@@ -557,7 +557,11 @@ install changes (and that uninstall therefore has to restore) is:
   exit status. Uninstall restores files by the record's owner. If the backup or manifest record fails, the legacy
   file is left in place instead of being removed. If the owner cannot
   read a security attribute needed to verify the backup, migration also
-  leaves the original in place and reports incomplete recovery. Install commits
+  leaves the original in place and reports incomplete recovery.
+  User recovery supports regular files and symlinks. If a directory now
+  occupies a file path, inspect its contents and move it aside before
+  retrying. Recovery stages the file in a private directory under the
+  verified parent and publishes it with a single rename. Install commits
   `removed=false` together with the baseline backup record, before the
   legacy file is removed, and marks it removed only after the removal
   is verified — so a crash or failed commit mid-transaction never loses
