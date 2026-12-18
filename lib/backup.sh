@@ -2596,8 +2596,7 @@ print("SCOPE_OK" if user_in_scope(target, eff_user) else "SCOPE_FAIL")
                 log_warn "Dry-run: scope check skipped for $quoted_target (install manifest corrupt or unreadable); a real run may abort here."
             fi
         else
-            log_warn "Dry-run: python3 unavailable, cannot verify scope or metadata."
-            return 1
+            log_warn "Dry-run: python3 unavailable, cannot verify scope or metadata. Preview only, a real install would abort."
         fi
         if [ -n "$removed_arg" ]; then
             log_dryrun "Would record in manifest: [$component] $target (existing=$was_existing removed=$removed_arg)"

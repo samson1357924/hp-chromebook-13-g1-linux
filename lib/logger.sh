@@ -37,7 +37,9 @@ CLR_MAGENTA=$'\033[1;35m'
 # Remove terminal control characters and line breaks from untrusted fields.
 # A literal tab remains useful for formatting; DEL is removed too.
 _log_sanitize() {
-    LC_ALL=C tr -d '\000-\010\012-\037\177'
+    # Bash strings cannot contain NUL. Byte ranges leave UTF-8 intact.
+    local LC_ALL=C controls=$'[\001-\010\012-\037\177]'
+    printf '%s' "${1//$controls/}"
 }
 
 _log_write() {
@@ -46,7 +48,7 @@ _log_write() {
     local symbol="$3"
     shift 3
     local msg="$*"
-    msg="$(printf '%s' "$msg" | _log_sanitize)"
+    msg="$(_log_sanitize "$msg")"
     local timestamp
     timestamp="$(date '+%Y-%m-%d %H:%M:%S')"
 
@@ -89,9 +91,9 @@ log_step() {
     local total_steps="$2"
     shift 2
     local msg="$*"
-    step_num="$(printf '%s' "$step_num" | _log_sanitize)"
-    total_steps="$(printf '%s' "$total_steps" | _log_sanitize)"
-    msg="$(printf '%s' "$msg" | _log_sanitize)"
+    step_num="$(_log_sanitize "$step_num")"
+    total_steps="$(_log_sanitize "$total_steps")"
+    msg="$(_log_sanitize "$msg")"
     printf '\n%s%s===> [%s/%s] %s%s\n' "$CLR_CYAN" "$CLR_BOLD" "$step_num" "$total_steps" "$msg" "$CLR_RESET" >&2
     if [ -n "$LOG_FILE" ]; then
         mkdir -p "$(dirname "$LOG_FILE")" 2> /dev/null || true
@@ -101,7 +103,7 @@ log_step() {
 
 log_section() {
     local msg="$*"
-    msg="$(printf '%s' "$msg" | _log_sanitize)"
+    msg="$(_log_sanitize "$msg")"
     printf '\n%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$CLR_BOLD" "$CLR_RESET" >&2
     printf '%s  %s%s\n' "$CLR_BOLD" "$msg" "$CLR_RESET" >&2
     printf '%s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$CLR_BOLD" "$CLR_RESET" >&2
