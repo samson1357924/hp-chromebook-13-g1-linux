@@ -1466,8 +1466,13 @@ RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UN
 RUN_RC=$?
 assert_run_contains "CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 / --allow-unverified; audio allowed on unverified hardware" "cli audio --install --allow-unverified gate passes"
 assert_run_not_contains "mutation gate bypassed" "cli audio --install --allow-unverified not dry-run masked"
-assert_run_contains "Preflight: AVS modules" "cli audio --install --allow-unverified post-gate marker"
-assert_sudo_log_nonempty_or_output "$SANDBOX/cli-audio-allow-sudo.log" "UCM fallback symlinks could not be created" "cli audio --install --allow-unverified reaches stubbed sudo"
+# Audio acquires its backup-store lock immediately after the mutation
+# gate. The generic sudo stub refuses the lock helper, so this case proves
+# the CLI opt-in reached the lock attempt; the AVS preflight correctly
+# cannot run until that lock is held.
+assert_sudo_log_nonempty "$SANDBOX/cli-audio-allow-sudo.log" "cli audio --install --allow-unverified reaches backup lock helper"
+if grep -q '^python3 -c ' "$SANDBOX/cli-audio-allow-sudo.log"; then ok; else fail "cli audio --install --allow-unverified lock helper invokes backup-store validation"; fi
+assert_run_not_contains "Preflight: AVS modules" "cli audio --install --allow-unverified waits for backup lock"
 
 RUN_OUT="$(CROS_DMI_DIR="$FIX_UNRELATED_QEMU" DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 PATH="$SANDBOX/bin:$PATH" SUDO_STUB_LOG="$SANDBOX/cli-power-allow-sudo.log" bash "$REPO_ROOT/power/install-power.sh" --install --allow-unverified 2>&1)"
 RUN_RC=$?
