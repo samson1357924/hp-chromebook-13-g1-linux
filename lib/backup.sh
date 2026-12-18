@@ -5761,6 +5761,11 @@ def restore_battery_policy(svc, retry_reload):
             if result.returncode != 0:
                 report_systemctl_failure("disable", deferred_unit, result)
                 raise RuntimeError("could not clear persistent enablement during battery policy retry")
+        elif check_enablement and policy in ("disabled", "not-found") and pre_state["UnitFileState"] == "enabled-runtime":
+            result = systemctl("disable", "--runtime", deferred_unit)
+            if result.returncode != 0:
+                report_systemctl_failure("disable --runtime", deferred_unit, result)
+                raise RuntimeError("could not clear runtime enablement during battery policy retry")
     failed_detail = None
     if policy == "enabled-runtime":
         result = systemctl("enable", "--runtime", deferred_unit)

@@ -6182,6 +6182,29 @@ else
 fi
 export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
 
+# A partial stop can leave runtime enablement too. Retry must remove it
+# without stopping the service again and retire the verified record.
+prepare_live_policy_rollback false false disabled
+rm -f "$FAKE_SYSTEMCTL_STATE_DIR/enabled"
+touch "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled"
+FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=1
+run_uninstaller
+FAKE_SYSTEMCTL_DISABLE_AFTER_STOP=0
+assert_rc_nonzero "$RUN_RC" "runtime residual retry: partial disable fails"
+assert_service_manifest_state present "runtime residual retry: record retained"
+: > "$FAKE_SYSTEMCTL_LOG"
+run_uninstaller
+assert_rc_eq 0 "$RUN_RC" "runtime residual retry: reconciliation succeeds"
+assert_contains "systemctl disable --runtime c640-battery-limit.service" "$(cat "$FAKE_SYSTEMCTL_LOG")" "runtime residual retry: runtime disable used"
+assert_not_contains "disable --now" "$(cat "$FAKE_SYSTEMCTL_LOG")" "runtime residual retry: no repeated stop"
+assert_service_manifest_state absent "runtime residual retry: verified record retired"
+if [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/runtime-enabled" ] && [ ! -e "$FAKE_SYSTEMCTL_STATE_DIR/active" ]; then
+    ok
+else
+    fail "runtime residual retry: service disabled and inactive"
+fi
+export CROS_ENABLEMENT_ALLOWED_PREFIXES=""
+
 # A failed retry must not swallow residual persistent enablement or
 # silently turn a runtime-only policy into a permanent one.
 prepare_live_policy_rollback true false enabled-runtime
