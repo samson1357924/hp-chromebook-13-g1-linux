@@ -32,6 +32,34 @@ unset (e.g. `su -` or console root), the invoking user is `root`: the
 user-session block still runs (as `root`) instead of being skipped, and
 `plugdev` removal is skipped for `root` (membership is kept).
 
+## Recovering a corrupt manifest or interrupted restore
+
+If rollback reports a corrupt or unreadable manifest, stop other installs and
+uninstalls. Preserve a copy of `/var/lib/cros-enablement/install-manifest.json`
+and the backup tree before investigating. Restore a known-good manifest or
+repair it using verified records, then retry the uninstall. Valid JSON alone
+is not proof that the records or ownership are correct. Deleting the manifest
+forfeits automatic rollback coverage for its recorded files and services. It
+does not restore them. Backups remain under
+`/var/backups/cros-enablement/<timestamp><target>` by default. Inspect and verify them for manual recovery. If custom paths were used, use the manifest
+and backup directories configured at installation.
+
+When a system restore replaces an existing entry and either the backup or the
+existing entry is a directory, it requires Linux `renameat2` with
+`RENAME_EXCHANGE` support in the C library, kernel, and target filesystem. If
+exchange is unavailable or fails, rollback reports an error and retains the
+manifest record for retry. Inspect the destination and restore manually if
+necessary.
+
+An interrupted system restore can leave `.rollback-*` directories in the
+restored target's parent. On retry, rollback removes only safely identifiable,
+private, inactive marked builds for that target, and only when the parent is
+owned by the restoring user and is not group- or world-writable. It deliberately retains
+unmarked or ambiguous stages, whether the interruption occurred before or
+after the exchange: one may contain displaced data. Stop concurrent operations
+and inspect their contents before moving or removing them. Never sweep all
+matching names blindly.
+
 ## One-Click Full Uninstall
 
 ```bash

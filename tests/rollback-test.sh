@@ -20247,6 +20247,188 @@ test_backup_scope_boundaries() {
     assert_contains "No removed flag change" "$(cat "$sandbox/scope.out")" "preview flags an absent owner as a no-op"
 }
 
+# Restore a directory baseline over a changed destination type. Never follow
+# a destination symlink or remove unrelated rollback-looking entries.
+test_restore_directory_over_other_types() {
+    local sandbox target rc kind
+    for kind in file symlink; do
+        make_sandbox sandbox
+        target="$sandbox/etc/tree"
+        mkdir -p "$target/nested" "$sandbox/outside" "$sandbox/manifest"
+        chmod 2775 "$sandbox/etc"
+        printf 'original\n' > "$target/nested/data"
+        printf 'referent\n' > "$sandbox/outside/keep"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/tree" demo
+        '
+        rm -rf "$target"
+        if [ "$kind" = file ]; then
+            printf 'changed type\n' > "$target"
+        else
+            ln -s "$sandbox/outside" "$target"
+        fi
+        mkdir -p "$sandbox/etc/.rollback-unrelated"
+        printf 'unrelated\n' > "$sandbox/etc/.rollback-unrelated/keep"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component demo
+        ')"
+        assert_eq "0" "$rc" "directory restore over $kind succeeds"
+        if [ -d "$target" ] && [ ! -L "$target" ]; then ok; else fail "directory restore over $kind produces real directory"; fi
+        assert_eq 'original' "$(cat "$target/nested/data" 2> /dev/null)" "directory restore over $kind restores contents"
+        assert_eq 'referent' "$(cat "$sandbox/outside/keep")" "directory restore over $kind preserves symlink referent"
+        assert_eq 'unrelated' "$(cat "$sandbox/etc/.rollback-unrelated/keep")" "directory restore over $kind preserves unrelated orphan"
+        assert_eq "0" "$(manifest_record_count "$sandbox")" "directory restore over $kind removes record"
+    done
+}
+
+# Kill the rollback worker immediately after staging a directory, then
+# verify retry recognizes and removes its abandoned build before restoring.
+test_restore_directory_killed_build_retry() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/tree"
+    mkdir -p "$target/nested" "$sandbox/manifest"
+    chmod 0755 "$sandbox/etc"
+    printf 'original\n' > "$target/nested/data"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/tree" demo
+    '
+    printf 'custom\n' > "$target/nested/data"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os, shutil, signal
+original = shutil.copytree
+def kill_after_copy(src, dst, *args, **kwargs):
+    result = original(src, dst, *args, **kwargs)
+    if str(dst).startswith('/proc/self/fd/') and str(dst).endswith('/entry'):
+        open(os.environ['INJECT_MARKER'], 'w').close()
+        os.kill(os.getpid(), signal.SIGKILL)
+    return result
+shutil.copytree = kill_after_copy
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" INJECT_MARKER="$2/injected"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail 'killed staged rollback reports failure'; fi
+    if [ -e "$sandbox/injected" ]; then ok; else fail 'staged rollback kill hook ran'; fi
+    assert_eq 'custom' "$(cat "$target/nested/data")" 'killed staging leaves target intact'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" 'killed staging leaves manifest unchanged'
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH"
+        unset PYTHONPATH
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'retry after killed staging succeeds'
+    assert_eq 'original' "$(cat "$target/nested/data")" 'retry restores original directory'
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'retry removes restored manifest record'
+    assert_eq '0' "$(find "$sandbox/etc" -maxdepth 1 -name '.rollback-*' | wc -l | tr -d ' ')" 'retry removes abandoned build'
+}
+
+# Swap a checked parent at the exact fd-relative rename boundary. The
+# outside replacement must never receive the restored data.
+test_restore_parent_swap_at_rename() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/parent/file"
+    mkdir -p "$sandbox/etc/parent" "$sandbox/outside" "$sandbox/manifest"
+    printf 'original\n' > "$target"
+    printf 'outside\n' > "$sandbox/outside/file"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/parent/file" demo
+    '
+    printf 'custom\n' > "$target"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os
+real_replace = os.replace
+def swap_before_replace(src, dst, *args, **kwargs):
+    if src == 'entry' and kwargs.get('src_dir_fd') is not None and kwargs.get('dst_dir_fd') is not None:
+        parent = os.environ['SWAP_PARENT']
+        os.rename(parent, parent + '.moved')
+        os.symlink(os.environ['SWAP_OUTSIDE'], parent)
+        open(os.environ['INJECT_MARKER'], 'w').close()
+    return real_replace(src, dst, *args, **kwargs)
+os.replace = swap_before_replace
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" SWAP_PARENT="$2/etc/parent" SWAP_OUTSIDE="$2/outside" INJECT_MARKER="$2/injected"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail 'parent swap causes rollback failure'; fi
+    if [ -e "$sandbox/injected" ]; then ok; else fail 'parent swap injection ran'; fi
+    assert_eq 'outside' "$(cat "$sandbox/outside/file")" 'parent swap never writes outside replacement'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" 'parent swap keeps manifest for retry'
+}
+
+# After an exchange the unmarked stage contains the displaced user data.
+# A retry must not classify that ambiguous directory as an abandoned build.
+test_restore_directory_killed_after_exchange() {
+    local sandbox target rc stage
+    make_sandbox sandbox
+    target="$sandbox/etc/tree"
+    mkdir -p "$target" "$sandbox/manifest"
+    printf 'original\n' > "$target/data"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/tree" demo
+    '
+    printf 'displaced-custom\n' > "$target/data"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os, signal
+real_fsync = os.fsync
+def kill_after_exchange(fd):
+    result = real_fsync(fd)
+    try:
+        path = os.readlink(f'/proc/self/fd/{fd}')
+        target = os.path.join(os.environ['TEST_PARENT'], 'tree', 'data')
+        if path == os.environ['TEST_PARENT'] and open(target).read() == 'original\n':
+            open(os.environ['INJECT_MARKER'], 'w').close()
+            os.kill(os.getpid(), signal.SIGKILL)
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        pass
+    return result
+os.fsync = kill_after_exchange
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" TEST_PARENT="$2/etc" INJECT_MARKER="$2/injected"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail 'post-exchange kill reports failure'; fi
+    if [ -e "$sandbox/injected" ]; then ok; else fail 'post-exchange kill hook ran'; fi
+    assert_eq 'original' "$(cat "$target/data")" 'exchange published restored directory'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" 'post-exchange kill leaves manifest for retry'
+    stage="$(find "$sandbox/etc" -maxdepth 1 -type d -name '.rollback-*' -print -quit)"
+    if [ -n "$stage" ] && [ -f "$stage/entry/data" ]; then ok; else fail 'displaced directory retained in stage'; fi
+    assert_eq 'displaced-custom' "$(cat "$stage/entry/data" 2> /dev/null)" 'stage contains displaced data'
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH"
+        unset PYTHONPATH
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'retry after exchange succeeds'
+    assert_eq 'original' "$(cat "$target/data")" 'retry leaves restored target'
+    assert_eq 'displaced-custom' "$(cat "$stage/entry/data" 2> /dev/null)" 'retry preserves ambiguous displaced data'
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'retry clears manifest record'
+}
+
+run_test test_restore_directory_killed_after_exchange
+run_test test_restore_parent_swap_at_rename
+run_test test_restore_directory_killed_build_retry
+run_test test_restore_directory_over_other_types
 run_test test_backup_scope_boundaries
 run_test test_restore_existing
 run_test test_remove_new_file
