@@ -12524,11 +12524,11 @@ EOF
         source "$1/lib/backup.sh"
         manifest_add_entry "$2/etc/legacy.conf" "" "0" "" "0"
     ')"
-    assert_eq "0" "$rc" "#115: empty-caller explicit merge succeeds"
+    assert_eq "4" "$rc" "#115: empty-caller explicit merge is rejected"
     assert_eq 'null|audio|False' "$(manifest_shared_summary "$sandbox" "$legacy_target")" "#115: empty-caller merge retains legacy representation"
-    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#115: empty-caller merge skip leaves manifest byte-identical"
+    assert_file_unchanged "$manifest" "$sandbox/manifest.before" "#115: empty-caller rejection leaves manifest byte-identical"
     inode_after="$(stat -c '%i' "$manifest")"
-    assert_eq "$inode_before" "$inode_after" "#115: empty-caller merge skip does not replace manifest"
+    assert_eq "$inode_before" "$inode_after" "#115: empty-caller rejection does not replace manifest"
 
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"

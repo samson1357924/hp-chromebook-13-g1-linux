@@ -2597,20 +2597,19 @@ manifest_add_service_user() {
     # stored as required_targets in the service record so rollback
     # refuses to remove the dependency while this service is pending.
     local unit="${1:-}" component="${2:-}" user="${3:-}" mode="${4:-commit}" required_target="${5:-}"
-    if [ -z "$unit" ] || [ -z "$component" ] || [ -z "$user" ]; then
-        log_error "manifest_add_service_user requires a unit, component and user."
-        return 4
-    fi
     if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         log_error "Invalid user '$user' for user service record of $unit; refusing to record it."
+        [ -n "$user" ] || return 4
         return 1
     fi
     if ! [[ "$unit" =~ ^[A-Za-z0-9_.@:-]+$ ]] || [[ "$unit" == -* ]]; then
         log_error "Invalid unit '$unit' for user service record (component $component, user $user); refusing to record it."
+        [ -n "$unit" ] || return 4
         return 1
     fi
     if ! [[ "$component" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
         log_error "Invalid component '$component' for user service record of $unit (user $user); refusing to record it."
+        [ -n "$component" ] || return 4
         return 1
     fi
     if [ -n "$required_target" ]; then
