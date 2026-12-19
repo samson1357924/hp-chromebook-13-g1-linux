@@ -205,7 +205,7 @@ graphics_atomic_write_file() {
     fi
     graphics_prepare_atomic_tmp "$tmp" || return 1
 
-    sudo bash -c "cat > '$tmp'" || rc=$?
+    sudo tee -- "$tmp" > /dev/null || rc=$?
     if [ "$rc" -ne 0 ]; then
         log_error "Failed to write staging file $tmp for $dest; aborting."
         sudo rm -f "$tmp" || true
