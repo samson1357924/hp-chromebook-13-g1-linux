@@ -302,6 +302,18 @@ done
 exit 1
 EOF
     sed -i "s|__REAL_ID_PATH__|$real_id_path|g" "$sandbox/stub/id"
+    cat > "$sandbox/stub/getent" << 'EOF'
+#!/usr/bin/env bash
+if [ "${1:-}" = passwd ]; then
+    user="$2"
+    uid="$(id -u "$user")" || exit 2
+    case "$user" in root) home=/root ;; *) home="/home/$user" ;; esac
+    printf '%s:x:%s:%s::%s:/bin/sh\n' "$user" "$uid" "$uid" "$home"
+    exit 0
+fi
+exit 2
+EOF
+    chmod +x "$sandbox/stub/getent"
     chmod +x "$sandbox/stub/sudo" "$sandbox/stub/systemctl" "$sandbox/stub/id"
 }
 
@@ -1405,6 +1417,46 @@ JSON
         assert_eq 1 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox/manifest/install-manifest.json")" "probe $probe retains service for retry"
         if [ ! -e "$sandbox/unrelated" ]; then ok; else fail "probe $probe blocked unrelated rollback"; fi
         if grep -q daemon-reload "$sandbox/systemctl.log" 2> /dev/null; then fail "probe $probe allowed reload"; else ok; fi
+    done
+    rm -rf "$sandbox"
+}
+
+test_user_service_bounded_home_lookup() {
+    local sandbox rc fault
+    sandbox="$(mktemp -d /tmp/rollback-test-home.XXXXXX)"
+    mkdir -p "$sandbox/manifest" "$sandbox/backups"
+    write_user_service_stubs "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PY_HOME'
+import os, pwd, subprocess
+def forbidden_lookup(user):
+    raise AssertionError("unexpected unbounded account lookup")
+pwd.getpwnam = forbidden_lookup
+original = subprocess.run
+def run(args, *rest, **kwargs):
+    if args[:2] == ["getent", "passwd"]:
+        if os.environ["HOME_FAULT"] == "timeout":
+            raise subprocess.TimeoutExpired(args, 5)
+        return subprocess.CompletedProcess(args, 0, "other:x:0:0::/root:/bin/sh\n", "")
+    return original(args, *rest, **kwargs)
+subprocess.run = run
+PY_HOME
+    mkdir -p "$sandbox/root"
+    : > "$sandbox/root/home-check.service"
+    cat > "$sandbox/manifest/install-manifest.json" << JSON
+{"records":[{"target":"$sandbox/root/home-check.service","user":"root","component":"demo","was_existing":false,"backup_path":""}],"services":[{"name":"home-check.service","component":"demo","user":"root","was_enabled":false,"was_active":false}]}
+JSON
+    for fault in timeout mismatch; do
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" STUB_SYSTEMCTL_LOG="$2/systemctl.log" HOME_FAULT="$3"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ' "$fault")"
+        assert_eq 1 "$rc" "account resolver $fault fails rollback"
+        assert_contains "cannot determine UID and home" "$(cat "$sandbox/out.txt")" "account resolver $fault is retryable"
+        assert_contains "cannot verify home" "$(cat "$sandbox/out.txt")" "account resolver $fault defers file without another lookup"
+        assert_eq 1 "$(manifest_record_count "$sandbox")" "account resolver $fault retains file record"
+        assert_eq 1 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox/manifest/install-manifest.json")" "account resolver $fault preserves service"
+        if [ ! -s "$sandbox/systemctl.log" ]; then ok; else fail "account resolver $fault contacted a user manager"; fi
     done
     rm -rf "$sandbox"
 }
@@ -2593,6 +2645,7 @@ test_user_service_daemon_reload
 test_user_service_rollback_mixed
 test_user_service_probe_launch_failure
 test_user_service_bounded_uid_lookup
+test_user_service_bounded_home_lookup
 test_user_service_exact_uid_rollback
 test_user_service_action_failure
 test_user_service_bus_down_rerun

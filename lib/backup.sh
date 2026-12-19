@@ -797,7 +797,7 @@ def _is_glob_pattern(p):
     # home path (e.g. /tmp/al[ice]/home/alice/) is never fnmatched.
     return any(c in p for c in "*?[")
 
-def user_scope_prefixes(user):
+def user_scope_prefixes(user, resolved_home=None):
     # Single canonical home for a user-scoped record (#48), mirroring
     # the writer check in manifest_add_entry: the pw_dir (realpathd)
     # ONLY, and only when it really is that user home (basename ==
@@ -814,10 +814,13 @@ def user_scope_prefixes(user):
     # never fnmatch, even if the path contains brackets); hatch
     # entries keep the glob-ness of their allowed-prefixes source
     # entry (is_glob=True only when that source contained * ? [).
-    try:
-        pw_dir = pwd.getpwnam(user).pw_dir
-    except KeyError:
-        pw_dir = None
+    if resolved_home is not None:
+        pw_dir = resolved_home
+    else:
+        try:
+            pw_dir = pwd.getpwnam(user).pw_dir
+        except KeyError:
+            pw_dir = None
     # realpath("") is the CWD, not "no home": an empty pw_dir must take
     # the fallback path, never widen scope to the CWD.
     pw_real = os.path.realpath(pw_dir) if pw_dir else None
@@ -1021,8 +1024,8 @@ def effective_user(rec, user, refresh):
     existing = rec.get("user") if rec else None
     return user if refresh and user else existing or user
 
-def user_in_scope(target, user):
-    return not user or _matches_user_prefixes(_target_key(target), *user_scope_prefixes(user))
+def user_in_scope(target, user, resolved_home=None):
+    return not user or _matches_user_prefixes(_target_key(target), *user_scope_prefixes(user, resolved_home))
 
 PY
 
@@ -4437,14 +4440,14 @@ def _verify_parent_still_in_scope(target, expected_prefixes):
     if not _prefix_contains(parent_now, expected_prefixes):
         raise RuntimeError(f"target {target} parent {parent_now} is no longer within its expected scope (possible symlink swap); refusing to mutate")
 
-def user_home_candidates(user):
+def user_home_candidates(user, resolved_home=None):
     # Home candidates for wants-symlink cleanup, derived from the base
     # canonical single-home scope (user_scope_prefixes above): the one
     # canonical home (pw_dir only when it really is the home of <user>, else
     # the /home/<user> fallback; /root/ only for root) plus any exact
     # test-sandbox hatch prefix for <root>/home/<user>/ (or /root/).
     # Glob hatch patterns are not literal directories and are skipped.
-    literals, hatch = user_scope_prefixes(user)
+    literals, hatch = user_scope_prefixes(user, resolved_home)
     candidates = []
     for prefix, _is_glob in literals + hatch:
         if _is_glob or any(c in prefix for c in "*?["):
@@ -4921,7 +4924,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
         except OSError as e:
             if rec_user:
                 try:
-                    pw = pwd.getpwnam(rec_user)
+                    pw = resolved_service_accounts.get(rec_user) or pwd.getpwnam(rec_user)
                     return (pw.pw_uid, pw.pw_gid)
                 except KeyError:
                     print(f"Warning: cannot resolve user {rec_user!r} for ownership of restored {restored_path} (backup counterpart {counterpart_path} unavailable: {e}); keeping current owner", file=sys.stderr)
@@ -5007,7 +5010,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                 elif rec_user:
                     print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir}; falling back to record user {rec_user!r} for its ownership", file=sys.stderr)
                     try:
-                        _pw = pwd.getpwnam(rec_user)
+                        _pw = resolved_service_accounts.get(rec_user) or pwd.getpwnam(rec_user)
                         _new_owner = (_pw.pw_uid, _pw.pw_gid)
                     except KeyError:
                         print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir} and record user {rec_user!r} cannot be resolved; keeping current owner", file=sys.stderr)
@@ -5048,7 +5051,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                     _new_owner = _counterpart_owner(_counterpart_dir, _new_dir)
                 elif rec_user:
                     try:
-                        _pw = pwd.getpwnam(rec_user)
+                        _pw = resolved_service_accounts.get(rec_user) or pwd.getpwnam(rec_user)
                         _new_owner = (_pw.pw_uid, _pw.pw_gid)
                     except KeyError:
                         print(f"Warning: cannot resolve user {rec_user!r} for ownership of newly created parent directory {_new_dir} (mapped backup counterpart {_counterpart_dir} is outside the backup base); keeping current owner", file=sys.stderr)
@@ -5553,6 +5556,25 @@ for svc in services:
         service_failures += 1
         remaining_services.append(svc)
 
+def lookup_service_account(user):
+    try:
+        result = subprocess.run(["getent", "passwd", user], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=5)
+        lines = result.stdout.splitlines()
+        fields = lines[0].split(":") if len(lines) == 1 else []
+        if (result.returncode or len(fields) != 7 or fields[0] != user
+                or not os.path.isabs(fields[5])):
+            return None
+        for value in fields[2:4]:
+            if not re.fullmatch(r"[0-9]{1,10}", value) or int(value) >= 4294967295:
+                return None
+        fields[2:4] = map(int, fields[2:4])
+        return pwd.struct_passwd(fields)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+resolved_service_accounts = {}
+service_users = set()
 for svc in phased_services:
     try:
         problem = service_metadata_problem(svc)
@@ -5562,6 +5584,8 @@ for svc in phased_services:
             raise ValueError(f"malformed service record (name must be a non-empty string and was_enabled/was_active must be real booleans): {svc!r}")
         name = svc["name"]
         svc_user = svc.get("user")
+        if svc_user:
+            service_users.add(svc_user)
         print(f"Restoring service state: {name}" + (f" (user: {svc_user})" if svc_user else ""))
         if svc.get("deploy_pending") is True:
             if any(isinstance(rec, dict) and not rec.get("deploy_pending")
@@ -5593,23 +5617,17 @@ for svc in phased_services:
             # Per-user unit (#47): address the owner bus explicitly:
             # sudo strips XDG_RUNTIME_DIR, so set it via env for the
             # target user manager.
-            # Run the first and only UID lookup out of process. A direct
-            # NSS call in the rollback process has no time bound.
-            uid = None
-            try:
-                lookup = subprocess.run(["id", "-u", svc_user], stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, timeout=5)
-                value = lookup.stdout.strip()
-                if lookup.returncode == 0 and value.isdigit() and len(value) <= 10 and int(value) < 4294967295:
-                    uid = int(value)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            if uid is None:
-                # Lookup failure cannot distinguish a deleted account from
-                # a transient outage. Keep its dependencies retryable.
-                print(f"  [FAILED] cannot determine UID for user {svc_user!r} for {name}; retaining service record and wants links. Restore user lookup or reconcile the account manually.", file=sys.stderr)
+            # Resolve the account once, in a bounded subprocess, before any
+            # service mutation. Reuse this home for dependent file scope.
+            if svc_user not in resolved_service_accounts:
+                resolved_service_accounts[svc_user] = lookup_service_account(svc_user)
+            account = resolved_service_accounts[svc_user]
+            if account is None:
+                print(f"  [FAILED] cannot determine UID and home for user {svc_user!r} for {name}; retaining service record and wants links.", file=sys.stderr)
                 service_failures += 1
                 continue
+            uid = account.pw_uid
+            resolved_home = account.pw_dir
             prefix = ["sudo", "-u", svc_user, "env", "-u", "DBUS_SESSION_BUS_ADDRESS", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
             # Probe owner-bus reachability directly (rc only; error
             # text varies by systemd version/locale and is logged,
@@ -5709,7 +5727,7 @@ for svc in phased_services:
             # link pointing at this exact home unit target can still
             # resurrect it on next boot. Clean only target-verified
             # links. desired_enabled=True will be re-enabled in phase C.
-            if cleanup_wants_links(user_home_candidates(svc_user), name):
+            if cleanup_wants_links(user_home_candidates(svc_user, resolved_home), name):
                 print(f"  [FAILED] wants-symlink cleanup for {name} (user {svc_user}) failed or was refused; keeping service record for retry", file=sys.stderr)
                 service_failures += 1
                 continue
@@ -5900,10 +5918,17 @@ for rec_index, rec in enumerate(records):
         # equal the post-flip live key (which the effective arm alone
         # would pass and then act on the new referent); the quarantine
         # key below remains the effective key.
+        # Pending and unknown-state services skip manager access, but
+        # their file records still need a bounded account lookup.
+        if rec_user in service_users and rec_user not in resolved_service_accounts:
+            resolved_service_accounts[rec_user] = lookup_service_account(rec_user)
+        account = resolved_service_accounts.get(rec_user)
+        account_failed = rec_user in resolved_service_accounts and account is None
+        record_home = account.pw_dir if account else None
         if current_key != initial_key or (frozen_key is not None and current_key != frozen_key):
             snapshot_detail = f"; in-run snapshot was {frozen_key}" if frozen_key is not None and frozen_key != initial_key else ""
             print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}{snapshot_detail}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
-            if rec_user and not user_in_scope(target, rec_user):
+            if rec_user and not account_failed and not user_in_scope(target, rec_user, record_home):
                 print(f"Warning: user-scoped record for {target!r} is out of scope; fix scope and re-run uninstall after repairing the quarantined record.", file=sys.stderr)
             rec_copy = dict(rec)
             rec_copy["_rollback_quarantine"] = {"reason": "drift", "key": initial_key}
@@ -5961,7 +5986,13 @@ for rec_index, rec in enumerate(records):
         # restore_backup for the TOCTOU parent recheck (and into the
         # remove/rmtree paths below).
         if rec_user:
-            _lits, _hatches = user_scope_prefixes(rec_user)
+            if account_failed:
+                print(f"  [FAILED] cannot verify home for {rec_user!r}; retaining {target} for retry.", file=sys.stderr)
+                remaining_records.append(rec)
+                failures += 1
+                attributable_failures += 1
+                continue
+            _lits, _hatches = user_scope_prefixes(rec_user, record_home)
             expected_prefixes = tuple(_lits) + tuple(_hatches)
             scoped = _matches_user_prefixes(real, _lits, _hatches)
         else:

@@ -585,6 +585,9 @@ install changes (and that uninstall therefore has to restore) is:
   neither a live snapshot nor a persisted baseline exists, uninstall
   warns that no original ALSA baseline is available to reapply and
   leaves the live mixer unchanged until reboot/login.
+  Without a live snapshot, a verified empty file, symlink or directory
+  from an older backup can only be restored on disk. Uninstall skips
+  mixer replay, reports incomplete recovery and continues with other files.
 * **Default sink pin**: before pinning the SSM4567 sink as the default,
   install captures the previous **configured** `wpctl` default policy —
   the persisted WirePlumber Audio/Sink selection, recorded before install
@@ -624,8 +627,8 @@ Uninstall restores, for the records tracked in the manifest:
   directory until that user's restart succeeds or the user's runtime
   directory is confirmed absent. A failed restart or an unresolvable
   owner leaves the marker and makes uninstall report incomplete recovery.
-  A valid restart marker is an empty directory. If a file or symlink
-  occupies that path, have an administrator inspect it, move it aside
+  A valid restart marker is an empty directory. If a file, symlink or
+  nonempty directory occupies that path, have an administrator inspect it, move it aside
   and recreate the empty directory as root before retrying `--uninstall`.
   While the marker remains, uninstall defers that owner’s policy restore
   and retains their wpctl snapshot. Even after the marker clears, an

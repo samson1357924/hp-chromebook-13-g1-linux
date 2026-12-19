@@ -221,13 +221,13 @@ wpctl_as_real_user() {
     real_user="$(get_real_user 2> /dev/null || true)"
     me="$(id -un 2> /dev/null || true)"
     if [ -z "$real_user" ]; then
-        wpctl "$@" 2> /dev/null || true
+        wpctl "$@" 2> /dev/null || return 1
         return 0
     fi
     if [ "$real_user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
         if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
-            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || true
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || return 1
             return 0
         fi
         return 1
@@ -238,10 +238,10 @@ wpctl_as_real_user() {
     esac
     [ -d "$CROS_RUNTIME_DIR_BASE/$real_uid" ] || return 1
     if [ "$real_user" = "$me" ]; then
-        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || true
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || return 1
     else
         [ "$noninteractive" = "1" ] && sudo_args=(-n)
-        sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || true
+        sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || return 1
     fi
 }
 
@@ -398,7 +398,7 @@ wpctl_sink_entries() {
         normalized="$(printf '%s' "$line" | sed -E 's/^[[:space:]│├└┌─|]+//')"
         [[ "$normalized" =~ ^(\*[[:space:]]*)?[0-9]+\. ]] || continue
         bare="$(printf '%s' "$normalized" | sed -E 's/^\*[[:space:]]*//')"
-        candidate="$(printf '%s' "$bare" | sed -E 's/^[0-9]+\.[[:space:]]*//; s/[[:space:]]*\[.*$//; s/[[:space:]]+$//')"
+        candidate="$(printf '%s' "$bare" | sed -E 's/^[0-9]+\.[[:space:]]*//; s/[[:space:]]+\[vol:[^]]*\][[:space:]]*$//; s/[[:space:]]+$//')"
         id="$(printf '%s' "$bare" | sed -E 's/^([0-9]+)\..*/\1/')"
         case "$id" in
             '' | *[!0-9]*) ;;
@@ -506,6 +506,18 @@ capture_wpctl_configured() {
     wpctl_configured_parse "$status_out"
 }
 
+wpctl_wait_configured() {
+    # Settings propagation can lag behind set/clear-default.
+    local user="$1" desired="$2" attempt current
+    for attempt in {1..10}; do
+        if current="$(capture_wpctl_configured "$user")" && [ "$current" = "$desired" ]; then
+            return 0
+        fi
+        if [ "$attempt" -lt 10 ]; then sleep 0.2; fi
+    done
+    return 1
+}
+
 wpctl_wait_ready_for_user() {
     # $1=user — bounded readiness poll after a PipeWire/WirePlumber
     # restart (~5s: up to 10 status reads, 0.5s apart): return 0 as
@@ -541,7 +553,7 @@ wpctl_status_for_user() {
     local uid me euid
     me="$(id -un 2> /dev/null || true)"
     if [ -z "$user" ]; then
-        wpctl "$@" 2> /dev/null || true
+        wpctl "$@" 2> /dev/null || return 1
         return 0
     fi
     uid="$(id -u "$user" 2> /dev/null || true)"
@@ -551,16 +563,16 @@ wpctl_status_for_user() {
     if [ "$user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
         if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
-            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || true
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || return 1
             return 0
         fi
         return 1
     fi
     [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
     if [ "$user" = "$me" ]; then
-        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || true
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || return 1
     else
-        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || true
+        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || return 1
     fi
 }
 
@@ -807,7 +819,7 @@ manifest_asound_tolerant_evidence() {
     # (the strict pre-reads fail closed on those, which must not
     # erase attributable evidence of an audio cycle). Read-only,
     # using the standard manifest reader. Prints three lines and an
-    # optional fourth (file-only for an unusable legacy mixer source):
+    # optional fourth (file-only for an unusable mixer source):
     #   attributable: true | false | unknown (unknown when the file
     #     is unparsable, the top level is not a dict, or records is
     #     not a list; false when no attributable record matches)
@@ -866,7 +878,18 @@ for r in records:
     if not isinstance(backup, str):
         backup = ""
     file_only = False
-    if not backup and was != "false":
+    if backup and was != "false":
+        # Only verified originals qualify for file-only rollback. Leave
+        # missing or unsafe paths to the normal journal failure gate.
+        try:
+            candidate = verify_backup_snapshot(sys.argv[3], backup.rstrip("/") or "/")
+            st = os.lstat(candidate)
+            file_only = not stat.S_ISREG(st.st_mode) or not st.st_size
+        except PermissionError:
+            sys.exit(3)
+        except OSError:
+            pass
+    elif not backup and was != "false":
         try:
             backup = next(iter(legacy_backup_candidates(sys.argv[3], r["target"])), "")
             if backup:
@@ -1224,7 +1247,7 @@ restore_wpctl_default() {
     #     different node). Sidecar kept, rc 1.
     # Only remove snapshots after verifying the configured policy.
     local sidecar base user rc=0 live_status resolved_id res_rc
-    local state prior_name cur_out cur_name why desired attempt
+    local state prior_name cur_out cur_name why desired
     for sidecar in "$BACKUP_BASE_DIR"/wpctl-default-*.txt; do
         [ -e "$sidecar" ] || [ -L "$sidecar" ] || continue
         base="$(basename "$sidecar")"
@@ -1322,13 +1345,7 @@ restore_wpctl_default() {
             fi
         fi
         if [ "$cur_out" != "$desired" ]; then
-            # Settings propagation can lag behind set/clear-default.
-            for attempt in {1..10}; do
-                cur_out="$(capture_wpctl_configured "$user")" || cur_out=""
-                [ "$cur_out" = "$desired" ] && break
-                if [ "$attempt" -lt 10 ]; then sleep 0.2; fi
-            done
-            if [ "$cur_out" != "$desired" ]; then
+            if ! wpctl_wait_configured "$user" "$desired"; then
                 log_warn "Could not verify wpctl configured default '${prior_name:-unset}' for $user; sidecar kept for retry."
                 rc=1
                 continue
@@ -1538,8 +1555,8 @@ check_audio_status() {
         # descriptions are only a fallback because the WirePlumber config
         # that adds "(SSM4567)" may not be loaded yet.
         local _wp_check _wp_names _sink_section
-        _wp_check="$(wpctl_as_real_user 1 status)" || true
-        _wp_names="$(wpctl_as_real_user 1 status -n)" || true
+        _wp_check="$(wpctl_as_real_user 1 status)" || _wp_check=""
+        _wp_names="$(wpctl_as_real_user 1 status -n)" || _wp_names=""
         log_info "PipeWire Sinks/Sources:"
         if [ -n "$_wp_check" ]; then
             printf '%s\n' "$_wp_check" | sed -n '/Audio/,/Video/{/^Video/d;p}' | head -n 40 | while IFS= read -r line; do log_info "  $line"; done
@@ -1998,13 +2015,22 @@ except PermissionError:
     sys.exit(3)
 except OSError:
     sys.exit(2)
-print("directory" if stat.S_ISDIR(mode) else "invalid")
+if not stat.S_ISDIR(mode):
+    print("invalid")
+else:
+    try:
+        with os.scandir(sys.argv[1]) as entries:
+            print("directory" if next(entries, None) is None else "invalid")
+    except PermissionError:
+        sys.exit(3)
+    except OSError:
+        sys.exit(2)
 ' "$marker")"; then
         kind=unknown
     fi
     case "$kind" in
         directory) return 0 ;;
-        invalid) log_warn "Invalid restart marker $marker. Inspect it and move it aside manually, then recreate an empty marker directory at that path before retrying --uninstall." ;;
+        invalid) log_warn "Invalid restart marker $marker (it must be an empty directory). Inspect it and move it aside manually, then recreate an empty marker directory at that path before retrying --uninstall." ;;
         *) log_warn "Cannot verify restart marker $marker. Check backup directory access and retry --uninstall." ;;
     esac
     return 1
@@ -2024,7 +2050,7 @@ clear_override_restart_owner() {
 uninstall_audio() {
     log_section "Uninstalling Chell AVS Audio Configs"
     local rc=0 restore_rc=0 alsa_rc=0 pre_asound="absent" pre_attr="false" pre_removed="absent" pre_shared="false" removed_false_suppress=0 marker_pre=0 sentinel_pre=0 live_available=0 marker_needed=0 marker_reason="" live_file="" marker_file="" sentinel_file="" post_asound="absent" need_wp_restart=0 audio_rec_rc=0 pending_source="" alsa_live_orphan=0 alsa_uncertain=0 alsa_clear_failed=0 cleanup_marker_removed=1 cleanup_live_gone=1 tol_attr="false" tol_was="absent" tol_backup="" uncertain_warn="Cannot determine ALSA ownership for asound.state (manifest corrupt/unreadable and no attributable audio asound record, live snapshot, or recorded backup evidence); mixer untouched — repair the install manifest and re-run --uninstall." sidecar_owners="" restart_users="" real_user_for_restart="" audio_records_trigger=0
-    local absent_rc=0 legacy_mixer="" preview_unknown=0
+    local absent_rc=0 mixer_source_status="" preview_unknown=0
     # Sourced callers can bypass the CLI lock. Never treat an unreadable
     # directory as an empty set of restart markers and saved policies.
     if { [ ! -r "$BACKUP_BASE_DIR" ] || [ ! -x "$BACKUP_BASE_DIR" ]; } && ! path_absent "$BACKUP_BASE_DIR"; then
@@ -2090,7 +2116,7 @@ uninstall_audio() {
             IFS= read -r tol_attr || true
             IFS= read -r tol_was || true
             IFS= read -r tol_backup || true
-            IFS= read -r legacy_mixer || true
+            IFS= read -r mixer_source_status || true
         } <<< "$(manifest_asound_tolerant_evidence "$ASOUND_STATE")"
         [ -n "$tol_attr" ] || tol_attr="false"
         [ -n "$tol_was" ] || tol_was="absent"
@@ -2275,8 +2301,8 @@ uninstall_audio() {
             alsa_rc=1
         fi
     fi
-    if [ "$marker_needed" = 1 ] && [ "$marker_pre" = 0 ] && [ "$live_available" = 0 ] && [ "$legacy_mixer" = file-only ]; then
-        log_warn "Legacy ALSA backup supports file rollback only. Cannot reapply mixer state from an empty or non-regular file."
+    if [ "$marker_needed" = 1 ] && [ "$marker_pre" = 0 ] && [ "$live_available" = 0 ] && [ "$mixer_source_status" = file-only ]; then
+        log_warn "ALSA backup supports file rollback only. Cannot reapply mixer state from an empty or non-regular file."
         marker_needed=0
         if [ "${DRY_RUN:-0}" != 1 ]; then alsa_rc=1; fi
     fi
@@ -2622,8 +2648,8 @@ uninstall_audio() {
             log_dryrun "Would defer alsactl restore (shared record; last owner restores)"
         elif [ "$preview_unknown" = 1 ]; then
             log_dryrun "Pending ALSA recovery is indeterminate without read access to the snapshot."
-        elif [ "$legacy_mixer" = file-only ] && [ "$marker_needed" = 0 ]; then
-            log_dryrun "Would restore the legacy ALSA file without a mixer replay."
+        elif [ "$mixer_source_status" = file-only ] && [ "$marker_needed" = 0 ]; then
+            log_dryrun "Would restore the ALSA file without a mixer replay."
         elif [ -n "$pending_source" ]; then
             log_dryrun "Would run alsactl -I -f $pending_source restore to reapply the pre-install ALSA mixer state"
         elif [ "$sentinel_pre" = "1" ]; then
@@ -3922,18 +3948,15 @@ install_audio() {
             # Poll the Sinks section only (a Device: entry must not satisfy
             # the check and skip the default-sink pin below).
             for _ in $(seq 1 15); do
-                wp_names="$(wpctl_as_real_user 1 status -n)" || true
+                wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
                 if wpctl_sinks_section "$wp_names" | grep -qi "ssm4567"; then
                     break
                 fi
                 sleep 1
             done
-            wp_names="$(wpctl_as_real_user 1 status -n)" || true
-            wp_status="$(wpctl_as_real_user 1 status)" || true
+            wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
+            # A description cannot establish the node name needed to verify a pin.
             sink_section="$(wpctl_sinks_section "$wp_names")"
-            if [ -z "$sink_section" ]; then
-                sink_section="$(wpctl_sinks_section "$wp_status")"
-            fi
             # Best-effort: lock default sink to SSM4567 HiFi to clear stale
             # stereo-fallback. Takes the first sink in the Sinks section.
             ssm_sink="$(printf '%s\n' "$sink_section" | grep -i "ssm4567" | head -n1 | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/')"
@@ -3951,13 +3974,15 @@ install_audio() {
                 # (wpctl_pin_allowed): pinning blind would
                 # irreversibly replace the previous configured
                 # policy with nothing to restore from.
+                local expected_sink
+                expected_sink="$(wpctl_sink_entries "$wp_names" | awk -F '\t' -v id="$ssm_sink" '$1 == id {print $2}')"
                 if [ "$wpctl_pin_allowed" != "1" ]; then
                     log_warn "Could not capture the previous configured default; SSM4567 will NOT be pinned."
+                elif [ -z "$expected_sink" ]; then
+                    log_warn "Cannot identify the SSM4567 node. Leaving the default unchanged."
+                    wpctl_discard_just_created_sidecar "unknown sink name"
                 elif wpctl_set_default "$ssm_sink"; then
-                    local expected_sink configured
-                    expected_sink="$(wpctl_sink_entries "$wp_names" | awk -F '\t' -v id="$ssm_sink" '$1 == id {print $2}')"
-                    if [ -n "$expected_sink" ] && configured="$(capture_wpctl_configured "$wpctl_cap_user")" \
-                        && [ "$configured" = "configured"$'\n'"$expected_sink" ]; then
+                    if wpctl_wait_configured "$wpctl_cap_user" "configured"$'\n'"$expected_sink"; then
                         pin_done=1
                         log_info "Pinned default sink to SSM4567 ($ssm_sink)."
                     else
@@ -4002,8 +4027,8 @@ install_audio() {
         fi
         # NOTE: when run via sudo, bare `wpctl status` sees root's (empty)
         # session; wpctl_as_real_user queries the real user's session.
-        wp_status="$(wpctl_as_real_user 1 status)" || true
-        wp_names="$(wpctl_as_real_user 1 status -n)" || true
+        wp_status="$(wpctl_as_real_user 1 status)" || wp_status=""
+        wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
         sink_section="$(wpctl_sinks_section "$wp_names")"
         if [ -z "$sink_section" ]; then
             sink_section="$(wpctl_sinks_section "$wp_status")"
