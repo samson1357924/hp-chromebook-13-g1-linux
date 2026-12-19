@@ -797,6 +797,48 @@ def _is_glob_pattern(p):
     # home path (e.g. /tmp/al[ice]/home/alice/) is never fnmatched.
     return any(c in p for c in "*?[")
 
+# A missing account historically permits the conventional home scope for
+# standalone files. A timeout or malformed response never permits it.
+missing_account = object()
+
+def cached_owner(user):
+    account = rollback_accounts[user]
+    if account is missing_account or account is None:
+        raise KeyError(user)
+    return account
+
+def lookup_rollback_account(user):
+    import subprocess
+    try:
+        result = subprocess.run(["getent", "passwd", user], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=5)
+        if result.returncode == 2 and not result.stdout:
+            return missing_account
+        lines = result.stdout.splitlines()
+        fields = lines[0].split(":") if len(lines) == 1 else []
+        if (result.returncode or len(fields) != 7 or fields[0] != user
+                or not os.path.isabs(fields[5])):
+            return None
+        for value in fields[2:4]:
+            if not re.fullmatch(r"[0-9]{1,10}", value) or int(value) >= 4294967295:
+                return None
+        fields[2:4] = map(int, fields[2:4])
+        return pwd.struct_passwd(fields)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+rollback_accounts = {}
+
+def rollback_file_home(user, target, service_users):
+    if user not in rollback_accounts:
+        rollback_accounts[user] = lookup_rollback_account(user)
+    account = rollback_accounts[user]
+    if account is missing_account:
+        if user in service_users or "/.config/systemd/user/" in os.path.normpath(target):
+            return None
+        return ""
+    return account.pw_dir if account else None
+
 def user_scope_prefixes(user, resolved_home=None):
     # Single canonical home for a user-scoped record (#48), mirroring
     # the writer check in manifest_add_entry: the pw_dir (realpathd)
@@ -4091,6 +4133,7 @@ if any(not isinstance(svc, dict) for svc in services):
 # untouched without validation (an informative note for malformed ones);
 # selected entries check duplicates before valid_service, then classify
 # malformed fields as attributed failures with partial-rollback wording.
+preview_service_users = set()
 for svc in services:
     if not isinstance(svc, dict):
         continue
@@ -4111,6 +4154,8 @@ for svc in services:
     detail = service_problem(svc)
     if detail is not None:
         print(f"Dry-run rollback preview: malformed service record {svc!r} ({detail}) attributed to {safe_target_comp}: a real rollback would fail this service record and keep it; valid services and sibling file records may still be processed and persisted (partial rollback).")
+    elif valid_user(svc.get("user", "")) and svc.get("user"):
+        preview_service_users.add(svc["user"])
 # Groups are never processed by rollback_component (only used as legacy
 # materialization evidence): report duplicate group keys and malformed
 # groups neutrally, without falsely claiming a rollback refusal/failure.
@@ -4206,7 +4251,11 @@ for rec_index, rec in enumerate(records):
         real = _target_key(target)
         rec_user_value = rec.get("user") or None
         if rec_user_value:
-            _lits, _hatches = user_scope_prefixes(rec_user_value)
+            home = rollback_file_home(rec_user_value, target, preview_service_users)
+            if home is None:
+                print(f"Dry-run rollback preview: cannot verify home for {rec_user_value!r}; would retain {target} for retry.")
+                continue
+            _lits, _hatches = user_scope_prefixes(rec_user_value, home)
             scoped = _matches_user_prefixes(real, _lits, _hatches)
         else:
             # System targets retain the strict resolved-path guard. An
@@ -5556,36 +5605,6 @@ for svc in services:
         service_failures += 1
         remaining_services.append(svc)
 
-# A missing account historically permits the conventional home scope for
-# standalone files. A timeout or malformed response never permits it.
-missing_account = object()
-
-def cached_owner(user):
-    account = rollback_accounts[user]
-    if account is missing_account or account is None:
-        raise KeyError(user)
-    return account
-
-def lookup_rollback_account(user):
-    try:
-        result = subprocess.run(["getent", "passwd", user], stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, text=True, timeout=5)
-        if result.returncode == 2 and not result.stdout:
-            return missing_account
-        lines = result.stdout.splitlines()
-        fields = lines[0].split(":") if len(lines) == 1 else []
-        if (result.returncode or len(fields) != 7 or fields[0] != user
-                or not os.path.isabs(fields[5])):
-            return None
-        for value in fields[2:4]:
-            if not re.fullmatch(r"[0-9]{1,10}", value) or int(value) >= 4294967295:
-                return None
-        fields[2:4] = map(int, fields[2:4])
-        return pwd.struct_passwd(fields)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
-
-rollback_accounts = {}
 service_users = set()
 for svc in phased_services:
     try:
@@ -5932,13 +5951,8 @@ for rec_index, rec in enumerate(records):
         # key below remains the effective key.
         # The service can already be gone on a file-only retry. Bound
         # every lookup and never re-enter NSS to resolve ownership.
-        if rec_user and rec_user not in rollback_accounts:
-            rollback_accounts[rec_user] = lookup_rollback_account(rec_user)
-        account = rollback_accounts.get(rec_user)
-        user_unit = "/.config/systemd/user/" in os.path.normpath(target)
-        account_failed = bool(rec_user) and (account is None or
-            (account is missing_account and (rec_user in service_users or user_unit)))
-        record_home = "" if account is missing_account else (account.pw_dir if account else None)
+        record_home = rollback_file_home(rec_user, target, service_users) if rec_user else None
+        account_failed = bool(rec_user) and record_home is None
         if current_key != initial_key or (frozen_key is not None and current_key != frozen_key):
             snapshot_detail = f"; in-run snapshot was {frozen_key}" if frozen_key is not None and frozen_key != initial_key else ""
             print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}{snapshot_detail}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)

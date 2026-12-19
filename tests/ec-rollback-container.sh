@@ -1475,6 +1475,15 @@ JSON
         assert_eq 0 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "$fault has no pending service"
         if [ -f "$sandbox/root/.config/systemd/user/home-check.service" ]; then ok; else fail "$fault removed the unit"; fi
     done
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" HOME_FAULT=timeout
+        source "$1/lib/backup.sh"
+        DRY_RUN=1 rollback_component demo
+    ')"
+    assert_eq 0 "$rc" "timeout preview remains read-only"
+    assert_contains "cannot verify home" "$(cat "$sandbox/out.txt")" "preview reports uncertain account"
+    if cmp -s "$sandbox/before" "$sandbox/manifest/install-manifest.json"; then ok; else fail "preview changed manifest"; fi
     rm -rf "$sandbox"
 }
 
