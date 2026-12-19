@@ -190,6 +190,23 @@ install_power() {
         # Record pre-install service state so uninstall can restore it.
         # Both captures must succeed before either unit is enabled: a
         # failed capture would leave installer-created state untracked.
+        #
+        # Why this gates instead of warn-and-continue (the pre-#54 m9
+        # caller wrapped each capture with `|| log_warn ...` and carried
+        # on): that reasoning was specific to the old `systemctl cat`
+        # probe, where a capture failure meant the unit was absent, the
+        # enable --now below would fail too, and there was no state to
+        # record. On the #54 recording calls a confirmed-absent unit is
+        # NOT a capture failure (it records was_enabled/was_active
+        # false/false), so rc!=0 here means the state is unknown (bus
+        # down, timeout, missing tooling) or the manifest cannot be
+        # trusted — continuing could enable a unit whose prior state
+        # rollback cannot restore. A corrupt manifest is normally
+        # unreachable at this point (the bare backup_file_manifest_aware
+        # calls above abort under set -e first), but the gate stays as
+        # defense if every source file above was skipped. Enable
+        # failures likewise propagate below instead of being hidden
+        # behind `|| true` and a success banner.
         local svc_rc=0
         manifest_add_service "thermald" "power" || svc_rc=1
         manifest_add_service "tlp" "power" || svc_rc=1

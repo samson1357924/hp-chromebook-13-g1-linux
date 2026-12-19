@@ -6,8 +6,8 @@
 # (user-scoped file records + a per-user service record), uninstall
 # restores/removes only tracked state via rollback_component, and an
 # untracked pre-existing user unit/script is never touched. The
-# battery-full EC reset is gated on the tracked battery-limit unit
-# file and fan-auto is never run from uninstall.
+# installer uses the tracked EC controller to restore battery and
+# fan modes. Untracked utilities and user services stay untouched.
 #
 # The real installer is sourced (CLI guarded by BASH_SOURCE) and its
 # functions run against a sandboxed fake alice home, script and
@@ -108,7 +108,7 @@ assert_before_last() {
 export CROS_ENABLEMENT_ALLOW_UNVERIFIED=1
 export CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups"
 export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
-export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/home/alice/ $SANDBOX/home/root/ $SANDBOX/usr-local/ $SANDBOX/etc/"
+export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/bin-ec/ $SANDBOX/home/alice/ $SANDBOX/home/root/ $SANDBOX/usr-local/ $SANDBOX/etc/"
 export CROS_KBD_FOLLOW_IDLE_SCRIPT="$SANDBOX/usr-local/bin/kbd-follow-idle.sh"
 export CROS_EC_CONTROL_BIN="$SANDBOX/bin-ec/c640-ec-control"
 export CROS_BATTERY_LIMIT_UNIT_FILE="$SANDBOX/etc/systemd/system/c640-battery-limit.service"
@@ -205,6 +205,19 @@ case "$verb" in
         if [ "$user_mode" = 0 ] && [ -n "${STUB_ABSENCE_RC:-}" ]; then
             echo not-found
             exit "$STUB_ABSENCE_RC"
+        fi
+        if [ "$user_mode" = 0 ]; then
+            state=disabled
+            active=inactive
+            load=loaded
+            [ -e "$state_dir/enabled" ] && state=enabled
+            [ -e "$state_dir/active" ] && active=active
+            if [ ! -e "$CROS_BATTERY_LIMIT_UNIT_FILE" ] && [ "$state:$active" = disabled:inactive ]; then
+                load=not-found
+                state=""
+            fi
+            printf 'LoadState=%s\nActiveState=%s\nUnitFileState=%s\nInvocationID=012345678901234567890123456789ab\n' "$load" "$active" "$state"
+            exit 0
         fi
         if [ "$user_mode" = "1" ] && [ ! -e "$SANDBOX/home/$user_key/.config/systemd/user/$unit" ]; then
             echo not-found
@@ -305,6 +318,7 @@ exit 0
 EOF
 chmod +x "$SANDBOX/bin/sudo" "$SANDBOX/bin/systemctl" "$SANDBOX/bin/getent" \
     "$SANDBOX/bin/id" "$CROS_EC_CONTROL_BIN"
+cp "$CROS_EC_CONTROL_BIN" "$SANDBOX/controller-stub"
 export PATH="$SANDBOX/bin:$PATH"
 
 # shellcheck source=../ec/install-ec.sh
@@ -341,6 +355,7 @@ reset_sandbox() {
     unset STUB_FAIL_USER_VERB STUB_FAIL_SYSTEM_VERB STUB_EC_CONTROL_FAIL STUB_SUDO_USER STUB_IS_ENABLED_OUTPUT STUB_IS_ENABLED_RC
     CROS_EC_CONTROL_BIN="$SANDBOX/bin-ec/c640-ec-control"
     export CROS_EC_CONTROL_BIN
+    cp "$SANDBOX/controller-stub" "$CROS_EC_CONTROL_BIN"
     : > "$SANDBOX/systemctl.log"
     : > "$SANDBOX/sudo.log"
     : > "$SANDBOX/id.log"
@@ -389,13 +404,19 @@ printf 'SENTINEL-SCRIPT\n' > "$SCRIPT_DST"
 
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall1.out" 2>&1
 rc=$?
-assert_eq "0" "$rc" "S1: uninstall without opt-in succeeds"
+assert_eq 1 "$rc" "S1: missing manifest with a present utility reports partial removal"
+assert_contains "cannot prove ownership" "$ERROR_LOG" "S1: explains why no utility is removed"
+if cmp -s "$SANDBOX/controller-stub" "$CROS_EC_CONTROL_BIN"; then ok; else fail "S1: untracked utility changed"; fi
 assert_eq "SENTINEL-UNIT" "$(cat "$ALICE_UNIT")" "S1: untracked pre-existing user unit untouched"
 assert_eq "SENTINEL-SCRIPT" "$(cat "$SCRIPT_DST")" "S1: untracked pre-existing script untouched"
 if [ -e "$SANDBOX/state/alice/enabled" ]; then ok; else fail "S1: pre-existing enabled state untouched"; fi
 if [ -e "$SANDBOX/state/alice/active" ]; then ok; else fail "S1: pre-existing active state untouched"; fi
 assert_not_contains "--user" "$SANDBOX/systemctl.log" "S1: uninstall makes no --user calls"
-assert_not_contains "c640-battery-limit" "$SANDBOX/systemctl.log" "S1: untracked battery service is not disabled"
+if grep -Eq ' (disable|stop|start|enable|restart) .*c640-battery-limit' "$SANDBOX/systemctl.log"; then
+    fail "S1: untracked battery policy changed"
+else
+    ok
+fi
 assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S1: no battery-full/fan-auto when battery-limit untracked"
 
 # ---------------------------------------------------------------------------
@@ -591,6 +612,7 @@ mkdir -p "$(dirname "$ROOT_UNIT")"
 printf 'SENTINEL-ROOT-UNIT\n' > "$ROOT_UNIT"
 : > "$SANDBOX/state/root/enabled"
 
+rm "$CROS_EC_CONTROL_BIN"
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall5.out" 2>&1
 rc=$?
 assert_eq "0" "$rc" "S5: root uninstall succeeds"
@@ -610,19 +632,19 @@ printf '{"version":"2.0","records":[{"target":"%s","component":"ec","was_existin
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall5b.out" 2>&1
 rc=$?
 assert_eq "1" "$rc" "S5b: retained EC ownership fails uninstall"
-assert_contains "EC file ownership remains" "$ERROR_LOG" "S5b: ownership check reports incomplete rollback"
+assert_contains "Unresolved ec file records remain" "$ERROR_LOG" "S5b: ownership check reports incomplete rollback"
 assert_eq "ec" "$(manifest_field "$held_target" component)" "S5b: record kept for retry"
 assert_eq "ORIGINAL" "$(cat "$held_target")" "S5b: skipped system target untouched"
 
 # ---------------------------------------------------------------------------
 # Scenario 6: battery-full gating (E6) — tracked and currently
 # enabled battery-limit unit file -> battery-full runs
-# (best-effort); fan-auto never runs; the battery disable precedes
+# and the owned utility also restores fan-auto. Disable precedes
 # the final (last) system daemon-reload
 # ---------------------------------------------------------------------------
 reset_sandbox
-printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
-    "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""},{"target":"%s","component":"ec","was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+    "$CROS_BATTERY_LIMIT_UNIT_FILE" "$CROS_EC_CONTROL_BIN" > "$SANDBOX/manifest/install-manifest.json"
 : > "$SANDBOX/state/system/enabled"
 
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall6.out" 2>&1
@@ -630,7 +652,7 @@ rc=$?
 assert_eq "0" "$rc" "S6: uninstall with tracked battery-limit succeeds"
 assert_contains "battery-full" "$SANDBOX/ec-control.log" "S6: tracked battery-limit runs battery-full"
 assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S6: tracked battery service is disabled before rollback"
-assert_not_contains "fan-auto" "$SANDBOX/ec-control.log" "S6: fan-auto is never run from uninstall"
+assert_contains "fan-auto" "$SANDBOX/ec-control.log" "S6: tracked utility restores fan mode"
 assert_before_last "disable --now c640-battery-limit.service" "daemon-reload" "$SANDBOX/systemctl.log" "S6: battery disable precedes the final (last) system daemon-reload"
 
 # ---------------------------------------------------------------------------
@@ -874,7 +896,9 @@ mkdir -p "$(dirname "$ALICE_UNIT")"
 printf 'USER-CREATED-AFTER-REFUSAL\n' > "$ALICE_UNIT"
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall14-refused.out" 2>&1
 rc=$?
-assert_eq "0" "$rc" "S14: uninstall after refused attempt succeeds"
+assert_eq 1 "$rc" "S14: no ownership after refused attempt"
+assert_contains "cannot prove ownership" "$ERROR_LOG" "S14: missing manifest leaves EC paths intact"
+assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S14: no hardware reset"
 if cmp -s "$ALICE_UNIT" <(printf 'USER-CREATED-AFTER-REFUSAL\n'); then ok; else fail "S14: intervening user-created unit survives uninstall without rerun"; fi
 rm -f "$ALICE_UNIT"
 
@@ -930,7 +954,9 @@ fi
 printf 'INTERVENING-EDIT\n' > "$ALICE_UNIT"
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall14b-refused.out" 2>&1
 rc=$?
-assert_eq "0" "$rc" "S14b: uninstall after refused attempt succeeds"
+assert_eq 1 "$rc" "S14b: no ownership after refused attempt"
+assert_contains "cannot prove ownership" "$ERROR_LOG" "S14b: missing manifest leaves EC paths intact"
+assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S14b: no hardware reset"
 if cmp -s "$ALICE_UNIT" <(printf 'INTERVENING-EDIT\n'); then ok; else fail "S14b: intervening user-edited unit survives uninstall without rerun"; fi
 # Restore foreign baseline for rerun portion.
 printf 'FOREIGN-UNIT\n' > "$ALICE_UNIT"
@@ -981,6 +1007,8 @@ else
 fi
 if cmp -s "$ALICE_UNIT" "$SANDBOX/unit.before"; then ok; else fail "S14c: foreign unit unchanged on static refusal"; fi
 printf 'INTERVENING-EDIT-AFTER-STATIC\n' > "$ALICE_UNIT"
+# Without any EC utility or unit there is no unowned system path to flag.
+rm "$CROS_EC_CONTROL_BIN"
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall14c-refused.out" 2>&1
 rc=$?
 assert_eq "0" "$rc" "S14c: uninstall after static refusal succeeds"
@@ -1150,7 +1178,7 @@ assert_contains "EC uninstall aborted" "$ERROR_LOG" "S17: corrupt manifest rejec
 # ---------------------------------------------------------------------------
 # Scenario 18: tracked battery-limit unit file but NOT currently
 # enabled (S6 setup without the enabled seed, unit file present) ->
-# uninstall rc=0, no battery-full, no battery disable, rollback
+# uninstall rc=0, quiesce the unit without using an untracked utility, rollback
 # removes the tracked unit file
 # ---------------------------------------------------------------------------
 reset_sandbox
@@ -1162,41 +1190,41 @@ DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall18.out" 2>&1
 rc=$?
 assert_eq "0" "$rc" "S18: uninstall with tracked-but-disabled battery unit succeeds"
 assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S18: tracked-but-disabled battery unit runs no battery-full"
-assert_not_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S18: tracked-but-disabled battery unit is not disabled"
+assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S18: owned unit is quiesced before removal"
 if [ ! -e "$CROS_BATTERY_LIMIT_UNIT_FILE" ]; then ok; else fail "S18: rollback removes the tracked battery unit file"; fi
 
 # ---------------------------------------------------------------------------
 # Scenario 19: tracked+enabled battery unit but the ec-control binary
-# is missing (CROS_EC_CONTROL_BIN seam) -> warn, battery-full skipped,
-# disable still attempted, uninstall rc=0
+# is missing. Skip hardware reset and disable the tracked unit.
 # ---------------------------------------------------------------------------
 reset_sandbox
 printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
     "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
 : > "$SANDBOX/state/system/enabled"
-CROS_EC_CONTROL_BIN="/nonexistent/ec-control"
+rm "$CROS_EC_CONTROL_BIN"
 
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall19.out" 2>&1
 rc=$?
 assert_eq "0" "$rc" "S19: uninstall succeeds when the ec-control binary is missing"
-assert_contains "/nonexistent/ec-control is missing or not executable" "$WARN_LOG" "S19: missing ec-control binary warns and skips battery-full"
+assert_eq "" "$(cat "$SANDBOX/ec-control.log")" "S19: missing utility cannot execute hardware restoration"
 assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S19: battery disable is still attempted when the binary is missing"
 
 # ---------------------------------------------------------------------------
-# Scenario 20: battery-full itself fails (injected) -> warn, disable
-# still attempted, uninstall rc=0
+# Scenario 20: both hardware resets fail and remain pending. Disable
+# still attempted, uninstall rc=1
 # ---------------------------------------------------------------------------
 reset_sandbox
-printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
-    "$CROS_BATTERY_LIMIT_UNIT_FILE" > "$SANDBOX/manifest/install-manifest.json"
+printf '{"version":"2.0","records":[{"target":"%s","component":"ec","components":["ec"],"was_existing":false,"backup_path":""},{"target":"%s","component":"ec","was_existing":false,"backup_path":""}],"services":[],"groups":[]}' \
+    "$CROS_BATTERY_LIMIT_UNIT_FILE" "$CROS_EC_CONTROL_BIN" > "$SANDBOX/manifest/install-manifest.json"
 : > "$SANDBOX/state/system/enabled"
 export STUB_EC_CONTROL_FAIL=1
 
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall20.out" 2>&1
 rc=$?
-assert_eq "0" "$rc" "S20: battery-full failure does not fail uninstall"
+assert_eq "1" "$rc" "S20: failed hardware restoration is reported"
 assert_contains "battery-full" "$SANDBOX/ec-control.log" "S20: battery-full is attempted (logged before the injected failure)"
-assert_contains "battery-full reset failed during uninstall" "$WARN_LOG" "S20: battery-full failure warns and continues"
+assert_contains "Failed to restore automatic battery charging" "$ERROR_LOG" "S20: failed reset is reported"
+assert_eq "battery fan" "$(manifest_pending_list)" "S20: failed hardware modes remain pending"
 assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S20: battery disable is still attempted after the battery-full failure"
 
 # ---------------------------------------------------------------------------
@@ -1213,7 +1241,7 @@ export STUB_FAIL_SYSTEM_VERB=disable
 DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall21.out" 2>&1
 rc=$?
 assert_eq "1" "$rc" "S21: battery disable failure fails uninstall (retry state preserved)"
-assert_contains "Failed to disable c640-battery-limit.service during uninstall" "$ERROR_LOG" "S21: battery disable failure is reported as error"
+assert_contains "battery service disable failed" "$ERROR_LOG" "S21: battery disable failure is reported as error"
 assert_contains "disable --now c640-battery-limit.service" "$SANDBOX/systemctl.log" "S21: battery disable is attempted (logged before the injected failure)"
 if [ -e "$CROS_BATTERY_LIMIT_UNIT_FILE" ]; then ok; else fail "S21: failed stop lost unit"; fi
 assert_contains "$CROS_BATTERY_LIMIT_UNIT_FILE" "$SANDBOX/manifest/install-manifest.json" "S21: retained legacy record"
@@ -1262,10 +1290,10 @@ done
 
 # A failed manager query may leave partial stdout behind.
 reset_sandbox
-STUB_FAIL_SYSTEM_VERB=cat STUB_ABSENCE_RC=1 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/failed-show.out" 2>&1
+STUB_FAIL_SYSTEM_VERB=cat STUB_IS_ENABLED_OUTPUT='' STUB_IS_ENABLED_RC=1 STUB_ABSENCE_RC=1 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/failed-show.out" 2>&1
 assert_eq 1 "$?" "failed LoadState with not-found output cannot establish absence"
 assert_eq "[]" "$(manifest_services)" "failed LoadState leaves no baseline"
-STUB_FAIL_SYSTEM_VERB=cat STUB_ABSENCE_RC=0 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/absent.out" 2>&1
+STUB_FAIL_SYSTEM_VERB=cat STUB_IS_ENABLED_OUTPUT='' STUB_IS_ENABLED_RC=1 STUB_ABSENCE_RC=0 manifest_add_service c640-battery-limit.service ec capture > "$SANDBOX/absent.out" 2>&1
 assert_eq 0 "$?" "successful LoadState confirms absence"
 assert_eq 0 "$CROS_CAPTURED_SVC_WAS_ENABLED" "verified absent service was disabled"
 assert_eq 0 "$CROS_CAPTURED_SVC_WAS_ACTIVE" "verified absent service was inactive"
@@ -1385,7 +1413,7 @@ DRY_RUN=0 uninstall_ec_tools > "$SANDBOX/uninstall22.out" 2>&1
 rc=$?
 assert_eq "1" "$rc" "S22: system daemon-reload failure makes uninstall rc=1 despite rollback success"
 assert_contains "Failed to reload systemd during EC uninstall" "$WARN_LOG" "S22: daemon-reload failure warns (captured into rc, not masked)"
-assert_contains "EC rollback failed; some files may need manual restoration." "$ERROR_LOG" "S22: daemon-reload failure surfaces in the aggregate error"
+assert_contains "EC utilities partially removed" "$ERROR_LOG" "S22: daemon-reload failure surfaces in the aggregate error"
 if [ ! -e "$CROS_BATTERY_LIMIT_UNIT_FILE" ]; then ok; else fail "S22: rollback removed the tracked battery unit before the daemon-reload failure"; fi
 
 reset_sandbox
@@ -1477,8 +1505,8 @@ for line in seg.splitlines():
     if 'enable --now' in line and '||' in line:
         errors.append("enable --now failure is swallowed: " + line.strip())
 uninstall_seg = t[idx(t, "uninstall_ec_tools() {", "uninstall_ec_tools"):idx(t, 'ACTION="install"', "uninstall_ec_tools")]
-if '"$ec_control_bin" fan-auto' in uninstall_seg:
-    errors.append("uninstall still runs fan-auto")
+if '"$executor" fan-auto' not in uninstall_seg:
+    errors.append("uninstall must use the selected restoration executor")
 if 'sudo -u "$real_user" systemctl --user disable' in uninstall_seg:
     errors.append("uninstall still unconditionally disables the user kbd service")
 if errors:
@@ -1502,14 +1530,8 @@ uninstall_seg = t[idx(t, "uninstall_ec_tools() {", "uninstall_ec_tools"):idx(t, 
 m_enable = re.search(r'srv_dst="([^"]+)"', enable_seg)
 if not m_enable:
     raise SystemExit("wiring: missing needle 'srv_dst=\"<unit-file>\"' battery unit-file literal in enable_battery_service() of install-ec.sh")
-m_uninstall = re.search(r"CROS_BATTERY_LIMIT_UNIT_FILE:-([^}]+)\}", uninstall_seg)
-if not m_uninstall:
-    raise SystemExit("wiring: missing needle 'CROS_BATTERY_LIMIT_UNIT_FILE:-<unit-file>}' battery unit-file default in uninstall_ec_tools() of install-ec.sh")
-enable_literal = m_enable.group(1)
-uninstall_literal = m_uninstall.group(1)
-if enable_literal != uninstall_literal:
-    print(f"battery unit-file literal mismatch: enable_battery_service srv_dst={enable_literal!r} != uninstall_ec_tools CROS_BATTERY_LIMIT_UNIT_FILE default={uninstall_literal!r}", file=sys.stderr)
-    sys.exit(1)
+if m_enable.group(1) != "$EC_BATTERY_SERVICE" or 'manifest_ec_battery_state "$EC_BATTERY_SERVICE"' not in uninstall_seg:
+    raise SystemExit("battery unit must use the same path for deployment and uninstall ownership")
 print("ok")
 PY
 )" "battery unit-file literal matches between enable_battery_service and the uninstall default"

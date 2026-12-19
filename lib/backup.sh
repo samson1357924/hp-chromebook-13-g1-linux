@@ -200,7 +200,7 @@ sys.exit(0 if base != "/" and cand != base and cand.startswith(prefix) else 1)
 # all entry points classify the path and validate the schema identically.
 # read -d '' stores the here-doc verbatim and returns nonzero at EOF only.
 read -r -d '' _MANIFEST_PY_HELPERS << 'PY' || true
-import copy, json, os, stat, sys, tempfile, re, pwd, fnmatch
+import copy, json, os, stat, sys, tempfile, re, pwd, fnmatch, shutil
 
 def valid_user(user):
     return isinstance(user, str) and (not user or re.fullmatch(r"[a-z_][a-z0-9_-]*", user))
@@ -254,6 +254,51 @@ def load_manifest(mp):
             return None, "corrupt", f'"{key}" is not a list'
     return data, "ok", ""
 
+def _diag_suffix(mp):
+    # Diagnostic copy of a corrupt manifest (pre-#54 M1 behavior, kept):
+    # the original bytes are never modified, and a copy is written next
+    # to the manifest when that is possible. Only a regular file is
+    # copied: opening a FIFO would block and a directory cannot be read.
+    # The returned suffix keeps the corrupt report honest about whether
+    # a copy exists. Dry-run never writes a copy (mirroring the dry-run
+    # preview paths, which mutate nothing): callers pass DRY_RUN through
+    # the environment (manifest_python and the sudo writer call sites).
+    if os.environ.get("DRY_RUN") == "1":
+        return "; no diagnostic copy written (dry-run)"
+    try:
+        if not stat.S_ISREG(os.stat(mp).st_mode):
+            return "; no diagnostic copy could be written"
+        fd, diag = tempfile.mkstemp(prefix=os.path.basename(mp) + ".corrupt.",
+                                    dir=os.path.dirname(mp) or ".")
+        try:
+            with os.fdopen(fd, "wb") as dst, open(mp, "rb") as src:
+                shutil.copyfileobj(src, dst)
+        except OSError:
+            os.unlink(diag)
+            raise
+        # Best-effort durability for the copy and its directory entry:
+        # a failed fsync here must not turn an existing copy into a
+        # dishonest "no diagnostic copy" report.
+        try:
+            _fd = os.open(diag, os.O_RDONLY)
+            try:
+                os.fsync(_fd)
+            finally:
+                os.close(_fd)
+        except OSError:
+            pass
+        try:
+            _dfd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY)
+            try:
+                os.fsync(_dfd)
+            finally:
+                os.close(_dfd)
+        except OSError:
+            pass
+        return "; diagnostic copy written to " + diag
+    except Exception:
+        return "; no diagnostic copy could be written"
+
 def load_or_exit(mp):
     # Reader protocol: 0/1 are handled by the caller, 2 = corrupt
     # (reported here), 3 = unreadable (silent: the bash wrapper retries
@@ -265,7 +310,7 @@ def load_or_exit(mp):
         sys.exit(1)
     if kind == "unreadable":
         sys.exit(3)
-    print(f"Error: corrupt install manifest {mp}: {detail}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {mp}: {detail}" + _diag_suffix(mp), file=sys.stderr)
     sys.exit(2)
 
 def reject_non_object_records(data, mp, code):
@@ -297,7 +342,7 @@ def load_for_write_or_exit(mp):
     if kind == "unreadable":
         print(f"Error: unreadable install manifest {mp}: {detail}", file=sys.stderr)
     else:
-        print(f"Error: corrupt install manifest {mp}: {detail}", file=sys.stderr)
+        print(f"Error: corrupt install manifest {mp}: {detail}" + _diag_suffix(mp), file=sys.stderr)
     sys.exit(1)
 
 def save_or_exit(mp, data):
@@ -329,7 +374,21 @@ def save_or_exit(mp, data):
         fd = None
         with f:
             json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, mp)
+        # Best-effort directory fsync (durability of the rename itself):
+        # filesystems without directory fsync must not fail a completed
+        # write, so errors here are ignored (the file fsync above is the
+        # hard failure).
+        try:
+            dir_fd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
         tmp = None
     except Exception as e:
         if fd is not None:
@@ -486,6 +545,11 @@ def ec_battery_targets(default_file, control, lib_dir, ectool):
             ectool or "/usr/local/bin/ectool"]
 
 def service_metadata_problem(svc):
+    if "unit_file_state" in svc and not isinstance(svc["unit_file_state"], str):
+        return "invalid unit_file_state"
+    if svc.get("unit_file_state") in ("enabled", "enabled-runtime", "disabled", "not-found"):
+        if (svc["unit_file_state"] in ("enabled", "enabled-runtime")) != svc.get("was_enabled"):
+            return "unit_file_state disagrees with the baseline"
     if "user" in svc and (not svc["user"] or not valid_user(svc["user"])):
         return "user is not a valid username"
     if not isinstance(svc.get("state_unknown", False), bool):
@@ -1078,12 +1142,83 @@ manifest_python() {
     # look absent or corrupt just because the caller is unprivileged.
     local code="$1" rc=0
     shift
-    python3 -c "$code" "$@" || rc=$?
+    # DRY_RUN is passed explicitly (it may be an unexported shell
+    # variable): python helpers suppress diagnostic-copy writes in
+    # dry-run, and sudo would otherwise strip it from the retry below.
+    DRY_RUN="${DRY_RUN:-0}" python3 -c "$code" "$@" || rc=$?
     if [ "$rc" -eq 3 ] && sudo -n true 2> /dev/null; then
         rc=0
-        sudo -n python3 -c "$code" "$@" || rc=$?
+        sudo -n env "DRY_RUN=${DRY_RUN:-0}" python3 -c "$code" "$@" || rc=$?
     fi
     return "$rc"
+}
+
+# Both staging paths use the same bottom-up sync, including empty
+# directories. Never open a special file to sync it. O_NONBLOCK and
+# the descriptor type check also cover a FIFO swapped in after lstat.
+read -r -d '' _BACKUP_SYNC_PY << 'PY' || true
+import errno, os, stat, subprocess, sys
+
+def _fsync_directory(fd, directory):
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+            raise
+        # Some filesystems do not support directory fsync. Sync the
+        # containing filesystem instead; a failed or unavailable
+        # fallback must never authorize overwriting the original.
+        print(f"Directory fsync unsupported for {directory!r}; syncing its filesystem.", file=sys.stderr)
+        subprocess.run(["sync", "-f", "--", f"/proc/self/fd/{fd}"], check=True, pass_fds=(fd,))
+
+def _fsync_tree(path, parent_fd=None):
+    before = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
+    if stat.S_ISLNK(before.st_mode):
+        return  # its directory entry is synced by the parent
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    if stat.S_ISDIR(before.st_mode):
+        flags |= os.O_DIRECTORY
+    elif not stat.S_ISREG(before.st_mode):
+        raise ValueError(f"unsupported backup entry: {path!r}")
+    fd = os.open(path, flags, dir_fd=parent_fd)
+    try:
+        after = os.fstat(fd)
+        if not os.path.samestat(before, after):
+            raise ValueError(f"backup entry changed during sync: {path!r}")
+        if stat.S_ISDIR(after.st_mode):
+            for name in os.listdir(fd):
+                _fsync_tree(name, fd)
+            _fsync_directory(fd, path)
+        elif stat.S_ISREG(after.st_mode):
+            os.fsync(fd)
+        else:
+            raise ValueError(f"unsupported backup entry: {path!r}")
+    finally:
+        os.close(fd)
+PY
+
+backup_fsync_file() {
+    sudo python3 -c "$_BACKUP_SYNC_PY"'
+_fsync_tree(sys.argv[1])
+' "$1"
+}
+
+backup_fsync_parents() {
+    # mkdir -p may have created any number of ancestors (including the
+    # backup base). Persist every link in the published path up to root.
+    sudo python3 -c "$_BACKUP_SYNC_PY"'
+directory = os.path.realpath(os.path.dirname(sys.argv[1]))
+while True:
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        _fsync_directory(fd, directory)
+    finally:
+        os.close(fd)
+    parent = os.path.dirname(directory)
+    if parent == directory:
+        break
+    directory = parent
+' "$1"
 }
 
 path_absent() {
@@ -1165,7 +1300,7 @@ if kind == "absent":
 if kind == "unreadable":
     sys.exit(3)
 if kind == "corrupt":
-    print(f"Error: corrupt install manifest {sys.argv[1]}: {detail}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {sys.argv[1]}: {detail}" + _diag_suffix(sys.argv[1]), file=sys.stderr)
     sys.exit(2)
 # Strict entry validation: callers use this as a preflight before side
 # effects, and rollback/writers refuse these entries, so a malformed entry
@@ -1856,15 +1991,20 @@ if total and not kept:
     return "$backup_rc"
 }
 
-systemctl_query_state() {
-    # $1=is-enabled|is-active $2=unit. Prints enabled|disabled|absent|unknown
-    # (or active|inactive|absent|unknown). A known state requires BOTH the
-    # documented rc and stdout token; stderr is localized and never parsed.
-    local verb="$1" unit="$2" rc=0 out="" timeout_s
+systemctl_query_state_ex() {
+    # $1=is-enabled|is-active $2=unit. Prints "<state>\t<raw-token>": the
+    # coarse state (enabled|disabled|absent|unknown, resp.
+    # active|inactive|absent|unknown) plus the exact first-line stdout
+    # token ("" when the query never ran). A known state requires BOTH
+    # the documented rc and stdout token; stderr is localized and never
+    # parsed. The raw token lets manifest_add_service persist the exact
+    # UnitFileState (enabled-runtime, static, ...) for the EC battery
+    # service's deferred rollback verify, from this single query.
+    local verb="$1" unit="$2" rc=0 out="" timeout_s state="unknown"
     case "$verb" in
         is-enabled | is-active) ;;
         *)
-            echo unknown
+            printf 'unknown\t\n'
             return 0
             ;;
     esac
@@ -1878,40 +2018,68 @@ systemctl_query_state() {
     if ! command -v timeout > /dev/null 2>&1; then
         # No timeout binary: fail closed as unknown instead of calling
         # systemctl unbounded.
-        echo unknown
+        printf 'unknown\t\n'
         return 0
     fi
-    out="$(timeout "$timeout_s" systemctl "$verb" "$unit" 2> /dev/null)" || rc=$?
+    local retries=0
+    while true; do
+        rc=0
+        out="$(timeout "$timeout_s" systemctl "$verb" "$unit" 2> /dev/null)" || rc=$?
+        case "$unit:$verb:$rc:$out" in
+            c640-battery-limit.service:is-active:3:activating | c640-battery-limit.service:is-active:3:deactivating)
+                [ "$retries" -lt 6 ] || break
+                retries=$((retries + 1))
+                sleep 1
+                ;;
+            *) break ;;
+        esac
+    done
     out="${out%%$'\n'*}"
     # Match Python _token(): strip whitespace and CR from the first line.
     out="${out#"${out%%[![:space:]]*}"}"
     out="${out%"${out##*[![:space:]]}"}"
     if [ "$verb" = "is-enabled" ]; then
         case "$rc:$out" in
-            # Only accept policies a boolean can restore without loss.
-            0:enabled) echo enabled ;;
-            1:disabled) echo disabled ;;
-            4:not-found) echo absent ;;
+            0:enabled | 0:enabled-runtime) state=enabled ;;
+            1:disabled) state=disabled ;;
+            4:not-found) state=absent ;;
             1: | 4:)
-                # Older systemd (including v252) can omit the not-found
-                # token. Only a successful manager query can prove absence.
                 local load_state=""
                 if load_state="$(timeout "$timeout_s" systemctl show --property=LoadState --value -- "$unit" 2> /dev/null)" \
                     && [ "$load_state" = not-found ]; then
-                    echo absent
-                else
-                    echo unknown
+                    state=absent
+                    out=not-found
                 fi
                 ;;
-            *) echo unknown ;;
+            *) state=unknown ;;
         esac
     else
         case "$rc:$out" in
-            0:active) echo active ;;
-            3:inactive) echo inactive ;;
-            4:inactive) echo absent ;;
-            *) echo unknown ;;
+            0:active) state=active ;;
+            3:inactive) state=inactive ;;
+            3:failed)
+                if [ "$unit" = c640-battery-limit.service ]; then
+                    state=inactive
+                fi
+                ;;
+            # A transition cannot establish a stable pre-install policy.
+            3:activating | 3:deactivating) state=unknown ;;
+            4:inactive) state=absent ;;
+            *) state=unknown ;;
         esac
+    fi
+    printf '%s\t%s\n' "$state" "$out"
+}
+
+systemctl_query_state() {
+    # $1=is-enabled|is-active $2=unit. Prints only the coarse state; see
+    # systemctl_query_state_ex for the state+raw-token form.
+    local out=""
+    out="$(systemctl_query_state_ex "$1" "$2")"
+    if [ "$out" = $'enabled\tenabled-runtime' ]; then
+        echo unknown
+    else
+        printf '%s\n' "${out%%$'\t'*}"
     fi
 }
 
@@ -1997,7 +2165,7 @@ if kind == "absent":
 if kind == "unreadable":
     sys.exit(3)
 if kind == "corrupt":
-    print(f"Error: corrupt install manifest {mp}: {detail}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {mp}: {detail}" + _diag_suffix(mp), file=sys.stderr)
     sys.exit(2)
 query_key = _target_key_safe(target)
 if query_key is None:
@@ -2074,7 +2242,7 @@ if kind == "unreadable":
     # preflight refuses an apparently-unreadable manifest.
     sys.exit(3)
 if kind != "ok":
-    print(f"Error: corrupt install manifest {sys.argv[1]}: {detail}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {sys.argv[1]}: {detail}" + _diag_suffix(sys.argv[1]), file=sys.stderr)
     sys.exit(2)
 validate_records_components_global(data, sys.argv[1], 2)
 sys.exit(0)
@@ -2174,21 +2342,21 @@ save_or_exit(mp, data)
 
 _manifest_capture_system_service() {
     local mode="$3"
-    local enabled=0 active=0 enabled_state_raw="" enabled_state="" en_rc=0
+    local enabled=0 active=0 enabled_state="" enabled_query unit_file_state="" active_state
     if timeout 10 systemctl cat -- "$1" > /dev/null 2>&1; then
-        enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null)" || en_rc=$?
-        case "$en_rc:$enabled_state_raw" in
-            0:enabled)
-                enabled_state="enabled"
+        enabled_query="$(systemctl_query_state_ex is-enabled "$1")"
+        unit_file_state="${enabled_query#*$'\t'}"
+        case "$enabled_query" in
+            $'enabled\tenabled' | $'enabled\tenabled-runtime')
+                enabled_state=enabled
                 enabled=1
                 ;;
-            1:disabled) enabled_state="disabled" ;;
+            $'disabled\tdisabled') enabled_state=disabled ;;
             *)
-                log_error "Refusing to record service state for $1: unsupported systemd is-enabled state '${enabled_state_raw:-<empty>}' (rc=$en_rc)."
+                log_error "Refusing to record service state for $1: unsupported systemd is-enabled state '$unit_file_state'."
                 return 1
                 ;;
         esac
-        local active_state
         active_state="$(systemctl_query_state is-active "$1")"
         case "$active_state" in
             active) active=1 ;;
@@ -2201,41 +2369,37 @@ _manifest_capture_system_service() {
                 ;;
         esac
     else
-        # Unit not readable by cat: distinguish a verified absent unit
-        # (record disabled/inactive baseline) from query failure/ambiguity
-        # (fail closed before mutation).
-        local probe_err="" probe_rc=0 load_state=""
+        local probe_err="" probe_rc=0 load_state="" ac_rc=0 activity="" en_rc=0 enabled_state_raw=""
         probe_err="$(timeout 10 systemctl show-environment 2>&1 > /dev/null)" || probe_rc=$?
         if [ "$probe_rc" -ne 0 ]; then
             log_error "Refusing to record service state for $1: cannot query systemd manager (show-environment failed${probe_err:+: $probe_err}); refusing before mutation."
             return 1
         fi
-        if load_state="$(timeout 10 systemctl show --property=LoadState --value -- "$1" 2> /dev/null)" \
-            && [ "$load_state" = "not-found" ]; then
-            # A missing definition can still have a running instance or
-            # enablement links. Match rollback's verified_absence checks.
-            local ac_rc=0 activity=""
-            activity="$(timeout 10 systemctl is-active -- "$1" 2> /dev/null)" || ac_rc=$?
-            enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null)" || en_rc=$?
-            case "$ac_rc:$activity" in
-                3:inactive | 4:inactive) ;;
-                *)
-                    log_error "Cannot confirm inactivity of missing unit $1; refusing to record service state."
-                    return 1
-                    ;;
-            esac
-            case "$en_rc:$enabled_state_raw" in
-                1:disabled | 1:not-found | 4:not-found | 1:) enabled_state="disabled" ;;
-                *)
-                    log_error "Cannot confirm disabled state of missing unit $1; refusing to record service state."
-                    return 1
-                    ;;
-            esac
-        else
+        if ! load_state="$(timeout 10 systemctl show --property=LoadState --value -- "$1" 2> /dev/null)" || [ "$load_state" != not-found ]; then
             log_error "Refusing to record service state for $1: systemctl cat failed but unit LoadState is '${load_state:-<unknown>}' (not a verified-absent unit); refusing before mutation."
             return 1
         fi
+        activity="$(timeout 10 systemctl is-active -- "$1" 2> /dev/null)" || ac_rc=$?
+        enabled_state_raw="$(timeout 10 systemctl is-enabled -- "$1" 2> /dev/null)" || en_rc=$?
+        case "$ac_rc:$activity" in
+            3:inactive | 4:inactive) ;;
+            *)
+                log_error "Cannot confirm inactivity of missing unit $1; refusing to record service state."
+                return 1
+                ;;
+        esac
+        case "$en_rc:$enabled_state_raw" in
+            1:disabled | 1:not-found | 4:not-found | 1:)
+                enabled_state=disabled
+                unit_file_state=not-found
+                ;;
+            *)
+                log_error "Cannot confirm disabled state of missing unit $1; refusing to record service state."
+                return 1
+                ;;
+        esac
     fi
+    CROS_CAPTURED_SVC_UNIT_FILE_STATE="$unit_file_state"
     # Export captured state for atomic commit callers (B4/B1).
     CROS_CAPTURED_SVC_NAME="$1"
     CROS_CAPTURED_SVC_COMPONENT="$2"
@@ -2250,7 +2414,7 @@ _manifest_capture_system_service() {
         sudo mkdir -p "$MANIFEST_DIR" || return 1
     fi
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
-mp, name, comp, enabled, active, enabled_state, mode = sys.argv[1:8]
+mp, name, comp, enabled, active, enabled_state, mode, exact = sys.argv[1:9]
 if enabled_state and not re.fullmatch(r"[A-Za-z0-9-]+", enabled_state):
     print(f"Error: invalid enabled_state {enabled_state!r} for service record of {name}", file=sys.stderr)
     sys.exit(1)
@@ -2268,6 +2432,8 @@ if existing is None:
     }
     if enabled_state:
         rec["enabled_state"] = enabled_state
+    if ec_battery_service(rec):
+        rec["unit_file_state"] = exact
     data["services"].append(rec)
 else:
     pending = existing.get("rollback_phase")
@@ -2278,7 +2444,7 @@ if mode == "capture":
     sys.exit(0)
 if existing is None:
     save_or_exit(mp, data)
-' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" "$enabled_state" "$mode" || return 1
+' "$MANIFEST_FILE" "$1" "$2" "$enabled" "$active" "$enabled_state" "$mode" "$unit_file_state" || return 1
 }
 
 manifest_add_service_user() {
@@ -2849,8 +3015,14 @@ if remaining != groups:
 }
 
 remove_group_membership() {
-    # $1=group $2=user $3=component — call AFTER rollback_component (so udev
-    # rules are gone and the reference check is accurate).
+    # $1=group $2=user $3=component [$4=strict: "0" downgrades a gpasswd
+    # failure to warn+rc0 (record kept); any other value (incl. omitted)
+    # propagates it as rc1 — the #54 default, which callers capturing
+    # `|| rc=1` rely on. Explicit strictness stays accepted for callers
+    # (EC uninstall passes 1) that must not silently lose the failure.
+    # Call AFTER rollback_component (so udev rules are gone and the
+    # reference check is accurate).
+    local strict="${4:-1}"
     [ -z "$2" ] || [ "$2" = "root" ] && return 0
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would evaluate group membership removal: $2@$1"
@@ -2917,8 +3089,10 @@ sys.exit(4)
         return 1
     fi
     # Keep membership if another udev rule (e.g. from another component
-    # still installed) references the group.
-    if grep -rl "GROUP=\"$1\"" /etc/udev/rules.d/ 2> /dev/null | grep -q .; then
+    # still installed) references the group. The rules directory is
+    # overridable for hermetic tests; production default is unchanged.
+    local udev_rules_dir="${CROS_ENABLEMENT_UDEV_RULES_DIR:-/etc/udev/rules.d}"
+    if grep -rl "GROUP=\"$1\"" "$udev_rules_dir/" 2> /dev/null | grep -q .; then
         log_info "udev rules still reference group '$1'; keeping '$2' in it."
         return 0
     fi
@@ -2934,16 +3108,225 @@ sys.exit(4)
                 log_info "'$2' is no longer in group '$1'; removing the stale manifest record."
                 ;;
             0)
+                if [ "$strict" = "0" ]; then
+                    log_warn "Could not remove '$2' from group '$1' (still a member); keeping manifest record for retry."
+                    return 0
+                fi
                 log_error "Could not remove '$2' from group '$1' (still a member); manifest record kept so a later uninstall rerun can retry."
                 return 1
                 ;;
             *)
+                if [ "$strict" = "0" ]; then
+                    log_warn "Could not determine membership of '$2' in group '$1'; keeping manifest record for retry."
+                    return 0
+                fi
                 log_error "Could not determine membership of '$2' in group '$1'; manifest record kept."
                 return 1
                 ;;
         esac
     fi
     manifest_remove_group_record "$1" "$2" "$3"
+}
+
+manifest_pending_list() {
+    # Print pending EC restoration modes ("battery fan daemon_reload"
+    # subset, space-separated). Missing manifest/marker prints nothing
+    # and succeeds; an unreadable/corrupt manifest or a malformed
+    # marker fails (rc1). EC uninstall treats failure as "pending
+    # state unknown" (partial), never as "nothing pending".
+    local absent_rc=0
+    manifest_path_absent || absent_rc=$?
+    if [ "$absent_rc" -eq 0 ]; then
+        return 0
+    fi
+    if [ "$absent_rc" -eq 2 ]; then
+        log_error "Unreadable install manifest at $MANIFEST_FILE (permission denied); cannot read pending EC restoration state."
+        return 1
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_error "python3 not found; cannot read pending EC restoration state from $MANIFEST_FILE."
+        return 1
+    fi
+    local rc=0
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+data, kind, detail = load_manifest(sys.argv[1])
+if kind == "absent":
+    sys.exit(0)
+if kind == "unreadable":
+    sys.exit(3)
+if kind == "corrupt":
+    print(f"Error: corrupt install manifest {sys.argv[1]}: {detail}" + _diag_suffix(sys.argv[1]), file=sys.stderr)
+    sys.exit(2)
+pending = data.get("pending_ec_restoration")
+if pending is None:
+    sys.exit(0)
+if not isinstance(pending, dict):
+    print(f"Error: corrupt install manifest {sys.argv[1]}: pending_ec_restoration is not an object", file=sys.stderr)
+    sys.exit(2)
+print(" ".join(m for m in ("battery", "fan", "daemon_reload") if pending.get(m)))
+' "$MANIFEST_FILE" || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        *)
+            # rc3 after the sudo -n retry (or any unexpected failure):
+            # pending state is unknown, which must not read as "none".
+            if [ "$rc" -eq 3 ]; then
+                log_error "Unreadable install manifest at $MANIFEST_FILE (permission denied); cannot read pending EC restoration state."
+            fi
+            return 1
+            ;;
+    esac
+}
+
+manifest_pending_set() {
+    # $1=battery $2=fan $3=daemon_reload (0/1) — replace the pending-state
+    # marker with exactly the true modes, removing the key when none
+    # remain. Loaded manifest data is rewritten with every other
+    # top-level key preserved (the #54 writers load the whole document
+    # and save_or_exit dumps it back, so pending_ec_restoration — and
+    # any other unknown key — survives every writer and the rollback
+    # rewrites); a corrupt manifest fails without modification.
+    if ! command -v python3 > /dev/null 2>&1; then
+        log_warn "python3 not found; cannot record pending EC restoration state in $MANIFEST_FILE."
+        return 1
+    fi
+    sudo mkdir -p "$MANIFEST_DIR" || return 1
+    sudo env DRY_RUN="${DRY_RUN:-0}" python3 -c "$_MANIFEST_PY_HELPERS"'
+mp = sys.argv[1]
+data = load_for_write_or_exit(mp)
+data.setdefault("version", "2.0")
+data.setdefault("records", [])
+data.setdefault("services", [])
+data.setdefault("groups", [])
+pending = {}
+for mode, flag in (("battery", sys.argv[2]), ("fan", sys.argv[3]), ("daemon_reload", sys.argv[4])):
+    if flag == "1":
+        pending[mode] = True
+if pending:
+    data["pending_ec_restoration"] = pending
+else:
+    data.pop("pending_ec_restoration", None)
+save_or_exit(mp, data)
+' "$MANIFEST_FILE" "${1:-0}" "${2:-0}" "${3:-0}"
+}
+
+manifest_has_ec_records_or_services() {
+    # Return 0 if any ec file/service/group record remains, 1 if none
+    # (or no manifest), 2 if the manifest cannot be read/trusted. Group
+    # records count: a daemon-reload-only retry must not report clean
+    # success while a plugdev membership removal is still owed.
+    local absent_rc=0
+    manifest_path_absent || absent_rc=$?
+    case "$absent_rc" in
+        0) return 1 ;;
+        2) return 2 ;;
+    esac
+    if ! command -v python3 > /dev/null 2>&1; then
+        return 2
+    fi
+    local rc=0
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+data = load_or_exit(sys.argv[1])
+found = any("ec" in components_owners(r) for r in data.get("records", []))
+found = found or any(isinstance(s, dict) and s.get("component") == "ec" for s in data.get("services", []))
+found = found or any(isinstance(g, dict) and g.get("component") == "ec" for g in data.get("groups", []))
+sys.exit(0 if found else 1)
+' "$MANIFEST_FILE" || rc=$?
+    case "$rc" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+manifest_ec_ownership() {
+    # Print "<svc_owned> <util_owned> <util_file_owned>" (each 0/1)
+    # for the EC battery service and the installed c640-ec-control
+    # utility, determined from the manifest BEFORE any mutation:
+    #   svc_owned: an ec service record for c640-battery-limit.service
+    #     or an ec file record for the configured unit path ($2).
+    #     Pending modes NEVER imply
+    #     svc ownership: when a retry has no service record left, the
+    #     prior policy was already restored (or there never was a
+    #     service), so disabling on pending alone would undo an
+    #     intentional restored service.
+    #   util_owned: an ec file record for the configured controller
+    #     path ($1), or a pending battery/fan mode (pending
+    #     battery/fan still implies the utility may be needed to
+    #     finish the restoration).
+    #   util_file_owned: ONLY the ec file record for
+    #     /c640-ec-control (never pending). The uninstall executor
+    #     choice needs this distinction: with the file record still
+    #     present the binary at the fixed installed path is the
+    #     installer-owned utility and may execute, but a pending-only
+    #     retry (record already consumed by an earlier rollback) may
+    #     find a restored pre-install binary at that same path, which
+    #     must never be invoked as the installer executor.
+    # Return codes: 0 = manifest readable (ownership flags may still
+    # be 0 0 0 for a readable not-owned manifest), 1 = manifest missing,
+    # 2 = manifest malformed/unreadable. On rc 1/2 all flags print 0:
+    # ownership is unproven and callers must not mutate on it.
+    local absent_rc=0
+    manifest_path_absent || absent_rc=$?
+    case "$absent_rc" in
+        0)
+            printf '0 0 0\n'
+            return 1
+            ;;
+        2)
+            printf '0 0 0\n'
+            return 2
+            ;;
+    esac
+    if ! command -v python3 > /dev/null 2>&1; then
+        printf '0 0 0\n'
+        return 2
+    fi
+    local rc=0 out=""
+    out="$(manifest_python "$_MANIFEST_PY_HELPERS"'
+data, kind, detail = load_manifest(sys.argv[1])
+if kind == "absent":
+    sys.exit(1)
+if kind != "ok":
+    sys.exit(2 if kind == "corrupt" else 3)
+records = data.get("records", [])
+services = data.get("services", [])
+pending = data.get("pending_ec_restoration")
+pending_battery_fan = False
+if pending is not None:
+    if not isinstance(pending, dict):
+        sys.exit(2)
+    pending_battery_fan = any(pending.get(m) for m in ("battery", "fan"))
+def ec_target(path):
+    key = _target_key_safe(path)
+    if key is None or not os.path.isabs(path):
+        return False
+    return any(valid_record(r) and components_owners(r) == ["ec"]
+               and not r.get("deploy_pending") and not r.get("user")
+               and os.path.isabs(r["target"]) and not _record_drifted(r)
+               and _target_key_safe(r["target"]) == key for r in records)
+svc_owned = ec_target(sys.argv[3]) or any(
+    valid_service(s) and s["component"] == "ec"
+    and s["name"] == "c640-battery-limit.service" for s in services)
+util_file_owned = ec_target(sys.argv[2])
+util_owned = pending_battery_fan or util_file_owned
+print("%d %d %d" % (1 if svc_owned else 0, 1 if util_owned else 0,
+                    1 if util_file_owned else 0))
+' "$MANIFEST_FILE" "${1:-/usr/local/bin/c640-ec-control}" "${2:-/etc/systemd/system/c640-battery-limit.service}")" || rc=$?
+    case "$rc" in
+        0)
+            printf '%s\n' "$out"
+            return 0
+            ;;
+        1)
+            printf '0 0 0\n'
+            return 1
+            ;;
+        *)
+            printf '0 0 0\n'
+            return 2
+            ;;
+    esac
 }
 
 # The configured path and mount namespace are administrator inputs.
@@ -3007,7 +3390,7 @@ backup_file() {
     fi
     if [ "$absence" -eq 1 ]; then
         local timestamp
-        timestamp="$(date '+%Y%m%d_%H%M%S%N')"
+        timestamp="$(date '+%Y%m%d_%H%M%S%N')" || return 1
         # Both staging and publication append the absolute target to a
         # new directory. Never allow either path to climb out of it.
         case "$target" in
@@ -3173,6 +3556,18 @@ sys.exit(0 if stat.S_ISREG(st.st_mode) and st.st_size else 1)
 ' "$staging_path"; then
             sudo rm -rf -- "$staging_root"
             log_error "Staged backup of $target is not a nonempty regular file."
+            BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
+            return 1
+        fi
+        # Fsync the staged copy before publishing it: a backup that
+        # only exists in page cache must not authorize overwriting the
+        # original it is supposed to protect.
+        if ! backup_fsync_file "$staging_path"; then
+            sudo rm -rf -- "$staging_root"
+            log_error "Failed to sync the staged backup of $target to disk; refusing to overwrite the original without a durable backup."
+            BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
             return 1
         fi
         # Publish atomically under a fresh root: the timestamp can collide
@@ -3233,6 +3628,13 @@ for part in os.path.dirname(sys.argv[1]).split("/"):
             return 1
         fi
         sudo rm -rf -- "$staging_root"
+        if ! backup_fsync_parents "$backup_path"; then
+            sudo rm -rf -- "$BACKUP_BASE_DIR/$backup_root"
+            log_error "Failed to sync backup directories for $target; refusing to overwrite the original."
+            BACKUP_LAST_PATH=""
+            BACKUP_LAST_ANCESTORS_JSON=""
+            return 1
+        fi
         log_info "Backed up existing file: $target -> $backup_path"
         BACKUP_LAST_PATH="$backup_path"
     fi
@@ -3648,6 +4050,8 @@ if svc_name:
         if svc_enabled_state:
             rec["enabled_state"] = svc_enabled_state
         if ec_battery_service(rec):
+            if len(sys.argv) > 26 and sys.argv[26]:
+                rec["unit_file_state"] = sys.argv[26]
             svc_required_targets.extend(ec_battery_targets(*sys.argv[22:26]))
         if svc_required_targets:
             rec["required_targets"] = list(dict.fromkeys(svc_required_targets))
@@ -3668,7 +4072,7 @@ save_or_exit(manifest_path, data)
         "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_ENABLED_STATE:-}}" \
         "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_REQUIRED_TARGETS:-}}" \
         "${CROS_MANIFEST_DEPLOY_PENDING:+1}" \
-        "${CROS_EC_BATTERY_DEFAULT:-}" "${CROS_EC_CONTROL_BIN:-}" "${CROS_EC_LIB_DIR:-}" "${CROS_EC_ETOOL_BIN:-}" || py_rc=$?
+        "${CROS_EC_BATTERY_DEFAULT:-}" "${CROS_EC_CONTROL_BIN:-}" "${CROS_EC_LIB_DIR:-}" "${CROS_EC_ETOOL_BIN:-}" "${CROS_MANIFEST_COMMIT_CAPTURED_SERVICE:+${CROS_CAPTURED_SVC_UNIT_FILE_STATE:-}}" || py_rc=$?
     # Propagate the writer rc=3 (require-existing: record vanished)
     # distinctly; every other failure keeps the historical rc=1.
     if [ "$py_rc" -eq 3 ]; then
@@ -3813,7 +4217,17 @@ services = [s for s in data.get("services", []) if isinstance(s, dict)
 if len(services) > 1 or any(not valid_service(s) for s in services):
     sys.exit(2)
 svc = services[0] if services else {}
-if (not rec or rec.get("user") or components_owners(rec) != ["ec"]
+if svc and rec and (rec.get("user") or components_owners(rec) != ["ec"]
+                    or svc["component"] != "ec"
+                    or bool(rec.get("deploy_pending")) != bool(svc.get("deploy_pending"))):
+    print("Inconsistent battery service and unit ownership; repair the manifest before uninstall.", file=sys.stderr)
+    sys.exit(2)
+# Legacy installs could record a completed service without tracking a
+# unit file. A foreign, pending or ambiguous file still blocks teardown.
+if (not rec and svc and svc["component"] == "ec" and not svc.get("deploy_pending")
+        and not svc.get("state_unknown") and not svc.get("rollback_phase")):
+    print("managed")
+elif (not rec or rec.get("user") or components_owners(rec) != ["ec"]
         or (svc and svc["component"] != "ec")):
     print("untracked")
 elif rec.get("deploy_pending") or svc.get("deploy_pending"):
@@ -4009,7 +4423,7 @@ if kind == "absent":
 if kind == "unreadable":
     sys.exit(3)
 if kind == "corrupt":
-    print(f"Error: corrupt install manifest {manifest_path}: {detail}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {manifest_path}: {detail}" + _diag_suffix(manifest_path), file=sys.stderr)
     sys.exit(2)
 
 records = data.get("records", [])
@@ -4385,7 +4799,7 @@ for rec_index, rec in enumerate(records):
         # Feed the program on stdin. The shared helpers and rollback
         # executor together exceed the Linux per-argument size limit.
         sudo python3 - "$MANIFEST_FILE" "$target_comp" "$BACKUP_BASE_DIR" "$allowed_prefixes" "$CHELL_SHARED_WP_SUSPEND_TARGET" "$CHELL_SHARED_MODPROBE_TARGET" \
-            "${CROS_EC_BATTERY_DEFAULT:-}" "${CROS_EC_CONTROL_BIN:-}" "${CROS_EC_LIB_DIR:-}" "${CROS_EC_ETOOL_BIN:-}" <<< "$_MANIFEST_PY_HELPERS"'
+            "${CROS_EC_BATTERY_DEFAULT:-}" "${CROS_EC_CONTROL_BIN:-}" "${CROS_EC_LIB_DIR:-}" "${CROS_EC_ETOOL_BIN:-}" "${2:-}" <<< "$_MANIFEST_PY_HELPERS"$'\n'"$_BACKUP_SYNC_PY"'
 import copy, glob, fnmatch, shutil, tempfile, subprocess
 
 manifest_path = sys.argv[1]
@@ -4848,6 +5262,33 @@ def _validated_ancestors(rec, target):
 from contextlib import contextmanager, ExitStack, suppress
 
 @contextmanager
+def _open_regular_backup(src):
+    # Do not block on a FIFO substituted after the tree preflight.
+    fd = os.open(src, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as source:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"not a regular backup file: {src!r}")
+        yield source
+
+def _copy_regular_file(src, dst):
+    with _open_regular_backup(src) as source, open(dst, "wb") as output:
+        shutil.copyfileobj(source, output)
+    return dst
+
+def _fsync_dir_best_effort(d):
+    # Best-effort directory fsync after a replace so the rename itself
+    # is durable; filesystems without directory fsync must not fail a
+    # completed restore.
+    try:
+        fd = os.open(d or ".", os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+@contextmanager
 def _user_leaf_parent(target, prefixes):
     parent, leaf = os.path.split(target)
     if leaf in ("", ".", ".."):
@@ -4912,7 +5353,7 @@ def _restore_user_leaf(source, target, prefixes):
         else:
             fd = os.open("entry", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd)
             created = True
-            with os.fdopen(fd, "wb") as output, open(source, "rb") as original:
+            with os.fdopen(fd, "wb") as output, _open_regular_backup(source) as original:
                 if not stat.S_ISREG(st.st_mode) or not os.path.samestat(st, os.fstat(original.fileno())):
                     raise RuntimeError("changed user restore source")
                 shutil.copyfileobj(original, output)
@@ -4925,11 +5366,13 @@ def _restore_user_leaf(source, target, prefixes):
                 # Restore xattrs, modes (including setid) and times after
                 # chown, through the still-open file descriptor.
                 _copystat_entry(source, f"/proc/self/fd/{fd}")
+                os.fsync(fd)
         _verify_parent_still_in_scope(target, prefixes)
         if not os.path.samestat(os.fstat(pfd), os.stat(os.path.dirname(target))):
             raise RuntimeError("user restore parent changed before publication")
         os.replace("entry", leaf, src_dir_fd=dfd, dst_dir_fd=pfd)
         created = False
+        _fsync_dir_best_effort(pinned)
 
 def restore_backup(original_backup, target, rec_user=None, expected_prefixes=None, rec_ancestors=None):
     # Atomic restore: build the restored content at a unique temp sibling
@@ -5144,14 +5587,15 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
             tmp = tempfile.mkdtemp(dir=parent_dir, prefix=".rollback-")
             # symlinks=True: inner links (even broken ones) are recreated
             # as links instead of failing or being dereferenced.
-            shutil.copytree(original_backup, tmp, symlinks=True, dirs_exist_ok=True)
+            shutil.copytree(original_backup, tmp, symlinks=True, dirs_exist_ok=True, copy_function=_copy_regular_file)
             _restore_tree_metadata(original_backup, tmp)
         else:
             fd, tmp = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-")
             os.close(fd)
-            shutil.copyfile(original_backup, tmp)
+            _copy_regular_file(original_backup, tmp)
             _chown_entry(original_backup, tmp)
             _copystat_entry(original_backup, tmp)
+        _fsync_tree(tmp)
         _verify_parent_still_in_scope(target, expected_prefixes)
         # Swap into place. Files/symlinks replace atomically. For a
         # directory target, rename the old dir aside first (rename
@@ -5184,6 +5628,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
         else:
             os.rename(tmp, target)
             tmp = None
+        _fsync_dir_best_effort(parent_dir)
     finally:
         if tmp is not None and os.path.lexists(tmp):
             # Gate the cleanup deletion on a passing parent recheck:
@@ -5220,7 +5665,7 @@ if kind == "unreadable":
     print(f"Error: unreadable install manifest {manifest_path}: {detail}", file=sys.stderr)
     sys.exit(1)
 if kind == "corrupt":
-    print(f"Error: corrupt install manifest {manifest_path}: {detail}", file=sys.stderr)
+    print(f"Error: corrupt install manifest {manifest_path}: {detail}" + _diag_suffix(manifest_path), file=sys.stderr)
     sys.exit(1)
 
 # Deepcopy: the baseline fill below mutates record dicts in place, and the
@@ -5467,6 +5912,158 @@ def _token(result):
     return lines[0].strip() if lines else ""
 
 
+def _valid_invocation_id(value):
+    # Mirrors the installer valid_invocation_id: exactly 32 lowercase
+    # hex chars and not all zero (an all-zero/empty id never identifies
+    # a real invocation).
+    return (isinstance(value, str) and len(value) == 32
+            and all(c in "0123456789abcdef" for c in value)
+            and value.strip("0") != "")
+
+
+
+def restore_battery_policy(svc, retry_reload):
+    deferred_unit = svc["name"]
+    pre_invocation_id = ""
+    pre_active_at_restore = False
+    # Prior-policy enablement: the persisted exact
+    # UnitFileState decides runtime vs persistent
+    # enable for the known systemd vocabulary
+    # {enabled, enabled-runtime, disabled, static,
+    # linked, indirect, masked, not-found}. A falsy
+    # unit_file_state is a legacy boolean-only record,
+    # synthesised from was_enabled. Any OTHER string
+    # token (alias, generated, transient,
+    # masked-runtime, linked-runtime, bad, ...) maps
+    # to the boolean policy instead: enable iff
+    # was_enabled, verified with the legacy acceptance
+    # classes below — an exotic token must never be
+    # handed to systemctl as a policy, nor trusted as
+    # an exact-match expectation the fake/real show
+    # may never reproduce after a boolean restore.
+    unit_file_state = svc.get("unit_file_state")
+    legacy_unit_file_state = not unit_file_state
+    known_unit_file_states = ("enabled", "enabled-runtime", "disabled", "static", "linked", "indirect", "masked", "not-found")
+    exotic_unit_file_state = (not legacy_unit_file_state
+                              and unit_file_state not in known_unit_file_states)
+    if legacy_unit_file_state or exotic_unit_file_state:
+        policy = "enabled" if svc["was_enabled"] else "disabled"
+    else:
+        policy = unit_file_state
+    # A failed disable --now can leave persistent enablement after a
+    # successful stop. The first attempt verifies and retains that failure.
+    # On a retry the unit file may already have been consumed, so reconcile
+    # enablement here without stopping a restored service a second time.
+    check_enablement = retry_reload and policy in ("disabled", "enabled-runtime", "not-found")
+    if svc["was_active"] or check_enablement:
+        pre_result = systemctl("show", "--all", deferred_unit, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState", "-p", "InvocationID")
+        if pre_result.returncode != 0:
+            report_systemctl_failure("show", deferred_unit, pre_result)
+            raise RuntimeError((pre_result.stderr or "").strip() or f"systemctl show exited {pre_result.returncode}")
+        pre_state = {}
+        for pre_line in (pre_result.stdout or "").splitlines():
+            if "=" in pre_line:
+                pre_key, pre_value = pre_line.split("=", 1)
+                pre_state[pre_key] = pre_value
+        if not all(key in pre_state for key in ("LoadState", "ActiveState", "UnitFileState")) or (
+                svc["was_active"] and "InvocationID" not in pre_state):
+            raise ValueError("incomplete systemctl show report before deferred restore")
+        pre_invocation_id = pre_state.get("InvocationID", "").strip()
+        pre_active_at_restore = pre_state["ActiveState"] in ("active", "activating", "deactivating")
+        if pre_active_at_restore and not _valid_invocation_id(pre_invocation_id):
+            raise ValueError("active unit has no valid InvocationID before deferred restore")
+        if check_enablement and pre_state["UnitFileState"] == "enabled":
+            result = systemctl("disable", deferred_unit)
+            if result.returncode != 0:
+                report_systemctl_failure("disable", deferred_unit, result)
+                raise RuntimeError("could not clear persistent enablement during battery policy retry")
+        elif check_enablement and policy in ("disabled", "not-found") and pre_state["UnitFileState"] == "enabled-runtime":
+            result = systemctl("disable", "--runtime", deferred_unit)
+            if result.returncode != 0:
+                report_systemctl_failure("disable --runtime", deferred_unit, result)
+                raise RuntimeError("could not clear runtime enablement during battery policy retry")
+    failed_detail = None
+    if policy == "enabled-runtime":
+        result = systemctl("enable", "--runtime", deferred_unit)
+        if result.returncode != 0:
+            report_systemctl_failure("enable --runtime", deferred_unit, result)
+            failed_detail = (result.stderr or "").strip() or f"systemctl enable --runtime exited {result.returncode}"
+    elif policy == "enabled":
+        result = systemctl("enable", deferred_unit)
+        if result.returncode != 0:
+            report_systemctl_failure("enable", deferred_unit, result)
+            failed_detail = (result.stderr or "").strip() or f"systemctl enable exited {result.returncode}"
+    if failed_detail is None and svc["was_active"]:
+        # Already active at restore time: restart, not
+        # start (start is a no-op on an active unit and
+        # would leave the pre-restore invocation running
+        # the restored files). Inactive: start as before.
+        action = "restart" if pre_active_at_restore else "start"
+        result = systemctl(action, deferred_unit)
+        if result.returncode != 0:
+            report_systemctl_failure(action, deferred_unit, result)
+            failed_detail = (result.stderr or "").strip() or f"systemctl {action} exited {result.returncode}"
+    if failed_detail is not None:
+        raise RuntimeError(failed_detail)
+    result = systemctl("show", "--all", deferred_unit, "-p", "LoadState", "-p", "ActiveState", "-p", "UnitFileState", "-p", "InvocationID")
+    if result.returncode != 0:
+        report_systemctl_failure("show", deferred_unit, result)
+        raise RuntimeError((result.stderr or "").strip() or f"systemctl show exited {result.returncode}")
+    state = {}
+    for line in (result.stdout or "").splitlines():
+        if "=" in line:
+            state_key, state_value = line.split("=", 1)
+            state[state_key] = state_value
+    if not all(key in state for key in ("LoadState", "ActiveState", "UnitFileState")):
+        raise ValueError("incomplete systemctl show report")
+    # Legacy/exotic boolean-enabled restores cannot
+    # distinguish persistent from runtime enablement:
+    # accept the whole rc-0 enabled class (the
+    # classify_is_enabled rc-0 tokens and the
+    # never-enabled rc-0 static/indirect/linked
+    # states a plain enable of such a unit leaves
+    # behind). Exotic boolean-disabled restores
+    # accept the disabled class (every rc-1
+    # disabled-class token plus rc-0 static/indirect),
+    # or a genuinely absent unit. Everything else
+    # (incl. legacy disabled and every known token)
+    # must match exactly, loaded.
+    not_found_ok = ((legacy_unit_file_state or exotic_unit_file_state or unit_file_state == "not-found") and not svc["was_enabled"]
+                    and not svc["was_active"]
+                    and state["LoadState"] == "not-found"
+                    and state["UnitFileState"] in ("", "not-found")
+                    and state["ActiveState"] == "inactive")
+    if not_found_ok:
+        load_state_ok = True
+        unit_file_state_ok = True
+    elif (legacy_unit_file_state or exotic_unit_file_state) and svc["was_enabled"]:
+        load_state_ok = state["LoadState"] == "loaded"
+        unit_file_state_ok = state["UnitFileState"] in ("enabled", "enabled-runtime", "static", "linked", "indirect")
+    elif (legacy_unit_file_state or exotic_unit_file_state) and not svc["was_enabled"]:
+        load_state_ok = state["LoadState"] == "loaded"
+        unit_file_state_ok = state["UnitFileState"] in ("disabled", "masked", "masked-runtime", "linked", "linked-runtime", "static", "indirect")
+    else:
+        load_state_ok = state["LoadState"] == "loaded"
+        unit_file_state_ok = state["UnitFileState"] == policy
+    if not load_state_ok \
+            or not unit_file_state_ok \
+            or state["ActiveState"] != ("active" if svc["was_active"] else "inactive"):
+        raise ValueError("could not verify restored policy: systemd state does not match the recorded state")
+    if svc["was_active"]:
+        # The restored active unit must be a NEW
+        # invocation running the restored files: a
+        # valid post-restore InvocationID, different
+        # from a non-empty pre-restore one (an inactive
+        # unit pre-restore id is empty here, or the
+        # retained last id on a real manager, which a
+        # genuine start supersedes). Unchanged, missing,
+        # or invalid ids retain the record below.
+        post_invocation_id = state.get("InvocationID", "").strip()
+        if not _valid_invocation_id(post_invocation_id):
+            raise ValueError("restored active unit has no valid InvocationID")
+        if pre_invocation_id and post_invocation_id == pre_invocation_id:
+            raise ValueError("restored active unit did not start a new invocation")
+
 def classify_is_enabled(result):
     key = (result.returncode, _token(result))
     if key == (0, "enabled"):
@@ -5531,6 +6128,7 @@ phased_services = []
 restored_services = []
 teardown_done_services = []
 reload_candidates = []
+retrying_battery_reload = False
 
 for svc in services:
     try:
@@ -5692,10 +6290,19 @@ for svc in phased_services:
             service_failures += 1
             continue
         if svc.get("rollback_phase") == "needs_reload":
+            if ec_battery_service(svc):
+                retrying_battery_reload = True
             # Prior pass already completed teardown; retry reload+phaseC.
             # B2: do not mark restored until file+phase C postconditions pass.
             teardown_done_services.append(svc)
             reload_candidates.append((svc, name, list(prefix), svc.get("was_active"), desired_enabled, bool(svc_user)))
+            continue
+        # The EC installer already gated disable --now before hardware
+        # restoration. Persist the phase for retries without repeating it.
+        if ec_battery_service(svc) and sys.argv[11] == name and target_comp == "ec":
+            svc["rollback_phase"] = "needs_reload"
+            teardown_done_services.append(svc)
+            reload_candidates.append((svc, name, list(prefix), svc["was_active"], desired_enabled, False))
             continue
         cat_timed_out = False
         cat_detail = ""
@@ -6243,6 +6850,15 @@ if deferred_services:
 # action failure counts a service failure and keeps the record for retry.
 # B2: only drop a service record after its matching unit file record(s)
 # were resolved and phase C succeeded.
+# EC uninstall promises a complete release, even for out-of-scope
+# records that generic rollback otherwise preserves without an error.
+if target_comp == "ec" and sys.argv[11]:
+    unresolved = sum("ec" in components_owners(r) for r in remaining_records)
+    if unresolved:
+        print(f"Unresolved ec file records remain ({unresolved}); repair them and retry uninstall.", file=sys.stderr)
+        if not failures:
+            failures += 1
+
 unresolved_unit_files = set()
 for _rr in remaining_records:
     if not isinstance(_rr, dict):
@@ -6285,6 +6901,10 @@ for reload_svc, reload_name, reload_prefix, reload_was_active, desired_enabled, 
                     break
         if dep_blocked:
             continue
+        if ec_battery_service(reload_svc) and any("ec" in components_owners(r) for r in remaining_records):
+            print(f"Service state for {reload_name} not restored: unresolved ec file records remain; keeping battery policy for retry.", file=sys.stderr)
+            service_failures += 1
+            continue
         reload_detail = ""
         reload_failed = False
         if is_user_svc:
@@ -6320,6 +6940,15 @@ for reload_svc, reload_name, reload_prefix, reload_was_active, desired_enabled, 
                 restored_services.remove(reload_svc)
             continue
 
+        if ec_battery_service(reload_svc) and (sys.argv[11] == reload_name or reload_svc.get("unit_file_state")):
+            try:
+                restore_battery_policy(reload_svc, retrying_battery_reload)
+            except Exception as exc:
+                print(f"Could not restore {reload_name}: {exc}. Record retained; retry uninstall.", file=sys.stderr)
+                service_failures += 1
+            else:
+                restored_services.append(reload_svc)
+            continue
         unit_missing_after = False
         try:
             cat_check = subprocess.run(reload_prefix + ["cat", reload_name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, timeout=5)
@@ -6431,7 +7060,21 @@ if changed:
         fd = None
         with f:
             json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp_manifest, manifest_path)
+        # Best-effort directory fsync (durability of the rename itself):
+        # filesystems without directory fsync must not fail a completed
+        # write, so errors here are ignored (the file fsync above is the
+        # hard failure).
+        try:
+            dir_fd = os.open(os.path.dirname(manifest_path) or ".", os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
         tmp_manifest = None
     except Exception as e:
         if fd is not None:

@@ -61,7 +61,7 @@ jobs:
             sleep 5
           done
           test "$apt_ok" -eq 1 || exit 1
-          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3
+          apt-get install -y --no-install-recommends git ca-certificates bash coreutils sudo python3 systemd
 
       - name: Checkout Code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -71,12 +71,363 @@ jobs:
       - name: Stub Boot-Time Tools (systemctl / udevadm / ectool)
         run: |
           set -euo pipefail
-          # shellcheck disable=SC2016 # $1 is literal stub content, not this script's arg
-          # systemctl: is-enabled/is-active must FAIL like on a fresh system
-          # (unit not yet enabled/started), so manifest service records are
-          # truthful; everything else (incl. daemon-reload) is a no-op.
-          printf '%s\n' '#!/bin/bash' 'case "$1" in' '  is-enabled) echo disabled; exit 1;;' '  is-active) echo inactive; exit 3;;' '  is-system-running|is-failed) exit 1;;' '  *) exit 0;;' 'esac' > /usr/local/bin/systemctl
+          # systemctl: stateful fake (EC job only). is-enabled/is-active
+          # must FAIL like on a fresh system (unit not yet
+          # enabled/started), so manifest service records are truthful,
+          # but enable/restart/start must flip the state so the
+          # installer's is-active verification after enable/restart
+          # (#43) can pass; a stateless always-inactive stub would make
+          # that verification fail spuriously.
+          # C640_SMOKE_SYSTEMCTL_FAKE_BEGIN
+          cat > /usr/local/bin/systemctl << 'STUBEOF'
+          #!/bin/bash
+          # Stateful smoke fake systemctl (EC job only), aligned with the
+          # hermetic fake in tests/ec-battery-test.sh by the contract test
+          # there: unknown verbs rc 1, is-active inactive rc 3 (not-found
+          # rc 4), is-enabled disabled rc 1 (not-found rc 4), enable --runtime
+          # is runtime-only (UnitFileState=enabled-runtime), daemon-reload is
+          # counted, cat prints the unit file. Only the battery unit (and
+          # unit-less daemon-reload) touches state; --user and other units get
+          # generic not-found semantics. stop / disable --now execute the
+          # installed unit's ExecStop (M2): the ExecStop= line is parsed from
+          # the unit file, a leading '-' is stripped, the utility path is
+          # remapped under $FAKE_SYSTEMCTL_ROOT when that file exists there
+          # (contract-test fakeroot), and the command runs with
+          # C640_FAKE_EXECSTOP=1 in the inherited (smoke) environment; every
+          # invocation is logged to $state/execstop.log. ExecStop is
+          # best-effort ('-' in the unit): its rc never fails stop/disable.
+          state=/tmp/c640-fake-systemctl-state
+          runtime=/run/c640-battery-limit
+          mkdir -p "$state"
+          printf 'systemctl %s\n' "$*" >> "$state/argv.log"
+          cmd=""
+          unit=""
+          now=0
+          quiet=0
+          runtime_flag=0
+          user_manager=0
+          value_flag=0
+          show_props=""
+          prev_p=0
+          for a in "$@"; do
+              if [ "$prev_p" -eq 1 ]; then
+                  show_props="$show_props $a"
+                  prev_p=0
+                  continue
+              fi
+              case "$a" in
+                  -p | --property) prev_p=1 ;;
+                  -p?*) show_props="$show_props ${a#-p}" ;;
+                  --property=*) show_props="$show_props ${a#--property=}" ;;
+                  --now) now=1 ;;
+                  --runtime) runtime_flag=1 ;;
+                  --quiet) quiet=1 ;;
+                  --user) user_manager=1 ;;
+                  --value) value_flag=1 ;;
+                  -*) ;;
+                  *)
+                      if [ -z "$cmd" ]; then
+                          cmd="$a"
+                      elif [ -z "$unit" ]; then
+                          unit="$a"
+                      fi
+                      ;;
+              esac
+          done
+          unit_base="$unit"
+          case "$unit_base" in
+              *.service) unit_base="${unit_base%.service}" ;;
+          esac
+          is_battery_unit=0
+          if [ "$unit_base" = "c640-battery-limit" ]; then
+              is_battery_unit=1
+          fi
+          present() { [ -f /etc/systemd/system/c640-battery-limit.service ] || [ -f "$state/present" ]; }
+          run_execstop() {
+              local ef="/etc/systemd/system/c640-battery-limit.service"
+              local line="" util="" target=""
+              local -a argv=()
+              [ -f "$ef" ] || return 0
+              line="$(sed -n 's/^ExecStop=//p' "$ef" | head -n 1)"
+              [ -n "$line" ] || return 0
+              line="${line#-}"
+              [ -n "$line" ] || return 0
+              printf 'ExecStop %s\n' "$line" >> "$state/execstop.log"
+              util="${line%% *}"
+              target="$util"
+              if [ -n "${FAKE_SYSTEMCTL_ROOT:-}" ] && [ -x "${FAKE_SYSTEMCTL_ROOT}${util}" ]; then
+                  target="${FAKE_SYSTEMCTL_ROOT}${util}"
+              fi
+              [ -x "$target" ] || return 0
+              read -r -a argv <<< "$line"
+              argv[0]="$target"
+              C640_FAKE_EXECSTOP=1 "${argv[@]}" || true
+          }
+          # Allowed verbs are exactly those used by ec/install-ec.sh and
+          # lib/backup.sh: enable, disable, start, stop, restart, show,
+          # is-active, is-enabled, cat, daemon-reload (plus is-system-running
+          # / is-failed, answered rc 1 like the hermetic fake). Anything else
+          # fails with the real unknown-verb rc 1 and message.
+          case "$cmd" in
+              daemon-reload | reset-failed | show-environment | show | enable | restart | start | stop | disable | is-active | is-enabled | cat | is-system-running | is-failed) ;;
+              *)
+                  echo "Unknown command verb '$cmd'." >&2
+                  exit 1
+                  ;;
+          esac
+          # --user and non-battery units: generic not-found semantics, never
+          # touch battery state (M4 alignment with the hermetic fake).
+          if [ "$user_manager" -eq 1 ] || { [ -n "$unit" ] && [ "$is_battery_unit" -ne 1 ]; }; then
+              case "$cmd" in
+                  show)
+                      if [ -z "$show_props" ]; then
+                          printf 'LoadState=not-found\nActiveState=inactive\nUnitFileState=\n'
+                      else
+                          for prop in $show_props; do
+                              case "$prop" in
+                                  LoadState) generic_val="not-found" ;;
+                                  ActiveState) generic_val="inactive" ;;
+                                  UnitFileState) generic_val="" ;;
+                                  InvocationID) generic_val="" ;;
+                                  *) continue ;;
+                              esac
+                              if [ "$value_flag" -eq 1 ]; then
+                                  printf '%s\n' "$generic_val"
+                              else
+                                  printf '%s=%s\n' "$prop" "$generic_val"
+                              fi
+                          done
+                      fi
+                      exit 0
+                      ;;
+                  is-active)
+                      if [ "$quiet" -eq 0 ]; then
+                          echo inactive
+                      fi
+                      exit 4
+                      ;;
+                  is-enabled)
+                      if [ "$quiet" -eq 0 ]; then
+                          echo not-found
+                      fi
+                      exit 4
+                      ;;
+                  cat)
+                      echo "No files found for $unit." >&2
+                      exit 1
+                      ;;
+                  enable | disable | start | stop | restart)
+                      generic_unit="$unit"
+                      case "$generic_unit" in
+                          *.service) ;;
+                          *) generic_unit="$generic_unit.service" ;;
+                      esac
+                      if [ -f "/etc/systemd/system/$generic_unit" ]; then
+                          exit 0
+                      fi
+                      echo "Failed to $cmd unit $unit: Unit file $generic_unit does not exist." >&2
+                      exit 1
+                      ;;
+                  daemon-reload) exit 0 ;;
+                  is-system-running | is-failed) exit 1 ;;
+              esac
+          fi
+          case "$cmd" in
+              show-environment) exit 0 ;;
+              reset-failed) present || exit 1; exit 0 ;;
+              daemon-reload)
+                  reload_count=$(cat "$state/daemon-reload-count" 2> /dev/null || echo 0)
+                  case "$reload_count" in
+                      '' | *[!0-9]*) reload_count=0 ;;
+                  esac
+                  reload_count=$((reload_count + 1))
+                  printf '%s\n' "$reload_count" > "$state/daemon-reload-count"
+                  exit 0
+                  ;;
+              show)
+                  invocation=""
+                  if [ -e "$state/active" ] && [ -f "$state/invocation" ]; then
+                      invocation="$(cat "$state/invocation")"
+                  fi
+                  if present; then
+                      load=loaded
+                      if [ -e "$state/active" ]; then
+                          active=active
+                      else
+                          active=inactive
+                      fi
+                      if [ -e "$state/enabled" ]; then
+                          file_state=enabled
+                      elif [ -e "$state/runtime-enabled" ]; then
+                          file_state=enabled-runtime
+                      else
+                          file_state=disabled
+                      fi
+                  else
+                      load=not-found
+                      if [ -e "$state/active" ]; then
+                          active=active
+                      else
+                          active=inactive
+                      fi
+                      if [ -e "$state/enabled" ]; then
+                          file_state=enabled
+                      elif [ -e "$state/runtime-enabled" ]; then
+                          file_state=enabled-runtime
+                      else
+                          file_state=
+                      fi
+                  fi
+                  if [ -z "$show_props" ]; then
+                      printf 'LoadState=%s\nActiveState=%s\nUnitFileState=%s\n' "$load" "$active" "$file_state"
+                  else
+                      for prop in $show_props; do
+                          case "$prop" in
+                              LoadState) prop_val="$load" ;;
+                              ActiveState) prop_val="$active" ;;
+                              UnitFileState) prop_val="$file_state" ;;
+                              InvocationID) prop_val="$invocation" ;;
+                              *) continue ;;
+                          esac
+                          if [ "$value_flag" -eq 1 ]; then
+                              printf '%s\n' "$prop_val"
+                          else
+                              printf '%s=%s\n' "$prop" "$prop_val"
+                          fi
+                      done
+                  fi
+                  exit 0
+                  ;;
+              is-active)
+                  if [ -e "$state/active" ]; then
+                      if [ "$quiet" -eq 0 ]; then
+                          echo active
+                      fi
+                      exit 0
+                  fi
+                  if [ "$quiet" -eq 0 ]; then
+                      echo inactive
+                  fi
+                  if present; then
+                      exit 3
+                  fi
+                  exit 4
+                  ;;
+              is-enabled)
+                  if [ -e "$state/enabled" ]; then
+                      if [ "$quiet" -eq 0 ]; then
+                          echo enabled
+                      fi
+                      exit 0
+                  fi
+                  if [ -e "$state/runtime-enabled" ]; then
+                      if [ "$quiet" -eq 0 ]; then
+                          echo enabled-runtime
+                      fi
+                      exit 0
+                  fi
+                  if present; then
+                      if [ "$quiet" -eq 0 ]; then
+                          echo disabled
+                      fi
+                      exit 1
+                  fi
+                  if [ "$quiet" -eq 0 ]; then
+                      echo not-found
+                  fi
+                  exit 4
+                  ;;
+              enable)
+                  present || exit 1
+                  if [ "$runtime_flag" -eq 1 ]; then
+                      touch "$state/runtime-enabled"
+                  else
+                      touch "$state/enabled"
+                      rm -f "$state/runtime-enabled"
+                  fi
+                  if [ "$now" -eq 1 ] && [ ! -e "$state/active" ]; then
+                      "$0" start
+                  fi
+                  exit 0
+                  ;;
+              restart | start)
+                  present || exit 1
+                  if [ "$cmd" = start ] && [ -e "$state/active" ]; then
+                      exit 0
+                  fi
+                  rm -f "$runtime/limit" "$runtime/invocation"
+                  touch "$state/active"
+                  generation=0
+                  if [ -f "$state/generation" ]; then
+                      generation="$(cat "$state/generation")"
+                  fi
+                  case "$generation" in
+                      '' | *[!0-9]*) generation=0 ;;
+                  esac
+                  generation=$((generation + 1))
+                  printf '%s\n' "$generation" > "$state/generation"
+                  invocation="$(printf '%032x' "$generation")"
+                  printf '%s\n' "$invocation" > "$state/invocation"
+                  if [ -f /etc/default/c640-battery-limit ]; then
+                      limit="$(sed -n 's/^BATTERY_LIMIT=//p' /etc/default/c640-battery-limit | tail -n 1)"
+                  else
+                      limit=""
+                  fi
+                  if [ -f "$state/effective-limit" ]; then
+                      limit="$(cat "$state/effective-limit")"
+                  fi
+                  if [ ! -e "$state/missing-publication" ]; then
+                      mkdir -p "$runtime"
+                      printf '%s\n' "$limit" > "$runtime/limit"
+                      printf '%s\n' "$invocation" > "$runtime/invocation"
+                  fi
+                  exit 0
+                  ;;
+              stop)
+                  present || exit 5
+                  if [ -e "$state/active" ]; then
+                      run_execstop
+                  fi
+                  rm -f "$state/active" "$runtime/limit" "$runtime/invocation"
+                  exit 0
+                  ;;
+              disable)
+                  present || exit 5
+                  if [ "$now" -eq 1 ]; then
+                      if [ -e "$state/active" ]; then
+                          run_execstop
+                      fi
+                      rm -f "$state/active" "$runtime/limit" "$runtime/invocation"
+                  fi
+                  rm -f "$state/enabled" "$state/runtime-enabled"
+                  exit 0
+                  ;;
+              cat)
+                  u="$unit"
+                  case "$u" in
+                      *.service) ;;
+                      *) u="$u.service" ;;
+                  esac
+                  f="/etc/systemd/system/$u"
+                  if [ -f "$f" ]; then
+                      cat "$f"
+                      exit 0
+                  fi
+                  if [ "$is_battery_unit" = 1 ] && [ -f "$state/present" ]; then
+                      printf '[Unit]\nDescription=Seeded battery service\n[Service]\nExecStart=/bin/true\n'
+                      exit 0
+                  fi
+                  echo "No files found for $u." >&2
+                  exit 1
+                  ;;
+              is-system-running | is-failed)
+                  exit 1
+                  ;;
+          esac
+          STUBEOF
+          # C640_SMOKE_SYSTEMCTL_FAKE_END
           chmod +x /usr/local/bin/systemctl
+          bash -n /usr/local/bin/systemctl
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/udevadm
           chmod +x /usr/local/bin/udevadm
           printf '#!/bin/bash\nexit 0\n' > /usr/local/bin/ectool
@@ -88,6 +439,60 @@ jobs:
           chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
           bash ec/install-ec.sh --install --dry-run
           bash ec/install-ec.sh --enable-battery-limit --dry-run
+
+      - name: Tools-Only Uninstall Is Idempotent (isolated container)
+        run: |
+          set -euo pipefail
+          uninstall_path="$(mktemp -d)"
+          ln -s /usr/local/bin/systemctl "$uninstall_path/systemctl"
+          ln -s /usr/local/bin/udevadm "$uninstall_path/udevadm"
+          ln -s /usr/bin/sudo "$uninstall_path/sudo"
+          uninstall_log="$(mktemp)"
+          dmi_tools="$(mktemp -d)"
+          printf 'Chell\n' > "$dmi_tools/board_name"
+          printf 'HP Chromebook 13 G1\n' > "$dmi_tools/product_name"
+          printf 'Hewlett-Packard\n' > "$dmi_tools/sys_vendor"
+          printf 'Chell\n' > "$dmi_tools/product_family"
+          export CROS_DMI_DIR="$dmi_tools"
+          useradd -m smoketoolsonly
+          DRY_RUN=0 USER=smoketoolsonly bash ec/install-ec.sh --install --allow-unverified
+          test -x /usr/local/bin/c640-ec-control
+          test -f /usr/local/lib/c640-ec/logger.sh
+          test -f /usr/local/lib/c640-ec/syscheck.sh
+          cat > /usr/local/bin/c640-ec-control <<'STUB'
+          #!/bin/bash
+          # UNINSTALL_LOG is stripped by sudo env_reset on the
+          # ExecStop leg (reached via sudo systemctl); fall back to
+          # a fixed path under the fake systemctl state dir (the
+          # fake finds its state by hardcoded path, not env, so
+          # this path survives sudo the same way).
+          printf '%s\n' "$*" >> "${UNINSTALL_LOG:-/tmp/c640-fake-systemctl-state/execstop-utility.log}"
+          exit 0
+          STUB
+          chmod +x /usr/local/bin/c640-ec-control
+          PATH="$uninstall_path:/usr/bin:/bin" UNINSTALL_LOG="$uninstall_log" USER=smoketoolsonly bash ec/install-ec.sh --uninstall
+          grep -qxF 'battery-full' "$uninstall_log"
+          grep -qxF 'fan-auto' "$uninstall_log"
+          : > "$uninstall_log"
+          PATH="$uninstall_path:/usr/bin:/bin" UNINSTALL_LOG="$uninstall_log" USER=smoketoolsonly bash ec/install-ec.sh --uninstall
+          test ! -s "$uninstall_log"
+          test ! -e /usr/local/bin/c640-ec-control
+          test ! -e /etc/systemd/system/c640-battery-limit.service
+          # manifest must be fully drained (no records/services/groups left)
+          python3 -c '
+          import json, sys
+          d = json.load(open("/var/lib/cros-enablement/install-manifest.json"))
+          for key in ("records", "services", "groups"):
+              if d.get(key):
+                  print(f"::error::manifest {key} not empty after tools-only uninstall: {d[key]}")
+                  sys.exit(1)
+          '
+          # Smoke #18 note: a real drop-in override is already modeled
+          # by the effective-limit override fixture in the Install EC
+          # Tools step (state/effective-limit), and the deferred
+          # enabled-runtime restore is covered hermetically in
+          # tests/ec-battery-test.sh; dedicated smoke cases for both
+          # are skipped here as higher-risk stateful additions.
 
       - name: Install EC Tools (real root, simulates target system)
         run: |
@@ -109,6 +514,7 @@ jobs:
           printf 'Hewlett-Packard\n' > "$dmi_chell/sys_vendor"
           printf 'Chell\n' > "$dmi_chell/product_family"
           export CROS_DMI_DIR="$dmi_chell"
+          rm -f /etc/default/c640-battery-limit
           printf 'c640-ec-control SENTINEL simulated-gate\n' > "$dmi_chell/sentinel.expected"
           cp "$dmi_chell/sentinel.expected" /usr/local/bin/c640-ec-control
           chmod +x /usr/local/bin/c640-ec-control
@@ -141,6 +547,81 @@ jobs:
             exit 1
           fi
           DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit --allow-unverified
+          test "$(stat -c '%U:%a' /etc/default/c640-battery-limit)" = "root:600"
+          # First enable must leave the unit enabled AND active in
+          # the stub state, and the installed unit must verify.
+          systemctl is-enabled c640-battery-limit.service
+          systemctl is-active c640-battery-limit.service
+          systemd-analyze verify /etc/systemd/system/c640-battery-limit.service
+          initial_invocation="$(systemctl show c640-battery-limit.service -p InvocationID --value)"
+          [[ "$initial_invocation" =~ ^[0-9a-f]{32}$ ]]
+          [ "$initial_invocation" != 00000000000000000000000000000000 ]
+          printf '90\n' > /tmp/c640-expected-limit
+          printf '%s\n' "$initial_invocation" > /tmp/c640-expected-invocation
+          sudo cmp /tmp/c640-expected-limit /run/c640-battery-limit/limit
+          sudo cmp /tmp/c640-expected-invocation /run/c640-battery-limit/invocation
+          # Second run (unit already active from the first enable,
+          # the pre-seeded steady state): the new limit must restart
+          # the running daemon exactly once. argv.log is truncated
+          # first so only this run's invocations are counted.
+          : > /tmp/c640-fake-systemctl-state/argv.log
+          chmod 0644 /etc/default/c640-battery-limit
+          DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit 85 --allow-unverified
+          test "$(stat -c '%U:%a' /etc/default/c640-battery-limit)" = "root:600"
+          restart_lines="$(grep -c '^systemctl restart ' /tmp/c640-fake-systemctl-state/argv.log || true)"
+          if [ "$restart_lines" != "1" ]; then
+            echo "::error::expected exactly one systemctl restart on second enable-battery-limit run, got $restart_lines (argv.log: $(cat /tmp/c640-fake-systemctl-state/argv.log))"
+            exit 1
+          fi
+          new_invocation="$(systemctl show c640-battery-limit.service -p InvocationID --value)"
+          [[ "$new_invocation" =~ ^[0-9a-f]{32}$ ]]
+          [ "$new_invocation" != "$initial_invocation" ]
+          printf '85\n' > /tmp/c640-expected-limit
+          printf '%s\n' "$new_invocation" > /tmp/c640-expected-invocation
+          sudo cmp /tmp/c640-expected-limit /run/c640-battery-limit/limit
+          sudo cmp /tmp/c640-expected-invocation /run/c640-battery-limit/invocation
+          grep -qxF 'BATTERY_LIMIT=85' /etc/default/c640-battery-limit
+          grep -qF 'ExecStop=-/usr/local/bin/c640-ec-control battery-full' /etc/systemd/system/c640-battery-limit.service
+
+          # These independent daemon publications must not be confused with
+          # the requested EnvironmentFile value or the battery-eval advisory.
+          # Flags live in the stub state directory, not in sudo's environment.
+          printf '90\n' > /tmp/c640-fake-systemctl-state/effective-limit
+          if override_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit 85 --allow-unverified 2>&1)"; then
+            printf '%s\n' "$override_out"
+            echo "::error::installer accepted an effective battery limit of 90 instead of 85"
+            exit 1
+          fi
+          printf '%s\n' "$override_out"
+          if ! printf '%s' "$override_out" | grep -qiF 'effective limit'; then
+            echo "::error::effective-limit mismatch must have an actionable diagnostic"
+            exit 1
+          fi
+          if grep -Fq 'Battery protection service and resume hook enabled!' <<< "$override_out" ||
+             grep -Fq 'daemon running with the new limit' <<< "$override_out"; then
+            echo "::error::effective-limit mismatch printed a success claim"
+            exit 1
+          fi
+          rm -f /tmp/c640-fake-systemctl-state/effective-limit
+          touch /tmp/c640-fake-systemctl-state/missing-publication
+          if missing_out="$(DRY_RUN=0 CROS_ENABLEMENT_ALLOW_UNVERIFIED=0 USER=smoketest bash ec/install-ec.sh --enable-battery-limit 85 --allow-unverified 2>&1)"; then
+            printf '%s\n' "$missing_out"
+            echo "::error::installer accepted a missing effective-limit publication"
+            exit 1
+          fi
+          test ! -e /run/c640-battery-limit/limit
+          test ! -e /run/c640-battery-limit/invocation
+          printf '%s\n' "$missing_out"
+          if ! printf '%s' "$missing_out" | grep -qiF 'effective limit'; then
+            echo "::error::missing effective-limit publication must have an actionable diagnostic"
+            exit 1
+          fi
+          if grep -Fq 'Battery protection service and resume hook enabled!' <<< "$missing_out" ||
+             grep -Fq 'daemon running with the new limit' <<< "$missing_out"; then
+            echo "::error::missing effective-limit publication printed a success claim"
+            exit 1
+          fi
+          rm -f /tmp/c640-fake-systemctl-state/missing-publication
 
       - name: "Assert Installed Layout Is Self-Sufficient (regression: missing libs)"
         run: |
@@ -184,13 +665,73 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x ec/install-ec.sh ec/systemd/*.sh 2>/dev/null || true
-          USER=smoketest bash ec/install-ec.sh --uninstall
+          uninstall_path="$(mktemp -d)"
+          ln -s /usr/local/bin/systemctl "$uninstall_path/systemctl"
+          ln -s /usr/local/bin/udevadm "$uninstall_path/udevadm"
+          ln -s /usr/bin/sudo "$uninstall_path/sudo"
+          uninstall_log="$(mktemp)"
+          # The previous install step must leave the service active + enabled;
+          # assert that fixture state before uninstall without repairing it.
+          test -e /tmp/c640-fake-systemctl-state/enabled
+          test -e /tmp/c640-fake-systemctl-state/active
+          : > /tmp/c640-fake-systemctl-state/execstop-utility.log
+          : > /tmp/c640-fake-systemctl-state/execstop.log
+          cat > /usr/local/bin/c640-ec-control <<'STUB'
+          #!/bin/bash
+          if [ "$1" = battery-full ]; then
+            state=/tmp/c640-fake-systemctl-state
+            # ExecStop legitimately runs while the unit is still
+            # active (the smoke fake marks it C640_FAKE_EXECSTOP=1);
+            # the inactive+disabled guard below applies to the
+            # installer's direct post-stop battery-full call.
+            if [ "${C640_FAKE_EXECSTOP:-}" != "1" ] && { [ -e "$state/active" ] || [ -e "$state/enabled" ]; }; then
+              echo "::error::battery-full ran before the battery service was inactive and disabled"
+              exit 1
+            fi
+            if [ ! -f /usr/local/lib/c640-ec/logger.sh ] ||
+               [ ! -f /usr/local/lib/c640-ec/syscheck.sh ]; then
+              echo "::error::installed EC libraries were removed before battery-full"
+              exit 1
+            fi
+          fi
+          # Direct calls inherit UNINSTALL_LOG from the installer
+          # env; the ExecStop leg reaches this stub via
+          # sudo systemctl disable --now, where real sudo env_reset
+          # strips UNINSTALL_LOG -- fall back to the fixed path
+          # under the fake state dir (hardcoded, like the fake's
+          # own state path, so it survives sudo).
+          printf '%s\n' "$*" >> "${UNINSTALL_LOG:-/tmp/c640-fake-systemctl-state/execstop-utility.log}"
+          exit 0
+          STUB
+          chmod +x /usr/local/bin/c640-ec-control
+          PATH="$uninstall_path:/usr/bin:/bin" UNINSTALL_LOG="$uninstall_log" USER=smoketest bash ec/install-ec.sh --uninstall
+          grep -qxF 'battery-full' "$uninstall_log"
+          grep -qxF 'fan-auto' "$uninstall_log"
+          # M2: the smoke fake must have parsed ExecStop from the
+          # installed unit and actually executed it during
+          # disable --now, in addition to the installer's direct
+          # post-stop battery-full. Evidence is split by sudo:
+          # the fake's own execstop.log (written by the fake itself)
+          # plus the stub's fixed-path utility log (ExecStop leg,
+          # UNINSTALL_LOG stripped by sudo env_reset) plus the env
+          # utility log (direct leg) must total >= 2 battery-full.
+          grep -qxF 'ExecStop /usr/local/bin/c640-ec-control battery-full' /tmp/c640-fake-systemctl-state/execstop.log
+          grep -qxF 'battery-full' /tmp/c640-fake-systemctl-state/execstop-utility.log
+          battery_full_lines="$(grep -c '^battery-full$' "$uninstall_log" || true)"
+          execstop_utility_lines="$(grep -c '^battery-full$' /tmp/c640-fake-systemctl-state/execstop-utility.log || true)"
+          if [ $((battery_full_lines + execstop_utility_lines)) -lt 2 ]; then
+            echo "::error::expected ExecStop (fixed-path utility log: ${execstop_utility_lines:-0}) + direct post-stop battery-full (env utility log: ${battery_full_lines:-0}) invocations, total < 2"
+            exit 1
+          fi
           test ! -e /usr/local/bin/c640-ec-control
           test ! -e /usr/local/lib/c640-ec/logger.sh
           test ! -e /usr/local/lib/c640-ec/syscheck.sh
           test ! -e /etc/systemd/system/c640-battery-limit.service
           test ! -e /usr/lib/systemd/system-sleep/c640-ec-sleep.sh
           test ! -e /etc/udev/rules.d/60-cros-ec.rules
+          # The service must remain inactive and disabled after uninstall.
+          test ! -e /tmp/c640-fake-systemctl-state/active
+          test ! -e /tmp/c640-fake-systemctl-state/enabled
           # installer-created plugdev membership must be removed
           if id -nG smoketest | tr ' ' '\n' | grep -qx plugdev; then
             echo "::error::plugdev membership created by installer was not removed"

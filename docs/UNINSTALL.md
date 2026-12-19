@@ -873,24 +873,88 @@ need to reapply `setxkbmap` after restarting keyd.
 (default 90%; pass e.g. `85` for 85%) to extend battery life. It is removed
 by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
 
+Avoid editing `/etc/default/c640-battery-limit` while changing the limit.
+The installer checks for concurrent edits before replacing this file, but an
+edit in the small interval between that check and the replacement can be
+overwritten. Check the file after the command if another editor was active.
+
 !!! note
     EC uninstall restores tracked keyboard idle files and user service state.
-    It leaves untracked keyboard files and fan settings alone. If rollback
+    It leaves untracked keyboard files alone. If rollback
     skips an EC file outside the allowed paths, uninstall reports failure and
     keeps its record. Check the reported path and any symlinks before retrying
-    `./ec/install-ec.sh --uninstall`. For a tracked
-    battery unit that is enabled, active or in an unknown state, it attempts
-    `battery-full` if the tool is available and disables the service before
-    rollback. Verify afterwards with
+    `./ec/install-ec.sh --uninstall`.
+
+    <!-- markdownlint-disable MD046 -->
+    **State after uninstall**: even a tools-only install includes the EC
+    control utility; it is independent of the optional battery-limit service.
+    For installer-owned records, uninstall first tries to stop and disable the
+    battery-limit service, then checks battery charging and automatic fan
+    restoration using the installed
+    `/usr/local/bin/c640-ec-control` and the fixed targets `battery-full` and
+    `fan-auto`, before rolling back installed files and the prior service
+    state. A repeated uninstall after a successful restore leaves the
+    restored pre-existing service in place: the service is disabled only
+    when a service/unit record makes it installer-owned in the manifest —
+    a pending restoration alone never disables it — while hardware
+    restoration runs only via a manifest-recorded utility or — for a
+    still-pending battery/fan mode whose utility record was already
+    consumed — via the checkout script (`./scripts/c640-ec-control.sh`,
+    never a restored pre-install binary at the installed path), and is
+    skipped while an untracked restored daemon is active.
+
+    If disabling the managed service fails, uninstall checks whether the
+    service stopped. If it is still running or its state is uncertain,
+    uninstall keeps the files and pending battery and fan records. Run
+    `sudo systemctl stop c640-battery-limit.service` and retry uninstall.
+    A previously pending daemon reload may already have completed.
+    If the service stopped, cleanup can continue. If uninstall cannot
+    save an outstanding restoration request, it keeps the files and
+    ownership records. Repair the manifest storage before retrying.
+    <!-- markdownlint-enable MD046 -->
+
+    Uninstall leaves untracked services and tools alone. To disable an
+    untracked battery service yourself, run
+    `sudo systemctl disable --now c640-battery-limit.service`. To restore
+    the hardware modes, use `sudo ./scripts/c640-ec-control.sh battery-full`
+    and `sudo ./scripts/c640-ec-control.sh fan-auto`.
+
+    Stop-time restoration is best effort. Rollback restores the files,
+    reloads systemd and reinstates the prior service policy. A previously
+    active service can apply its own policy again. If still running, it is
+    restarted so that it reads the restored files. Uninstall verifies a
+    new invocation before dropping that record. Hardware or service
+    restoration failures are reported as partial removal. If service restoration
+    fails, its manifest record is retained for retry. If the utility is absent
+    (for example, on a repeated uninstall) with no restoration pending,
+    hardware restoration is skipped; failures recorded from an earlier
+    attempt are retained and retried via the checkout script
+    (`./scripts/c640-ec-control.sh`).
+    New EC battery-service records distinguish runtime-only from persistent
+    enablement; legacy boolean-only records cannot, so enabled is treated as
+    persistent. Verify afterwards with
     `./scripts/c640-ec-control.sh status` (the installed copy may have been
-    removed). The `plugdev` group itself is not removed
-    (other components or distro packages may still need it) — only the
-    membership of the user recorded at install (the invoking user) is
-    removed, and only if the installer added it (a pre-existing membership
-    is kept) and no other rule in
-    `/etc/udev/rules.d/` still references `GROUP="plugdev"`. `/dev/cros_ec`
-    keeps its `0660` permissions until the device is replugged or the system
-    reboots.
+    removed). After removal, retry only the mode reported as failed, using
+    `sudo ./scripts/c640-ec-control.sh battery-full` and/or
+    `sudo ./scripts/c640-ec-control.sh fan-auto`. If service disable failed,
+    and rollback did not intentionally restore the service's prior state, run
+    `sudo systemctl disable --now c640-battery-limit.service` even if it
+    appears inactive, since it may still be enabled at boot. Verify it is
+    stopped and not enabled with
+    `sudo systemctl is-active c640-battery-limit.service` and
+    `sudo systemctl is-enabled c640-battery-limit.service` before relying on
+    or retrying `battery-full`. Do not override a deliberately restored prior
+    service state or retry `battery-full` if the service was restored active;
+    it may apply its own policy. `ectool` is optional for sysfs-only
+    installations, but `fan-auto` needs it, so it can fail even when no fan
+    override was installed. Before retrying `fan-auto`, make sure `ectool` is
+    installed and available under `sudo`. The `plugdev` group itself is not
+    removed (other components or distro packages may still need it) — only
+    the membership of the user recorded at install (the invoking user) is
+    removed, and only if the installer added it (a pre-existing membership is
+    kept) and no other rule in `/etc/udev/rules.d/` still references
+    `GROUP="plugdev"`. `/dev/cros_ec` keeps its `0660` permissions until the
+    device is replugged or the system reboots.
 
 ### Recovering an interrupted keyboard idle installation
 

@@ -69,6 +69,39 @@ jobs:
       - name: Run Release Workflow Test
         run: bash tests/release-workflow-test.sh
 
+      - name: Run EC Battery Test
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          # M3: attempt the real systemd EnvironmentFile crosscheck.
+          # Best-effort: instantiate the user manager if it is not
+          # already running; the harness itself prints an explicit
+          # SKIP line (and fails, not a silent pass) when =1 was
+          # requested but the user manager is still unavailable.
+          export C640_SYSTEMD_ENVFILE_CROSSCHECK=1
+          if ! systemctl --user show-environment > /dev/null 2>&1; then
+            sudo systemctl start "user@$(id -u).service" || true
+          fi
+          # The --user bus needs XDG_RUNTIME_DIR (often unset in CI
+          # shells): point it at the per-user runtime dir when that
+          # directory exists, and at its session bus socket if present.
+          user_runtime_dir="/run/user/$(id -u)"
+          if [ -d "$user_runtime_dir" ]; then
+            export XDG_RUNTIME_DIR="$user_runtime_dir"
+            if [ -S "$user_runtime_dir/bus" ]; then
+              export DBUS_SESSION_BUS_ADDRESS="unix:path=$user_runtime_dir/bus"
+            fi
+          fi
+          # Short readiness retry: a just-started user manager may
+          # need a moment before --user answers.
+          for attempt in 1 2 3 4 5; do
+            if systemctl --user show-environment > /dev/null 2>&1; then
+              break
+            fi
+            [ "$attempt" -lt 5 ] && sleep 1
+          done
+          bash tests/ec-battery-test.sh
+
   python-bot-tests:
     name: GitHub AI Bot Unit Tests
     runs-on: ubuntu-latest

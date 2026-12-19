@@ -375,19 +375,32 @@ the baseline and reconcile by hand.
   `/etc/default/c640-battery-limit` at startup) and starts at
   `multi-user.target` — there is a brief pre-daemon window at boot before
   the daemon starts. `c640-ec-sleep.sh` re-evaluates once on resume via
-  the system-sleep post hook, reading the percentage fresh from
-  `/etc/default/c640-battery-limit`; this ends overshoot after wake but
+  the system-sleep post hook. It re-reads the percentage fresh from
+  `/etc/default/c640-battery-limit` only if the service is active, the
+  config is supported and valid, and the daemon's published snapshot still
+  matches it. If the service is inactive or its state cannot be confirmed,
+  the hook stands down and does not re-evaluate, so a manually set
+  `battery-full`/`battery-idle` persists across resume. If the service is
+  active but the config is unsupported or invalid, or the snapshot does not
+  match, it skips evaluation and the running daemon remains authoritative.
+  When it does evaluate, this ends overshoot after wake but
   cannot undo charging that crossed the limit during sleep. It attempts
   the AC bypass (`idle` / `inhibit-charge`) without relying on EC
   sustainer (best-effort, see verification note).
-* **Changing the threshold later**: if the service is already running,
-  re-running `--enable-battery-limit <pct>` updates
-  `/etc/default/c640-battery-limit` and runs a one-shot `battery-eval`,
-  but `enable --now` does **not** restart the running daemon. The daemon
-  keeps the old percentage it read at start (its loop is 30 s) and can
-  re-enable charging within 30 s, while the resume hook reads the new
-  file — the two then disagree. After changing the threshold, a restart
-  is **required**:
+* **Changing the threshold later**: re-running
+  `--enable-battery-limit <pct>` updates
+  `/etc/default/c640-battery-limit`; if the service is already running,
+  the installer itself restarts it and verifies the fresh invocation and
+  the published limit before claiming the new value is effective — no
+  separate restart is needed on that path. A manual restart remains the
+  fallback after a hand-edit (e.g. `sudoedit
+  /etc/default/c640-battery-limit`) or when the installer reports a
+  failure: `systemctl enable --now` alone does **not** restart the running
+  daemon, which keeps the old percentage it read at start (its loop is
+  30 s) and can re-enable charging within 30 s, while the resume hook
+  defers unless the service is active and its snapshot matches the new
+  file — the two then disagree until the restart below, which is then
+  **required**:
 
   ```bash
   sudo systemctl restart c640-battery-limit.service
@@ -407,6 +420,21 @@ the baseline and reconcile by hand.
   limit is enforced. Note `battery-limit` / `battery-eval` are
   one-shot evaluations of the current AC/capacity only — they do not
   monitor, and an active daemon overrides them on its next loop.
+
+#### A charge-limit change failed
+
+If enablement or verification fails, the installer tries to restore the
+configuration and service state from immediately before this attempt.
+A concurrent change to `/etc/default/c640-battery-limit` can prevent this.
+If the error lists a recovery copy, compare it with the current file before
+replacing anything. Keep the chosen `BATTERY_LIMIT` between 20 and 95.
+
+Check `systemctl is-enabled c640-battery-limit.service` and
+`systemctl is-active c640-battery-limit.service` separately. Only `enabled`
+confirms persistent enablement. If the unit was running and you have
+recovered the intended file, restart it to load the chosen limit.
+A resume hook that cannot obtain the service lock skips that evaluation.
+A running daemon checks again on its next poll.
 
 ### 9. Lid closed overnight drains more than 5–8% in sleep
 

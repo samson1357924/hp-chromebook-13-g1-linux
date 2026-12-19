@@ -3,18 +3,51 @@
 
 [Unit]
 Description=HP Chromebook 13 G1 (Chell) Battery Charge Protection Daemon (Charge Limit)
-After=multi-user.target
+# No After=<target>: WantedBy below already pulls this unit in via the
+# target's Wants; a reciprocal After can create a boot ordering cycle.
 # Restart semantics: Restart=always covers crashes, not explicit `systemctl stop`.
-# Use `systemctl enable --now` to persist across reboots; `stop` is intentional
-# for maintenance and will not auto-restart.
+# Use `systemctl enable --now c640-battery-limit.service` to persist across
+# reboots; `stop` is intentional for maintenance and will not auto-restart.
+# The resume hook stands down while this service is inactive, so manual modes
+# persist across resume. Stopping attempts best-effort restore to auto; success
+# does not confirm auto.
+# StartLimitIntervalSec/StartLimitBurst bound crash-churn from an invalid
+# hand-edited BATTERY_LIMIT: without them Restart=always would retry the
+# failing daemon every RestartSec indefinitely. After the burst hits the
+# unit stays failed; fix /etc/default/c640-battery-limit, then recover
+# with `systemctl reset-failed c640-battery-limit` and start it again.
+StartLimitIntervalSec=60
+StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=exec
+# Cleared by systemd when the service stops; after publishing its normalized
+# startup limit, the daemon atomically publishes its systemd INVOCATION_ID here.
+# The installer checks both snapshots against the manager's fresh invocation
+# before claiming the requested effective limit is running.
+RuntimeDirectory=c640-battery-limit
+RuntimeDirectoryMode=0700
 # Configurable via /etc/default/c640-battery-limit (BATTERY_LIMIT=85).
 # Fallback 90% if file absent. Override with: echo BATTERY_LIMIT=85 | sudo tee /etc/default/c640-battery-limit
+# After editing that file a RUNNING daemon keeps the limit captured at
+# startup until `sudo systemctl restart c640-battery-limit` re-reads it.
 EnvironmentFile=-/etc/default/c640-battery-limit
-ExecStart=/bin/bash -c 'exec /usr/local/bin/c640-ec-control battery-daemon ${BATTERY_LIMIT:-90}'
-ExecStop=/usr/local/bin/c640-ec-control battery-full
+ExecStart=/bin/bash -c 'exec /usr/local/bin/c640-ec-control battery-daemon "${BATTERY_LIMIT:-90}"'
+# Restore-to-auto on stop is best-effort: the `-` prefix means a
+# battery-full failure here must not fail the stop/restart
+# (battery-full errors are still journalled by the command itself).
+# Stop-time restoration is attempted by the ExecStop trap run and by
+# the final ExecStopPost after the main process exits; both are
+# best-effort (`-`), so stop/restart success is not proof that auto
+# was confirmed, and failures are journalled. On a normal stop
+# ExecStop runs first, then the daemon's TERM trap makes another
+# restore attempt; ExecStop/ExecStopPost also cover stops where the
+# main process has already exited. TimeoutStopSec bounds each phase
+# separately (each stop command and the trap restore), not the total
+# stop time.
+ExecStop=-/usr/local/bin/c640-ec-control battery-full
+ExecStopPost=-/usr/local/bin/c640-ec-control battery-full
+TimeoutStopSec=30s
 Restart=always
 RestartSec=5
 
