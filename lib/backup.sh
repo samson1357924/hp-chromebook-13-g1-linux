@@ -4940,33 +4940,12 @@ def _prefix_contains(path, prefixes):
     return False
 
 def _verify_parent_still_in_scope(target, expected_prefixes):
-    # TOCTOU recheck: the realpathd parent of the target must still be
-    # inside the scope established at record-validation time. A parent
-    # component swapped for a symlink to outside the scope after that
-    # check (the newly exploitable race in user-writable homes) makes
-    # this raise instead of mutating the wrong place.
-    # Rechecked immediately before each mutation class: the build
-    # (temp creation in the parent), the swap (rename/replace into
-    # place), removal of created files, disposal of the old directory
-    # (trash rmtree), and the ownership chown — plus the gated
-    # finally-cleanup (see restore_backup), which leaks its temp on a
-    # failed recheck instead of deleting through a swapped parent.
-    # Residual race, not overclaimed: each step is a multi-syscall
-    # window, not one syscall — the build (mkstemp/copytree/copy2
-    # writes followed by copystat), the directory chown walk (one
-    # lchown per entry), the swap and the trash disposal each span
-    # several syscalls after their recheck, so a swap landing between
-    # a recheck and any later syscall in that window (including
-    # copystat and each lchown-after-verify) can still redirect that
-    # one syscall; lchown/copystat with follow_symlinks=False do not
-    # follow a final symlink but do follow parent components.
-    # The recorded backup_path has the same residual class: its
-    # confinement is checked in the caller, then restore_backup
-    # reads/copies from it — a type swap of backup_path itself in
-    # that window (requiring write access to the backup base) can
-    # still redirect the copy; see the confinement check below.
-    # Closing that fully needs dirfd/openat-style traversal anchored
-    # at a verified parent directory fd.
+    # Verify the resolved parent against the original scope. This
+    # check alone cannot close a check/use window. Destination parent
+    # and staging fds pin publication and cleanup during restore.
+    # Initial parent creation and unrelated pathname-based removal
+    # still rely on trusted ancestors. Source traversal likewise relies
+    # on the validated backup tree staying under administrative control.
     if expected_prefixes is None:
         return
     # Parent-resolved (NOT dirname(realpath(target))): the final
@@ -5453,6 +5432,77 @@ def _restore_user_leaf(source, target, prefixes):
         created = False
         _fsync_dir_best_effort(pinned)
 
+def _discard_restore_entry(dfd):
+    # Never descend through a symlink. Linux rmtree uses fd-relative
+    # traversal internally, including for descendants of a directory.
+    try:
+        mode = os.stat("entry", dir_fd=dfd, follow_symlinks=False).st_mode
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(mode):
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise RuntimeError("safe directory cleanup unavailable")
+        shutil.rmtree(f"/proc/self/fd/{dfd}/entry")
+    else:
+        os.unlink("entry", dir_fd=dfd)
+
+def _private_restore_stage(st):
+    # A setgid parent gives mkdtemp the same group and setgid bit.
+    # Neither grants access while group and other permissions are zero.
+    return st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) in (0o700, 0o2700)
+
+def _build_marker(pfd, dfd, prefix):
+    parent, stage = os.fstat(pfd), os.fstat(dfd)
+    return f"building-v1-{parent.st_ino}-{stage.st_dev}-{stage.st_ino}-{prefix}"
+
+def _recover_restore_builds(pfd, prefix):
+    import fcntl
+    parent = os.fstat(pfd)
+    if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+        return
+    # Only a private, idle, marked build can be discarded. The marker
+    # is removed and the stage synced BEFORE exchange, so a displaced
+    # original can never qualify. Leave legacy and ambiguous temps alone.
+    for name in os.listdir(pfd):
+        if not name.startswith(prefix):
+            continue
+        try:
+            dfd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=pfd)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(dfd)
+            if not _private_restore_stage(st):
+                continue
+            fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marker = _build_marker(pfd, dfd, prefix)
+            names = set(os.listdir(dfd))
+            if names not in ({marker}, {marker, "entry"}):
+                continue
+            info = os.stat(marker, dir_fd=dfd, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_nlink != 1 or info.st_size or stat.S_IMODE(info.st_mode) != 0o600):
+                continue
+            _discard_restore_entry(dfd)
+            os.unlink(marker, dir_fd=dfd)
+            if os.path.samestat(st, os.stat(name, dir_fd=pfd, follow_symlinks=False)):
+                os.rmdir(name, dir_fd=pfd)
+        except OSError:
+            continue  # Busy, changed or not safely removable.
+        finally:
+            os.close(dfd)
+
+def _exchange_restore_entry(dfd, pfd, leaf):
+    # Linux RENAME_EXCHANGE handles nonempty directories and mixed types
+    # atomically. Failure must never fall back to a two-rename gap.
+    import ctypes
+    rename = ctypes.CDLL(None, use_errno=True).renameat2
+    rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    rename.restype = ctypes.c_int
+    if rename(dfd, b"entry", pfd, os.fsencode(leaf), 2) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), leaf)
+
 def restore_backup(original_backup, target, rec_user=None, expected_prefixes=None, rec_ancestors=None):
     # Atomic restore: build the restored content at a unique temp sibling
     # in the target parent directory, then rename it into place. Any
@@ -5645,94 +5695,83 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                 os.close(ancestor_fd)
     if rec_user:
         return _restore_user_leaf(original_backup, target, expected_prefixes)
-    parent_dir = parent or "."
-    tmp = None
-    trash = None
-    try:
-        _verify_parent_still_in_scope(target, expected_prefixes)
-        # Build the restored content beside the target, then apply owner/
-        # mode/times/xattrs to the TEMP before the swap. A chown after the
-        # rename would clear setuid/setgid and file capabilities, and for
-        # directories would leave every inner entry root-owned.
-        if os.path.islink(original_backup):
-            # lexists/readlink (not exists) also recreates dangling symlinks.
-            fd, tmp = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-")
-            os.close(fd)
-            os.remove(tmp)
-            os.symlink(os.readlink(original_backup), tmp)
-            _chown_entry(original_backup, tmp)
-            _copystat_entry(original_backup, tmp)
-        elif os.path.isdir(original_backup):
-            tmp = tempfile.mkdtemp(dir=parent_dir, prefix=".rollback-")
-            # symlinks=True: inner links (even broken ones) are recreated
-            # as links instead of failing or being dereferenced.
-            shutil.copytree(original_backup, tmp, symlinks=True, dirs_exist_ok=True, copy_function=_copy_regular_file)
-            _restore_tree_metadata(original_backup, tmp)
-        else:
-            fd, tmp = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-")
-            os.close(fd)
-            _copy_regular_file(original_backup, tmp)
-            _chown_entry(original_backup, tmp)
-            _copystat_entry(original_backup, tmp)
-        _fsync_tree(tmp)
-        _verify_parent_still_in_scope(target, expected_prefixes)
-        # Swap into place. Files/symlinks replace atomically. For a
-        # directory target, rename the old dir aside first (rename
-        # cannot replace a non-empty dir), swap the new dir in, then
-        # delete the old copy; if the swap fails, put the old dir back.
-        if os.path.lexists(target) and os.path.isdir(target) and not os.path.islink(target):
-            fd, trash = tempfile.mkstemp(dir=parent_dir, prefix=".rollback-old-")
-            os.close(fd)
-            os.remove(trash)
-            os.rename(target, trash)
-            try:
-                os.rename(tmp, target)
-            except Exception:
-                os.rename(trash, target)
-                trash = None
-                raise
-            tmp = None
-            # TOCTOU recheck immediately before disposing of the old
-            # dir: the new dir is already in place, but deleting the
-            # trash through a parent swapped since the swap recheck
-            # would delete outside the scope. A failure here raises
-            # (per-record failure, record kept; the trash leaks rather
-            # than being deleted through the swapped parent).
+    import fcntl, hashlib
+    leaf = os.path.basename(target)
+    prefix = ".rollback-" + hashlib.sha256(os.fsencode(leaf)).hexdigest() + "-"
+    with ExitStack() as stack:
+        pfd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, pfd)
+        pinned = f"/proc/self/fd/{pfd}"
+
+        def verify_parent():
             _verify_parent_still_in_scope(target, expected_prefixes)
-            shutil.rmtree(trash, ignore_errors=True)
-            trash = None
-        elif os.path.lexists(target):
-            os.replace(tmp, target)
-            tmp = None
-        else:
-            os.rename(tmp, target)
-            tmp = None
-        _fsync_dir_best_effort(parent_dir)
-    finally:
-        if tmp is not None and os.path.lexists(tmp):
-            # Gate the cleanup deletion on a passing parent recheck:
-            # deleting the temp through a parent swapped out of scope
-            # could remove an outside path that replaced the temp
-            # location. On failure, warn and leak the temp instead;
-            # raising makes this a per-record failure (record kept).
-            # Capture the in-flight exception BEFORE the nested try:
-            # inside the except block sys.exc_info() would report the
-            # cleanup error and mask the original failure that brought
-            # us into finally.
-            _orig_type, _orig_value, _ = sys.exc_info()
-            _orig_desc = f"{_orig_type.__name__}: {_orig_value}" if _orig_type is not None else "no active exception"
-            try:
-                _verify_parent_still_in_scope(target, expected_prefixes)
-            except Exception as cleanup_err:
-                print(f"Warning: leaking rollback temp {tmp} for {target}: parent scope recheck failed during cleanup ({cleanup_err}); original error: {_orig_desc}; refusing to delete through a possibly swapped parent", file=sys.stderr)
-                raise RuntimeError(f"rollback temp cleanup for {target} failed: parent scope recheck failed during cleanup ({cleanup_err!r}); original error: {_orig_desc}; leaking temp {tmp}") from cleanup_err
-            if os.path.isdir(tmp) and not os.path.islink(tmp):
-                shutil.rmtree(tmp, ignore_errors=True)
+            if expected_prefixes is not None and not _prefix_contains(os.readlink(pinned), expected_prefixes):
+                raise RuntimeError(f"pinned parent of {target} outside scope")
+            if not os.path.samestat(os.fstat(pfd), os.stat(parent or ".")):
+                raise RuntimeError(f"parent of {target} changed during restore")
+
+        verify_parent()
+        _recover_restore_builds(pfd, prefix)
+        stage = tempfile.mkdtemp(dir=pinned, prefix=prefix)
+        dfd = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, dfd)
+        directory = os.fstat(dfd)
+        if not _private_restore_stage(directory):
+            raise RuntimeError("unsafe system restore staging directory")
+        fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if os.listdir(dfd) or not os.path.samestat(directory, os.lstat(stage)):
+            raise RuntimeError("system restore staging directory changed")
+        marker = _build_marker(pfd, dfd, prefix)
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd))
+        tmp = f"/proc/self/fd/{dfd}/entry"
+        disposable = True
+        try:
+            # Apply metadata inside the private directory, before publication.
+            if os.path.islink(original_backup):
+                os.symlink(os.readlink(original_backup), "entry", dir_fd=dfd)
+                _chown_entry(original_backup, tmp)
+                _copystat_entry(original_backup, tmp)
+            elif os.path.isdir(original_backup):
+                shutil.copytree(original_backup, tmp, symlinks=True, copy_function=_copy_regular_file)
+                _restore_tree_metadata(original_backup, tmp)
             else:
+                _copy_regular_file(original_backup, tmp)
+                _chown_entry(original_backup, tmp)
+                _copystat_entry(original_backup, tmp)
+            _fsync_tree(tmp)
+            os.unlink(marker, dir_fd=dfd)
+            _fsync_directory(dfd, stage)
+            verify_parent()
+            try:
+                old = os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
+            except FileNotFoundError:
+                old = None
+            new = os.stat("entry", dir_fd=dfd, follow_symlinks=False)
+            if old and (stat.S_ISDIR(old.st_mode) or stat.S_ISDIR(new.st_mode)):
+                disposable = False
                 try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+                    _exchange_restore_entry(dfd, pfd, leaf)
+                except (OSError, ImportError, AttributeError):
+                    disposable = True  # syscall failed or was unavailable
+                    raise
+            else:
+                os.replace("entry", leaf, src_dir_fd=dfd, dst_dir_fd=pfd)
+            _fsync_directory(pfd, parent)
+            verify_parent()
+            if not os.path.samestat(new, os.stat(leaf, dir_fd=pfd, follow_symlinks=False)):
+                raise RuntimeError(f"restored target {target} changed during publication")
+            if not disposable and not os.path.samestat(old, os.stat("entry", dir_fd=dfd, follow_symlinks=False)):
+                raise RuntimeError(f"unexpected displaced entry during restore of {target}")
+            disposable = True
+        finally:
+            if disposable:
+                _discard_restore_entry(dfd)
+                with suppress(FileNotFoundError):
+                    os.unlink(marker, dir_fd=dfd)
+                if os.path.samestat(directory, os.lstat(stage)):
+                    os.rmdir(os.path.basename(stage), dir_fd=pfd)
+            else:
+                print(f"Warning: keeping possible original in {os.readlink(pinned)}/{os.path.basename(stage)} for manual recovery", file=sys.stderr)
 
 # Full structural validation; a corrupt/unreadable manifest aborts loudly
 # and preserves the file byte-for-byte (no tmp write / os.replace happens

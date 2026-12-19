@@ -12,6 +12,17 @@
 
 ---
 
+## Manifest 損壞或還原中斷
+
+修復前請停止其他安裝程序，並保留 manifest 與備份目錄的副本。manifest 損壞
+會阻礙可靠的自動還原。刪除它會放棄已記錄的還原能力。備份仍保留於設定的
+備份目錄（預設為 `/var/backups/cros-enablement/<timestamp><target>`）。
+請還原可信的 manifest，或驗證記錄與備份後手動復原。系統還原要取代既有項目，
+且備份或既有項目任一為目錄時，需要支援 `renameat2`／`RENAME_EXCHANGE`。
+中斷後留下的 `.rollback-*` 暫存目錄可能含有被替換的資料，移除前請先檢查。
+自動清理僅會在由還原使用者擁有且群組與其他人不得寫入的可信父目錄中進行。完整步驟見
+[清單損壞或還原中斷時的復原](UNINSTALL.md)。
+
 ## 🖥️ 顯示與螢幕問題 (Graphics & Display)
 
 ### 1. 安裝時選「Try or Install Ubuntu」黑畫面卡在 logo
