@@ -20425,6 +20425,143 @@ PYHOOK
     assert_eq '0' "$(manifest_record_count "$sandbox")" 'retry clears manifest record'
 }
 
+# An unavailable exchange must never fall back to two separate renames.
+test_restore_exchange_unavailable() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/tree"
+    mkdir -p "$target" "$sandbox/manifest"
+    printf 'original\n' > "$target/data"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/tree" demo
+    '
+    printf 'current\n' > "$target/data"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import ctypes
+real_cdll = ctypes.CDLL
+class NoRename:
+    def __getattr__(self, name):
+        if name == 'renameat2':
+            raise AttributeError('injected unavailable renameat2')
+        return getattr(real_cdll(None, use_errno=True), name)
+def cdll(name, *args, **kwargs):
+    return NoRename() if name is None else real_cdll(name, *args, **kwargs)
+ctypes.CDLL = cdll
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '1' "$rc" 'unavailable exchange reports failure'
+    assert_contains 'injected unavailable renameat2' "$(cat "$sandbox/out.txt")" 'unavailable exchange hook ran'
+    assert_eq 'current' "$(cat "$target/data")" 'unavailable exchange preserves destination'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" 'unavailable exchange preserves manifest'
+}
+
+# A file backup can replace a currently nonempty directory atomically.
+test_restore_file_over_directory() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/entry"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    printf 'original file\n' > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/entry" demo
+    '
+    rm "$target"
+    mkdir "$target"
+    printf 'current directory\n' > "$target/child"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'file backup over directory succeeds'
+    if [ -f "$target" ] && [ ! -L "$target" ]; then ok; else fail 'file backup restores a regular file'; fi
+    assert_eq 'original file' "$(cat "$target")" 'file backup restores original bytes'
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'file backup over directory consumes manifest record'
+}
+
+# Cleanup failure after a verified exchange is nonfatal; report the leaked
+# stage rather than claiming the successfully restored record failed.
+test_restore_exchange_cleanup_failure() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/tree"
+    mkdir -p "$target" "$sandbox/manifest"
+    printf 'original\n' > "$target/data"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/tree" demo
+    '
+    printf 'current\n' > "$target/data"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os
+real_rmdir = os.rmdir
+def fail_stage_rmdir(path, *args, **kwargs):
+    if str(path).startswith('.rollback-') and kwargs.get('dir_fd') is not None:
+        raise OSError('injected stage cleanup failure')
+    return real_rmdir(path, *args, **kwargs)
+os.rmdir = fail_stage_rmdir
+os.supports_dir_fd.add(fail_stage_rmdir)
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'cleanup failure after exchange is nonfatal'
+    assert_contains 'Warning: restore stage cleanup failed' "$(cat "$sandbox/out.txt")" 'cleanup failure reports warning'
+    assert_contains 'injected stage cleanup failure' "$(cat "$sandbox/out.txt")" 'cleanup warning includes cause'
+    assert_eq 'original' "$(cat "$target/data")" 'cleanup failure leaves restored target'
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'cleanup failure consumes restored manifest record'
+}
+
+# A marker setup failure must preserve the target and remove its stage.
+test_restore_marker_setup_failure() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/tree"
+    mkdir -p "$target" "$sandbox/manifest"
+    chmod 0755 "$sandbox/etc"
+    printf 'original\n' > "$target/data"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/tree" demo
+    '
+    printf 'current\n' > "$target/data"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os
+real_fchmod = os.fchmod
+def fail_marker(fd, mode):
+    if '/building-v1-' in os.readlink(f'/proc/self/fd/{fd}'):
+        raise OSError('injected marker chmod failure')
+    return real_fchmod(fd, mode)
+os.fchmod = fail_marker
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '1' "$rc" 'marker setup failure reports failure'
+    assert_contains 'injected marker chmod failure' "$(cat "$sandbox/out.txt")" 'marker failure hook ran'
+    assert_eq 'current' "$(cat "$target/data")" 'marker setup failure preserves target'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" 'marker setup failure preserves manifest'
+    assert_eq '0' "$(find "$sandbox/etc" -maxdepth 1 -name '.rollback-*' | wc -l | tr -d ' ')" 'marker setup failure removes stage'
+}
+
+run_test test_restore_marker_setup_failure
+run_test test_restore_exchange_unavailable
+run_test test_restore_file_over_directory
+run_test test_restore_exchange_cleanup_failure
 run_test test_restore_directory_killed_after_exchange
 run_test test_restore_parent_swap_at_rename
 run_test test_restore_directory_killed_build_retry

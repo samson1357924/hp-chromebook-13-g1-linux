@@ -5532,14 +5532,43 @@ def _private_restore_stage(st):
     # Neither grants access while group and other permissions are zero.
     return st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) in (0o700, 0o2700)
 
+def _trusted_restore_parent(pfd):
+    parent = os.fstat(pfd)
+    return parent.st_uid == os.geteuid() and not parent.st_mode & 0o022
+
+def _restore_stage_path(parent, stage, dfd):
+    if dfd is not None:
+        with suppress(OSError):
+            return os.readlink(f"/proc/self/fd/{dfd}")
+    return os.path.join(parent, os.path.basename(stage))
+
+def _cleanup_restore_stage(pfd, stage, directory, dfd, marker, parent):
+    # Cleanup must never replace a build error or invalidate a verified
+    # publication. Do not remove a replacement at the old stage name.
+    try:
+        if marker is not None:
+            _discard_restore_entry(dfd)
+            with suppress(FileNotFoundError):
+                os.unlink(marker, dir_fd=dfd)
+        elif not _trusted_restore_parent(pfd):
+            # Without a marker only remove an empty directory whose
+            # creation we can trust, never unverified contents.
+            raise RuntimeError("cannot verify unmarked stage in writable parent")
+        if not os.path.samestat(directory, os.lstat(stage)):
+            raise RuntimeError("restore stage identity changed")
+        os.rmdir(os.path.basename(stage), dir_fd=pfd)
+    except Exception as exc:
+        path = _restore_stage_path(parent, stage, dfd)
+        with suppress(OSError):
+            print(f"Warning: restore stage cleanup failed for {path!r}: {exc!r}", file=sys.stderr)
+
 def _build_marker(pfd, dfd, prefix):
     parent, stage = os.fstat(pfd), os.fstat(dfd)
     return f"building-v1-{parent.st_ino}-{stage.st_dev}-{stage.st_ino}-{prefix}"
 
 def _recover_restore_builds(pfd, prefix):
     import fcntl
-    parent = os.fstat(pfd)
-    if parent.st_uid != os.geteuid() or parent.st_mode & 0o022:
+    if not _trusted_restore_parent(pfd):
         return
     # Only a private, idle, marked build can be discarded. The marker
     # is removed and the stage synced BEFORE exchange, so a displaced
@@ -5793,20 +5822,42 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
 
         verify_parent()
         _recover_restore_builds(pfd, prefix)
-        stage = tempfile.mkdtemp(dir=pinned, prefix=prefix)
-        dfd = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW)
-        stack.callback(os.close, dfd)
-        directory = os.fstat(dfd)
-        if not _private_restore_stage(directory):
+        # This rollback worker is single-threaded. Keep a restrictive
+        # caller umask from stripping owner access before open.
+        previous_mask = os.umask(0o077)
+        try:
+            stage = tempfile.mkdtemp(dir=pinned, prefix=prefix)
+        finally:
+            os.umask(previous_mask)
+        directory = os.lstat(stage)
+        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid():
             raise RuntimeError("unsafe system restore staging directory")
-        fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if os.listdir(dfd) or not os.path.samestat(directory, os.lstat(stage)):
-            raise RuntimeError("system restore staging directory changed")
-        marker = _build_marker(pfd, dfd, prefix)
-        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd))
-        tmp = f"/proc/self/fd/{dfd}/entry"
+        dfd = None
+        marker = None
         disposable = True
         try:
+            dfd = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW)
+            stack.callback(os.close, dfd)
+            fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if (not os.path.samestat(directory, os.fstat(dfd)) or os.listdir(dfd)
+                    or not os.path.samestat(directory, os.lstat(stage))):
+                raise RuntimeError("system restore staging directory changed")
+            if not _private_restore_stage(os.fstat(dfd)):
+                # Only normalize an empty, pinned stage under a parent
+                # whose entries cannot be exchanged by another user.
+                if not _trusted_restore_parent(pfd):
+                    raise RuntimeError("unsafe system restore staging directory")
+                os.fchmod(dfd, 0o700)
+                if not _private_restore_stage(os.fstat(dfd)) or os.listdir(dfd):
+                    raise RuntimeError("unsafe system restore staging directory")
+            marker_name = _build_marker(pfd, dfd, prefix)
+            marker_fd = os.open(marker_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=dfd)
+            marker = marker_name
+            try:
+                os.fchmod(marker_fd, 0o600)
+            finally:
+                os.close(marker_fd)
+            tmp = f"/proc/self/fd/{dfd}/entry"
             # Apply metadata inside the private directory, before publication.
             if os.path.islink(original_backup):
                 os.symlink(os.readlink(original_backup), "entry", dir_fd=dfd)
@@ -5837,6 +5888,9 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                     raise
             else:
                 os.replace("entry", leaf, src_dir_fd=dfd, dst_dir_fd=pfd)
+            if not disposable:
+                # Persist the displaced entry before disposing of it.
+                _fsync_directory(dfd, stage)
             _fsync_directory(pfd, parent)
             verify_parent()
             if not os.path.samestat(new, os.stat(leaf, dir_fd=pfd, follow_symlinks=False)):
@@ -5845,14 +5899,11 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                 raise RuntimeError(f"unexpected displaced entry during restore of {target}")
             disposable = True
         finally:
-            if disposable:
-                _discard_restore_entry(dfd)
-                with suppress(FileNotFoundError):
-                    os.unlink(marker, dir_fd=dfd)
-                if os.path.samestat(directory, os.lstat(stage)):
-                    os.rmdir(os.path.basename(stage), dir_fd=pfd)
+            if not disposable:
+                with suppress(OSError):
+                    print(f"Warning: keeping possible original in {_restore_stage_path(parent, stage, dfd)!r} for manual recovery", file=sys.stderr)
             else:
-                print(f"Warning: keeping possible original in {os.readlink(pinned)}/{os.path.basename(stage)} for manual recovery", file=sys.stderr)
+                _cleanup_restore_stage(pfd, stage, directory, dfd, marker, parent)
 
 # Full structural validation; a corrupt/unreadable manifest aborts loudly
 # and preserves the file byte-for-byte (no tmp write / os.replace happens
