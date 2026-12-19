@@ -447,6 +447,7 @@ unit。#42 硬體閘門仍適用於圖形安裝路徑（不適用於 `--uninstal
   <live-snapshot> store`）；若某個 install 週期擷取即時控制項失敗，會為該週期留下「即時擷取不可用」記錄，uninstall 只會回退還原持久化基準——絕不會套用
   install 已變更後的即時控制項，之後的 reinstall 也不能重新擷取。若即時快照與持久化基準都不存在，uninstall 會警告目前沒有原始 ALSA
   基準可重新套用，並讓即時混音器狀態保持不變直到重新開機/登入。
+  若沒有即時快照，且已驗證的舊備份是空檔、符號連結或目錄，解除安裝時只會嘗試還原磁碟上的原始項目，跳過混音器重套，回報復原未完成並繼續處理其他檔案。
 * **預設 sink pin**：install 在把 SSM4567 sink 釘選為預設輸出之前，會先擷取先前的**已設定（configured）** `wpctl` 預設政策——即
   install 變更任何項目之前持久化的 WirePlumber Audio/Sink 選擇（狀態與 node name，或成功觀察到的 unset
   未設定狀態）——而不是自動優先順序選擇所挑出的實際生效（effective）sink。若無法擷取已設定的預設值（例如 install 時沒有使用中的 PipeWire
@@ -457,7 +458,7 @@ uninstall 會還原 manifest 中已追蹤記錄的項目：
 * 系統的 WirePlumber/UCM 設定（與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
 * 上述正在呼叫的使用者（real user）被移除的舊版 WirePlumber 覆寫（install 確實移除時，依記錄的 owner 還原；若 install 無法移除，uninstall 會保留目前的檔案，而非以記錄的備份覆寫；見下方舊版覆寫限制）；
 * install 前的 ALSA 狀態：若有，優先重新套用 install 前擷取的即時混音器快照（但若該週期的即時擷取已記錄為不可用，則改用持久化基準，殘留的即時快照永遠不會被套用），否則套用持久化的 `/var/lib/alsa/asound.state` 基準（若 install 前該檔案不存在且未擷取到即時快照，則移除 `alsactl` 建立的檔案）；以及
-* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。正常的重啟標記是空目錄。若該處為檔案或符號連結，請由管理員檢查並移至別處，再以 root 身分於原處重建空目錄，然後重試 `--uninstall`。若已有 wpctl 快照，即使標記已清除，仍需該使用者登入後重試才能完成還原。重啟失敗或無法解析擁有者時會保留標記及該使用者的 wpctl 快照，延後還原其預設政策，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
+* 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。正常的重啟標記是空目錄。若該處為檔案、符號連結或非空目錄，請由管理員檢查並移至別處，再以 root 身分於原處重建空目錄，然後重試 `--uninstall`。若已有 wpctl 快照，即使標記已清除，仍需該使用者登入後重試才能完成還原。重啟失敗或無法解析擁有者時會保留標記及該使用者的 wpctl 快照，延後還原其預設政策，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
 
 限制與盡力而為的還原步驟：
 

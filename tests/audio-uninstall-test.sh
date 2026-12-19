@@ -561,6 +561,10 @@ cfg_strip_settings() {
         }'
 }
 if [ "${1:-}" = "status" ]; then
+    if [ "${2:-}" = "-n" ] && [ "${WPCTL_FAIL_NAMES:-0}" = 1 ]; then
+        cat "$SANDBOX/wpctl-status-n.txt"
+        exit 1
+    fi
     if [ -f "$cfg_file" ]; then
         if [ "${2:-}" = "-n" ] && [ -f "$SANDBOX/wpctl-status-n.txt" ]; then
             cfg_strip_settings < "$SANDBOX/wpctl-status-n.txt"
@@ -966,19 +970,28 @@ assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "successful retry 
 
 # Recovery diagnostics: malformed restart markers must not silently clear
 # the obligation or allow a policy change, even without a manifest.
-for marker_type in file symlink; do
+for marker_type in file symlink nonempty-directory; do
     reset_sandbox
     restart_marker="$BACKUP_BASE_DIR/audio-restart-alice.pending"
-    if [ "$marker_type" = file ]; then
-        printf 'unexpected\n' > "$restart_marker"
-    else
-        ln -s missing "$restart_marker"
-        printf '%s\n' configured alsa_output.test-analog-stereo > "$SIDECAR"
-    fi
+    case "$marker_type" in
+        file) printf 'unexpected\n' > "$restart_marker" ;;
+        symlink)
+            ln -s missing "$restart_marker"
+            printf '%s\n' configured alsa_output.test-analog-stereo > "$SIDECAR"
+            ;;
+        nonempty-directory)
+            mkdir "$restart_marker"
+            printf 'unexpected\n' > "$restart_marker/inspect-me"
+            printf '%s\n' configured alsa_output.test-analog-stereo > "$SIDECAR"
+            ;;
+    esac
     uninstall_audio > "$SANDBOX/invalid-marker.out" 2>&1
     assert_eq 1 "$?" "$marker_type marker: incomplete uninstall"
     assert_contains "recreate an empty marker directory" "$WARN_LOG" "$marker_type marker: manual recovery guidance"
     assert_eq alice "$(pending_override_owners)" "$marker_type marker: retained for inspection"
+    if [ "$marker_type" = nonempty-directory ]; then
+        assert_eq unexpected "$(cat "$restart_marker/inspect-me")" "nonempty marker contents are preserved"
+    fi
     assert_no_call "set-default" "$marker_type marker: no policy change"
     assert_no_call "systemctl --user restart" "$marker_type marker: no restart"
 done
@@ -3222,6 +3235,37 @@ wpctl_sink_entries "$novol_status" > "$SANDBOX/novol-entries.txt"
 assert_contains "$(printf '99\t%s' 'alsa_output.no-vol')" "$SANDBOX/novol-entries.txt" "T15 no-vol: sink entries right-trim trailing blanks when there is no [vol] bracket"
 assert_eq "99" "$(wpctl_unique_sink_id_for_name "$novol_status" "alsa_output.no-vol")" "T15 no-vol: exact trimmed name resolves to its id"
 
+bracket_status=$'Audio\n  Sinks:\n  31. blue[usb] [vol: 0.90]\n  32. blue [vol: 0.85]'
+assert_eq "31" "$(wpctl_unique_sink_id_for_name "$bracket_status" 'blue[usb]')" "T15 preserves brackets in sink names"
+assert_eq "32" "$(wpctl_unique_sink_id_for_name "$bracket_status" blue)" "T15 bracket suffix distinguishes sinks"
+if (
+    wpctl() {
+        printf 'Settings\n  Default Configured Devices:\n'
+        return 1
+    }
+    capture_wpctl_configured ""
+); then
+    fail "T15 failed status with partial output cannot establish unset policy"
+else
+    ok
+fi
+if (
+    sleep() { :; }
+    wpctl() {
+        printf 'Settings\n  Default Configured Devices:\n'
+        if [ -e "$SANDBOX/propagated" ]; then
+            printf '    Audio/Sink blue[usb]\n'
+        else
+            touch "$SANDBOX/propagated"
+        fi
+    }
+    wpctl_wait_configured "" $'configured\nblue[usb]'
+); then
+    ok
+else
+    fail "T15 verify policy after delayed settings propagation"
+fi
+
 # T15a: SSM-not-found (Sinks section exists, no SSM sink). Capture
 # succeeds and the sidecar is written at install top, then step 4
 # discards it: install rc=0, sidecar ABSENT, pin-skipped banner,
@@ -3284,6 +3328,16 @@ assert_contains "Removed the just-snapshotted wpctl default sidecar" "$INFO_LOG"
 if [ ! -e "$SIDECAR" ]; then ok; else fail "T15b restart-refused: just-created sidecar removed (no lingering restore trap)"; fi
 assert_contains "SSM4567 default sink was not pinned this run" "$WARN_LOG" "T15b restart-refused: pin-skipped banner present (now true)"
 assert_contains "SSM4567 default sink was not pinned this run (see warnings above); uninstall will not restore a previous default for this run." "$WARN_LOG" "T15b restart-refused: discarded-case banner text unchanged (exact)"
+
+# A failed node listing may still print convincing partial output.
+reset_sandbox
+printf 'S0\n' > "$ASOUND_STATE"
+write_wpctl_default_fixtures "41" "alsa_output.old-analog-stereo" "OldSink"
+export WPCTL_FAIL_NAMES=1
+DRY_RUN=0 install_audio > "$SANDBOX/t15-partial-names.out" 2>&1
+unset WPCTL_FAIL_NAMES
+assert_no_call "set-default" "T15 failed name listing cannot authorize a pin"
+assert_success test ! -e "$SIDECAR"
 
 # T15c: install pin failure (set-default fails): the pin WAS
 # attempted, and the just-created sidecar is discarded via the
@@ -5617,6 +5671,51 @@ if errors:
 print("ok")
 PY
 )" "install/uninstall wiring order for #48 snapshots"
+
+# Recorded ALSA originals can be restored as files without being mixer input.
+for original_kind in empty symlink directory; do
+    reset_sandbox
+    original="$BACKUP_BASE_DIR/original"
+    sibling="$WP_DST/50-avs-chell.conf"
+    case "$original_kind" in
+        empty) : > "$original" ;;
+        symlink) ln -s missing-target "$original" ;;
+        directory) mkdir "$original" ;;
+    esac
+    printf 'installed\n' > "$ASOUND_STATE"
+    printf 'installed\n' > "$sibling"
+    cat > "$MANIFEST_FILE" << JSON
+{"records":[
+    {"component":"audio","target":"$ASOUND_STATE","was_existing":true,"backup_path":"$original"},
+    {"component":"audio","target":"$sibling","was_existing":false}
+]}
+JSON
+    uninstall_audio > "$SANDBOX/recorded-$original_kind.out" 2>&1
+    assert_eq 1 "$?" "$original_kind recorded backup reports unavailable mixer replay"
+    assert_contains "file rollback only" "$WARN_LOG" "$original_kind backup warns about skipped replay"
+    assert_no_call "alsactl -I" "$original_kind backup is never passed to alsactl"
+    assert_success test ! -e "$sibling"
+    assert_success test ! -e "$ALSA_MARKER"
+    case "$original_kind" in
+        empty)
+            assert_success test -f "$ASOUND_STATE"
+            assert_success test ! -s "$ASOUND_STATE"
+            ;;
+        symlink) assert_eq missing-target "$(readlink "$ASOUND_STATE")" "original link restored" ;;
+        directory)
+            # A directory cannot atomically replace a regular file. The
+            # conflicting record survives while the sibling rolls back.
+            assert_eq 1 "$(manifest_count)" "directory conflict retains the ALSA record"
+            assert_success test -d "$original"
+            mv "$ASOUND_STATE" "$SANDBOX/conflicting-state"
+            uninstall_audio > "$SANDBOX/directory-retry.out" 2>&1
+            assert_eq 1 "$?" "directory retry still reports missing mixer replay"
+            assert_success test -d "$ASOUND_STATE"
+            assert_eq 0 "$(manifest_count)" "retry releases the directory record"
+            assert_no_call "alsactl -I" "directory retry skips mixer replay"
+            ;;
+    esac
+done
 
 echo ""
 echo "audio uninstall tests: $PASS passed, $FAIL failed"
