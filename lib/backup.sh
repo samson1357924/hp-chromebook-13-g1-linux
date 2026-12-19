@@ -324,7 +324,45 @@ def reject_non_object_records(data, mp, code):
             print(f'Error: corrupt install manifest {mp}: "records" entry is not a JSON object', file=sys.stderr)
             sys.exit(code)
 
-def load_for_write_or_exit(mp):
+# Lock the stable parent directory because atomic replace changes the file
+# inode. Each writer runs in a dedicated Python process. Keep its raw fd
+# open until exit, including across rollback side effects and both saves.
+# The standalone graphics writers use the same lock and timeout.
+def lock_manifest(mp, *, allow_missing_parent=False, probe=False):
+    import fcntl, time
+    try:
+        fd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    print(f"Error: timed out waiting for manifest lock on {mp}", file=sys.stderr)
+                    sys.exit(2 if probe else 1)
+                time.sleep(min(0.05, left))
+    except OSError as exc:
+        if allow_missing_parent and isinstance(exc, FileNotFoundError):
+            return False
+        if probe and isinstance(exc, PermissionError):
+            sys.exit(3)  # manifest_python retries via sudo -n
+        print(f"Error: cannot acquire manifest lock on {mp}: {exc}", file=sys.stderr)
+        sys.exit(2 if probe else 1)
+
+def load_for_first_wins_probe(mp, mode):
+    # Commit callers can return success from this snapshot without ever
+    # entering a writer. Wait out any rollback before trusting a baseline.
+    if mode == "commit" and not lock_manifest(mp, allow_missing_parent=True, probe=True):
+        sys.exit(1)
+    return load_or_exit(mp)
+
+def load_for_write_or_exit(mp, *, capture=False, allow_missing_parent=False):
+    if not capture and not lock_manifest(mp, allow_missing_parent=allow_missing_parent):
+        # Only noncreating operations may take this path. Never re-read an
+        # unlocked manifest if another installer creates its parent meanwhile.
+        return None
     # Writers must never open (let alone replace) a non-regular path: a
     # FIFO would hang and a directory would fail halfway through a write.
     # Only the container and global record object shape are validated here:
@@ -447,6 +485,87 @@ def components_owners(entry):
         return owners
     comp = entry.get("component")
     return [comp] if isinstance(comp, str) and comp else []
+
+def rollback_owners(rec, target_comp):
+    # Called after validating the legacy component. A malformed owner
+    # list is attributable only to the legacy component or "all".
+    problem = components_problem(rec)
+    owners = components_owners(rec)
+    attributed = target_comp == "all" or target_comp in owners
+    return owners, attributed, components_problem_message(problem) if problem else None
+
+def rollback_release_plan(data, target_comp, shared_wp_target, shared_modprobe_target):
+    # Freeze canonical aliases and evidence once for preview or execution.
+    pairs = {}
+    for path, pair in (
+            (shared_wp_target, ("audio", "power")),
+            (shared_modprobe_target, ("power", "graphics"))):
+        if path:
+            key = _target_key_safe(path)
+            if key is not None:
+                pairs[key] = pair
+
+    # Snapshot the entry lists before the services-first pass below mutates
+    # data["services"], so evidence reflects the manifest as rollback found
+    # it.
+    evidence_records = list(data.get("records", []))
+    evidence_services = list(data.get("services", []))
+    evidence_groups = list(data.get("groups", []))
+
+    def counterpart_evidence(counterpart, exclude_rec):
+        # Return a short basis string if counterpart owns any manifest entry
+        # other than exclude_rec (the shared record being rolled back), else
+        # None. Records are checked first, then services, then groups.
+        # Service entries whose legacy "component" is the requesting
+        # component are skipped: services are restored/dropped by that
+        # "component" field alone in this run, so such an entry (even if a
+        # "components" list on it names the counterpart) would be removed
+        # by the service pass for the requesting component and cannot support
+        # keeping the shared file for the counterpart. Records/groups are
+        # not selected that way, so they are not skipped.
+        for entry in evidence_records:
+            if entry is exclude_rec:
+                continue
+            if counterpart in components_owners(entry):
+                entry_target = entry.get("target")
+                return f"record {entry_target!r} owned by {counterpart}"
+        for entry in evidence_services:
+            if entry is exclude_rec:
+                continue
+            if isinstance(entry, dict) and entry.get("component") == target_comp:
+                continue
+            if counterpart in components_owners(entry):
+                service_name = entry.get("name")
+                return f"service {service_name!r} owned by {counterpart}"
+        for entry in evidence_groups:
+            if entry is exclude_rec:
+                continue
+            if counterpart in components_owners(entry):
+                group_name = entry.get("group")
+                group_user = entry.get("user")
+                return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
+        return None
+
+    def release_owners(rec, target, owners):
+        # Both callers reject duplicates, quarantined records and drift
+        # first. Never union owners across duplicate targets. A legacy
+        # singleton (components absent or []) belongs only to its recorded
+        # owner. Rolling back the counterpart first leaves this record and
+        # file alone, even if that rollback consumes its own evidence.
+        # Only a recorded-owner rollback infers a surviving co-owner from
+        # other entries. Installer reruns can register ownership explicitly.
+        if target_comp == "all":
+            return owners, [], None, None
+        pair = pairs.get(_target_key_safe(target))
+        if (pair and target_comp == rec["component"] and target_comp in pair
+                and ("components" not in rec or rec["components"] == [])):
+            counterpart = pair[1] if target_comp == pair[0] else pair[0]
+            evidence = counterpart_evidence(counterpart, rec)
+            if evidence is not None:
+                return [target_comp, counterpart], [counterpart], counterpart, evidence
+        return owners, [owner for owner in owners if owner != target_comp], None, None
+
+    return release_owners
 
 def validate_records_components_global(data, mp, code):
     validate_users(data, mp, code, groups=True)
@@ -1852,8 +1971,7 @@ register_dependency_if_tracked() {
     # record vanishes in between, and corruption appearing in the window
     # misreported as rc=3 — and logs a misleading "Reinstall: keeping
     # original backup" INFO that does not apply to this path.
-    # Residual race: concurrent writers can still overwrite between read
-    # and os.replace (pre-existing; flock is a follow-up).
+    # The writer rechecks the record under the manifest lock.
     local add_rc=0
     manifest_add_entry "$target" "$component" "" "" "0" "" "1" || add_rc=$?
     if [ "$add_rc" -eq 0 ]; then
@@ -2095,7 +2213,7 @@ manifest_service_record_state() {
     fi
     manifest_python "$_MANIFEST_PY_HELPERS"'
 mp, name, comp = sys.argv[1:4]
-data = load_or_exit(mp)
+data = load_for_first_wins_probe(mp, sys.argv[4])
 # Global non-object record rejection: the manifest cannot be trusted, so a
 # presence query must refuse before a writer is reached or a live systemctl
 # query runs (matches the other readers rc2 policy).
@@ -2113,7 +2231,7 @@ if valid_matches > 1:
     # caller treat duplicate valid records as "the first one wins".
     sys.exit(2)
 sys.exit(state)
-' "$MANIFEST_FILE" "$1" "$2" || rc=$?
+' "$MANIFEST_FILE" "$1" "$2" "${3:-read}" || rc=$?
     # Normalize like manifest_group_recorded: a python rc3 here means the
     # sudo -n retry could not read the manifest either, which callers must
     # see as the documented untrusted 2, never as a bare 3.
@@ -2267,9 +2385,13 @@ manifest_add_service() {
             ;;
     esac
     [ "${DRY_RUN:-0}" = "1" ] && {
-        log_dryrun "Would record service state: $1"
+        log_dryrun "Would record service state: ${1:-}"
         return 0
     }
+    if [ -z "${1:-}" ] || [ -z "${2:-}" ]; then
+        log_error "manifest_add_service requires a unit and component."
+        return 4
+    fi
     # Ordinary commits reuse an existing baseline. EC and capture mode
     # require live observations even on reinstall, since the caller will
     # deploy files. Deduplication still preserves the first saved baseline.
@@ -2277,12 +2399,12 @@ manifest_add_service() {
         log_error "Install manifest for $1 is corrupt/unreadable; refusing to record service state."
         return 1
     fi
-    local rec_rc=0
-    manifest_service_record_state "$1" "$2" || rec_rc=$?
     if [ "$mode" = capture ] || [ "$2" = ec ]; then
         _manifest_capture_system_service "$1" "$2" "$mode"
         return $?
     fi
+    local rec_rc=0
+    manifest_service_record_state "$1" "$2" commit || rec_rc=$?
     if [ "$rec_rc" -eq 0 ]; then
         log_info "Service state already recorded for $1; keeping the first record."
         return 0
@@ -2418,7 +2540,7 @@ mp, name, comp, enabled, active, enabled_state, mode, exact = sys.argv[1:9]
 if enabled_state and not re.fullmatch(r"[A-Za-z0-9-]+", enabled_state):
     print(f"Error: invalid enabled_state {enabled_state!r} for service record of {name}", file=sys.stderr)
     sys.exit(1)
-data = load_for_write_or_exit(mp)
+data = load_for_write_or_exit(mp, capture=mode == "capture")
 validate_records_components_global(data, mp, 1)
 data.setdefault("services", [])
 existing = checked_service(data, name, comp, "")
@@ -2474,17 +2596,20 @@ manifest_add_service_user() {
     # deployed alongside the service (e.g. helper script). When set,
     # stored as required_targets in the service record so rollback
     # refuses to remove the dependency while this service is pending.
-    local unit="$1" component="$2" user="$3" mode="${4:-commit}" required_target="${5:-}"
+    local unit="${1:-}" component="${2:-}" user="${3:-}" mode="${4:-commit}" required_target="${5:-}"
     if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         log_error "Invalid user '$user' for user service record of $unit; refusing to record it."
+        [ -n "$user" ] || return 4
         return 1
     fi
     if ! [[ "$unit" =~ ^[A-Za-z0-9_.@:-]+$ ]] || [[ "$unit" == -* ]]; then
         log_error "Invalid unit '$unit' for user service record (component $component, user $user); refusing to record it."
+        [ -n "$unit" ] || return 4
         return 1
     fi
     if ! [[ "$component" =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ ]]; then
         log_error "Invalid component '$component' for user service record of $unit (user $user); refusing to record it."
+        [ -n "$component" ] || return 4
         return 1
     fi
     if [ -n "$required_target" ]; then
@@ -2784,7 +2909,7 @@ if required_target:
     if not required_target.startswith("/"):
         print(f"Error: invalid required_target {required_target!r} for service record of {name} (user {user}): must be an absolute path", file=sys.stderr)
         sys.exit(1)
-data = load_for_write_or_exit(mp)
+data = load_for_write_or_exit(mp, capture=mode == "capture")
 validate_records_components_global(data, mp, 1)
 data.setdefault("services", [])
 existing = checked_service(data, name, comp, user)
@@ -2859,11 +2984,15 @@ manifest_add_group() {
     # them (snapshot it before usermod), so uninstall only removes
     # memberships we created. First record wins: a reinstall must not
     # overwrite the membership state captured at the original install.
-    [ -z "$2" ] || [ "$2" = "root" ] && return 0
+    [ -z "${2:-}" ] || [ "$2" = "root" ] && return 0
     [ "${DRY_RUN:-0}" = "1" ] && {
-        log_dryrun "Would record group: $2@$1"
+        log_dryrun "Would record group: ${2:-}@${1:-}"
         return 0
     }
+    if [ -z "${1:-}" ] || [ -z "${3:-}" ]; then
+        log_error "manifest_add_group requires a group and component."
+        return 4
+    fi
     # ${4:-} (not ${4:-0}): an omitted override must still snapshot, or the
     # caller's pre-add membership check is dead.
     local was_member="${4:-}"
@@ -2879,7 +3008,7 @@ manifest_add_group() {
         return 1
     fi
     local rec_rc=0
-    manifest_group_recorded "$1" "$2" "$3" || rec_rc=$?
+    manifest_group_recorded "$1" "$2" "$3" commit || rec_rc=$?
     if [ "$rec_rc" -eq 0 ]; then
         return 0
     fi
@@ -2954,7 +3083,7 @@ manifest_group_recorded() {
     fi
     manifest_python "$_MANIFEST_PY_HELPERS"'
 mp, group, user, comp = sys.argv[1:5]
-data = load_or_exit(mp)
+data = load_for_first_wins_probe(mp, sys.argv[5])
 # Global non-object record rejection (see manifest_service_record_state):
 # refuse an untrustworthy manifest before a writer or live query.
 reject_non_object_records(data, mp, 2)
@@ -2967,7 +3096,7 @@ for g in data.get("groups", []):
 if valid_matches > 1:
     sys.exit(2)
 sys.exit(0 if valid_matches else 1)
-' "$MANIFEST_FILE" "$1" "$2" "$3" || rc=$?
+' "$MANIFEST_FILE" "$1" "$2" "$3" "${4:-read}" || rc=$?
     case "$rc" in
         0 | 1) return "$rc" ;;
         *) return 2 ;;
@@ -2979,8 +3108,12 @@ manifest_remove_group_record() {
     # the system (no gpasswd). Used to undo a just-written record when the
     # membership change it described failed, and by the uninstall cleanup.
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would remove group record: $2@$1 ($3)"
+        log_dryrun "Would remove group record: ${2:-}@${1:-} (${3:-})"
         return 0
+    fi
+    if [ -z "${1:-}" ] || [ -z "${2:-}" ] || [ -z "${3:-}" ]; then
+        log_error "manifest_remove_group_record requires a group, user and component."
+        return 4
     fi
     if ! command -v python3 > /dev/null 2>&1; then
         log_warn "python3 not found; cannot remove group record for $2@$1."
@@ -3023,10 +3156,14 @@ remove_group_membership() {
     # Call AFTER rollback_component (so udev rules are gone and the
     # reference check is accurate).
     local strict="${4:-1}"
-    [ -z "$2" ] || [ "$2" = "root" ] && return 0
+    [ -z "${2:-}" ] || [ "$2" = "root" ] && return 0
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would evaluate group membership removal: $2@$1"
+        log_dryrun "Would evaluate group membership removal: ${2:-}@${1:-}"
         return 0
+    fi
+    if [ -z "${1:-}" ] || [ -z "${3:-}" ]; then
+        log_error "remove_group_membership requires a group and component."
+        return 4
     fi
     local absent_rc=0
     manifest_path_absent || absent_rc=$?
@@ -3680,6 +3817,10 @@ manifest_add_entry() {
     # present) and refuses rc=1 byte-preserving on malformed input.
     # Dry-run validates the same metadata. Legacy four-argument refresh
     # preserves existing ancestors when the caller omits metadata.]
+    if [ -z "${1:-}" ] || [ -z "${2:-}" ] || [ "$#" -lt 3 ]; then
+        log_error "manifest_add_entry requires a target, component and was_existing argument."
+        return 4
+    fi
     local target="$1"
     local component="$2"
     local was_existing="$3" # 1 = yes, 0 = created new
@@ -4138,7 +4279,9 @@ print("set" if rec and comp in components_owners(rec) and rec.get("removed") is 
     local py_rc=0
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, target, comp, removed = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "true"
-data = load_for_write_or_exit(mp)
+data = load_for_write_or_exit(mp, allow_missing_parent=True)
+if data is None:
+    sys.exit(0)
 rec = checked_target(data, mp, target, 1)
 if rec is not None and comp in components_owners(rec) and rec.get("removed") is not removed:
     rec["removed"] = removed
@@ -4168,7 +4311,9 @@ manifest_clear_deploy_pending() {
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, comp, user, svc_name, t1, t2 = sys.argv[1:7]
 targets = [t for t in (t1, t2) if t]
-data = load_for_write_or_exit(mp)
+data = load_for_write_or_exit(mp, allow_missing_parent=True)
+if data is None:
+    data = dict()
 validate_records_components_global(data, mp, 1)
 changed = False
 errors = []
@@ -4488,54 +4633,7 @@ def record_is_duplicate(rec_index):
 # attribution/partial-rollback policy as the real rollback loops; clones of
 # mixed fixtures pin preview claims against the real partial result.
 
-# Keep in sync with the real rollback copies of entry_owners/
-# counterpart_evidence/rec_owners below (evidence snapshot holds the
-# originals; the preview never mutates them).
-def entry_owners(entry):
-    return components_owners(entry)
-
-evidence_records = list(records)
-evidence_services = list(services)
-evidence_groups = list(groups)
-
-def counterpart_evidence(counterpart, exclude_rec, requesting_component):
-    for entry in evidence_records:
-        if entry is exclude_rec:
-            continue
-        if counterpart in entry_owners(entry):
-            entry_target = entry.get("target")
-            return f"record {entry_target!r} owned by {counterpart}"
-    for entry in evidence_services:
-        if entry is exclude_rec:
-            continue
-        if isinstance(entry, dict) and entry.get("component") == requesting_component:
-            continue
-        if counterpart in entry_owners(entry):
-            service_name = entry.get("name")
-            return f"service {service_name!r} owned by {counterpart}"
-    for entry in evidence_groups:
-        if entry is exclude_rec:
-            continue
-        if counterpart in entry_owners(entry):
-            group_name = entry.get("group")
-            group_user = entry.get("user")
-            return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
-    return None
-
-SHARED_TARGET_PAIRS = {}
-for _shared_target, _shared_pair in (
-        (shared_wp_target, ("audio", "power")),
-        (shared_modprobe_target, ("power", "graphics"))):
-    if _shared_target:
-        _shared_key = _target_key_safe(_shared_target)
-        if _shared_key is not None:
-            SHARED_TARGET_PAIRS[_shared_key] = _shared_pair
-
-def rec_owners(rec):
-    problem = components_problem(rec)
-    if problem is not None:
-        return None, components_problem_message(problem)
-    return components_owners(rec), None
+release_owners = rollback_release_plan(data, target_comp, shared_wp_target, shared_modprobe_target)
 
 safe_target_comp = safe_label(target_comp)
 
@@ -4607,15 +4705,13 @@ for rec_index, rec in enumerate(records):
         if not isinstance(comp, str) or not comp:
             print(f"Dry-run rollback preview: malformed record {rec!r} (component is not a non-empty string) would fail a real rollback for every component and be kept; services may already have been restored before the failure and valid sibling records may still be processed and persisted (partial rollback).")
             continue
-        owners_list, owners_problem = rec_owners(rec)
+        owners_list, attributed, owners_problem = rollback_owners(rec, target_comp)
         if owners_problem is not None:
-            attributed = target_comp == "all" or comp == target_comp
             if attributed:
                 print(f"Dry-run rollback preview: malformed record {rec!r} ({owners_problem}) attributed to {safe_target_comp}: a real rollback would fail this record and keep it; services may already have been restored before the failure and valid sibling records may still be restored/released and persisted (partial rollback).")
             else:
                 print(f"Dry-run rollback preview: malformed record {rec!r} ({owners_problem}) is not attributed to {safe_target_comp}: a real rollback would keep it untouched and it would not fail the {safe_target_comp} rollback.")
             continue
-        attributed = target_comp == "all" or target_comp in owners_list
         problem = record_problem(rec)
         if not attributed:
             if problem is not None:
@@ -4643,25 +4739,8 @@ for rec_index, rec in enumerate(records):
         # Match the real rollback, which normalizes trailing slashes before
         # filesystem checks/messages.
         target = normalized_target
-        materialized_counterpart = None
-        materialized_evidence = None
-        target_key = _target_key_safe(target)
-        if (target_comp != "all"
-                and target_key in SHARED_TARGET_PAIRS
-                and ("components" not in rec or rec.get("components") == [])
-                and target_comp == comp):
-            pair = SHARED_TARGET_PAIRS[target_key]
-            if comp in pair:
-                counterpart = pair[1] if comp == pair[0] else pair[0]
-                evidence = counterpart_evidence(counterpart, rec, target_comp)
-                if evidence is not None:
-                    materialized_counterpart = counterpart
-                    materialized_evidence = evidence
-                    owners_list = [comp, counterpart]
-        if target_comp == "all":
-            remaining_owners = []
-        else:
-            remaining_owners = [owner for owner in owners_list if owner != target_comp]
+        owners_list, remaining_owners, materialized_counterpart, materialized_evidence = release_owners(
+            rec, target, owners_list)
         real = _target_key(target)
         rec_user_value = rec.get("user") or None
         if rec_user_value:
@@ -5658,6 +5737,8 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
 # Full structural validation; a corrupt/unreadable manifest aborts loudly
 # and preserves the file byte-for-byte (no tmp write / os.replace happens
 # on this path). A manifest that vanished meanwhile is a no-op.
+if not lock_manifest(manifest_path, allow_missing_parent=True):
+    sys.exit(0)
 data, kind, detail = load_manifest(manifest_path)
 if kind == "absent":
     sys.exit(0)
@@ -5778,72 +5859,7 @@ dup_services = _dup_keys(
     and isinstance(s.get("component"), str) and s["component"]
     and isinstance(s.get("name"), str) and s["name"] else None)
 
-# Known shared targets and their owner pairs (threaded in as argv from the
-# exported CHELL_SHARED_* constants): the WirePlumber suspend drop-in is
-# deployed by audio and power, the modprobe tuning file by power and
-# graphics. Keys are canonicalized for lookup so alias spellings of a
-# shared target match; empty/unusable constants skip the pair.
-SHARED_TARGET_PAIRS = {}
-for _shared_target, _shared_pair in (
-        (shared_wp_target, ("audio", "power")),
-        (shared_modprobe_target, ("power", "graphics"))):
-    if _shared_target:
-        _shared_key = _target_key_safe(_shared_target)
-        if _shared_key is not None:
-            SHARED_TARGET_PAIRS[_shared_key] = _shared_pair
-
-
-def entry_owners(entry):
-    # Owners of any manifest entry (record, service, or group): a
-    # non-empty valid "components" list wins only when its first owner
-    # matches the legacy "component" field; otherwise (absent, empty,
-    # malformed, or contradictory "components") fall back to the legacy
-    # "component" field when it is a non-empty string. Never raises on
-    # malformed entries, so evidence attribution cannot crash rollback.
-    return components_owners(entry)
-
-
-# Snapshot the entry lists before the services-first pass below mutates
-# data["services"], so evidence reflects the manifest as rollback found
-# it.
-evidence_records = list(data.get("records", []))
-evidence_services = list(data.get("services", []))
-evidence_groups = list(data.get("groups", []))
-
-
-def counterpart_evidence(counterpart, exclude_rec, requesting_component):
-    # Return a short basis string if counterpart owns any manifest entry
-    # other than exclude_rec (the shared record being rolled back), else
-    # None. Records are checked first, then services, then groups.
-    # Service entries whose legacy "component" is the requesting
-    # component are skipped: services are restored/dropped by that
-    # "component" field alone in this run, so such an entry (even if a
-    # "components" list on it names the counterpart) would be removed
-    # by the service pass for the requesting component and cannot support
-    # keeping the shared file for the counterpart. Records/groups are
-    # not selected that way, so they are not skipped.
-    for entry in evidence_records:
-        if entry is exclude_rec:
-            continue
-        if counterpart in entry_owners(entry):
-            entry_target = entry.get("target")
-            return f"record {entry_target!r} owned by {counterpart}"
-    for entry in evidence_services:
-        if entry is exclude_rec:
-            continue
-        if isinstance(entry, dict) and entry.get("component") == requesting_component:
-            continue
-        if counterpart in entry_owners(entry):
-            service_name = entry.get("name")
-            return f"service {service_name!r} owned by {counterpart}"
-    for entry in evidence_groups:
-        if entry is exclude_rec:
-            continue
-        if counterpart in entry_owners(entry):
-            group_name = entry.get("group")
-            group_user = entry.get("user")
-            return f"group {group_name!r} user {group_user!r} owned by {counterpart}"
-    return None
+release_owners = rollback_release_plan(data, target_comp, shared_wp_target, shared_modprobe_target)
 
 # Service state is restored in two phases around the file records: teardown
 # (disable/stop) BEFORE files are touched, restore (enable/start) AFTER them
@@ -6446,18 +6462,17 @@ for rec_index, rec in enumerate(records):
     # trusted for ownership: an attributed record (legacy component or
     # "all") is an isolated failure kept for retry, while an unattributed
     # one is left untouched without failing the run.
-    owner_problem = components_problem(rec)
+    owners, attributed, owner_problem = rollback_owners(rec, target_comp)
     if owner_problem is not None:
-        if target_comp == "all" or comp == target_comp:
-            print(f"  [FAILED] malformed record ({components_problem_message(owner_problem)}): {rec!r}", file=sys.stderr)
+        if attributed:
+            print(f"  [FAILED] malformed record ({owner_problem}): {rec!r}", file=sys.stderr)
             remaining_records.append(rec)
             failures += 1
             attributable_failures += 1
         else:
             remaining_records.append(rec)
         continue
-    owners = components_owners(rec)
-    if target_comp != "all" and target_comp not in owners:
+    if not attributed:
         remaining_records.append(rec)
         continue
 
@@ -6584,36 +6599,8 @@ for rec_index, rec in enumerate(records):
         if os.path.basename(target) in (".", ".."):
             raise ValueError(f"malformed record (target final component is {os.path.basename(target)!r}): {rec!r}")
         was_existing = rec["was_existing"]
-        # Lazy reconciliation for legacy shared records: a known shared
-        # target whose record is legacy ("components" absent or an empty
-        # list), rolled back by its sole legacy owner, would be
-        # destructively removed below. If the counterpart component has
-        # other manifest evidence of being installed, materialize it as
-        # co-owner first so the release path below keeps the file and
-        # persists the record with components=[counterpart]. New-format
-        # records, "all" rollbacks, non-owner rollbacks, and legacy
-        # records with no counterpart evidence never materialize. This
-        # only adjusts the local owners list: rec itself (and its
-        # baseline fields) is untouched until the release copy below.
-        materialized_counterpart = None
-        materialized_evidence = None
-        target_key = _target_key_safe(target)
-        if (target_comp != "all"
-                and target_key in SHARED_TARGET_PAIRS
-                and ("components" not in rec or rec.get("components") == [])
-                and target_comp == comp):
-            pair = SHARED_TARGET_PAIRS[target_key]
-            if comp in pair:
-                counterpart = pair[1] if comp == pair[0] else pair[0]
-                evidence = counterpart_evidence(counterpart, rec, target_comp)
-                if evidence is not None:
-                    materialized_counterpart = counterpart
-                    materialized_evidence = evidence
-                    owners = [comp, counterpart]
-        if target_comp == "all":
-            remaining_owners = []
-        else:
-            remaining_owners = [owner for owner in owners if owner != target_comp]
+        owners, remaining_owners, materialized_counterpart, materialized_evidence = release_owners(
+            rec, target, owners)
         real = _target_key(target)
         # Per-record scope: a user record is judged against its OWN
         # canonical user home; system records keep the allowed-prefix

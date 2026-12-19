@@ -486,6 +486,31 @@ PYEOF
     return "$capture_rc"
 }
 
+# Standalone and older installations may lack the backup library helper.
+# Match lib/backup.sh by locking the parent directory until Python exits,
+# before even reading the ownership and mode for the replacement.
+read -r -d '' _GRAPHICS_MANIFEST_LOCK_PY << 'PY' || true
+import os, sys
+def lock_manifest(mp):
+    import fcntl, time
+    try:
+        fd = os.open(os.path.dirname(mp) or ".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    sys.exit(f"Error: timed out waiting for manifest lock on {mp}")
+                time.sleep(min(0.05, left))
+    except OSError as exc:
+        sys.exit(f"Error: cannot acquire manifest lock on {mp}: {exc}")
+
+lock_manifest(sys.argv[1])
+PY
+
 # Reinsert (append-if-absent) the graphics service record for
 # chell-cdclk-fix.service with the given enabled/active values
 # (#60 P1 Stage 3). Rollback consumes the manifest service record,
@@ -513,12 +538,13 @@ graphics_reinsert_service_record() {
         return 1
     fi
     local -a py_runner=(python3)
-    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ]; then
+    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ] || [ ! -r "$(dirname "$manifest_file")" ]; then
         py_runner=(sudo python3)
     fi
     local reinsert_rc=0
-    "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << 'PYEOF' || reinsert_rc=$?
-import json, os, stat, sys
+    "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << PYEOF || reinsert_rc=$?
+${_GRAPHICS_MANIFEST_LOCK_PY}
+import json, stat
 
 mp, enabled, active = sys.argv[1:4]
 try:
@@ -593,12 +619,13 @@ graphics_upsert_service_record() {
         return 1
     fi
     local -a py_runner=(python3)
-    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ]; then
+    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ] || [ ! -r "$(dirname "$manifest_file")" ]; then
         py_runner=(sudo python3)
     fi
     local upsert_rc=0
-    "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << 'PYEOF' || upsert_rc=$?
-import json, os, stat, sys
+    "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << PYEOF || upsert_rc=$?
+${_GRAPHICS_MANIFEST_LOCK_PY}
+import json, stat
 
 mp, enabled, active = sys.argv[1:4]
 try:
@@ -769,12 +796,13 @@ graphics_remove_service_record() {
         return 1
     fi
     local -a py_runner=(python3)
-    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ]; then
+    if [ ! -w "$manifest_file" ] || [ ! -w "$(dirname "$manifest_file")" ] || [ ! -r "$(dirname "$manifest_file")" ]; then
         py_runner=(sudo python3)
     fi
     local remove_rc=0
-    "${py_runner[@]}" - "$manifest_file" << 'PYEOF' || remove_rc=$?
-import json, os, stat, sys
+    "${py_runner[@]}" - "$manifest_file" << PYEOF || remove_rc=$?
+${_GRAPHICS_MANIFEST_LOCK_PY}
+import json, stat
 
 mp = sys.argv[1]
 try:
