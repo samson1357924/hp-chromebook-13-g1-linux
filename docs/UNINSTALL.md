@@ -874,10 +874,14 @@ need to reapply `setxkbmap` after restarting keyd.
 by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
 
 !!! note
-    **State after uninstall**: when `/usr/local/bin/c640-ec-control` is still
-    present, uninstall runs `battery-full` (standard 100% full charging) and
-    `fan-auto` (automatic fan control) on a best-effort basis — `fan-auto`
-    additionally requires `ectool`. Verify afterwards with
+    EC uninstall restores tracked keyboard idle files and user service state.
+    It leaves untracked keyboard files and fan settings alone. If rollback
+    skips an EC file outside the allowed paths, uninstall reports failure and
+    keeps its record. Check the reported path and any symlinks before retrying
+    `./ec/install-ec.sh --uninstall`. For a tracked
+    battery unit that is enabled, active or in an unknown state, it attempts
+    `battery-full` if the tool is available and disables the service before
+    rollback. Verify afterwards with
     `./scripts/c640-ec-control.sh status` (the installed copy may have been
     removed). The `plugdev` group itself is not removed
     (other components or distro packages may still need it) — only the
@@ -887,3 +891,28 @@ by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
     `/etc/udev/rules.d/` still references `GROUP="plugdev"`. `/dev/cros_ec`
     keeps its `0660` permissions until the device is replugged or the system
     reboots.
+
+### Recovering an interrupted keyboard idle installation
+
+The opt-in service requires a username matching `^[a-z_][a-z0-9_-]*$` and a
+home directory whose final name matches that username. Log in as the same
+user and check that the user systemd manager is available.
+
+A file marked `deploy_pending` has an unconfirmed deployment. Uninstall
+keeps the record if the file existed before installation or a new target
+still exists. Retrying uninstall alone cannot resolve this. Check the target
+and original backup, save local edits, fix the reported error, then rerun
+`./ec/install-ec.sh --enable-kbd-follow-idle` with the same options before
+retrying `./ec/install-ec.sh --uninstall`.
+
+For manual recovery, stop concurrent installers and copy the manifest and
+backups first. Only remove `deploy_pending` from matching records after
+verifying each deployed file against the installer version, confirming
+any original backup is intact and checking the service belongs to that
+user and unit. Preserve all baseline fields. If unsure, keep the markers.
+
+Older untracked units are backed up as existing files. Uninstall may
+restore an enabled `kbd-backlight-follow-idle.service` while removing
+a newly installed helper. Check `systemctl --user cat kbd-backlight-follow-idle.service`
+and its `ExecStart` path. If the helper is missing, restore it or run
+`systemctl --user disable --now kbd-backlight-follow-idle.service`.

@@ -2349,6 +2349,10 @@ jobs:
           bash tests/rollback-test.sh
           bash tests/audio-rollback-container.sh
 
+      - name: Run EC Rollback Sandbox Tests
+        if: ${{ !cancelled() }}
+        run: bash tests/ec-rollback-container.sh
+
   rollback-tests-py311:
     name: Backup / Rollback Sandbox Tests (Python 3.11 Required)
     runs-on: ubuntu-latest
@@ -2392,3 +2396,7 @@ jobs:
           chmod +x /usr/local/bin/systemctl
           bash tests/rollback-test.sh
           bash tests/audio-rollback-container.sh
+
+      - name: Run EC Rollback Sandbox Tests
+        if: ${{ !cancelled() }}
+        run: bash tests/ec-rollback-container.sh

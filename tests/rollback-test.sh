@@ -379,10 +379,10 @@ EOF
 
 install_manifest_replace_guard() {
     # $1=sandbox: python3 stub running the real interpreter under an
-    # os.replace guard. Manifest replaces (the "-c" argv[1] path, matched
+    # os.replace guard. Manifest replaces (the "-c" or "-" argv[1] path, matched
     # exactly plus the install-manifest.json suffix fallback) are counted
     # per process and logged to FAIL_GUARD_LOG with an "engaged" marker
-    # for the rollback "-c" invocation; the Nth raises OSError(EIO) when
+    # for the rollback invocation; the Nth raises OSError(EIO) when
     # FAIL_MANIFEST_REPLACE_N is set (0/absent = never). Restore replaces
     # pass through untouched. The sudo shim keeps the stub on PATH.
     local real_python
@@ -401,9 +401,11 @@ import sys
 
 _manifest = os.environ.get("FAIL_GUARD_MANIFEST", "")
 _args = sys.argv[1:]
-_is_c = bool(_args) and _args[0] == "-c" and len(_args) > 2
-if _is_c and _args[2].endswith("install-manifest.json"):
-    _manifest = _args[2]
+_is_c = len(_args) > 1 and _args[0] == "-c"
+_is_stdin = len(_args) > 1 and _args[0] == "-" and _args[1].endswith("install-manifest.json")
+_script_args = _args[2:] if _is_c else _args[1:] if _is_stdin else []
+if _script_args and _script_args[0].endswith("install-manifest.json"):
+    _manifest = _script_args[0]
 _log = os.environ.get("FAIL_GUARD_LOG", "")
 try:
     _fail_n = int(os.environ.get("FAIL_MANIFEST_REPLACE_N", "0") or "0")
@@ -444,11 +446,13 @@ def _guarded_replace(src, dst, *args, **kwargs):
 
 
 os.replace = _guarded_replace
-if _is_c and _args[2].endswith("install-manifest.json"):
-    _log_line("engaged manifest=%s" % _args[2])
-if _args and _args[0] == "-c" and len(_args) > 1:
-    sys.argv = ["-c"] + _args[2:]
-    exec(compile(_args[1], "<string>", "exec"), {"__name__": "__main__"})
+if _script_args and _script_args[0] == _manifest:
+    _log_line("engaged manifest=%s" % _manifest)
+if _is_c or _is_stdin:
+    sys.argv = [_args[0]] + _script_args
+    source = _args[1] if _is_c else sys.stdin.read()
+    filename = "<string>" if _is_c else "<stdin>"
+    exec(compile(source, filename, "exec"), {"__name__": "__main__"})
 else:
     os.execv(sys.executable, [sys.executable] + _args)
 PYEOF
@@ -3807,6 +3811,7 @@ test_ec_uninstall_preflight() {
     run_ec_uninstall() {
         run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
             export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log" SUDO_USER=testuser \
+                CROS_BATTERY_LIMIT_UNIT_FILE="$2/c640-battery-limit.service" \
                 CROS_EC_CONTROL_BIN="$2/ec-control" CROS_EC_LIB_DIR="$2/ec-lib" \
                 CROS_EC_KBD_FOLLOW_SCRIPT="$2/kbd-follow-idle.sh" \
             CROS_EC_ETOOL_BIN="$2/ectool" CROS_EC_UDEV_RULE="$2/udev/60-cros-ec.rules" \
@@ -3866,7 +3871,11 @@ EOF
     assert_eq "" "$(cat "$sandbox/calls.log")" "no side-effect command runs for an unreadable manifest"
     assert_contains "Unreadable install manifest" "$(cat "$sandbox/out.txt")" "permission problem is reported distinctly"
 
-    # positive signal: a valid manifest continues (the EC stub is reached)
+    # A valid manifest with a tracked, enabled legacy battery unit
+    # reaches the EC stub. No untracked hardware is reset.
+    printf '{"records":[{"target":"%s","component":"ec","was_existing":false}],"services":[],"groups":[]}\n' \
+        "$sandbox/c640-battery-limit.service" > "$sandbox/manifest/install-manifest.json"
+    echo TRACKED > "$sandbox/c640-battery-limit.service"
     rm -f "$sandbox/stub/python3"
     install_sudo_shim "$sandbox"
     : > "$sandbox/calls.log"
@@ -3922,21 +3931,14 @@ EOF
         echo "$rc" > "$sb/rc"
     ')"
     assert_eq "0" "$(cat "$sandbox/rc")" "EC uninstall happy path succeeds"
-    assert_contains "ec-control battery-full" "$(cat "$sandbox/calls.log")" "hardware state restored through the injected binary"
-    assert_contains "ec-control fan-auto" "$(cat "$sandbox/calls.log")" "fan restored through the injected binary"
+    assert_not_contains "ec-control battery-full" "$(cat "$sandbox/calls.log")" "untracked battery is untouched"
+    assert_not_contains "ec-control fan-auto" "$(cat "$sandbox/calls.log")" "untracked fan is untouched"
+    assert_not_contains "systemctl --user" "$(cat "$sandbox/calls.log")" "untracked user service is untouched"
     assert_contains "-d testuser plugdev" "$(cat "$sandbox/calls.log")" "group membership removed through the stub"
     assert_eq "0" "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("groups", [])))' "$manifest")" "group record dropped after cleanup"
     assert_contains "daemon-reload" "$(cat "$sandbox/calls.log")" "daemon-reload runs after cleanup"
-    if [ -e "$sandbox/home/.config/systemd/user/kbd-backlight-follow-idle.service" ]; then
-        fail "user unit must be removed"
-    else
-        ok
-    fi
-    if [ -e "$sandbox/kbd-follow-idle.sh" ]; then
-        fail "kbd follow script must be removed"
-    else
-        ok
-    fi
+    assert_eq "user unit" "$(cat "$sandbox/home/.config/systemd/user/kbd-backlight-follow-idle.service")" "untracked user unit is preserved"
+    assert_eq "kbd script" "$(cat "$sandbox/kbd-follow-idle.sh")" "untracked keyboard helper is preserved"
 }
 
 # ---------------------------------------------------------------------------
@@ -6459,7 +6461,7 @@ test_ec_battery_capture_gates_enable() {
             set --
             source "$repo/ec/install-ec.sh"
             rc=0
-            enable_battery_service 90 || rc=$?
+            (enable_battery_service 90) || rc=$?
             echo "$rc" > "$sb/rc"
         '
     }
@@ -6483,7 +6485,7 @@ test_ec_battery_capture_gates_enable() {
     else
         ok
     fi
-    assert_contains "will NOT be enabled" "$(cat "$sandbox/out.txt")" "failed capture is reported"
+    assert_contains "Battery service state capture failed" "$(cat "$sandbox/out.txt")" "failed capture is reported"
 
     # known state: capture ok -> enable runs
     setup_ec_battery_sandbox
@@ -15434,7 +15436,7 @@ while [ $# -gt 0 ]; do
 done
 if [ "${1:-}" = "python3" ]; then
     case "$*" in
-        *'data["services"].append'*)
+        *'data["services"].append({'*)
             exit 0
             ;;
     esac
