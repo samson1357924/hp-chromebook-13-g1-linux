@@ -444,12 +444,17 @@ if [ -e "$ISOLATED_ROOT/lib" ]; then
     exit 1
 fi
 
+# Redirect the installed-library candidate in fixture copies only, keeping
+# the zero-library case independent of EC libraries on the test host.
+sed -i 's|/usr/local/lib/c640-ec|$ROOT_DIR/no-installed-ec|g' "$ISOLATED_BIN"
+
 # Copy with a custom logger (defines every log_* plus the loaded guard)
 # but no syscheck/backup: fallback loggers must NOT override it.
 CUSTOM_ROOT="$SANDBOX/custom-logger"
 CUSTOM_BIN="$CUSTOM_ROOT/bin/fix-graphics.sh"
 mkdir -p "$CUSTOM_ROOT/bin" "$CUSTOM_ROOT/lib"
 cp "$GRAPHICS_SCRIPT" "$CUSTOM_BIN"
+sed -i 's|/usr/local/lib/c640-ec|$ROOT_DIR/no-installed-ec|g' "$CUSTOM_BIN"
 cat > "$CUSTOM_ROOT/lib/logger.sh" << 'EOF'
 _LIB_LOGGER_SH_LOADED=1
 log_info() { printf 'CUSTOMLOG info: %s\n' "$*" >&2; }
@@ -633,7 +638,7 @@ reset_stub_log
 RUN_OUT="$(cd / && PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" CROS_CDCLK_INFO_FILE="$OPTIMAL_FIXTURE" bash "$ISOLATED_BIN" --dry-run --cycle-dpms-if-needed 2>&1)"
 RUN_RC=$?
 assert_run_rc 0 "isolated optimal --dry-run --cycle-dpms-if-needed"
-assert_run_contains "already optimal" "isolated optimal --dry-run --cycle-dpms-if-needed"
+assert_run_contains "[INFO] CDCLK is already optimal" "isolated optimal --dry-run --cycle-dpms-if-needed"
 assert_run_not_contains "command not found" "isolated optimal --dry-run --cycle-dpms-if-needed"
 assert_stub_absent "isolated optimal dry-run invoked stubbed sudo"
 
@@ -1736,7 +1741,7 @@ RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST
 RUN_RC=$?
 assert_run_rc 1 "8.4 worker-install failure aborts"
 assert_run_contains "Failed to install /usr/local/bin/chell-cdclk-fix.sh" "8.4 worker-install failure"
-assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.4 no unit write after worker-install failure"
+assert_stub_not_contains "tee -- /etc/systemd/system/.chell-cdclk.tmp." "8.4 no unit write after worker-install failure"
 assert_stub_not_contains_re "$UNIT_MV_RE" "8.4 no atomic unit install after worker-install failure"
 assert_stub_not_contains "daemon-reload" "8.4 no daemon-reload after worker-install failure"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.4 no success after worker-install failure"
@@ -1795,7 +1800,7 @@ else
     fail "8.7 no new service baseline written by failed call on snapshot failure"
 fi
 assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "8.7 manifest_add_service attempted"
-assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.7 no unit write after snapshot failure"
+assert_stub_not_contains "tee -- /etc/systemd/system/.chell-cdclk.tmp." "8.7 no unit write after snapshot failure"
 assert_stub_not_contains_re "$UNIT_MV_RE" "8.7 no atomic unit install after snapshot failure"
 assert_stub_not_contains "daemon-reload" "8.7 no daemon-reload after snapshot failure"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.7 no enable after snapshot failure"
@@ -1814,7 +1819,7 @@ assert_run_rc 1 "8.8 ensure-helper rc>1 (worker) aborts install"
 assert_run_contains "manifest corrupt/unreadable (manifest_has_target rc=2 for /usr/local/bin/chell-cdclk-fix.sh); aborting." "8.8 ensure-helper corrupt abort for worker path"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "8.8 no success after ensure-helper abort"
 assert_stub_contains "install -Dm755" "8.8 worker install logged before ensure-helper abort"
-assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "8.8 no unit write after ensure-helper abort"
+assert_stub_not_contains "tee -- /etc/systemd/system/.chell-cdclk.tmp." "8.8 no unit write after ensure-helper abort"
 assert_stub_not_contains_re "$UNIT_MV_RE" "8.8 no atomic unit install after ensure-helper abort"
 assert_stub_not_contains "daemon-reload" "8.8 no daemon-reload after ensure-helper abort"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "8.8 no enable after ensure-helper abort"
@@ -3149,7 +3154,7 @@ assert_run_contains "aborting before writing worker/unit" "10e abort before work
 assert_stub_contains "manifest_add_service chell-cdclk-fix.service" "10e lib snapshot attempted after legacy reinsert"
 assert_stub_not_contains "install -Dm755" "10e worker NOT installed after lib snapshot failure"
 assert_stub_not_contains_re "$WORKER_MV_RE" "10e no worker mv after lib snapshot failure"
-assert_stub_not_contains "cat > '/etc/systemd/system/chell-cdclk-fix.service'" "10e no unit write after lib snapshot failure"
+assert_stub_not_contains "tee -- /etc/systemd/system/.chell-cdclk.tmp." "10e no unit write after lib snapshot failure"
 assert_stub_not_contains_re "$UNIT_MV_RE" "10e no atomic unit install after lib snapshot failure"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "10e no enable after lib snapshot failure"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "10e no success after lib snapshot failure"
@@ -3732,18 +3737,18 @@ assert_stub_contains_re 'rm -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+$' 
 assert_stub_not_contains "systemctl daemon-reload" "12a no daemon-reload after unit mv failure"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12a no enable after unit mv failure"
 
-# 12b Unit staging cat fails: same cleanup contract.
+# 12b Unit staging tee fails: same cleanup contract.
 reset_install_state
-RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN="*cat > '/etc/systemd/system/.chell-cdclk.tmp.*'" STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN="*tee -- /etc/systemd/system/.chell-cdclk.tmp.*" STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
 RUN_RC=$?
-assert_run_rc 1 "12b unit staging cat failure aborts"
-assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12b unit cat failure wording"
-assert_run_not_contains "Enabled chell-cdclk-fix.service" "12b no success after unit cat failure"
-assert_stub_contains_re "cat > '/etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+'" "12b staging cat attempted"
-assert_stub_contains_re 'rm -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+$' "12b staging cleanup after cat failure"
-assert_stub_not_contains_re "$UNIT_MV_RE" "12b no unit mv after cat failure"
-assert_stub_not_contains "systemctl daemon-reload" "12b no daemon-reload after cat failure"
-assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12b no enable after cat failure"
+assert_run_rc 1 "12b unit staging tee failure aborts"
+assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12b unit tee failure wording"
+assert_run_not_contains "Enabled chell-cdclk-fix.service" "12b no success after unit tee failure"
+assert_stub_contains_re "tee -- /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+" "12b staging tee attempted"
+assert_stub_contains_re 'rm -f /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+$' "12b staging cleanup after tee failure"
+assert_stub_not_contains_re "$UNIT_MV_RE" "12b no unit mv after tee failure"
+assert_stub_not_contains "systemctl daemon-reload" "12b no daemon-reload after tee failure"
+assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12b no enable after tee failure"
 
 # 12c Unit staging chmod fails: cleanup still runs, no mv.
 reset_install_state
@@ -3780,7 +3785,7 @@ assert_run_rc 1 "12e unit mkdir failure aborts"
 assert_run_contains "Failed to write /etc/systemd/system/chell-cdclk-fix.service" "12e unit mkdir failure wording"
 assert_run_not_contains "Enabled chell-cdclk-fix.service" "12e no success after mkdir failure"
 assert_stub_contains "mkdir -p /etc/systemd/system" "12e unit dir creation attempted"
-assert_stub_not_contains_re "cat > '/etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+'" "12e no staging write after mkdir failure"
+assert_stub_not_contains_re "tee -- /etc/systemd/system/\.chell-cdclk\.tmp\.[0-9]+" "12e no staging write after mkdir failure"
 assert_stub_not_contains_re "$UNIT_MV_RE" "12e no unit mv after mkdir failure"
 assert_stub_not_contains "systemctl daemon-reload" "12e no daemon-reload after mkdir failure"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12e no enable after mkdir failure"
@@ -5576,6 +5581,25 @@ JSON
     assert_run_contains "legacy cleanup not eligible" "$dry_case-only preview reports ineligibility"
     assert_rollback_absent "$dry_case-only preview does not roll back"
 done
+
+# Exercise the real staging writer with shell metacharacters in its directory.
+# A sudo shim executes only local commands inside the test sandbox.
+writer_functions="$SANDBOX/writer-functions.sh"
+sed -n '/^graphics_refuse_nonregular() {/,/^# Same sequence from a source file/p' "$GRAPHICS_SCRIPT" > "$writer_functions"
+writer_dir="$SANDBOX/quote'\$(touch injected); space"
+# shellcheck source=/dev/null
+if (
+    cd "$SANDBOX"
+    source "$writer_functions"
+    sudo() { "$@"; }
+    log_error() { printf '%s\n' "$*" >&2; }
+    mkdir -p "$writer_dir"
+    printf 'payload\n' | graphics_atomic_write_file "$writer_dir/output" 644
+) && [ "$(cat "$writer_dir/output")" = payload ] && [ ! -e "$SANDBOX/injected" ]; then
+    ok
+else
+    fail "atomic writer preserves special characters in staging path"
+fi
 
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1
