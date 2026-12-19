@@ -1742,6 +1742,12 @@ enable_kbd_follow_idle() {
     fi
     log_section "Enabling optional keyboard backlight follow-screen-dim (user service)"
     if ! command -v timeout > /dev/null 2>&1; then
+        if [ "${DRY_RUN:-0}" = 1 ]; then
+            # Never fall back to unbounded account lookups for a preview.
+            log_warn "Missing timeout command. Cannot verify the user or home directory. Install coreutils before enabling kbd-follow-idle."
+            log_dryrun "After user verification, back up the user unit, record its service state, install the helper and enable $unit_name."
+            return 0
+        fi
         log_error "Cannot enable kbd-follow-idle without the timeout command."
         return 1
     fi

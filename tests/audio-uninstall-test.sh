@@ -193,6 +193,7 @@ cmd="${1:-}"
 case "$cmd" in
     sync)
         if [ -n "${FAIL_SYNC_PATH:-}" ] && [ "${3:-}" = "$FAIL_SYNC_PATH" ]; then exit 1; fi
+        if [ "${FAIL_SYNC_FS:-}" = 1 ] && [ "${2:-}" = -f ]; then exit 1; fi
         ;;
     cp)
         if [ -n "${SUDO_CP_FAIL:-}" ]; then
@@ -560,6 +561,10 @@ cfg_strip_settings() {
         }'
 }
 if [ "${1:-}" = "status" ]; then
+    if [ "${2:-}" = "-n" ] && [ "${WPCTL_FAIL_NAMES:-0}" = 1 ]; then
+        cat "$SANDBOX/wpctl-status-n.txt"
+        exit 1
+    fi
     if [ -f "$cfg_file" ]; then
         if [ "${2:-}" = "-n" ] && [ -f "$SANDBOX/wpctl-status-n.txt" ]; then
             cfg_strip_settings < "$SANDBOX/wpctl-status-n.txt"
@@ -962,6 +967,77 @@ printf 'INSTALLED\n' > "$LEGACY_CHELL"
 assert_success rollback_component audio
 if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "installed user file not removed"; fi
 assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "successful retry releases removal record"
+
+# Recovery diagnostics: malformed restart markers must not silently clear
+# the obligation or allow a policy change, even without a manifest.
+for marker_type in file symlink nonempty-directory; do
+    reset_sandbox
+    restart_marker="$BACKUP_BASE_DIR/audio-restart-alice.pending"
+    case "$marker_type" in
+        file) printf 'unexpected\n' > "$restart_marker" ;;
+        symlink)
+            ln -s missing "$restart_marker"
+            printf '%s\n' configured alsa_output.test-analog-stereo > "$SIDECAR"
+            ;;
+        nonempty-directory)
+            mkdir "$restart_marker"
+            printf 'unexpected\n' > "$restart_marker/inspect-me"
+            printf '%s\n' configured alsa_output.test-analog-stereo > "$SIDECAR"
+            ;;
+    esac
+    uninstall_audio > "$SANDBOX/invalid-marker.out" 2>&1
+    assert_eq 1 "$?" "$marker_type marker: incomplete uninstall"
+    assert_contains "recreate an empty marker directory" "$WARN_LOG" "$marker_type marker: manual recovery guidance"
+    assert_eq alice "$(pending_override_owners)" "$marker_type marker: retained for inspection"
+    if [ "$marker_type" = nonempty-directory ]; then
+        assert_eq unexpected "$(cat "$restart_marker/inspect-me")" "nonempty marker contents are preserved"
+    fi
+    assert_no_call "set-default" "$marker_type marker: no policy change"
+    assert_no_call "systemctl --user restart" "$marker_type marker: no restart"
+done
+
+if ((EUID != 0)); then
+    reset_sandbox
+    mkdir "$BACKUP_BASE_DIR/audio-restart-alice.pending"
+    chmod 000 "$BACKUP_BASE_DIR"
+    uninstall_audio > "$SANDBOX/hidden-marker.out" 2>&1
+    hidden_marker_rc=$?
+    chmod 755 "$BACKUP_BASE_DIR"
+    assert_eq 1 "$hidden_marker_rc" "hidden marker directory blocks sourced uninstall"
+    assert_contains "Cannot enumerate recovery markers" "$WARN_LOG" "hidden marker access guidance"
+    assert_eq alice "$(pending_override_owners)" "hidden marker retained"
+fi
+
+# A directory visible to this process is insufficient without a successful
+# privileged lstat. An inconclusive probe must retain the obligation.
+reset_sandbox
+restart_marker="$BACKUP_BASE_DIR/audio-restart-alice.pending"
+mkdir "$restart_marker"
+(
+    audio_read_probe() { return 2; }
+    restart_pw_for_users alice
+)
+assert_eq 1 "$?" "unknown restart marker blocks session work"
+assert_contains "Cannot verify restart marker" "$WARN_LOG" "unknown marker explains access recovery"
+assert_no_call "systemctl --user restart" "unknown marker defers restart"
+assert_success test -d "$restart_marker"
+assert_success clear_override_restart_owner alice
+assert_call_present "os.lstat(sys.argv[1]).st_mode" "marker type verified by privileged lstat before clearing"
+
+reset_sandbox
+printf 'BASELINE\n' > "$ASOUND_STATE"
+FAIL_SYNC_FS=1 snapshot_asound_state > "$SANDBOX/fs-sync.out" 2>&1
+assert_eq 1 "$?" "failed snapshot filesystem sync blocks install"
+assert_contains "Verify the original against a trusted copy" "$SANDBOX/fs-sync.out" "filesystem sync error explains recovery"
+assert_eq BASELINE "$(cat "$ASOUND_STATE")" "sync error leaves ALSA baseline intact"
+
+# Simulate a candidate vanishing between enumeration and the final lstat.
+printf '{"records":[{"target":"%s","component":"audio","was_existing":true}]}\n' "$ASOUND_STATE" > "$MANIFEST_FILE"
+vanished_evidence="$(
+    _MANIFEST_PY_HELPERS+=$'\ndef legacy_backup_candidates(base, target):\n    return [os.path.join(base, "vanished")]\n'
+    manifest_asound_tolerant_evidence "$ASOUND_STATE"
+)"
+assert_eq $'true\ntrue' "$vanished_evidence" "vanished backup preserves ownership evidence without a replay path"
 
 # Canonical aliases must agree with the rollback manifest key.
 reset_sandbox
@@ -2688,16 +2764,16 @@ printf 'BOB-V\n' > "$LEGACY_CHELL_BOB"
 printf 'BOB-V\n' > "$SANDBOX/expected-bob"
 export TEST_REAL_USER=bob
 # Folded in (XDG /etc): an out-of-home XDG_CONFIG_HOME is rejected
-# and bob's ~/.config is migrated via the fallback, with a warning.
+# and neither user's default directory is changed.
 export TEST_XDG_CONFIG_HOME=/etc
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/t13-bob.out" 2>&1
 t13_rc=$?
 unset TEST_REAL_USER TEST_XDG_CONFIG_HOME
 assert_eq "1" "$t13_rc" "T13 bob: out-of-home XDG reports partial failure"
-assert_contains "falling back to ~/.config/wireplumber" "$WARN_LOG" "XDG /etc: out-of-home rejection is warned about (folded into T13 bob)"
-if [ ! -e "$LEGACY_CHELL_BOB" ]; then ok; else fail "T13 bob: bob legacy migrated"; fi
+assert_contains "Leaving per-user overrides untouched" "$WARN_LOG" "XDG /etc: out-of-home rejection is warned about (folded into T13 bob)"
+assert_file_cmp "$SANDBOX/expected-bob" "$LEGACY_CHELL_BOB" "T13 bob: bob legacy untouched"
 assert_file_cmp "$SANDBOX/expected-alice" "$LEGACY_CHELL" "T13 bob: alice legacy untouched"
-assert_eq "bob" "$(manifest_field "$LEGACY_CHELL_BOB" user)" "T13 bob: bob record carries user=bob"
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL_BOB" user)" "T13 bob: no guessed record"
 assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "T13 bob: no alice record created"
 # One getent assert documenting the stub passwd format the deploy
 # code parses (field 6 = home); bob/ghost variants added no coverage
@@ -2777,9 +2853,13 @@ if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG unset: ~/.config legacy fil
 assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG unset: ~/.config record carries user=alice"
 
 reset_sandbox
+mkdir -p "$LEGACY_DIR"
+printf 'CONFIG-V\n' > "$LEGACY_CHELL"
 export TEST_XDG_CONFIG_HOME=relative
 DRY_RUN=0 deploy_wireplumber > "$SANDBOX/xdg-relative.out" 2>&1
-assert_eq "1" "$?" "XDG relative: fallback reports partial failure"
+assert_eq "1" "$?" "XDG relative: reports partial failure"
+assert_eq "CONFIG-V" "$(cat "$LEGACY_CHELL")" "XDG relative: default file untouched"
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "XDG relative: no guessed record"
 unset TEST_XDG_CONFIG_HOME
 
 # Scenario XDG runtime-absent: the strict uid/runtime gating skips
@@ -2800,8 +2880,7 @@ assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "offline override 
 
 # Scenario XDG systemctl-fail: the show-environment query itself fails
 # (SYSTEMCTL_FAIL=1) — the stub touches the marker on attempt before
-# failing, so the query was attempted — falling back to ~/.config
-# with a warning; the custom XDG file is NOT migrated.
+# failing. Both possible configuration locations must remain intact.
 reset_sandbox
 XDG_FAKE_HOME="$FAKE_HOME/xdg-config"
 mkdir -p "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d" "$LEGACY_DIR"
@@ -2816,10 +2895,10 @@ xdg_sysfail_rc=$?
 unset TEST_XDG_CONFIG_HOME SYSTEMCTL_FAIL
 assert_eq "1" "$xdg_sysfail_rc" "XDG systemctl-fail: deploy reports partial failure when show-environment fails"
 if [ -f "$SANDBOX/show-environment-queried" ]; then ok; else fail "XDG systemctl-fail: show-environment was queried (stub touched the marker file on attempt, before failing)"; fi
-assert_contains "falling back" "$WARN_LOG" "XDG systemctl-fail: fallback after failed query is warned about"
-if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "XDG systemctl-fail: ~/.config legacy file migrated via fallback"; fi
+assert_contains "Leaving per-user overrides untouched" "$WARN_LOG" "XDG systemctl-fail: deferred migration explained"
+assert_file_cmp "$SANDBOX/expected-config" "$LEGACY_CHELL" "XDG systemctl-fail: default override preserved"
 assert_file_cmp "$SANDBOX/expected-xdg" "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" "XDG systemctl-fail: custom XDG legacy file NOT migrated (left in place)"
-assert_eq "alice" "$(manifest_field "$LEGACY_CHELL" user)" "XDG systemctl-fail: ~/.config record carries user=alice"
+assert_eq "NORECORD" "$(manifest_field "$LEGACY_CHELL" user)" "XDG systemctl-fail: no guessed record"
 assert_eq "NORECORD" "$(manifest_field "$XDG_FAKE_HOME/wireplumber/wireplumber.conf.d/50-avs-chell.conf" user)" "XDG systemctl-fail: no XDG record created"
 
 # ---------------------------------------------------------------------------
@@ -3156,6 +3235,64 @@ wpctl_sink_entries "$novol_status" > "$SANDBOX/novol-entries.txt"
 assert_contains "$(printf '99\t%s' 'alsa_output.no-vol')" "$SANDBOX/novol-entries.txt" "T15 no-vol: sink entries right-trim trailing blanks when there is no [vol] bracket"
 assert_eq "99" "$(wpctl_unique_sink_id_for_name "$novol_status" "alsa_output.no-vol")" "T15 no-vol: exact trimmed name resolves to its id"
 
+bracket_status=$'Audio\n  Sinks:\n  31. blue[usb] [vol: 0.90]\n  32. blue [vol: 0.85]'
+assert_eq "31" "$(wpctl_unique_sink_id_for_name "$bracket_status" 'blue[usb]')" "T15 preserves brackets in sink names"
+assert_eq "32" "$(wpctl_unique_sink_id_for_name "$bracket_status" blue)" "T15 bracket suffix distinguishes sinks"
+# Model a stalled status request that emitted apparently valid Settings.
+reset_sandbox
+mkdir -p "$SANDBOX/timeout-bin"
+cat > "$SANDBOX/timeout-bin/timeout" << 'EOF'
+#!/bin/sh
+if [ "$*" = "-k 1s 3s sudo -n -u alice env XDG_RUNTIME_DIR=$CROS_RUNTIME_DIR_BASE/1000 wpctl status" ] ||
+    [ "$*" = "-k 1s 3s wpctl status" ]; then
+    printf 'Settings\n  Default Configured Devices:\n'
+    : > "$SANDBOX/timeout-observed"
+    exit 124
+fi
+exit 2
+EOF
+chmod +x "$SANDBOX/timeout-bin/timeout"
+printf 'unset\n\n' > "$SIDECAR"
+if PATH="$SANDBOX/timeout-bin:$PATH" restore_wpctl_default; then
+    fail "T15 a timeout with partial output cannot establish unset policy"
+else
+    ok
+fi
+assert_success test -e "$SANDBOX/timeout-observed"
+assert_success test -f "$SIDECAR"
+assert_no_call "clear-default" "T15 timed-out status preserves policy"
+# Exercise the real timeout against a hung client with partial output.
+mkdir -p "$SANDBOX/hung-bin"
+cat > "$SANDBOX/hung-bin/wpctl" << 'EOF'
+#!/bin/sh
+printf 'Settings\n  Default Configured Devices:\n'
+: > "$SANDBOX/hung-started"
+exec /bin/sleep 8
+EOF
+chmod +x "$SANDBOX/hung-bin/wpctl"
+if PATH="$SANDBOX/hung-bin:$PATH" capture_wpctl_configured ""; then
+    fail "T15 stalled wpctl must not return an unset policy"
+else
+    ok
+fi
+assert_success test -e "$SANDBOX/hung-started"
+if (
+    sleep() { :; }
+    capture_wpctl_configured() {
+        if [ -e "$SANDBOX/propagated" ]; then
+            printf 'configured\nblue[usb]\n'
+        else
+            touch "$SANDBOX/propagated"
+            printf 'unset\n'
+        fi
+    }
+    wpctl_wait_configured "" $'configured\nblue[usb]'
+); then
+    ok
+else
+    fail "T15 verify policy after delayed settings propagation"
+fi
+
 # T15a: SSM-not-found (Sinks section exists, no SSM sink). Capture
 # succeeds and the sidecar is written at install top, then step 4
 # discards it: install rc=0, sidecar ABSENT, pin-skipped banner,
@@ -3218,6 +3355,16 @@ assert_contains "Removed the just-snapshotted wpctl default sidecar" "$INFO_LOG"
 if [ ! -e "$SIDECAR" ]; then ok; else fail "T15b restart-refused: just-created sidecar removed (no lingering restore trap)"; fi
 assert_contains "SSM4567 default sink was not pinned this run" "$WARN_LOG" "T15b restart-refused: pin-skipped banner present (now true)"
 assert_contains "SSM4567 default sink was not pinned this run (see warnings above); uninstall will not restore a previous default for this run." "$WARN_LOG" "T15b restart-refused: discarded-case banner text unchanged (exact)"
+
+# A failed node listing may still print convincing partial output.
+reset_sandbox
+printf 'S0\n' > "$ASOUND_STATE"
+write_wpctl_default_fixtures "41" "alsa_output.old-analog-stereo" "OldSink"
+export WPCTL_FAIL_NAMES=1
+DRY_RUN=0 install_audio > "$SANDBOX/t15-partial-names.out" 2>&1
+unset WPCTL_FAIL_NAMES
+assert_no_call "set-default" "T15 failed name listing cannot authorize a pin"
+assert_success test ! -e "$SIDECAR"
 
 # T15c: install pin failure (set-default fails): the pin WAS
 # attempted, and the just-created sidecar is discarded via the
@@ -5551,6 +5698,51 @@ if errors:
 print("ok")
 PY
 )" "install/uninstall wiring order for #48 snapshots"
+
+# Recorded ALSA originals can be restored as files without being mixer input.
+for original_kind in empty symlink directory; do
+    reset_sandbox
+    original="$BACKUP_BASE_DIR/original"
+    sibling="$WP_DST/50-avs-chell.conf"
+    case "$original_kind" in
+        empty) : > "$original" ;;
+        symlink) ln -s missing-target "$original" ;;
+        directory) mkdir "$original" ;;
+    esac
+    printf 'installed\n' > "$ASOUND_STATE"
+    printf 'installed\n' > "$sibling"
+    cat > "$MANIFEST_FILE" << JSON
+{"records":[
+    {"component":"audio","target":"$ASOUND_STATE","was_existing":true,"backup_path":"$original"},
+    {"component":"audio","target":"$sibling","was_existing":false}
+]}
+JSON
+    uninstall_audio > "$SANDBOX/recorded-$original_kind.out" 2>&1
+    assert_eq 1 "$?" "$original_kind recorded backup reports unavailable mixer replay"
+    assert_contains "file rollback only" "$WARN_LOG" "$original_kind backup warns about skipped replay"
+    assert_no_call "alsactl -I" "$original_kind backup is never passed to alsactl"
+    assert_success test ! -e "$sibling"
+    assert_success test ! -e "$ALSA_MARKER"
+    case "$original_kind" in
+        empty)
+            assert_success test -f "$ASOUND_STATE"
+            assert_success test ! -s "$ASOUND_STATE"
+            ;;
+        symlink) assert_eq missing-target "$(readlink "$ASOUND_STATE")" "original link restored" ;;
+        directory)
+            # A directory cannot atomically replace a regular file. The
+            # conflicting record survives while the sibling rolls back.
+            assert_eq 1 "$(manifest_count)" "directory conflict retains the ALSA record"
+            assert_success test -d "$original"
+            mv "$ASOUND_STATE" "$SANDBOX/conflicting-state"
+            uninstall_audio > "$SANDBOX/directory-retry.out" 2>&1
+            assert_eq 1 "$?" "directory retry still reports missing mixer replay"
+            assert_success test -d "$ASOUND_STATE"
+            assert_eq 0 "$(manifest_count)" "retry releases the directory record"
+            assert_no_call "alsactl -I" "directory retry skips mixer replay"
+            ;;
+    esac
+done
 
 echo ""
 echo "audio uninstall tests: $PASS passed, $FAIL failed"

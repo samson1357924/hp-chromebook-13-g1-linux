@@ -221,13 +221,13 @@ wpctl_as_real_user() {
     real_user="$(get_real_user 2> /dev/null || true)"
     me="$(id -un 2> /dev/null || true)"
     if [ -z "$real_user" ]; then
-        wpctl "$@" 2> /dev/null || true
+        timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
         return 0
     fi
     if [ "$real_user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
         if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
-            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || true
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
             return 0
         fi
         return 1
@@ -238,10 +238,10 @@ wpctl_as_real_user() {
     esac
     [ -d "$CROS_RUNTIME_DIR_BASE/$real_uid" ] || return 1
     if [ "$real_user" = "$me" ]; then
-        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || true
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
     else
         [ "$noninteractive" = "1" ] && sudo_args=(-n)
-        sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || true
+        timeout -k 1s 3s sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || return 1
     fi
 }
 
@@ -398,7 +398,7 @@ wpctl_sink_entries() {
         normalized="$(printf '%s' "$line" | sed -E 's/^[[:space:]│├└┌─|]+//')"
         [[ "$normalized" =~ ^(\*[[:space:]]*)?[0-9]+\. ]] || continue
         bare="$(printf '%s' "$normalized" | sed -E 's/^\*[[:space:]]*//')"
-        candidate="$(printf '%s' "$bare" | sed -E 's/^[0-9]+\.[[:space:]]*//; s/[[:space:]]*\[.*$//; s/[[:space:]]+$//')"
+        candidate="$(printf '%s' "$bare" | sed -E 's/^[0-9]+\.[[:space:]]*//; s/[[:space:]]+\[vol:[^]]*\][[:space:]]*$//; s/[[:space:]]+$//')"
         id="$(printf '%s' "$bare" | sed -E 's/^([0-9]+)\..*/\1/')"
         case "$id" in
             '' | *[!0-9]*) ;;
@@ -506,9 +506,21 @@ capture_wpctl_configured() {
     wpctl_configured_parse "$status_out"
 }
 
+wpctl_wait_configured() {
+    # Settings propagation can lag behind set/clear-default.
+    local user="$1" desired="$2" attempt current
+    for attempt in {1..10}; do
+        if current="$(capture_wpctl_configured "$user")" && [ "$current" = "$desired" ]; then
+            return 0
+        fi
+        if [ "$attempt" -lt 10 ]; then sleep 0.2; fi
+    done
+    return 1
+}
+
 wpctl_wait_ready_for_user() {
     # $1=user — bounded readiness poll after a PipeWire/WirePlumber
-    # restart (~5s: up to 10 status reads, 0.5s apart): return 0 as
+    # restart (up to 10 time-limited reads, 0.5s apart): return 0 as
     # soon as a status read is non-empty; rc 1 on timeout. Callers
     # PROCEED on timeout (guard the call with || true) — their
     # existing empty-status failure paths keep the sidecar for retry
@@ -534,14 +546,14 @@ wpctl_status_for_user() {
     # (root: euid 0 and /run/user/0), else return 1 (empty output)
     # without touching any session. An empty user keeps the
     # invoker-session behavior. Callers capturing output must guard
-    # the assignment (`out="$(wpctl_status_for_user ...)" || true`)
+    # the assignment (`out="$(wpctl_status_for_user ...)" || out=""`)
     # so the refusal status cannot trip errexit.
     local user="$1"
     shift
     local uid me euid
     me="$(id -un 2> /dev/null || true)"
     if [ -z "$user" ]; then
-        wpctl "$@" 2> /dev/null || true
+        timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
         return 0
     fi
     uid="$(id -u "$user" 2> /dev/null || true)"
@@ -551,16 +563,16 @@ wpctl_status_for_user() {
     if [ "$user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
         if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
-            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || true
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
             return 0
         fi
         return 1
     fi
     [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
     if [ "$user" = "$me" ]; then
-        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || true
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
     else
-        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || true
+        timeout -k 1s 3s sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || return 1
     fi
 }
 
@@ -807,7 +819,7 @@ manifest_asound_tolerant_evidence() {
     # (the strict pre-reads fail closed on those, which must not
     # erase attributable evidence of an audio cycle). Read-only,
     # using the standard manifest reader. Prints three lines and an
-    # optional fourth (file-only for an unusable legacy mixer source):
+    # optional fourth (file-only for an unusable mixer source):
     #   attributable: true | false | unknown (unknown when the file
     #     is unparsable, the top level is not a dict, or records is
     #     not a list; false when no attributable record matches)
@@ -866,7 +878,18 @@ for r in records:
     if not isinstance(backup, str):
         backup = ""
     file_only = False
-    if not backup and was != "false":
+    if backup and was != "false":
+        # Only verified originals qualify for file-only rollback. Leave
+        # missing or unsafe paths to the normal journal failure gate.
+        try:
+            candidate = verify_backup_snapshot(sys.argv[3], backup.rstrip("/") or "/")
+            st = os.lstat(candidate)
+            file_only = not stat.S_ISREG(st.st_mode) or not st.st_size
+        except PermissionError:
+            sys.exit(3)
+        except OSError:
+            pass
+    elif not backup and was != "false":
         try:
             backup = next(iter(legacy_backup_candidates(sys.argv[3], r["target"])), "")
             if backup:
@@ -874,6 +897,11 @@ for r in records:
                 file_only = not stat.S_ISREG(st.st_mode) or not st.st_size
         except PermissionError:
             sys.exit(3)
+        except FileNotFoundError:
+            # Keep ownership evidence, but never replay a vanished source.
+            backup = ""
+        except OSError:
+            sys.exit(2)
     print("true")
     print(was)
     print(backup.replace("\n", " "))
@@ -1219,7 +1247,7 @@ restore_wpctl_default() {
     #     different node). Sidecar kept, rc 1.
     # Only remove snapshots after verifying the configured policy.
     local sidecar base user rc=0 live_status resolved_id res_rc
-    local state prior_name cur_out cur_name why desired attempt
+    local state prior_name cur_out cur_name why desired
     for sidecar in "$BACKUP_BASE_DIR"/wpctl-default-*.txt; do
         [ -e "$sidecar" ] || [ -L "$sidecar" ] || continue
         base="$(basename "$sidecar")"
@@ -1247,7 +1275,9 @@ restore_wpctl_default() {
         # Keep this owner's snapshot until the restart obligation clears.
         local pending_restart="$BACKUP_BASE_DIR/audio-restart-$user.pending"
         if [ "${DRY_RUN:-0}" != 1 ] && ! path_absent "$pending_restart"; then
-            log_warn "Deferring wpctl policy restore for $user until the pending session restart completes. Keeping $sidecar for retry."
+            if validate_restart_marker "$pending_restart"; then
+                log_warn "Deferring wpctl policy restore for $user until the pending session restart completes. Keeping $sidecar for retry."
+            fi
             rc=1
             continue
         fi
@@ -1315,13 +1345,7 @@ restore_wpctl_default() {
             fi
         fi
         if [ "$cur_out" != "$desired" ]; then
-            # Settings propagation can lag behind set/clear-default.
-            for attempt in {1..10}; do
-                cur_out="$(capture_wpctl_configured "$user")" || cur_out=""
-                [ "$cur_out" = "$desired" ] && break
-                if [ "$attempt" -lt 10 ]; then sleep 0.2; fi
-            done
-            if [ "$cur_out" != "$desired" ]; then
+            if ! wpctl_wait_configured "$user" "$desired"; then
                 log_warn "Could not verify wpctl configured default '${prior_name:-unset}' for $user; sidecar kept for retry."
                 rc=1
                 continue
@@ -1354,8 +1378,8 @@ show_help() {
     echo "  uninstall and left in place), the invoking (real) user's removed legacy"
     echo "  WirePlumber overrides (~/.config/wireplumber/wireplumber.conf.d or the"
     echo "  \$XDG_CONFIG_HOME equivalent; \$XDG_CONFIG_HOME is honored only when"
-    echo "  queryable from the real user's session and inside their home, else"
-    echo "  ~/.config fallback with a warning; uninstall restores by the record's"
+    echo "  queryable from the real user's session and inside their home. An"
+    echo "  uncertain lookup skips migration. Uninstall restores by the record's"
     echo "  owner), BOTH pre-install ALSA states captured before install"
     echo "  changes anything: the persisted /var/lib/alsa/asound.state baseline"
     echo "  (or its recorded absence, so uninstall removes the alsactl-created"
@@ -1531,8 +1555,8 @@ check_audio_status() {
         # descriptions are only a fallback because the WirePlumber config
         # that adds "(SSM4567)" may not be loaded yet.
         local _wp_check _wp_names _sink_section
-        _wp_check="$(wpctl_as_real_user 1 status)" || true
-        _wp_names="$(wpctl_as_real_user 1 status -n)" || true
+        _wp_check="$(wpctl_as_real_user 1 status)" || _wp_check=""
+        _wp_names="$(wpctl_as_real_user 1 status -n)" || _wp_names=""
         log_info "PipeWire Sinks/Sources:"
         if [ -n "$_wp_check" ]; then
             printf '%s\n' "$_wp_check" | sed -n '/Audio/,/Video/{/^Video/d;p}' | head -n 40 | while IFS= read -r line; do log_info "  $line"; done
@@ -1677,6 +1701,10 @@ restart_pw_for_users() {
         fi
         pending=0
         if [ -n "$user" ] && ! path_absent "$marker$user.pending"; then
+            if ! validate_restart_marker "$marker$user.pending"; then
+                failed=1
+                continue
+            fi
             pending=1
         fi
         rc=0
@@ -1841,7 +1869,8 @@ alsa_write_reapply_marker() {
         return 1
     fi
     sudo rm -f "$tmp" || log_warn "Remove leftover temporary ALSA journal $tmp manually."
-    # The caller reopens and syncs the journal and verified source together.
+    # Publication alone does not authorize rollback. The caller reopens
+    # and syncs the journal and verified source together, including retries.
     return 0
 }
 
@@ -1969,29 +1998,66 @@ alsa_reapply_from_file() {
 pending_override_owners() {
     local marker owner
     for marker in "$BACKUP_BASE_DIR"/audio-restart-*.pending; do
-        [ -d "$marker" ] && [ ! -L "$marker" ] || continue
+        [ -e "$marker" ] || [ -L "$marker" ] || continue
         owner="${marker##*/audio-restart-}"
         owner="${owner%.pending}"
         if [[ "$owner" =~ ^[a-z_][a-z0-9_-]*$ ]]; then printf '%s\n' "$owner"; fi
     done
 }
 
+validate_restart_marker() {
+    local marker="$1" kind
+    if ! kind="$(audio_read_probe '
+import os, stat, sys
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except PermissionError:
+    sys.exit(3)
+except OSError:
+    sys.exit(2)
+if not stat.S_ISDIR(mode):
+    print("invalid")
+else:
+    try:
+        with os.scandir(sys.argv[1]) as entries:
+            print("directory" if next(entries, None) is None else "invalid")
+    except PermissionError:
+        sys.exit(3)
+    except OSError:
+        sys.exit(2)
+' "$marker")"; then
+        kind=unknown
+    fi
+    case "$kind" in
+        directory) return 0 ;;
+        invalid) log_warn "Invalid restart marker $marker (it must be an empty directory). Inspect it and move it aside manually, then recreate an empty marker directory at that path before retrying --uninstall." ;;
+        *) log_warn "Cannot verify restart marker $marker. Check backup directory access and retry --uninstall." ;;
+    esac
+    return 1
+}
+
 clear_override_restart_owner() {
     local owner="$1" marker="$BACKUP_BASE_DIR/audio-restart-$1.pending"
     [ "${DRY_RUN:-0}" != 1 ] || return 0
     [[ "$owner" =~ ^[a-z_][a-z0-9_-]*$ ]] || return 1
-    if [ -d "$marker" ] && [ ! -L "$marker" ]; then
-        sudo rmdir "$marker" || {
-            log_warn "PipeWire/WirePlumber restart succeeded for $owner, but its pending marker could not be cleared ($marker); retry --uninstall."
-            return 1
-        }
-    fi
+    validate_restart_marker "$marker" || return 1
+    sudo rmdir "$marker" || {
+        log_warn "Could not clear restart marker $marker for $owner. Check its permissions and contents before retrying --uninstall."
+        return 1
+    }
 }
 
 uninstall_audio() {
     log_section "Uninstalling Chell AVS Audio Configs"
     local rc=0 restore_rc=0 alsa_rc=0 pre_asound="absent" pre_attr="false" pre_removed="absent" pre_shared="false" removed_false_suppress=0 marker_pre=0 sentinel_pre=0 live_available=0 marker_needed=0 marker_reason="" live_file="" marker_file="" sentinel_file="" post_asound="absent" need_wp_restart=0 audio_rec_rc=0 pending_source="" alsa_live_orphan=0 alsa_uncertain=0 alsa_clear_failed=0 cleanup_marker_removed=1 cleanup_live_gone=1 tol_attr="false" tol_was="absent" tol_backup="" uncertain_warn="Cannot determine ALSA ownership for asound.state (manifest corrupt/unreadable and no attributable audio asound record, live snapshot, or recorded backup evidence); mixer untouched — repair the install manifest and re-run --uninstall." sidecar_owners="" restart_users="" real_user_for_restart="" audio_records_trigger=0
-    local absent_rc=0 legacy_mixer="" preview_unknown=0
+    local absent_rc=0 mixer_source_status="" preview_unknown=0
+    # Sourced callers can bypass the CLI lock. Never treat an unreadable
+    # directory as an empty set of restart markers and saved policies.
+    if { [ ! -r "$BACKUP_BASE_DIR" ] || [ ! -x "$BACKUP_BASE_DIR" ]; } && ! path_absent "$BACKUP_BASE_DIR"; then
+        log_warn "Cannot enumerate recovery markers at $BACKUP_BASE_DIR. Check read and search access before retrying --uninstall."
+        [ "${DRY_RUN:-0}" = 1 ] && return 0
+        return 1
+    fi
     manifest_path_absent || absent_rc=$?
     if [ "$absent_rc" -eq 2 ]; then
         if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -2050,7 +2116,7 @@ uninstall_audio() {
             IFS= read -r tol_attr || true
             IFS= read -r tol_was || true
             IFS= read -r tol_backup || true
-            IFS= read -r legacy_mixer || true
+            IFS= read -r mixer_source_status || true
         } <<< "$(manifest_asound_tolerant_evidence "$ASOUND_STATE")"
         [ -n "$tol_attr" ] || tol_attr="false"
         [ -n "$tol_was" ] || tol_was="absent"
@@ -2235,8 +2301,8 @@ uninstall_audio() {
             alsa_rc=1
         fi
     fi
-    if [ "$marker_needed" = 1 ] && [ "$marker_pre" = 0 ] && [ "$live_available" = 0 ] && [ "$legacy_mixer" = file-only ]; then
-        log_warn "Legacy ALSA backup supports file rollback only. Cannot reapply mixer state from an empty or non-regular file."
+    if [ "$marker_needed" = 1 ] && [ "$marker_pre" = 0 ] && [ "$live_available" = 0 ] && [ "$mixer_source_status" = file-only ]; then
+        log_warn "ALSA backup supports file rollback only. Cannot reapply mixer state from an empty or non-regular file."
         marker_needed=0
         if [ "${DRY_RUN:-0}" != 1 ]; then alsa_rc=1; fi
     fi
@@ -2286,7 +2352,7 @@ uninstall_audio() {
         if [ "$journal_rc" = 3 ] && [ "${DRY_RUN:-0}" = 1 ]; then
             preview_unknown=1
         elif [ "$journal_rc" != 0 ]; then
-            log_warn "Cannot verify pending ALSA source. Keep $marker_file and restore the original snapshot manually before retrying --uninstall."
+            log_warn "Cannot verify pending ALSA source. Keep $marker_file and restore the original snapshot manually before retrying --uninstall. The published journal has not passed its sync check."
             return 1
         else
             audio_sync_snapshot "$marker_file" ${pending_source:+"$pending_source"} || return 1
@@ -2477,11 +2543,10 @@ uninstall_audio() {
             [ -n "$owner" ] || continue
             backup_prepare_store || return 1
             local restart_dir="$BACKUP_BASE_DIR/audio-restart-$owner.pending"
-            if [ -L "$restart_dir" ]; then
-                log_error "Refusing symlink restart marker $restart_dir"
-                return 1
-            elif [ ! -d "$restart_dir" ]; then
+            if path_absent "$restart_dir"; then
                 sudo mkdir "$restart_dir" || return 1
+            else
+                validate_restart_marker "$restart_dir" || return 1
             fi
             audio_sync_snapshot "$restart_dir" || return 1
         done <<< "$override_owners"
@@ -2583,8 +2648,8 @@ uninstall_audio() {
             log_dryrun "Would defer alsactl restore (shared record; last owner restores)"
         elif [ "$preview_unknown" = 1 ]; then
             log_dryrun "Pending ALSA recovery is indeterminate without read access to the snapshot."
-        elif [ "$legacy_mixer" = file-only ] && [ "$marker_needed" = 0 ]; then
-            log_dryrun "Would restore the legacy ALSA file without a mixer replay."
+        elif [ "$mixer_source_status" = file-only ] && [ "$marker_needed" = 0 ]; then
+            log_dryrun "Would restore the ALSA file without a mixer replay."
         elif [ -n "$pending_source" ]; then
             log_dryrun "Would run alsactl -I -f $pending_source restore to reapply the pre-install ALSA mixer state"
         elif [ "$sentinel_pre" = "1" ]; then
@@ -3312,7 +3377,7 @@ snapshot_asound_state() {
     fi
     # Flush the snapshot tree and manifest, including newly created parents.
     if [ "${DRY_RUN:-0}" != 1 ] && ! sudo sync -f -- "$BACKUP_BASE_DIR" "$MANIFEST_FILE"; then
-        log_error "Could not sync the persisted ALSA backup and manifest."
+        log_error "Could not sync the persisted ALSA backup and manifest. Published recovery data may be incomplete. Verify the original against a trusted copy before retrying."
         return 1
     fi
     # Persisted snapshot succeeded (the authoritative abort-gate
@@ -3471,7 +3536,8 @@ deploy_wireplumber() {
     # remove). The config dir resolves the real user's
     # XDG_CONFIG_HOME (queried from that user's manager environment
     # via systemctl --user show-environment; strictly validated)
-    # and falls back to ~/.config. Each legacy file is backed up
+    # and uses ~/.config only when the query confirms it is unset.
+    # Each legacy file is backed up
     # first via backup_file_manifest_aware (%N-precision timestamp
     # under $BACKUP_BASE_DIR, so same-second installs cannot
     # overwrite) with a user-scoped manifest record (user=$real_user,
@@ -3479,7 +3545,7 @@ deploy_wireplumber() {
     # it with the owner's uid/gid instead of losing the user's
     # settings (#48). If the backup or the manifest record fails, the
     # legacy file is left in place.
-    local real_user home_dir xdg_config_home try_uid queried_xdg home_real xdg_real
+    local real_user home_dir xdg_config_home try_uid home_real xdg_real
     real_user="$(get_real_user)"
     if [ -z "$real_user" ] || [ "$real_user" = "root" ]; then
         log_warn "  Skipping legacy per-user WirePlumber cleanup: no non-root real user (real_user='${real_user:-<empty>}')."
@@ -3487,19 +3553,17 @@ deploy_wireplumber() {
     fi
     log_info "Migrating only $real_user's WirePlumber overrides; other users are untouched."
     home_dir="$(getent passwd "$real_user" | cut -d: -f6)"
-    if [ -z "$home_dir" ]; then
-        home_dir="/home/$real_user"
+    if [[ "$home_dir" != /* || "$home_dir" = / ]]; then
+        log_warn "Could not determine the home directory for $real_user. Leaving per-user overrides untouched."
+        return 1
     fi
     xdg_config_home="$home_dir/.config"
     try_uid="$(id -u "$real_user" 2> /dev/null || true)"
     case "$try_uid" in
         '' | *[!0-9]*) try_uid="" ;;
     esac
-    # Any skipped/failed/rejected query falls back to ~/.config but
-    # MUST warn: a custom XDG_CONFIG_HOME would then not be migrated
-    # (silent fallback claims a clean migration that never happened).
-    # No warn only when the query succeeds AND finds no line — that
-    # is the default-`~/.config` case. The query is the user
+    # Only a successful query without an XDG_CONFIG_HOME line permits
+    # the default location. Query the user
     # manager's own environment (`systemctl --user
     # show-environment`, canonical for the session): a `printenv`
     # under `sudo -u` would only reflect sudo's PAM session, whose
@@ -3507,61 +3571,36 @@ deploy_wireplumber() {
     # it could miss an XDG_CONFIG_HOME the user manager carries.
     # show-environment prints one NAME=value line per variable, so
     # take the first exact `XDG_CONFIG_HOME=` prefix match.
-    local xdg_query_rc=0 queried_env="" xdg_env_line="" xdg_found=0
+    local queried_env="" xdg_env_line=""
+    local xdg_warning="Could not determine $real_user's XDG_CONFIG_HOME. Leaving per-user overrides untouched. Verify the session and retry --install."
     if [ -n "$try_uid" ] && [ -d "$CROS_RUNTIME_DIR_BASE/$try_uid" ]; then
         local -a session_cmd=()
         if [ "$real_user" != "$(id -un)" ]; then session_cmd=(sudo -n -u "$real_user"); fi
-        queried_env="$("${session_cmd[@]}" env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)" || xdg_query_rc=$?
-        if [ "$xdg_query_rc" -ne 0 ]; then
-            rc=1
-            log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
-        else
-            while IFS= read -r xdg_env_line; do
-                case "$xdg_env_line" in
-                    XDG_CONFIG_HOME=*)
-                        queried_xdg="${xdg_env_line#XDG_CONFIG_HOME=}"
-                        xdg_found=1
-                        break
-                        ;;
-                esac
-            done <<< "$queried_env"
-            if [ "$xdg_found" != "1" ]; then
-                : # Legitimately unset in the user session: ~/.config is correct.
-            else
-                case "$queried_xdg" in
-                    /*) ;;
-                    *) queried_xdg="" ;;
-                esac
-                case "/$queried_xdg/" in
-                    *"/../"*) queried_xdg="" ;;
-                esac
-                if [ -z "$queried_xdg" ]; then
-                    rc=1
-                    log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
-                else
-                    home_real="$(realpath "$home_dir" 2> /dev/null || printf '%s' "$home_dir")"
-                    xdg_real="$(realpath -m "$queried_xdg" 2> /dev/null || printf '%s' "$queried_xdg")"
-                    # Accept ONLY under the realpath'd home (aligns with
-                    # the lib/backup.sh writer scope check): an
-                    # owned-by-user XDG dir outside the home would be
-                    # rejected by the writer and abort the legacy backup,
-                    # so do not select it here.
-                    if [ "$xdg_real" = "$home_real" ] \
-                        || [ "${xdg_real#"$home_real"/}" != "$xdg_real" ]; then
-                        xdg_config_home="$queried_xdg"
-                    else
-                        rc=1
-                        log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
-                    fi
-                fi
-            fi
+        if ! queried_env="$("${session_cmd[@]}" env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)"; then
+            log_warn "$xdg_warning"
+            return 1
         fi
+        while IFS= read -r xdg_env_line; do
+            case "$xdg_env_line" in
+                XDG_CONFIG_HOME=*)
+                    xdg_config_home="${xdg_env_line#XDG_CONFIG_HOME=}"
+                    break
+                    ;;
+            esac
+        done <<< "$queried_env"
     elif [ -n "$try_uid" ] && path_absent "$CROS_RUNTIME_DIR_BASE/$try_uid"; then
         log_warn "  No runtime session for $real_user. Deferring per-user WirePlumber migration. Re-run --install after login."
         return "$rc"
     else
-        rc=1
-        log_warn "  Could not determine $real_user's XDG_CONFIG_HOME; falling back to ~/.config/wireplumber (custom XDG locations will not be migrated)"
+        log_warn "$xdg_warning"
+        return 1
+    fi
+    if [[ "$xdg_config_home" != /* || "/$xdg_config_home/" == */../* ]] \
+        || ! home_real="$(realpath -m -- "$home_dir")" \
+        || ! xdg_real="$(realpath -m -- "$xdg_config_home")" \
+        || [[ "$home_real" = / || ("$xdg_real" != "$home_real" && "$xdg_real" != "$home_real/"*) ]]; then
+        log_warn "$xdg_warning"
+        return 1
     fi
     local legacy legacy_force recorded_backup recorded_rc=0 post_backup post_rc=0
     local tracked_rc=0 removed_readback="" removed_readback_rc=0
@@ -3909,18 +3948,15 @@ install_audio() {
             # Poll the Sinks section only (a Device: entry must not satisfy
             # the check and skip the default-sink pin below).
             for _ in $(seq 1 15); do
-                wp_names="$(wpctl_as_real_user 1 status -n)" || true
+                wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
                 if wpctl_sinks_section "$wp_names" | grep -qi "ssm4567"; then
                     break
                 fi
                 sleep 1
             done
-            wp_names="$(wpctl_as_real_user 1 status -n)" || true
-            wp_status="$(wpctl_as_real_user 1 status)" || true
+            wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
+            # A description cannot establish the node name needed to verify a pin.
             sink_section="$(wpctl_sinks_section "$wp_names")"
-            if [ -z "$sink_section" ]; then
-                sink_section="$(wpctl_sinks_section "$wp_status")"
-            fi
             # Best-effort: lock default sink to SSM4567 HiFi to clear stale
             # stereo-fallback. Takes the first sink in the Sinks section.
             ssm_sink="$(printf '%s\n' "$sink_section" | grep -i "ssm4567" | head -n1 | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/')"
@@ -3938,13 +3974,15 @@ install_audio() {
                 # (wpctl_pin_allowed): pinning blind would
                 # irreversibly replace the previous configured
                 # policy with nothing to restore from.
+                local expected_sink
+                expected_sink="$(wpctl_sink_entries "$wp_names" | awk -F '\t' -v id="$ssm_sink" '$1 == id {print $2}')"
                 if [ "$wpctl_pin_allowed" != "1" ]; then
                     log_warn "Could not capture the previous configured default; SSM4567 will NOT be pinned."
+                elif [ -z "$expected_sink" ]; then
+                    log_warn "Cannot identify the SSM4567 node. Leaving the default unchanged."
+                    wpctl_discard_just_created_sidecar "unknown sink name"
                 elif wpctl_set_default "$ssm_sink"; then
-                    local expected_sink configured
-                    expected_sink="$(wpctl_sink_entries "$wp_names" | awk -F '\t' -v id="$ssm_sink" '$1 == id {print $2}')"
-                    if [ -n "$expected_sink" ] && configured="$(capture_wpctl_configured "$wpctl_cap_user")" \
-                        && [ "$configured" = "configured"$'\n'"$expected_sink" ]; then
+                    if wpctl_wait_configured "$wpctl_cap_user" "configured"$'\n'"$expected_sink"; then
                         pin_done=1
                         log_info "Pinned default sink to SSM4567 ($ssm_sink)."
                     else
@@ -3989,8 +4027,8 @@ install_audio() {
         fi
         # NOTE: when run via sudo, bare `wpctl status` sees root's (empty)
         # session; wpctl_as_real_user queries the real user's session.
-        wp_status="$(wpctl_as_real_user 1 status)" || true
-        wp_names="$(wpctl_as_real_user 1 status -n)" || true
+        wp_status="$(wpctl_as_real_user 1 status)" || wp_status=""
+        wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
         sink_section="$(wpctl_sinks_section "$wp_names")"
         if [ -z "$sink_section" ]; then
             sink_section="$(wpctl_sinks_section "$wp_status")"

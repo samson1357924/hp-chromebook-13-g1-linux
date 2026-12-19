@@ -861,7 +861,49 @@ def _is_glob_pattern(p):
     # home path (e.g. /tmp/al[ice]/home/alice/) is never fnmatched.
     return any(c in p for c in "*?[")
 
-def user_scope_prefixes(user):
+# A missing account historically permits the conventional home scope for
+# standalone files. A timeout or malformed response never permits it.
+missing_account = object()
+
+def cached_owner(user):
+    account = rollback_accounts[user]
+    if account is missing_account or account is None:
+        raise KeyError(user)
+    return account
+
+def lookup_rollback_account(user):
+    import subprocess
+    try:
+        result = subprocess.run(["getent", "passwd", user], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, text=True, timeout=5)
+        if result.returncode == 2 and not result.stdout:
+            return missing_account
+        lines = result.stdout.splitlines()
+        fields = lines[0].split(":") if len(lines) == 1 else []
+        if (result.returncode or len(fields) != 7 or fields[0] != user
+                or not os.path.isabs(fields[5])):
+            return None
+        for value in fields[2:4]:
+            if not re.fullmatch(r"[0-9]{1,10}", value) or int(value) >= 4294967295:
+                return None
+        fields[2:4] = map(int, fields[2:4])
+        return pwd.struct_passwd(fields)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return None
+
+rollback_accounts = {}
+
+def rollback_file_home(user, target, service_users):
+    if user not in rollback_accounts:
+        rollback_accounts[user] = lookup_rollback_account(user)
+    account = rollback_accounts[user]
+    if account is missing_account:
+        if user in service_users or "/.config/systemd/user/" in os.path.normpath(target):
+            return None
+        return ""
+    return account.pw_dir if account else None
+
+def user_scope_prefixes(user, resolved_home=None):
     # Single canonical home for a user-scoped record (#48), mirroring
     # the writer check in manifest_add_entry: the pw_dir (realpathd)
     # ONLY, and only when it really is that user home (basename ==
@@ -878,10 +920,13 @@ def user_scope_prefixes(user):
     # never fnmatch, even if the path contains brackets); hatch
     # entries keep the glob-ness of their allowed-prefixes source
     # entry (is_glob=True only when that source contained * ? [).
-    try:
-        pw_dir = pwd.getpwnam(user).pw_dir
-    except KeyError:
-        pw_dir = None
+    if resolved_home is not None:
+        pw_dir = resolved_home
+    else:
+        try:
+            pw_dir = pwd.getpwnam(user).pw_dir
+        except KeyError:
+            pw_dir = None
     # realpath("") is the CWD, not "no home": an empty pw_dir must take
     # the fallback path, never widen scope to the CWD.
     pw_real = os.path.realpath(pw_dir) if pw_dir else None
@@ -976,15 +1021,26 @@ def verify_backup_snapshot(base, candidate):
     # tree. For older traversable layouts check every exposed entry,
     # including descendants of a saved directory, without following links.
     stack = [candidate]
+    seen = 0
+    limit = 100000
     while stack:
         path = stack.pop()
+        seen += 1
+        if seen > limit:
+            print(f"Backup snapshot verification exceeds {limit} entries; secure the timestamp directory or recover manually.", file=sys.stderr)
+            refuse(candidate)
         st = os.lstat(path)
         if private or stat.S_ISLNK(st.st_mode):
             continue
         if st.st_uid not in trusted or st.st_mode & 0o022:
             refuse(path)
         if stat.S_ISDIR(st.st_mode):
-            stack.extend(os.path.join(path, name) for name in os.listdir(path))
+            with os.scandir(path) as children:
+                for child in children:
+                    if seen + len(stack) >= limit:
+                        print(f"Backup snapshot verification exceeds {limit} entries; secure the timestamp directory or recover manually.", file=sys.stderr)
+                        refuse(candidate)
+                    stack.append(child.path)
     return candidate
 
 def legacy_backup_candidates(base, target):
@@ -1074,8 +1130,8 @@ def effective_user(rec, user, refresh):
     existing = rec.get("user") if rec else None
     return user if refresh and user else existing or user
 
-def user_in_scope(target, user):
-    return not user or _matches_user_prefixes(_target_key(target), *user_scope_prefixes(user))
+def user_in_scope(target, user, resolved_home=None):
+    return not user or _matches_user_prefixes(_target_key(target), *user_scope_prefixes(user, resolved_home))
 
 PY
 
@@ -1101,7 +1157,19 @@ manifest_python() {
 # directories. Never open a special file to sync it. O_NONBLOCK and
 # the descriptor type check also cover a FIFO swapped in after lstat.
 read -r -d '' _BACKUP_SYNC_PY << 'PY' || true
-import os, stat, sys
+import errno, os, stat, subprocess, sys
+
+def _fsync_directory(fd, directory):
+    try:
+        os.fsync(fd)
+    except OSError as exc:
+        if exc.errno not in (errno.EINVAL, errno.EOPNOTSUPP):
+            raise
+        # Some filesystems do not support directory fsync. Sync the
+        # containing filesystem instead; a failed or unavailable
+        # fallback must never authorize overwriting the original.
+        print(f"Directory fsync unsupported for {directory!r}; syncing its filesystem.", file=sys.stderr)
+        subprocess.run(["sync", "-f", "--", f"/proc/self/fd/{fd}"], check=True, pass_fds=(fd,))
 
 def _fsync_tree(path, parent_fd=None):
     before = os.stat(path, dir_fd=parent_fd, follow_symlinks=False)
@@ -1120,9 +1188,11 @@ def _fsync_tree(path, parent_fd=None):
         if stat.S_ISDIR(after.st_mode):
             for name in os.listdir(fd):
                 _fsync_tree(name, fd)
-        elif not stat.S_ISREG(after.st_mode):
+            _fsync_directory(fd, path)
+        elif stat.S_ISREG(after.st_mode):
+            os.fsync(fd)
+        else:
             raise ValueError(f"unsupported backup entry: {path!r}")
-        os.fsync(fd)
     finally:
         os.close(fd)
 PY
@@ -1136,13 +1206,12 @@ _fsync_tree(sys.argv[1])
 backup_fsync_parents() {
     # mkdir -p may have created any number of ancestors (including the
     # backup base). Persist every link in the published path up to root.
-    sudo python3 -c '
-import os, sys
+    sudo python3 -c "$_BACKUP_SYNC_PY"'
 directory = os.path.realpath(os.path.dirname(sys.argv[1]))
 while True:
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        os.fsync(fd)
+        _fsync_directory(fd, directory)
     finally:
         os.close(fd)
     parent = os.path.dirname(directory)
@@ -1170,12 +1239,18 @@ try:
     os.lstat(sys.argv[1])
 except FileNotFoundError:
     print("absent")
+except NotADirectoryError:
+    print("not-directory")
 else:
     print("present")
 ' "$path" 2> /dev/null)" || return 2
         case "$presence" in
             absent) return 0 ;;
             present) return 1 ;;
+            not-directory)
+                log_error "Cannot inspect $path: an ancestor is not a directory."
+                return 2
+                ;;
             *) return 2 ;;
         esac
     fi
@@ -1185,6 +1260,10 @@ else:
     # and it must hold for every ancestor, not just the immediate parent.
     parent="$(dirname "$path")"
     while :; do
+        if { [ -e "$parent" ] || [ -L "$parent" ]; } && [ ! -d "$parent" ]; then
+            log_error "Cannot inspect $path: an ancestor is not a directory."
+            return 2
+        fi
         if [ -d "$parent" ] && [ ! -x "$parent" ]; then
             return 2
         fi
@@ -3408,6 +3487,8 @@ while True:
             st = os.stat(cursor)
         except UnicodeEncodeError as e:
             print(f"Warning: ancestor {cursor!r} for backup of {target!r} is not encodable as UTF-8: {e}; skipping its ancestor metadata", file=sys.stderr)
+        except FileNotFoundError:
+            pass  # Missing ancestors have no metadata to preserve.
         except OSError as e:
             print(f"Warning: could not stat ancestor {cursor!r} for backup of {target!r}: {e}; skipping its ancestor metadata", file=sys.stderr)
         else:
@@ -4466,6 +4547,7 @@ if any(not isinstance(svc, dict) for svc in services):
 # untouched without validation (an informative note for malformed ones);
 # selected entries check duplicates before valid_service, then classify
 # malformed fields as attributed failures with partial-rollback wording.
+preview_service_users = set()
 for svc in services:
     if not isinstance(svc, dict):
         continue
@@ -4486,6 +4568,8 @@ for svc in services:
     detail = service_problem(svc)
     if detail is not None:
         print(f"Dry-run rollback preview: malformed service record {svc!r} ({detail}) attributed to {safe_target_comp}: a real rollback would fail this service record and keep it; valid services and sibling file records may still be processed and persisted (partial rollback).")
+    elif valid_user(svc.get("user", "")) and svc.get("user"):
+        preview_service_users.add(svc["user"])
 # Groups are never processed by rollback_component (only used as legacy
 # materialization evidence): report duplicate group keys and malformed
 # groups neutrally, without falsely claiming a rollback refusal/failure.
@@ -4581,7 +4665,11 @@ for rec_index, rec in enumerate(records):
         real = _target_key(target)
         rec_user_value = rec.get("user") or None
         if rec_user_value:
-            _lits, _hatches = user_scope_prefixes(rec_user_value)
+            home = rollback_file_home(rec_user_value, target, preview_service_users)
+            if home is None:
+                print(f"Dry-run rollback preview: cannot verify home for {rec_user_value!r}; would retain {target} for retry.")
+                continue
+            _lits, _hatches = user_scope_prefixes(rec_user_value, home)
             scoped = _matches_user_prefixes(real, _lits, _hatches)
         else:
             # System targets retain the strict resolved-path guard. An
@@ -4815,14 +4903,14 @@ def _verify_parent_still_in_scope(target, expected_prefixes):
     if not _prefix_contains(parent_now, expected_prefixes):
         raise RuntimeError(f"target {target} parent {parent_now} is no longer within its expected scope (possible symlink swap); refusing to mutate")
 
-def user_home_candidates(user):
+def user_home_candidates(user, resolved_home=None):
     # Home candidates for wants-symlink cleanup, derived from the base
     # canonical single-home scope (user_scope_prefixes above): the one
     # canonical home (pw_dir only when it really is the home of <user>, else
     # the /home/<user> fallback; /root/ only for root) plus any exact
     # test-sandbox hatch prefix for <root>/home/<user>/ (or /root/).
     # Glob hatch patterns are not literal directories and are skipped.
-    literals, hatch = user_scope_prefixes(user)
+    literals, hatch = user_scope_prefixes(user, resolved_home)
     candidates = []
     for prefix, _is_glob in literals + hatch:
         if _is_glob or any(c in prefix for c in "*?["):
@@ -5328,7 +5416,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
         except OSError as e:
             if rec_user:
                 try:
-                    pw = pwd.getpwnam(rec_user)
+                    pw = cached_owner(rec_user)
                     return (pw.pw_uid, pw.pw_gid)
                 except KeyError:
                     print(f"Warning: cannot resolve user {rec_user!r} for ownership of restored {restored_path} (backup counterpart {counterpart_path} unavailable: {e}); keeping current owner", file=sys.stderr)
@@ -5414,7 +5502,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                 elif rec_user:
                     print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir}; falling back to record user {rec_user!r} for its ownership", file=sys.stderr)
                     try:
-                        _pw = pwd.getpwnam(rec_user)
+                        _pw = cached_owner(rec_user)
                         _new_owner = (_pw.pw_uid, _pw.pw_gid)
                     except KeyError:
                         print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir} and record user {rec_user!r} cannot be resolved; keeping current owner", file=sys.stderr)
@@ -5455,7 +5543,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                     _new_owner = _counterpart_owner(_counterpart_dir, _new_dir)
                 elif rec_user:
                     try:
-                        _pw = pwd.getpwnam(rec_user)
+                        _pw = cached_owner(rec_user)
                         _new_owner = (_pw.pw_uid, _pw.pw_gid)
                     except KeyError:
                         print(f"Warning: cannot resolve user {rec_user!r} for ownership of newly created parent directory {_new_dir} (mapped backup counterpart {_counterpart_dir} is outside the backup base); keeping current owner", file=sys.stderr)
@@ -6115,6 +6203,7 @@ for svc in services:
         service_failures += 1
         remaining_services.append(svc)
 
+service_users = set()
 for svc in phased_services:
     try:
         problem = service_metadata_problem(svc)
@@ -6124,6 +6213,8 @@ for svc in phased_services:
             raise ValueError(f"malformed service record (name must be a non-empty string and was_enabled/was_active must be real booleans): {svc!r}")
         name = svc["name"]
         svc_user = svc.get("user")
+        if svc_user:
+            service_users.add(svc_user)
         print(f"Restoring service state: {name}" + (f" (user: {svc_user})" if svc_user else ""))
         if svc.get("deploy_pending") is True:
             if any(isinstance(rec, dict) and not rec.get("deploy_pending")
@@ -6155,23 +6246,17 @@ for svc in phased_services:
             # Per-user unit (#47): address the owner bus explicitly:
             # sudo strips XDG_RUNTIME_DIR, so set it via env for the
             # target user manager.
-            # Run the first and only UID lookup out of process. A direct
-            # NSS call in the rollback process has no time bound.
-            uid = None
-            try:
-                lookup = subprocess.run(["id", "-u", svc_user], stdout=subprocess.PIPE,
-                                        stderr=subprocess.DEVNULL, timeout=5)
-                value = lookup.stdout.strip()
-                if lookup.returncode == 0 and value.isdigit() and len(value) <= 10 and int(value) < 4294967295:
-                    uid = int(value)
-            except (OSError, subprocess.TimeoutExpired):
-                pass
-            if uid is None:
-                # Lookup failure cannot distinguish a deleted account from
-                # a transient outage. Keep its dependencies retryable.
-                print(f"  [FAILED] cannot determine UID for user {svc_user!r} for {name}; retaining service record and wants links. Restore user lookup or reconcile the account manually.", file=sys.stderr)
+            # Resolve the account once, in a bounded subprocess, before any
+            # service mutation. Reuse this home for dependent file scope.
+            if svc_user not in rollback_accounts:
+                rollback_accounts[svc_user] = lookup_rollback_account(svc_user)
+            account = rollback_accounts[svc_user]
+            if account is None or account is missing_account:
+                print(f"  [FAILED] cannot determine UID and home for user {svc_user!r} for {name}; retaining service record and wants links.", file=sys.stderr)
                 service_failures += 1
                 continue
+            uid = account.pw_uid
+            resolved_home = account.pw_dir
             prefix = ["sudo", "-u", svc_user, "env", "-u", "DBUS_SESSION_BUS_ADDRESS", f"XDG_RUNTIME_DIR=/run/user/{uid}", "systemctl", "--user"]
             # Probe owner-bus reachability directly (rc only; error
             # text varies by systemd version/locale and is logged,
@@ -6280,7 +6365,7 @@ for svc in phased_services:
             # link pointing at this exact home unit target can still
             # resurrect it on next boot. Clean only target-verified
             # links. desired_enabled=True will be re-enabled in phase C.
-            if cleanup_wants_links(user_home_candidates(svc_user), name):
+            if cleanup_wants_links(user_home_candidates(svc_user, resolved_home), name):
                 print(f"  [FAILED] wants-symlink cleanup for {name} (user {svc_user}) failed or was refused; keeping service record for retry", file=sys.stderr)
                 service_failures += 1
                 continue
@@ -6471,10 +6556,14 @@ for rec_index, rec in enumerate(records):
         # equal the post-flip live key (which the effective arm alone
         # would pass and then act on the new referent); the quarantine
         # key below remains the effective key.
+        # The service can already be gone on a file-only retry. Bound
+        # every lookup and never re-enter NSS to resolve ownership.
+        record_home = rollback_file_home(rec_user, target, service_users) if rec_user else None
+        account_failed = bool(rec_user) and record_home is None
         if current_key != initial_key or (frozen_key is not None and current_key != frozen_key):
             snapshot_detail = f"; in-run snapshot was {frozen_key}" if frozen_key is not None and frozen_key != initial_key else ""
             print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}{snapshot_detail}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)
-            if rec_user and not user_in_scope(target, rec_user):
+            if rec_user and not account_failed and not user_in_scope(target, rec_user, record_home):
                 print(f"Warning: user-scoped record for {target!r} is out of scope; fix scope and re-run uninstall after repairing the quarantined record.", file=sys.stderr)
             rec_copy = dict(rec)
             rec_copy["_rollback_quarantine"] = {"reason": "drift", "key": initial_key}
@@ -6532,7 +6621,13 @@ for rec_index, rec in enumerate(records):
         # restore_backup for the TOCTOU parent recheck (and into the
         # remove/rmtree paths below).
         if rec_user:
-            _lits, _hatches = user_scope_prefixes(rec_user)
+            if account_failed:
+                print(f"  [FAILED] cannot verify home for {rec_user!r}; retaining {target} for retry.", file=sys.stderr)
+                remaining_records.append(rec)
+                failures += 1
+                attributable_failures += 1
+                continue
+            _lits, _hatches = user_scope_prefixes(rec_user, record_home)
             expected_prefixes = tuple(_lits) + tuple(_hatches)
             scoped = _matches_user_prefixes(real, _lits, _hatches)
         else:

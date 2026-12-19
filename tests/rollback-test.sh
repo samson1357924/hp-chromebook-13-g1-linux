@@ -3696,7 +3696,7 @@ EOF
 #     ancestor walk used to loop forever because dirname "." is ".")
 # ---------------------------------------------------------------------------
 test_relative_path_absent() {
-    local sandbox rc
+    local sandbox rc mode
     make_sandbox sandbox
     mkdir -p "$sandbox/stub"
     printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
@@ -3722,6 +3722,39 @@ test_relative_path_absent() {
     fi
     assert_eq "0" "$(cat "$sandbox/path.rc")" "relative missing path is provably absent (rc=0)"
     assert_eq "0" "$(cat "$sandbox/manifest.rc")" "relative manifest dir without sudo is provably absent (rc=0)"
+    printf 'file\n' > "$sandbox/not-directory"
+    for mode in unavailable available; do
+        if [ "$mode" = available ]; then
+            printf '#!/usr/bin/env bash\n[ "${1:-}" = -n ] && shift\n"$@"\n' > "$sandbox/stub/sudo"
+        fi
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            path_absent "$2/not-directory/child"
+        ')"
+        assert_eq "2" "$rc" "non-directory ancestor is unknown with sudo $mode"
+        assert_contains "ancestor is not a directory" "$(cat "$sandbox/out.txt")" "non-directory ancestor is diagnosed with sudo $mode"
+    done
+}
+
+test_snapshot_verification_bound() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups/old/tree"
+    chmod 755 "$sandbox/backups" "$sandbox/backups/old" "$sandbox/backups/old/tree"
+    touch "$sandbox/backups/old/tree/a" "$sandbox/backups/old/tree/b" "$sandbox/backups/old/tree/c"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        # Lower the budget for a small, fast fixture while exercising the
+        # same verification function and fail-closed behavior.
+        helper="${_MANIFEST_PY_HELPERS/limit = 100000/limit = 3}"
+        python3 -c "$helper"'"'"'
+verify_backup_snapshot(sys.argv[1], sys.argv[2])
+'"'"' "$2/backups" "$2/backups/old/tree"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "oversized exposed snapshot must fail verification"; fi
+    assert_contains "verification exceeds 3 entries" "$(cat "$sandbox/out.txt")" "snapshot entry limit is diagnosed"
+    if [ -f "$sandbox/backups/old/tree/c" ]; then ok; else fail "verification must not alter snapshot"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -19594,6 +19627,65 @@ PY
 #      the rollback final write chmod/chown BEFORE their fsync so the
 #      metadata is durable with the content.
 # ---------------------------------------------------------------------------
+test_directory_fsync_fallback() {
+    local sandbox rc mode expected
+    make_sandbox sandbox
+    mkdir -p "$sandbox/dir"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PY'
+import errno, os
+real_fsync = os.fsync
+def injected(fd):
+    if os.readlink(f"/proc/self/fd/{fd}") == os.environ.get("INJECT_DIR"):
+        raise OSError(getattr(errno, os.environ["INJECT_ERRNO"]), "injected")
+    return real_fsync(fd)
+os.fsync = injected
+PY
+    cat > "$sandbox/stub/sync" << 'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$SYNC_CALLS"
+[ -d "${3:-}" ] || exit 2
+exit "${SYNC_EXIT:-0}"
+SH
+    chmod +x "$sandbox/stub/sync"
+    for mode in EINVAL EOPNOTSUPP EIO failed_fallback; do
+        : > "$sandbox/calls"
+        expected=1
+        case "$mode" in EINVAL | EOPNOTSUPP) expected=0 ;; esac
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" INJECT_DIR="$2/dir" SYNC_CALLS="$2/calls"
+            export INJECT_ERRNO="$3" SYNC_EXIT=0
+            if [ "$3" = failed_fallback ]; then INJECT_ERRNO=EINVAL SYNC_EXIT=1; export INJECT_ERRNO SYNC_EXIT; fi
+            source "$1/lib/backup.sh"
+            backup_fsync_parents "$2/dir/file"
+        ' "$mode")"
+        assert_eq "$expected" "$rc" "directory fsync $mode returns expected status"
+        if [ "$mode" = EIO ]; then
+            assert_eq "" "$(cat "$sandbox/calls")" "hard I/O error does not invoke fallback"
+        else
+            assert_contains "-f -- /proc/self/fd/" "$(cat "$sandbox/calls")" "directory fsync $mode invokes filesystem sync on the pinned directory"
+        fi
+    done
+    mkdir "$sandbox/dir/nested"
+    touch "$sandbox/dir/file"
+    for mode in nested file; do
+        : > "$sandbox/calls"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" INJECT_DIR="$2/dir/$3" SYNC_CALLS="$2/calls"
+            export INJECT_ERRNO=EINVAL SYNC_EXIT=0
+            source "$1/lib/backup.sh"
+            backup_fsync_file "$2/dir"
+        ' "$mode")"
+        if [ "$mode" = nested ]; then
+            assert_eq "0" "$rc" "unsupported nested directory fsync uses fallback"
+            assert_contains "-f -- /proc/self/fd/" "$(cat "$sandbox/calls")" "nested directory sync uses pinned descriptor"
+        else
+            assert_eq "1" "$rc" "regular file fsync failure stops staging"
+            assert_eq "" "$(cat "$sandbox/calls")" "regular file failure never invokes fallback"
+        fi
+    done
+}
+
 test_fsync_coverage_pins() {
     local backup_sh="$REPO_ROOT/lib/backup.sh"
     if awk '/^backup_file\(\)/,/^}/' "$backup_sh" | grep -q "fsync"; then
@@ -20197,6 +20289,7 @@ run_test test_restore_preserves_metadata
 run_test test_restore_metadata_failure_keeps_record
 run_test test_backup_staging_error_branches
 run_test test_relative_path_absent
+run_test test_snapshot_verification_bound
 run_test test_service_restore_honesty
 run_test test_service_restore_ordering
 run_test test_ec_uninstall_preflight
@@ -20383,6 +20476,7 @@ run_test test_backup_cp_failure_fails_closed
 run_test test_rollback_corrupt_diagnostic_copy
 run_test test_backup_sync_tree
 run_test test_ec_ownership_and_pending_write
+run_test test_directory_fsync_fallback
 run_test test_fsync_coverage_pins
 run_test test_deferred_both_false_verify_before_drop
 run_test test_deferred_exotic_unit_file_state

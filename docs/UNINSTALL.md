@@ -552,9 +552,10 @@ install changes (and that uninstall therefore has to restore) is:
   only when queryable from the real user's session and inside their home
   directory. When the user's runtime directory is confirmed absent,
   installation proceeds offline and leaves per-user overrides untouched.
-  Rerun `--install` after login to migrate them. A failed session query
-  or rejected path triggers a `~/.config` fallback, a warning and a nonzero
-  exit status. Uninstall restores files by the record's owner. If the backup or manifest record fails, the legacy
+  Rerun `--install` after login to migrate them. The installer uses
+  `~/.config` only when the session query confirms the variable is unset.
+  A failed query or rejected path leaves per-user overrides untouched,
+  warns and returns a nonzero exit status. Uninstall restores files by the record's owner. If the backup or manifest record fails, the legacy
   file is left in place instead of being removed. If the owner cannot
   read a security attribute needed to verify the backup, migration also
   leaves the original in place and reports incomplete recovery.
@@ -584,6 +585,9 @@ install changes (and that uninstall therefore has to restore) is:
   neither a live snapshot nor a persisted baseline exists, uninstall
   warns that no original ALSA baseline is available to reapply and
   leaves the live mixer unchanged until reboot/login.
+  Without a live snapshot, a verified empty file, symlink or directory
+  from an older backup can only be restored on disk. Uninstall skips
+  mixer replay, reports incomplete recovery and continues with other files.
 * **Default sink pin**: before pinning the SSM4567 sink as the default,
   install captures the previous **configured** `wpctl` default policy —
   the persisted WirePlumber Audio/Sink selection, recorded before install
@@ -623,6 +627,9 @@ Uninstall restores, for the records tracked in the manifest:
   directory until that user's restart succeeds or the user's runtime
   directory is confirmed absent. A failed restart or an unresolvable
   owner leaves the marker and makes uninstall report incomplete recovery.
+  A valid restart marker is an empty directory. If a file, symlink or
+  nonempty directory occupies that path, have an administrator inspect it, move it aside
+  and recreate the empty directory as root before retrying `--uninstall`.
   While the marker remains, uninstall defers that owner’s policy restore
   and retains their wpctl snapshot. Even after the marker clears, an
   offline owner with a saved wpctl policy needs to log in before recovery
@@ -865,6 +872,11 @@ need to reapply `setxkbmap` after restarting keyd.
 `c640-battery-limit.service`, holding the charge limit at the chosen value
 (default 90%; pass e.g. `85` for 85%) to extend battery life. It is removed
 by `./ec/install-ec.sh --uninstall` or `bash setup.sh --uninstall`.
+
+Avoid editing `/etc/default/c640-battery-limit` while changing the limit.
+The installer checks for concurrent edits before replacing this file, but an
+edit in the small interval between that check and the replacement can be
+overwritten. Check the file after the command if another editor was active.
 
 !!! note
     EC uninstall restores tracked keyboard idle files and user service state.

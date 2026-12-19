@@ -1456,6 +1456,26 @@ if [ ! -e "$ALICE_UNIT" ]; then ok; else fail "S23: invalid-user dry-run enable 
 if [ ! -e "$SCRIPT_DST" ]; then ok; else fail "S23: invalid-user dry-run enable creates no helper script"; fi
 
 # ---------------------------------------------------------------------------
+# S23b: Restrict PATH to the stubs so timeout is genuinely unavailable.
+# A generic preview must not run unbounded identity queries.
+for tool in tr sed; do ln -s "$(command -v "$tool")" "$SANDBOX/bin/$tool"; done
+for preview in 0 1; do
+    reset_sandbox
+    PATH="$SANDBOX/bin" DRY_RUN="$preview" enable_kbd_follow_idle > "$SANDBOX/no-timeout.out" 2>&1
+    rc=$?
+    if [ "$preview" = 1 ]; then
+        assert_eq 0 "$rc" "S23b: missing timeout allows a limited preview"
+        assert_contains "Cannot verify the user or home directory" "$WARN_LOG" "S23b: preview discloses unverified identity"
+        assert_contains "enable $UNIT_NAME" "$DRYRUN_LOG" "S23b: preview names the intended service"
+    else
+        assert_eq 1 "$rc" "S23b: missing timeout blocks installation"
+        assert_contains "without the timeout command" "$ERROR_LOG" "S23b: missing dependency named"
+    fi
+    assert_eq "" "$(cat "$SANDBOX/id.log" "$SANDBOX/sudo.log" "$SANDBOX/systemctl.log")" "S23b: no identity lookup, sudo or manager calls"
+    if [ ! -e "$ALICE_UNIT" ] && [ ! -e "$SCRIPT_DST" ] && [ ! -e "$MANIFEST_FILE" ]; then ok; else fail "S23b: missing timeout changed installation"; fi
+done
+
+# ---------------------------------------------------------------------------
 # Wiring: tracking precedes overwrite; enable uses the explicit-bus
 # form and is not swallowed by || true / unconditional success
 # ---------------------------------------------------------------------------
