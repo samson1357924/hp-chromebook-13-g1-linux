@@ -13373,6 +13373,16 @@ test_rollback_legacy_shared_counterpart_first() {
     target="$(seed_legacy_shared_case "$sandbox" "wp" "audio" "true" "power" "$sandbox/etc/power-exclusive.conf" "record")"
     evidence_target="$sandbox/etc/power-exclusive.conf"
     cp "$target" "$sandbox/shared.before"
+    cp "$evidence_target" "$sandbox/evidence.before"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+
+    rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/preview.txt" 1)"
+    assert_eq "0" "$rc" "#126: counterpart-first power preview succeeds"
+    assert_not_contains "legacy shared record $target would be KEPT" "$(cat "$sandbox/preview.txt")" "#126: preview does not materialize the non-owner"
+    assert_not_contains "a real rollback would release power without touching the file" "$(cat "$sandbox/preview.txt")" "#126: preview does not release non-owner from shared record"
+    assert_file_unchanged "$target" "$sandbox/shared.before" "#126: preview keeps shared file byte-identical"
+    assert_file_unchanged "$evidence_target" "$sandbox/evidence.before" "#126: preview keeps evidence file byte-identical"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "#126: preview keeps manifest byte-identical"
 
     rc="$(run_legacy_shared_rollback "$sandbox" "power" "$sandbox/out.txt")"
     assert_eq "0" "$rc" "#126: counterpart-first power rollback succeeds as WP no-op"
@@ -20483,5 +20493,7 @@ run_test test_deferred_exotic_unit_file_state
 run_test test_deferred_restore_new_invocation
 
 echo ""
+if bash "$SCRIPT_DIR/manifest-required-args-test.sh"; then ok; else fail "manifest required-argument tests"; fi
+if bash "$SCRIPT_DIR/manifest-lock-test.sh"; then ok; else fail "manifest lock tests"; fi
 echo "rollback tests: $PASS passed, $FAIL failed, $SKIP skipped"
 [ "$FAIL" -eq 0 ] || exit 1
