@@ -2816,9 +2816,36 @@ test_backup_timestamp_collision() {
 # 43. reinstall fast path verifies the recorded backup still exists: a
 #     deleted backup is refreshed, an intact one is kept
 # ---------------------------------------------------------------------------
+seed_legacy_original() {
+    local original="$1/backups/20240101_000000$2"
+    mkdir -p "$(dirname "$original")"
+    printf 'ORIGINAL\n' > "$original"
+}
+
+make_reinstall_sandbox() {
+    if [ "$EUID" -eq 0 ]; then
+        make_sandbox "$1"
+        return
+    fi
+    # The privileged writer rejects user-owned ancestors. Create a private
+    # store beneath a trusted /tmp parent and grant the runner access only
+    # to fixture inputs and logs. Register cleanup before any setup step.
+    local dir
+    dir="$(as_root mktemp -d /tmp/rollback-test-XXXXXX)" || return 1
+    CLEANUP_DIRS+=("$dir")
+    as_root mkdir -m 700 "$dir/backups" || return 1
+    as_root install -d -m 700 -o "$EUID" "$dir/etc" "$dir/manifest" "$dir/stub" || return 1
+    local file
+    for file in manifest.before out.txt log.txt; do
+        as_root install -m 600 -o "$EUID" /dev/null "$dir/$file" || return 1
+    done
+    as_root chmod 711 "$dir" || return 1
+    printf -v "$1" '%s' "$dir"
+}
+
 test_reinstall_missing_backup_fails_closed() {
     local sandbox manifest target bp1 bp2 rc
-    make_sandbox sandbox
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2829,14 +2856,14 @@ test_reinstall_missing_backup_fails_closed() {
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     '
     bp1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
-    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "first install creates one backup"
+    assert_eq "1" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "first install creates one backup"
 
     # backup intact: reinstall keeps it
     run_sandboxed "$sandbox" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
     '
-    assert_eq "1" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reinstall with an intact backup creates no new backup"
+    assert_eq "1" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reinstall with an intact backup creates no new backup"
     assert_eq "$bp1" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")" "reinstall keeps the recorded backup path"
 
     # provably deleted backup: reinstall FAILS CLOSED instead of
@@ -2851,7 +2878,7 @@ test_reinstall_missing_backup_fails_closed() {
     if [ "$rc" -ne 0 ]; then ok; else fail "reinstall with a deleted recorded backup must fail (rc=$rc)"; fi
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "failed reinstall leaves the manifest byte-identical"
     assert_eq "CUSTOM" "$(cat "$target")" "failed reinstall leaves the target untouched"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "failed reinstall creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "failed reinstall creates no new backup"
     assert_contains "refusing to re-baseline" "$(cat "$sandbox/out.txt")" "re-baseline refusal is reported"
 
     # rollback afterwards must still fail and keep the record (no fake success)
@@ -2864,7 +2891,7 @@ test_reinstall_missing_backup_fails_closed() {
     assert_eq "CUSTOM" "$(cat "$target")" "failed rollback leaves the target"
 
     # target ALSO missing: the record must not flip to was_existing=false
-    make_sandbox sandbox
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2902,7 +2929,7 @@ test_reinstall_missing_backup_fails_closed() {
     ')"
     if [ "$rc" -ne 0 ]; then ok; else fail "a failing recorded-backup reader must abort the reinstall (rc=$rc)"; fi
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "reader error leaves the manifest unchanged"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reader error creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "reader error creates no new backup"
 
     # dry-run: warn "would refuse", preview only, rc 0
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
@@ -2913,10 +2940,10 @@ test_reinstall_missing_backup_fails_closed() {
     assert_eq "0" "$rc" "dry-run with a missing backup previews (rc=0)"
     assert_contains "would refuse" "$(cat "$sandbox/out.txt")" "dry-run warns that a real run would refuse"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "dry-run leaves the manifest unchanged"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "dry-run creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "dry-run creates no new backup"
 
     # force=1 (explicit opt-in) still refreshes the baseline
-    make_sandbox sandbox
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2934,7 +2961,7 @@ test_reinstall_missing_backup_fails_closed() {
     ')"
     assert_eq "0" "$rc" "force refresh still succeeds"
     bp2="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")"
-    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ "$(cat "$bp2")" = "CUSTOM" ]; then
+    if [ -n "$bp2" ] && [ "$bp2" != "$bp1" ] && [ "$(as_root cat "$bp2")" = "CUSTOM" ]; then
         ok
     else
         fail "force refresh must record the current CUSTOM content as the new baseline"
@@ -2945,9 +2972,8 @@ test_reinstall_missing_backup_fails_closed() {
     '
     assert_eq "CUSTOM" "$(cat "$target")" "rollback after force refresh restores the refreshed baseline"
 
-    # legacy record without backup_path keeps the old keep-the-backup
-    # behavior even when the glob backup is gone (manifest byte-identical)
-    make_sandbox sandbox
+    # A legacy existing-file record also needs a recoverable original.
+    make_reinstall_sandbox sandbox || return 1
     manifest="$sandbox/manifest/install-manifest.json"
     target="$sandbox/etc/demo.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2963,14 +2989,17 @@ d = json.load(open(mp))
 del d["records"][0]["backup_path"]
 json.dump(d, open(mp, "w"), indent=2)
 EOF
-    as_root rm -rf "$sandbox/backups"
+    as_root rm -rf -- "$sandbox/backups"
+    as_root mkdir -m 700 "$sandbox/backups" || return 1
     cp "$manifest" "$sandbox/manifest.before"
-    run_sandboxed "$sandbox" '
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/demo.conf" "demo"
-    '
+    ')"
+    assert_eq "1" "$rc" "missing legacy original blocks reinstall"
+    assert_contains "No confined legacy backup" "$(cat "$sandbox/out.txt")" "missing legacy backup diagnosed"
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "legacy record reinstall leaves the manifest untouched"
-    assert_eq "0" "$(find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "legacy record reinstall creates no new backup"
+    assert_eq "0" "$(as_root find "$sandbox/backups" -type f 2> /dev/null | wc -l)" "legacy record reinstall creates no new backup"
 
     # An INTACT backup hidden behind a root-owned 0700 tree must not look
     # missing: -e as the user is false, so the sudo -n probe decides.
@@ -2978,7 +3007,7 @@ EOF
     if [ "$(id -u)" -eq 0 ]; then
         skip "permission-hidden recorded backup cases (root bypasses DAC)"
     else
-        make_sandbox sandbox
+        make_reinstall_sandbox sandbox || return 1
         manifest="$sandbox/manifest/install-manifest.json"
         target="$sandbox/etc/demo.conf"
         mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
@@ -2987,8 +3016,12 @@ EOF
             source "$1/lib/backup.sh"
             backup_file_manifest_aware "$2/etc/demo.conf" "demo"
         '
-        as_root chown root:root "$sandbox/backups"
-        as_root chmod 700 "$sandbox/backups"
+        bp1="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["records"][0]["backup_path"])' "$manifest")" || return 1
+        if [ -n "$bp1" ] && [ ! -e "$bp1" ] && as_root test -f "$bp1"; then
+            ok
+        else
+            fail "DAC fixture must hide an intact backup from the unprivileged caller"
+        fi
         cp "$manifest" "$sandbox/manifest.before"
         run_sandboxed "$sandbox" '
             source "$1/lib/backup.sh"
@@ -2997,16 +3030,18 @@ EOF
         assert_file_unchanged "$manifest" "$sandbox/manifest.before" "hidden but intact recorded backup is kept"
         assert_eq "1" "$(as_root find "$sandbox/backups" -type f | wc -l)" "hidden but intact recorded backup is not duplicated"
 
-        # Without a usable sudo probe the absence is unknown: keep, never
-        # re-baseline over a possibly intact original.
+        # Without a usable privileged reader, fail closed before merging
+        # ownership. Never re-baseline over a possibly intact original.
         mkdir -p "$sandbox/stub"
         printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
         chmod +x "$sandbox/stub/sudo"
-        run_sandboxed "$sandbox" '
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
             export PATH="$2/stub:$PATH"
             source "$1/lib/backup.sh"
             backup_file_manifest_aware "$2/etc/demo.conf" "demo"
-        '
+        ')"
+        assert_eq 1 "$rc" "unreadable backup without sudo refuses reinstall"
+        assert_contains "Cannot trust the recorded backup path" "$(cat "$sandbox/out.txt")" "unprivileged reader reports unknown backup"
         assert_file_unchanged "$manifest" "$sandbox/manifest.before" "unprovable backup absence keeps the record"
         assert_eq "1" "$(as_root find "$sandbox/backups" -type f | wc -l)" "unprovable backup absence creates no new backup"
     fi
@@ -3558,7 +3593,7 @@ EOF
 #     ancestor walk used to loop forever because dirname "." is ".")
 # ---------------------------------------------------------------------------
 test_relative_path_absent() {
-    local sandbox rc
+    local sandbox rc mode
     make_sandbox sandbox
     mkdir -p "$sandbox/stub"
     printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/sudo"
@@ -3584,6 +3619,39 @@ test_relative_path_absent() {
     fi
     assert_eq "0" "$(cat "$sandbox/path.rc")" "relative missing path is provably absent (rc=0)"
     assert_eq "0" "$(cat "$sandbox/manifest.rc")" "relative manifest dir without sudo is provably absent (rc=0)"
+    printf 'file\n' > "$sandbox/not-directory"
+    for mode in unavailable available; do
+        if [ "$mode" = available ]; then
+            printf '#!/usr/bin/env bash\n[ "${1:-}" = -n ] && shift\n"$@"\n' > "$sandbox/stub/sudo"
+        fi
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH"
+            source "$1/lib/backup.sh"
+            path_absent "$2/not-directory/child"
+        ')"
+        assert_eq "2" "$rc" "non-directory ancestor is unknown with sudo $mode"
+        assert_contains "ancestor is not a directory" "$(cat "$sandbox/out.txt")" "non-directory ancestor is diagnosed with sudo $mode"
+    done
+}
+
+test_snapshot_verification_bound() {
+    local sandbox rc
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups/old/tree"
+    chmod 755 "$sandbox/backups" "$sandbox/backups/old" "$sandbox/backups/old/tree"
+    touch "$sandbox/backups/old/tree/a" "$sandbox/backups/old/tree/b" "$sandbox/backups/old/tree/c"
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+        source "$1/lib/backup.sh"
+        # Lower the budget for a small, fast fixture while exercising the
+        # same verification function and fail-closed behavior.
+        helper="${_MANIFEST_PY_HELPERS/limit = 100000/limit = 3}"
+        python3 -c "$helper"'"'"'
+verify_backup_snapshot(sys.argv[1], sys.argv[2])
+'"'"' "$2/backups" "$2/backups/old/tree"
+    ')"
+    if [ "$rc" -ne 0 ]; then ok; else fail "oversized exposed snapshot must fail verification"; fi
+    assert_contains "verification exceeds 3 entries" "$(cat "$sandbox/out.txt")" "snapshot entry limit is diagnosed"
+    if [ -f "$sandbox/backups/old/tree/c" ]; then ok; else fail "verification must not alter snapshot"; fi
 }
 
 # ---------------------------------------------------------------------------
@@ -4137,7 +4205,9 @@ EOF
         set --
         source "$repo/audio/install-audio.sh"
         # isolate install_audio from hardware probing and earlier steps
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4173,7 +4243,9 @@ EOF
         sb="$2"
         set --
         source "$repo/audio/install-audio.sh"
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4198,11 +4270,11 @@ EOF
     for mode in install-fail backup-fail; do
         make_sandbox sandbox
         mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/stub" "$sandbox/manifest" "$sandbox/backups" \
-            "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+            "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
         echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
         echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
-        echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
-        echo "legacy chell" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf"
+        echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+        echo "legacy chell" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf"
         cat > "$sandbox/stub/sudo" << 'EOF'
 #!/usr/bin/env bash
 if [ "${1:-}" = "install" ] && [ "${STUB_FAIL_INSTALL:-0}" = "1" ]; then
@@ -4222,9 +4294,12 @@ EOF
             export PATH="$2/stub:$PATH" STUB_CALL_LOG="$2/calls.log"
             repo="$1"
             sb="$2"
+            export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
             set --
             source "$repo/audio/install-audio.sh"
-            check_dmi_board() { return 0; }
+            syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+            snapshot_asound_state() { return 0; }
+            capture_wpctl_configured() { return 1; }
             check_avs_modules_local() { return 0; }
             check_avs_firmware_local() { return 0; }
             fix_ucm_fallbacks() { return 0; }
@@ -4232,7 +4307,7 @@ EOF
             fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
             get_real_user() { echo testuser; }
             get_real_user_uid() { echo 1000; }
-            getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+            getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home/testuser" ;; esac; }
             backup_file_manifest_aware() { return 1; }
             WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
             WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
@@ -4240,8 +4315,8 @@ EOF
             install_audio
         ')"
         if [ "$rc" -ne 0 ]; then ok; else fail "$mode: install_audio must fail (rc=$rc)"; fi
-        if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ] \
-            && [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then
+        if [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ] \
+            && [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf" ]; then
             ok
         else
             fail "$mode: legacy user configs must be left in place"
@@ -4256,20 +4331,24 @@ EOF
     # success control (non-root): legacy configs are backed up and removed
     make_sandbox sandbox
     mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/manifest" "$sandbox/backups" "$sandbox/stub" \
-        "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+        "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
     install_sudo_shim "$sandbox"
+    ln -s /bin/true "$sandbox/stub/alsactl"
     printf '#!/usr/bin/env bash\nprintf "systemctl %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\nexit 0\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
     echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
     echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
-    echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         export PATH="$2/stub:$PATH"
         repo="$1"
         sb="$2"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
         set --
         source "$repo/audio/install-audio.sh"
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4277,14 +4356,18 @@ EOF
         fix_mixers() { return 0; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
-        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+        CROS_RUNTIME_DIR_BASE="$sb/run"
+        mkdir -p "$CROS_RUNTIME_DIR_BASE/1000"
+        id() { if [[ "$*" == "-u testuser" ]]; then echo 1000; else command id "$@"; fi; }
+        restart_pw_for_user() { return 3; }
+        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home/testuser" ;; esac; }
         WP_SRC_AVS="$sb/wp-src/50-avs-chell.conf"
         WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
         WP_DST="$sb/wp-dst"
         install_audio
     ')"
     assert_eq "0" "$rc" "non-root success control rc0"
-    if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then
+    if [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then
         fail "legacy user config removed on success"
     else
         ok
@@ -4295,17 +4378,21 @@ EOF
     # legacy user configs untouched
     make_sandbox sandbox
     mkdir -p "$sandbox/wp-src" "$sandbox/wp-dst" "$sandbox/manifest" "$sandbox/backups" "$sandbox/stub" \
-        "$sandbox/home/.config/wireplumber/wireplumber.conf.d"
+        "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
     install_sudo_shim "$sandbox"
+    ln -s /bin/true "$sandbox/stub/alsactl"
     echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
-    echo "legacy rules" > "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         export PATH="$2/stub:$PATH"
         repo="$1"
         sb="$2"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
         set --
         source "$repo/audio/install-audio.sh"
-        check_dmi_board() { return 0; }
+        syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() { return 1; }
         check_avs_modules_local() { return 0; }
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
@@ -4313,14 +4400,14 @@ EOF
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
-        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home" ;; esac; }
+        getent() { case "$1" in passwd) printf "testuser:x:1000:1000::%s:/bin/bash\n" "$sb/home/testuser" ;; esac; }
         WP_SRC_AVS="$sb/wp-src/does-not-exist.conf"
         WP_SRC_DISABLE="$sb/wp-src/50-disable-suspend.conf"
         WP_DST="$sb/wp-dst"
         install_audio
     ')"
     if [ "$rc" -ne 0 ]; then ok; else fail "missing WP source must fail install_audio (rc=$rc)"; fi
-    if [ -e "$sandbox/home/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then ok; else fail "legacy configs must be left in place when a source is missing"; fi
+    if [ -e "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" ]; then ok; else fail "legacy configs must be left in place when a source is missing"; fi
     assert_eq "0" "$(find "$sandbox/backups" -name '50-avs-*' 2> /dev/null | wc -l)" "legacy configs must not be backed up when a source is missing"
     if grep -q "Removed legacy" "$sandbox/out.txt"; then fail "missing source must not report legacy removal"; else ok; fi
 }
@@ -5638,6 +5725,24 @@ test_list_no_python_fallback() {
     assert_contains "python3 not found" "$err" "--list reports python3 is not found"
     assert_no_match_in_files 'may be corrupt' "--list must not call the manifest corrupt when python3 is absent" "$sandbox/list.err"
     assert_no_match_in_files 'Traceback|SyntaxError' "--list must not print a Python traceback when python3 is absent" "$sandbox/list.out" "$sandbox/list.err"
+    # Minimal distro images can preview setup before Python is installed.
+    # Reuse the restricted PATH from --list, with no sudo or python3.
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before"
+    rc=0
+    PATH="$sandbox/nopybin" run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        DRY_RUN=1 backup_file_manifest_aware "$2/hwdb" keyboard
+    ' > "$sandbox/preview.out" 2>&1 || rc=$?
+    assert_eq 0 "$rc" "no-python install preview succeeds"
+    assert_contains "cannot verify scope or metadata" "$(cat "$sandbox/preview.out")" "preview warns when checks are unavailable"
+    assert_contains "Would record in manifest: [keyboard]" "$(cat "$sandbox/preview.out")" "preview includes the planned file record"
+    rc=0
+    PATH="$sandbox/nopybin" run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        DRY_RUN=0 backup_file_manifest_aware "$2/hwdb" keyboard
+    ' > "$sandbox/install.out" 2>&1 || rc=$?
+    assert_eq 1 "$rc" "no-python real install still refuses an unverifiable manifest"
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before" "no-python checks preserve the manifest"
 }
 
 # ---------------------------------------------------------------------------
@@ -11244,6 +11349,7 @@ test_writer_merge_retain_noop() {
     target="$sandbox/etc/legacy.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
     echo "CUSTOM" > "$target"
+    seed_legacy_original "$sandbox" "$target"
     python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
 import json, sys
 mp, target = sys.argv[1:3]
@@ -11271,6 +11377,7 @@ EOF
     make_sandbox sandbox
     target="$sandbox/etc/empty.conf"
     mkdir -p "$sandbox/etc" "$sandbox/backups" "$sandbox/manifest"
+    seed_legacy_original "$sandbox" "$target"
     echo "CUSTOM" > "$target"
     python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'EOF'
 import json, sys
@@ -12062,6 +12169,7 @@ EOF
     )"
     assert_eq "$expected" "$preserved" "#114: unrelated malformed records/services/groups preserved after innocent add"
 
+    seed_legacy_original "$sandbox" "$sandbox/etc/shared.conf"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
         backup_file_manifest_aware "$2/etc/shared.conf" "power"
@@ -15299,7 +15407,7 @@ while [ $# -gt 0 ]; do
         *) break ;;
     esac
 done
-if [ "${1:-}" = "python3" ]; then
+if [[ ${1:-} == python3 && $* == *'refresh_mode = sys.argv[7]'* ]]; then
     echo "stub sudo: simulated manifest write failure" >&2
     exit 1
 fi
@@ -16418,6 +16526,7 @@ for r in d["records"]:
         r["components"] = ["graphics"]
 json.dump(d, open(mp, "w"), indent=2)
 EOF
+    seed_legacy_original "$sandbox" "$grub_file"
 
     rc="$(run_real_graphics_capture "$sandbox" "$sandbox/out.txt")"
     assert_eq "0" "$rc" "GRUB-corrupt retry: rc=0 after record fix"
@@ -19037,6 +19146,88 @@ test_graphics_uninstall_recorded_teardown_retry() {
 # ---------------------------------------------------------------------------
 # runner
 # ---------------------------------------------------------------------------
+test_backup_scope_boundaries() {
+    local sandbox rc
+    make_sandbox sandbox
+    rc="$(run_sandboxed_capture "$sandbox" "$sandbox/scope.out" '
+        set -e
+        source "$1/lib/backup.sh"
+        root="$2/home/testscope"
+        export CROS_ENABLEMENT_ALLOWED_PREFIXES="$root/"
+        mkdir -p "$root/private"
+        chmod 700 "$root" "$root/private"
+        target="$root/private/original"
+        echo original > "$target"
+        manifest_add_entry "$root" system 0 ""
+        DRY_RUN=1 rollback_component system
+        rollback_component system
+        test -f "$target"
+
+        # Fail before copying an out-of-home source, even if orphan
+        # cleanup would otherwise hide evidence of the attempted copy.
+        echo outside > "$2/outside"
+        (
+            called="$2/called"
+            backup_file() { touch "$called"; }
+            if backup_file_manifest_aware "$2/outside" audio 0 testscope; then exit 1; fi
+        )
+        test ! -e "$2/called"
+        umask 000
+        backup_file_manifest_aware "$target" audio 0 testscope true
+        umask 022
+        test "$(stat -c %a "$BACKUP_BASE_DIR")" = 755
+        test "$(stat -c %a "$(dirname "$BACKUP_LAST_PATH")")" = 755
+        test "$(stat -c %a "${BACKUP_LAST_PATH%"$target"}")" = 700
+        # An omitted user inherits the record scope during force-refresh.
+        backup_file_manifest_aware "$target" audio 1 "" true
+        test "$(stat -c %a "${BACKUP_LAST_PATH%"$target"}")" = 700
+        backup_file "$2/outside"
+        test "$(stat -c %a "${BACKUP_LAST_PATH%"$2/outside"}")" = 700
+        manifest_add_entry "$target" other 1 "" 0
+        echo recreated > "$target"
+        rollback_component audio
+        DRY_RUN=1 rollback_component other
+        rollback_component other
+        test "$(cat "$target")" = recreated
+
+        backup_file_manifest_aware "$target" audio 0 testscope true
+        manifest_add_entry "$target" audio 1 "$BACKUP_LAST_PATH"
+        grep -q ancestors "$MANIFEST_FILE"
+        rm -rf "$2/home"
+        rollback_component audio
+        test "$(cat "$target")" = recreated
+        if [ "$EUID" = 0 ]; then
+            test "$(stat -c %a "$root")" = 700
+            test "$(stat -c %a "$root/private")" = 700
+        fi
+        DRY_RUN=1 manifest_set_removed_flag "$target" audio true
+        rc=0
+        DRY_RUN=1 manifest_add_entry "$target" audio 1 "" 0 testscope 1 || rc=$?
+        test "$rc" = 3
+        entry="{\"path\":\"$root\",\"uid\":0,\"gid\":0}"
+        for bad in "[$entry,$entry]" "[${entry/$root/$root/}]" "[${entry/$root/$2/outside}]"; do
+            for preview in 0 1; do
+                if DRY_RUN=$preview manifest_add_entry "$target" audio 1 "" 0 testscope 0 true "$bad"; then exit 1; fi
+            done
+        done
+        mkdir "$2/unsafe"
+        chmod 777 "$2/unsafe"
+        if BACKUP_BASE_DIR="$2/unsafe" backup_file "$target"; then exit 1; fi
+        if BACKUP_BASE_DIR="$2/unsafe/child" backup_prepare_store; then exit 1; fi
+        test ! -e "$2/unsafe/child"
+        ln -s "$BACKUP_BASE_DIR" "$2/alias"
+        if BACKUP_BASE_DIR="$2/alias/child" backup_prepare_store; then exit 1; fi
+        test ! -e "$BACKUP_BASE_DIR/child"
+        if BACKUP_BASE_DIR=/ _backup_path_is_confined "$target"; then exit 1; fi
+    ')"
+    if [ "$rc" != 0 ]; then cat "$sandbox/scope.out"; fi
+    assert_eq 0 "$rc" "scope root, metadata validation and shared recreation"
+    assert_contains "would be skipped as out-of-scope" "$(cat "$sandbox/scope.out")" "preview protects prefix root"
+    assert_contains "preserve recreated override" "$(cat "$sandbox/scope.out")" "preview preserves override after release"
+    assert_contains "No removed flag change" "$(cat "$sandbox/scope.out")" "preview flags an absent owner as a no-op"
+}
+
+run_test test_backup_scope_boundaries
 run_test test_restore_existing
 run_test test_remove_new_file
 run_test test_double_install
@@ -19088,6 +19279,7 @@ run_test test_restore_preserves_metadata
 run_test test_restore_metadata_failure_keeps_record
 run_test test_backup_staging_error_branches
 run_test test_relative_path_absent
+run_test test_snapshot_verification_bound
 run_test test_service_restore_honesty
 run_test test_service_restore_ordering
 run_test test_ec_uninstall_preflight

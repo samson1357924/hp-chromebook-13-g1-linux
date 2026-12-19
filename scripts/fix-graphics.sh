@@ -290,9 +290,15 @@ graphics_backup_checked() {
         return 1
     fi
     bp="${BACKUP_LAST_PATH:-}"
-    if [ -n "$bp" ] && [ ! -e "$bp" ] && [ ! -L "$bp" ]; then
-        log_error "Backup verification failed for $target: expected backup $bp does not exist (backup copy may have failed); aborting before overwriting $target."
-        return 1
+    if [ -n "$bp" ]; then
+        # A root-private snapshot may be hidden from the installer user.
+        # Only confirmed presence permits the overwrite.
+        local probe_rc=0
+        graphics_path_absent "$bp" || probe_rc=$?
+        if [ "$probe_rc" -ne 1 ]; then
+            log_error "Backup verification failed for $target: cannot confirm the backup at $bp (probe rc=$probe_rc); aborting before overwriting $target."
+            return 1
+        fi
     fi
     return 0
 }

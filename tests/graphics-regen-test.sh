@@ -15,6 +15,27 @@ s = s[s.index(start):s.index('# 3. Check CDCLK frequency status')]
 s = s.replace('GRUB_FILE="/etc/default/grub"', 'GRUB_FILE="$sandbox/grub"')
 open(sys.argv[2], 'w').write(s)
 PY
+# Exercise the actual backup guard with a simulated unsearchable timestamp
+# directory. The unprivileged lstat fails even when the saved entry exists.
+(
+    # shellcheck disable=SC1090
+    source <(sed -n '/^graphics_backup_checked() {/,/^}/p; /^graphics_path_absent() {/,/^}/p' "$root/scripts/fix-graphics.sh")
+    backup_file_manifest_aware() { BACKUP_LAST_PATH="$sandbox/private/saved"; }
+    log_error() { :; }
+    python3() { return 1; }
+    sudo() {
+        [ "$1 $2 $3" = "-n python3 -c" ] && [ "$5" = "$sandbox/private/saved" ] || return 1
+        printf '%s\n' "$probe_result"
+    }
+    probe_result=present
+    graphics_backup_checked "$sandbox/grub" graphics
+    for probe_result in absent unknown; do
+        if graphics_backup_checked "$sandbox/grub" graphics; then
+            echo "Unexpected overwrite permission after backup probe: $probe_result" >&2
+            exit 1
+        fi
+    done
+)
 cat > "$sandbox/run" << 'SH'
 #!/usr/bin/env bash
 set -e

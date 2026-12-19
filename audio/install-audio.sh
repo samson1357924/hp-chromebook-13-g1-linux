@@ -41,6 +41,51 @@ AVS_KERNEL_RELEASE="${CROS_AVS_KERNEL_RELEASE:-}"
 AVS_MODPROBE_DIR="${CROS_AVS_MODPROBE_DIR:-/etc/modprobe.d}"
 AVS_CMDLINE_FILE="${CROS_AVS_CMDLINE_FILE:-/proc/cmdline}"
 
+# ALSA persistent mixer state (alsactl store target). Snapshotted before
+# alsactl init/store and fix_mixers mutate it (#48) so uninstall can
+# restore it (or remove the file alsactl created). Pointed at a fixture
+# by the hermetic tests.
+ASOUND_STATE="${CROS_ASOUND_STATE_FILE:-/var/lib/alsa/asound.state}"
+
+alsa_live_snapshot_path() {
+    # Independent snapshot of the LIVE mixer controls captured with
+    # `alsactl -f <this path> store` before install mutates them: the
+    # persisted $ASOUND_STATE may be stale (yesterday's saved controls
+    # vs unsaved live tweaks), so uninstall prefers this file when
+    # reapplying (#48). Best-effort: absent/empty means unavailable and
+    # uninstall falls back to the persisted-file snapshot.
+    printf '%s/alsa-live-preinstall.state' "$BACKUP_BASE_DIR"
+}
+
+alsa_reapply_pending_path() {
+    # Marker that an ALSA live reapply is still owed (rollback restored
+    # the pre-install state but alsactl has not successfully reapplied
+    # it yet — e.g. a sibling record failed this uninstall). Written at
+    # uninstall start, removed only after a successful alsactl restore,
+    # so retries retain the exact source even after manifest release.
+    printf '%s/alsa-reapply-pending' "$BACKUP_BASE_DIR"
+}
+
+alsa_live_capture_unavailable_path() {
+    # Sentinel recording that THIS install cycle's original live ALSA
+    # capture failed (or was refused because a cycle is already in
+    # progress). Its presence suppresses recapture:
+    # without it, a later reinstall would recapture the already
+    # install-mutated live controls and uninstall would prefer that
+    # mutated state over the persisted pre-install baseline. While
+    # the sentinel exists, uninstall never prefers a live snapshot
+    # (even a bogus/promoted one) and falls back to the persisted
+    # baseline. Its lifetime is one install cycle, exactly like the
+    # live snapshot: cleared when the cycle ends (successful
+    # reapply, removed=false suppression, or stale-leftover removal
+    # at the next fresh install).
+    printf '%s/alsa-live-capture-unavailable' "$BACKUP_BASE_DIR"
+}
+
+# Base for per-user runtime dirs ($CROS_RUNTIME_DIR_BASE/<uid>), normally
+# /run/user. Trusted-env test seam only: production default is /run/user.
+CROS_RUNTIME_DIR_BASE="${CROS_RUNTIME_DIR_BASE:-/run/user}"
+
 # UCM files that may carry the front-end PCM index for the Chell AVS cards.
 # Printed as a function so tests can override UCM_DST after sourcing.
 ucm_pcm_files() {
@@ -160,42 +205,1159 @@ ucm_pcm_index_of() {
 }
 
 wpctl_as_real_user() {
-    # $1 = 0 (interactive sudo) or 1 (non-interactive); remaining args go to
-    # wpctl. Falls back to the current session when there is no login session.
+    # $1 = 0 (interactive sudo) or 1 (non-interactive); remaining args go
+    # to wpctl for the resolved real (login) user. Strict (A3): that
+    # user is explicit — there is NO bare-wpctl fallback into the
+    # invoker's (possibly root's, possibly empty) session. The user's
+    # uid must resolve numerically via id -u and /run/user/<uid> must
+    # exist (user root: euid 0 and /run/user/0); otherwise return 1
+    # without touching any session, and callers must treat the empty
+    # output as "no session". Only an EMPTY resolved user keeps the
+    # legacy invoker-session behavior.
     local noninteractive="$1"
     shift
-    local real_user real_uid me
+    local real_user real_uid me euid
     local sudo_args=()
     real_user="$(get_real_user 2> /dev/null || true)"
-    real_uid="$(get_real_user_uid 2> /dev/null || true)"
     me="$(id -un 2> /dev/null || true)"
-    if [ -n "$real_user" ] && [ "$real_user" != "root" ] && [ -d "/run/user/$real_uid" ]; then
-        if [ "$real_user" = "$me" ]; then
-            XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl "$@" 2> /dev/null || true
-        else
-            [ "$noninteractive" = "1" ] && sudo_args=(-n)
-            sudo "${sudo_args[@]}" -u "$real_user" XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl "$@" 2> /dev/null || true
+    if [ -z "$real_user" ]; then
+        timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
+        return 0
+    fi
+    if [ "$real_user" = "root" ]; then
+        euid="$(id -u 2> /dev/null || true)"
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
+            return 0
         fi
+        return 1
+    fi
+    real_uid="$(id -u "$real_user" 2> /dev/null || true)"
+    case "$real_uid" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    [ -d "$CROS_RUNTIME_DIR_BASE/$real_uid" ] || return 1
+    if [ "$real_user" = "$me" ]; then
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
     else
-        wpctl "$@" 2> /dev/null || true
+        [ "$noninteractive" = "1" ] && sudo_args=(-n)
+        timeout -k 1s 3s sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || return 1
+    fi
+}
+
+wpctl_set_default_for_user() {
+    # $1=user $2=id — preserve wpctl's exit status so callers can react.
+    # Strict (A3): for an explicit non-empty user there is NO bare-wpctl
+    # fallback into the invoker's session (which silently pins root's
+    # or the wrong user's default). The user's uid must resolve
+    # numerically via id -u and /run/user/<uid> must exist (user root:
+    # euid 0 and /run/user/0); otherwise return 1 without touching any
+    # session. An empty user keeps the invoker-session behavior. The
+    # sudo form uses `env VAR=...` (canonical) instead of
+    # `sudo VAR=...`, which depends on the SETENV sudoers tag.
+    local user="$1" id="$2" uid me euid
+    me="$(id -un 2> /dev/null || true)"
+    if [ -z "$user" ]; then
+        wpctl set-default "$id" 2> /dev/null
+        return $?
+    fi
+    uid="$(id -u "$user" 2> /dev/null || true)"
+    case "$uid" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    if [ "$user" = "root" ]; then
+        euid="$(id -u 2> /dev/null || true)"
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl set-default "$id" 2> /dev/null
+            return $?
+        fi
+        return 1
+    fi
+    [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
+    if [ "$user" = "$me" ]; then
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl set-default "$id" 2> /dev/null
+    else
+        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl set-default "$id" 2> /dev/null
     fi
 }
 
 wpctl_set_default() {
     # Preserve wpctl's exit status so the caller can report a failed pin.
-    local id="$1" real_user real_uid me
-    real_user="$(get_real_user 2> /dev/null || true)"
-    real_uid="$(get_real_user_uid 2> /dev/null || true)"
+    local id="$1"
+    wpctl_set_default_for_user "$(get_real_user 2> /dev/null || true)" "$id"
+}
+
+wpctl_clear_default_for_user() {
+    # $1=user — clear ONLY the Audio/Sink configured default:
+    # `wpctl clear-default 0`. 0 is the Settings index printed by
+    # `wpctl status` for Audio/Sink (1=Audio/Source, 2=Video/Source),
+    # NOT a PipeWire node id — wpctl rejects node ids (out of range)
+    # here. NEVER the bare no-arg form, which clears every kind.
+    # No live node is consulted: the configured entry is removed by
+    # index even if its sink no longer exists. Mirrors
+    # wpctl_set_default_for_user's strict explicit-user rules.
+    local user="$1" uid me euid
     me="$(id -un 2> /dev/null || true)"
-    if [ -n "$real_user" ] && [ "$real_user" != "root" ] && [ -d "/run/user/$real_uid" ]; then
-        if [ "$real_user" = "$me" ]; then
-            XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl set-default "$id" 2> /dev/null
-        else
-            sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$real_uid" wpctl set-default "$id" 2> /dev/null
-        fi
-    else
-        wpctl set-default "$id" 2> /dev/null
+    if [ -z "$user" ]; then
+        wpctl clear-default 0 2> /dev/null
+        return $?
     fi
+    uid="$(id -u "$user" 2> /dev/null || true)"
+    case "$uid" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    if [ "$user" = "root" ]; then
+        euid="$(id -u 2> /dev/null || true)"
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl clear-default 0 2> /dev/null
+            return $?
+        fi
+        return 1
+    fi
+    [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
+    if [ "$user" = "$me" ]; then
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl clear-default 0 2> /dev/null
+    else
+        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl clear-default 0 2> /dev/null
+    fi
+}
+
+wpctl_sinks_section() {
+    # $1 = wpctl status output; print only the FIRST Sinks section:
+    # from the Sinks: header until the next section header or EOF
+    # (A2). This is the ONE section parser every wpctl capture helper
+    # goes through; the old sed range ran to EOF when Sources: was
+    # absent and let a *-marked source satisfy a sink query. Header
+    # lines carry a tree prefix (" ├─ Sinks:"), stripped before
+    # matching. A section header is a stripped line starting with a
+    # bare word ("Video"/"Audio", no colon) or a "Word:" line
+    # (Sources:/Devices:/Filters:/Streams:/Settings:/Video:/...):
+    # either one ends the section PERMANENTLY once entered — a later
+    # second Sinks: block is never re-entered (and a *-marked line
+    # under a bare Video header can never masquerade as the default
+    # sink).
+    # Audio anchor (pre-entry): a Sinks: block is entered only after
+    # a bare "Audio" top-level header, so a Video section printed
+    # BEFORE Audio (its Sinks: included) is skipped and the Audio
+    # Sinks: block that follows is the one resolved. A bare "Video"
+    # (or any other top-level header) before entry sets saw_other
+    # and voids saw_audio, so its Sinks: blocks are skipped until an
+    # "Audio" header re-arms entry. Legacy fragment inputs with NO
+    # top-level header before the first Sinks: (unit-test fixtures)
+    # keep the old behaviour and enter that first Sinks: block.
+    printf '%s\n' "$1" | awk '
+        function stripped(line) {
+            sub(/^[[:space:]│├└┌─|]+/, "", line)
+            return line
+        }
+        {
+            h = stripped($0)
+            if (done) { next }
+            if (!seen) {
+                if (h ~ /^Audio[[:space:]]*$/) { saw_audio = 1; saw_other = 0; next }
+                if (h ~ /^Sinks:/) {
+                    if (saw_audio || !saw_other) { seen = 1; print }
+                    next
+                }
+                if (h ~ /^[A-Za-z][A-Za-z0-9_-]*(:|$)/) { saw_other = 1; saw_audio = 0 }
+                next
+            }
+            if (h ~ /^Sinks:/) { done = 1; next }
+            if (h ~ /^[A-Za-z][A-Za-z0-9_-]*(:|$)/) { done = 1; next }
+            print
+        }'
+}
+
+wpctl_default_sink_line() {
+    # $1 = wpctl status output; print the default-sink line of the
+    # Sinks section with its tree prefix stripped (so the default
+    # marker is anchored at the leading *), or nothing. Lines in the
+    # section are not normalized here — only the returned line is.
+    wpctl_sinks_section "$1" \
+        | sed -E 's/^[[:space:]│├└┌─|]+//' \
+        | grep -E '^\*' | head -n 1 || true
+}
+
+wpctl_sink_entries() {
+    # $1 = `wpctl status -n` output; print "<id>\t<node.name>" for
+    # EVERY sink entry in the FIRST Sinks section (the Audio sinks;
+    # later Video Sinks sections are never entered — see
+    # wpctl_sinks_section). Name parsing matches the old default-sink
+    # helpers: tree prefix stripped, optional "*" marker, leading
+    # "id." segment and trailing " [vol...]" bracket removed. Lines
+    # without an anchored id segment (digits right after the optional
+    # "*" + spaces, before the ".") are skipped, never mined for an
+    # id from e.g. "[vol: 0.40]". Node names are the durable sink
+    # identity across sessions (ids are per-session); callers must
+    # resolve by EXACT name and refuse ambiguity (see
+    # wpctl_unique_sink_id_for_name) — never by friendly description
+    # or a stored session-scoped id.
+    local line normalized bare candidate id
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        normalized="$(printf '%s' "$line" | sed -E 's/^[[:space:]│├└┌─|]+//')"
+        [[ "$normalized" =~ ^(\*[[:space:]]*)?[0-9]+\. ]] || continue
+        bare="$(printf '%s' "$normalized" | sed -E 's/^\*[[:space:]]*//')"
+        candidate="$(printf '%s' "$bare" | sed -E 's/^[0-9]+\.[[:space:]]*//; s/[[:space:]]+\[vol:[^]]*\][[:space:]]*$//; s/[[:space:]]+$//')"
+        id="$(printf '%s' "$bare" | sed -E 's/^([0-9]+)\..*/\1/')"
+        case "$id" in
+            '' | *[!0-9]*) ;;
+            *)
+                if [ -n "$candidate" ]; then
+                    printf '%s\t%s\n' "$id" "$candidate"
+                fi
+                ;;
+        esac
+    done <<< "$(wpctl_sinks_section "$1")"
+    return 0
+}
+
+wpctl_unique_sink_id_for_name() {
+    # $1 = `wpctl status -n` output $2 = exact node.name; print the
+    # sink id ONLY when exactly one Sinks entry carries that name.
+    # rc 0 = unique (id printed); rc 1 = no match; rc 2 = ambiguous
+    # (more than one match — pinning the first would be a guess).
+    # Exact match only: a superstring sink (...-analog-stereo-surround
+    # listed before ...-analog-stereo) never shadows the exact node.
+    local entries eid ename count=0 found=""
+    entries="$(wpctl_sink_entries "$1")"
+    while IFS=$'\t' read -r eid ename; do
+        [ -n "$eid" ] || continue
+        if [ "$ename" = "$2" ]; then
+            count=$((count + 1))
+            found="$eid"
+        fi
+    done <<< "$entries"
+    case "$count" in
+        1)
+            printf '%s\n' "$found"
+            return 0
+            ;;
+        0) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+wpctl_configured_parse() {
+    # $1 = wpctl status output (plain or -n; the Settings section
+    # lists node.name in both). Parse the PERSISTED configured
+    # default policy — under "Settings" / "Default Configured
+    # Devices:", the `Audio/Sink` entry's node.name — NOT the
+    # *-marked effective sink in the Sinks section (automatic
+    # priority selection has an effective sink but no configured
+    # entry). Print line 1 = "configured" (with the node.name on
+    # line 2) or "unset" (line 2 empty: Settings present, Default
+    # Configured Devices present, no Audio/Sink entry). rc 1 =
+    # UNAVAILABLE: empty/unparseable input, no Settings section, no
+    # "Default Configured Devices:" subsection, an Audio/Sink entry
+    # without a name, or contradictory Audio/Sink entries — callers
+    # must treat that as "unknown", never as unset.
+    local out rc=0
+    out="$(printf '%s\n' "$1" | awk '
+        function stripped(line) {
+            sub(/^[[:space:]│├└┌─|]+/, "", line)
+            return line
+        }
+        {
+            h = stripped($0)
+            if (done) { next }
+            if (!in_settings) {
+                if (h ~ /^Settings:?$/) { in_settings = 1; seen = 1 }
+                next
+            }
+            # Inside Settings: the next top-level header (bare word
+            # "Video"/"Audio"/... or a "Word:" line) ends the section
+            # permanently. "Default Configured Devices:" contains
+            # spaces, so it never matches this header pattern.
+            if (h ~ /^[A-Za-z][A-Za-z0-9_-]*(:|$)/) { done = 1; next }
+            if (h ~ /^Default Configured Devices:[[:space:]]*$/) {
+                in_default = 1; seen_default = 1; next
+            }
+            if (in_default && h ~ /^(|\*[[:space:]]*)?([0-9]+\.)?[[:space:]]*Audio\/Sink([[:space:]]|$)/) {
+                # Preserve the complete configured name, including spaces.
+                name = h
+                sub(/^(\*[[:space:]]*)?([0-9]+\.)?[[:space:]]*Audio\/Sink[[:space:]]*/, "", name)
+                sub(/[[:space:]]+$/, "", name)
+                if (name == "") { bad = 1; next }
+                if (seen_sink && name != sink_name) { bad = 1; next }
+                seen_sink = 1; sink_name = name
+            }
+        }
+        END {
+            if (!seen || !seen_default || bad) { exit 2 }
+            if (seen_sink) {
+                print "configured"; print sink_name
+            } else {
+                print "unset"; print ""
+            }
+        }')" || rc=$?
+    [ "$rc" -eq 0 ] || return 1
+    printf '%s\n' "$out"
+}
+
+capture_wpctl_configured() {
+    # $1=user — read that user's `wpctl status` through the strict
+    # helper and parse the configured Audio/Sink policy (see
+    # wpctl_configured_parse). Prints the same two lines; rc 1 =
+    # unavailable (session unreachable or output unparseable).
+    local user="$1" status_out=""
+    status_out="$(wpctl_status_for_user "$user" status)" || status_out=""
+    [ -n "$status_out" ] || return 1
+    wpctl_configured_parse "$status_out"
+}
+
+wpctl_wait_configured() {
+    # Settings propagation can lag behind set/clear-default.
+    local user="$1" desired="$2" attempt current
+    for attempt in {1..10}; do
+        if current="$(capture_wpctl_configured "$user")" && [ "$current" = "$desired" ]; then
+            return 0
+        fi
+        if [ "$attempt" -lt 10 ]; then sleep 0.2; fi
+    done
+    return 1
+}
+
+wpctl_wait_ready_for_user() {
+    # $1=user — bounded readiness poll after a PipeWire/WirePlumber
+    # restart (up to 10 time-limited reads, 0.5s apart): return 0 as
+    # soon as a status read is non-empty; rc 1 on timeout. Callers
+    # PROCEED on timeout (guard the call with || true) — their
+    # existing empty-status failure paths keep the sidecar for retry
+    # instead of acting on a half-rebuilt graph.
+    local user="$1" tries=0 out=""
+    while [ "$tries" -lt 10 ]; do
+        out="$(wpctl_status_for_user "$user" status)" || out=""
+        [ -n "$out" ] && return 0
+        tries=$((tries + 1))
+        if [ "$tries" -lt 10 ]; then
+            sleep 0.5
+        fi
+    done
+    return 1
+}
+
+wpctl_status_for_user() {
+    # $1=user; remaining args go to wpctl (e.g. status -n). Mirrors
+    # wpctl_as_real_user but for an explicit user (sidecar owner).
+    # Strict (A3): for an explicit non-empty user there is NO
+    # bare-wpctl fallback into the invoker's session — the uid must
+    # resolve numerically via id -u and /run/user/<uid> must exist
+    # (root: euid 0 and /run/user/0), else return 1 (empty output)
+    # without touching any session. An empty user keeps the
+    # invoker-session behavior. Callers capturing output must guard
+    # the assignment (`out="$(wpctl_status_for_user ...)" || out=""`)
+    # so the refusal status cannot trip errexit.
+    local user="$1"
+    shift
+    local uid me euid
+    me="$(id -un 2> /dev/null || true)"
+    if [ -z "$user" ]; then
+        timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
+        return 0
+    fi
+    uid="$(id -u "$user" 2> /dev/null || true)"
+    case "$uid" in
+        '' | *[!0-9]*) return 1 ;;
+    esac
+    if [ "$user" = "root" ]; then
+        euid="$(id -u 2> /dev/null || true)"
+        if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
+            return 0
+        fi
+        return 1
+    fi
+    [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
+    if [ "$user" = "$me" ]; then
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
+    else
+        timeout -k 1s 3s sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || return 1
+    fi
+}
+
+wpctl_default_sidecar() {
+    # $1=user — sidecar holding that user's pre-install default sink id.
+    printf '%s/wpctl-default-%s.txt' "$BACKUP_BASE_DIR" "$1"
+}
+
+manifest_record_was_existing() {
+    # $1=target; print true/false/absent for the first matching
+    # manifest record's was_existing field, or "corrupt" when the
+    # manifest exists but cannot be parsed, carries malformed
+    # records[].user/components in any record, the matched record
+    # is missing was_existing, or its was_existing is not a bool.
+    # Use the standard manifest reader for restricted files. The aware writer
+    # remains the authoritative check before any mutation.
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+import json, re, sys, os
+mp, t = sys.argv[1], sys.argv[2]
+try:
+    kind, detail = manifest_state(mp)
+    if kind == "unreadable":
+        sys.exit(3)
+    if kind == "corrupt":
+        raise ValueError(detail)
+    with open(mp) as f:
+        d = json.load(f)
+    records = d.get("records", [])
+    if not isinstance(records, list):
+        raise ValueError("records is not a list")
+    # Mirror manifest_has_target validation (lib/backup.sh): a
+    # malformed records[].user (non-string / non-regex; "" reads as
+    # absent) or records[].components (non-list / non-string items)
+    # in ANY record makes the manifest corrupt here too, not just on
+    # the matched record.
+    for r in records:
+        if isinstance(r, dict) and "components" in r:
+            comps = r["components"]
+            if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+                raise ValueError("\"components\" is not a list of non-empty strings")
+        if isinstance(r, dict) and "user" in r:
+            u = r["user"]
+            if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
+                raise ValueError("\"user\" is not a valid username")
+except FileNotFoundError:
+    print("absent")
+    sys.exit(0)
+except PermissionError:
+    sys.exit(3)
+except Exception:
+    print("corrupt")
+    sys.exit(0)
+for r in records:
+    if isinstance(r, dict) and isinstance(r.get("target"), str) and bool(r.get("target")) and bool(t) and not _path_unusable(t) and not _path_unusable(r["target"]) and _target_key_safe(t) is not None and _target_key_safe(r["target"]) == _target_key_safe(t):
+        # A matched record missing was_existing — or carrying a
+        # non-bool was_existing (string "false", null, ...) — cannot
+        # prove whether the file pre-existed: fail closed as
+        # corrupt (snapshot_asound_state aborts explicitly on
+        # "corrupt" before the aware writer; uninstall pre-read
+        # skips the alsactl reapply) instead of guessing false.
+        if not isinstance(r.get("was_existing"), bool):
+            print("corrupt")
+            sys.exit(0)
+        print("true" if r.get("was_existing") else "false")
+        sys.exit(0)
+print("absent")
+' "$MANIFEST_FILE" "$1" 2> /dev/null || echo corrupt
+}
+
+manifest_has_audio_records() {
+    # rc 0 = the manifest holds at least one audio-owned record;
+    # rc 1 = none (including an absent manifest); rc 2 = corrupt.
+    # Read-only companion to manifest_record_was_existing. Malformed
+    # records[].user/components in ANY record is corrupt (rc 2),
+    # mirroring manifest_has_target validation in lib/backup.sh.
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+import json, re, sys
+mp = sys.argv[1]
+try:
+    kind, detail = manifest_state(mp)
+    if kind == "unreadable":
+        sys.exit(3)
+    if kind == "corrupt":
+        raise ValueError(detail)
+    with open(mp) as f:
+        d = json.load(f)
+    records = d.get("records", [])
+    if not isinstance(records, list):
+        raise ValueError("records is not a list")
+    for r in records:
+        if isinstance(r, dict) and "components" in r:
+            comps = r["components"]
+            if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+                raise ValueError("\"components\" is not a list of non-empty strings")
+        if isinstance(r, dict) and "user" in r:
+            u = r["user"]
+            if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
+                raise ValueError("\"user\" is not a valid username")
+except FileNotFoundError:
+    sys.exit(1)
+except PermissionError:
+    sys.exit(3)
+except Exception:
+    sys.exit(2)
+for r in records:
+    if not isinstance(r, dict):
+        continue
+    comps = r.get("components")
+    if r.get("component") == "audio" or (isinstance(comps, list) and "audio" in comps):
+        sys.exit(0)
+sys.exit(1)
+' "$MANIFEST_FILE" 2> /dev/null
+}
+
+manifest_audio_override_owners() {
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+import json, os, re, sys
+try:
+    kind, detail = manifest_state(sys.argv[1])
+    if kind != "ok":
+        sys.exit(3 if kind == "unreadable" else 2)
+    with open(sys.argv[1]) as f:
+        records = json.load(f).get("records", [])
+    if not isinstance(records, list):
+        sys.exit(2)
+except PermissionError:
+    sys.exit(3)
+for rec in records:
+    if not isinstance(rec, dict):
+        continue
+    user, target = rec.get("user"), rec.get("target")
+    owners = rec.get("components") or [rec.get("component")]
+    if (isinstance(user, str) and re.fullmatch(r"[a-z_][a-z0-9_-]*", user)
+            and isinstance(owners, list) and owners and all(o == "audio" for o in owners)
+            and rec.get("was_existing") is True and isinstance(target, str)
+            and os.path.isabs(target)):
+        # A present override can disappear before rollback. Include
+        # every potential owner without probing private home directories.
+        print(user)
+' "$MANIFEST_FILE" 2> /dev/null
+}
+
+manifest_asound_pre_read() {
+    # $1=target — like manifest_record_was_existing, but ALSO reports
+    # whether the matched record(s) are attributable to audio (legacy
+    # component=="audio" or "audio" in components[]), the attributable
+    # records' removed flag, and whether an attributable record is
+    # shared. Prints "<state> <attributable> <removed> <shared>":
+    # state is true/false/absent/corrupt (same validation as
+    # manifest_record_was_existing: unparsable manifest, malformed
+    # records[].user/components in ANY record, or a matched record
+    # with missing/non-bool was_existing is corrupt); attributable is
+    # true/false, or "unknown" when corrupt. A record owned only by
+    # another component (e.g. power) must NOT trigger an audio alsactl
+    # reapply or the pending-reapply marker (#48). State is "true"
+    # when any matched record has was_existing=true (conservative for
+    # the marker decision). removed is derived from ATTRIBUTABLE
+    # matched records only: "false" when ANY attributable record has
+    # removed=false OR a non-bool removed (conservative suppress: a
+    # non-bool removed cannot prove install removed the target, so it
+    # reads exactly like removed=false for the alsactl decision — the
+    # whole pre-read is NOT corrupt for this alone, was_existing
+    # validation above remains authoritative for state); else "true"
+    # when any attributable record has removed=true; else "absent"
+    # when attributable records exist but none carries a removed
+    # field, or when there is no attributable record at all (no
+    # attributable removed value to report); "unknown" only when
+    # corrupt. shared is true when any attributable record carries
+    # more than one distinct owner in components[], or when more than
+    # one attributable record matches the target; false otherwise,
+    # "unknown" when corrupt. Read-only advisory pre-read.
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+import json, re, sys, os
+mp, t = sys.argv[1], sys.argv[2]
+try:
+    kind, detail = manifest_state(mp)
+    if kind == "unreadable":
+        sys.exit(3)
+    if kind == "corrupt":
+        raise ValueError(detail)
+    with open(mp) as f:
+        d = json.load(f)
+    records = d.get("records", [])
+    if not isinstance(records, list):
+        raise ValueError("records is not a list")
+    for r in records:
+        if isinstance(r, dict) and "components" in r:
+            comps = r["components"]
+            if not isinstance(comps, list) or any(not isinstance(c, str) or not c for c in comps):
+                raise ValueError("\"components\" is not a list of non-empty strings")
+        if isinstance(r, dict) and "user" in r:
+            u = r["user"]
+            if not isinstance(u, str) or (u and not re.fullmatch(r"[a-z_][a-z0-9_-]*", u)):
+                raise ValueError("\"user\" is not a valid username")
+except FileNotFoundError:
+    print("absent false absent false")
+    sys.exit(0)
+except PermissionError:
+    sys.exit(3)
+except Exception:
+    print("corrupt unknown unknown unknown")
+    sys.exit(0)
+matched = [r for r in records if isinstance(r, dict) and isinstance(r.get("target"), str) and bool(r.get("target")) and bool(t) and not _path_unusable(t) and not _path_unusable(r["target"]) and _target_key_safe(t) is not None and _target_key_safe(r["target"]) == _target_key_safe(t)]
+if not matched:
+    print("absent false absent false")
+    sys.exit(0)
+attributable_recs = []
+state = "false"
+for r in matched:
+    if not isinstance(r.get("was_existing"), bool):
+        print("corrupt unknown unknown unknown")
+        sys.exit(0)
+    if r.get("was_existing"):
+        state = "true"
+    comps = r.get("components")
+    if r.get("component") == "audio" or (isinstance(comps, list) and "audio" in comps):
+        attributable_recs.append(r)
+attributable = bool(attributable_recs)
+if not attributable_recs:
+    removed = "absent"
+elif any(r.get("removed") is False for r in attributable_recs):
+    removed = "false"
+elif any("removed" in r and not isinstance(r["removed"], bool) for r in attributable_recs):
+    removed = "false"
+elif any(r.get("removed") is True for r in attributable_recs):
+    removed = "true"
+else:
+    removed = "absent"
+shared = len(attributable_recs) > 1
+for r in attributable_recs:
+    comps = r.get("components")
+    if isinstance(comps, list) and len(set(comps)) > 1:
+        shared = True
+print(state, "true" if attributable else "false", removed, "true" if shared else "false")
+' "$MANIFEST_FILE" "$1" 2> /dev/null || echo "corrupt unknown unknown unknown"
+}
+
+manifest_asound_tolerant_evidence() {
+    # $1=target — tolerant sibling of manifest_asound_pre_read for
+    # the CORRUPT pre-read case only: answers just "is there an
+    # audio-attributable asound record in this file, whatever else
+    # is wrong with it". Deliberately ignores sibling
+    # records[].user/components validation and was_existing typing
+    # (the strict pre-reads fail closed on those, which must not
+    # erase attributable evidence of an audio cycle). Read-only,
+    # using the standard manifest reader. Prints three lines and an
+    # optional fourth (file-only for an unusable mixer source):
+    #   attributable: true | false | unknown (unknown when the file
+    #     is unparsable, the top level is not a dict, or records is
+    #     not a list; false when no attributable record matches)
+    #   was_existing of the first attributable match:
+    #     true | false | nonbool | absent
+    #   backup_path of that match, or empty (kept on its own line so
+    #     a path with spaces survives; newlines are flattened)
+    # Attributable: component == "audio", or components is a list of
+    # non-empty strings containing "audio".
+    manifest_python "$_MANIFEST_PY_HELPERS"'
+import json, sys, os
+mp, t = sys.argv[1], sys.argv[2]
+try:
+    kind, detail = manifest_state(mp)
+    if kind == "unreadable":
+        sys.exit(3)
+    if kind == "corrupt":
+        raise ValueError(detail)
+    with open(mp) as f:
+        d = json.load(f)
+    if not isinstance(d, dict):
+        raise ValueError("top level is not a dict")
+    records = d.get("records", [])
+    if not isinstance(records, list):
+        raise ValueError("records is not a list")
+except FileNotFoundError:
+    print("false")
+    print("absent")
+    print("")
+    sys.exit(0)
+except PermissionError:
+    sys.exit(3)
+except Exception:
+    print("unknown")
+    print("unknown")
+    print("")
+    sys.exit(0)
+for r in records:
+    if not isinstance(r, dict) or not isinstance(r.get("target"), str) or not r.get("target") or not t or _path_unusable(t) or _path_unusable(r["target"]) or _target_key_safe(t) is None or _target_key_safe(r["target"]) != _target_key_safe(t):
+        continue
+    comps = r.get("components")
+    attributable = r.get("component") == "audio" or (
+        isinstance(comps, list)
+        and all(isinstance(c, str) and c for c in comps)
+        and "audio" in comps
+    )
+    if not attributable:
+        continue
+    if "was_existing" not in r:
+        was = "absent"
+    elif isinstance(r.get("was_existing"), bool):
+        was = "true" if r.get("was_existing") else "false"
+    else:
+        was = "nonbool"
+    backup = r.get("backup_path")
+    if not isinstance(backup, str):
+        backup = ""
+    file_only = False
+    if backup and was != "false":
+        # Only verified originals qualify for file-only rollback. Leave
+        # missing or unsafe paths to the normal journal failure gate.
+        try:
+            candidate = verify_backup_snapshot(sys.argv[3], backup.rstrip("/") or "/")
+            st = os.lstat(candidate)
+            file_only = not stat.S_ISREG(st.st_mode) or not st.st_size
+        except PermissionError:
+            sys.exit(3)
+        except OSError:
+            pass
+    elif not backup and was != "false":
+        try:
+            backup = next(iter(legacy_backup_candidates(sys.argv[3], r["target"])), "")
+            if backup:
+                st = os.lstat(backup)
+                file_only = not stat.S_ISREG(st.st_mode) or not st.st_size
+        except PermissionError:
+            sys.exit(3)
+        except FileNotFoundError:
+            # Keep ownership evidence, but never replay a vanished source.
+            backup = ""
+        except OSError:
+            sys.exit(2)
+    print("true")
+    print(was)
+    print(backup.replace("\n", " "))
+    print("file-only" if file_only else "")
+    sys.exit(0)
+print("false")
+print("absent")
+print("")
+' "$MANIFEST_FILE" "$1" "$BACKUP_BASE_DIR" 2> /dev/null || printf 'unknown\nunknown\n\n'
+}
+
+# Set to 1 by snapshot_wpctl_default when THIS call wrote a new
+# sidecar, with WPCTL_SIDECAR_PATH holding the ACTUAL sidecar path
+# written (snapshot resolves an empty user via get_real_user/id -un,
+# which step 4's $real_user may not reproduce). install_audio step 4
+# uses both (via wpctl_discard_just_created_sidecar) to remove that
+# just-written sidecar again when the pin fails, when no SSM4567
+# sink is found, or when the restart is refused (compromise keeping
+# the snapshot API stable for direct callers/tests: the sidecar is
+# written atomically via temp+rename inside the snapshot, and those
+# step-4 branches remove it; a pre-existing first-wins sidecar is
+# never removed there). Early aborts at steps 1-2 deliberately KEEP
+# a just-created sidecar (see install_audio).
+WPCTL_SIDECAR_CREATED=0
+WPCTL_SIDECAR_PATH=""
+# Set by wpctl_discard_just_created_sidecar for the pin-skipped
+# banners: DISCARDED=1 only after a successful rm of a sidecar this
+# run created; DISCARD_FAILED=1 when that discard could not complete
+# (the sidecar then remains and WILL restore at uninstall). Both are
+# reset alongside CREATED (snapshot entry and install top).
+WPCTL_SIDECAR_DISCARDED=0
+WPCTL_SIDECAR_DISCARD_FAILED=0
+
+# Classification globals set by parse_wpctl_sidecar (called directly,
+# never in a command substitution, so they persist in the caller):
+#   WPCTL_SIDECAR_STATE: configured | unset | legacy-named |
+#                        legacy-idonly | malformed | unreadable
+#   WPCTL_SIDECAR_NAME: configured/legacy node.name ("" otherwise)
+#   WPCTL_SIDECAR_LEGACY_ID: numeric line 1 of a legacy v1 sidecar
+#                        (diagnostic/manual-recovery text ONLY — a
+#                        stored session-scoped id is never pinned)
+WPCTL_SIDECAR_STATE=""
+WPCTL_SIDECAR_NAME=""
+WPCTL_SIDECAR_LEGACY_ID=""
+
+parse_wpctl_sidecar() {
+    # $1=sidecar path — read-only classification of a wpctl default
+    # sidecar. v2 (written by this installer): line 1 is the captured
+    # configured-default state ("configured" with the node.name on
+    # line 2, or "unset" with line 2 empty), and there is NO line 3.
+    # Legacy v1 (older installer): line 1 = session-scoped id,
+    # line 2 = optional node name, line 3 = optional friendly
+    # description. A legacy sidecar with a line-2 name resolves by
+    # that name ONLY at restore (the line-3 description is ignored
+    # entirely — two sinks can share one); a legacy sidecar without
+    # a name is "legacy-idonly" and must fail closed at restore.
+    # Anything else (unknown state keyword, "configured" without a
+    # name, "unset" with a name, extra non-empty lines beyond the
+    # format, empty file) is malformed.
+    local file="$1" l1 l2 nlines raw
+    local -a lines
+    WPCTL_SIDECAR_STATE="unreadable"
+    WPCTL_SIDECAR_NAME=""
+    WPCTL_SIDECAR_LEGACY_ID=""
+    # One checked read. Preserve trailing newlines through command
+    # substitution and discard any partial output on an I/O failure.
+    [ -f "$file" ] && [ ! -L "$file" ] || return 0
+    raw="$(cat -- "$file" && printf .)" || return 0
+    mapfile -t lines < <(printf '%s' "${raw%.}")
+    nlines=${#lines[@]}
+    l1="${lines[0]:-}"
+    l2="${lines[1]:-}"
+    WPCTL_SIDECAR_STATE="malformed"
+    case "$l1" in
+        configured)
+            if [ "$nlines" -le 2 ] && [ -n "$l2" ]; then
+                WPCTL_SIDECAR_STATE="configured"
+                WPCTL_SIDECAR_NAME="$l2"
+            fi
+            ;;
+        unset)
+            if [ "$nlines" -eq 2 ] && [ -z "$l2" ]; then
+                WPCTL_SIDECAR_STATE="unset"
+            fi
+            ;;
+        *)
+            if [[ "$l1" =~ ^[0-9]+$ ]] && [ "$nlines" -le 3 ]; then
+                WPCTL_SIDECAR_LEGACY_ID="$l1"
+                if [ -n "$l2" ]; then
+                    WPCTL_SIDECAR_STATE="legacy-named"
+                    WPCTL_SIDECAR_NAME="$l2"
+                else
+                    WPCTL_SIDECAR_STATE="legacy-idonly"
+                fi
+            fi
+            ;;
+    esac
+    return 0
+}
+
+audio_sync_snapshot() {
+    [ "${DRY_RUN:-0}" != 1 ] || return 0
+    if ! sudo sync -- "$@" "$BACKUP_BASE_DIR"; then
+        log_error "Published recovery data is visible but sync failed for $*. Verify the original before retrying."
+        return 1
+    fi
+}
+
+snapshot_wpctl_default() {
+    # $1=captured configured-default state ("configured"|"unset")
+    # $2=configured node.name (required, single-line, iff configured;
+    # must be empty for unset) $3=owning user
+    # The pre-install CONFIGURED wpctl default policy is session
+    # state, not a deployed file, so it is kept in a sidecar next to
+    # the backups rather than inventing a non-file manifest record
+    # (#48). Sidecar v2 format: line 1 = state keyword, line 2 =
+    # configured node.name (empty for unset); NO id line and NO
+    # description line — restore resolves the name against the
+    # then-current session, and an unset policy restores via
+    # `wpctl clear-default 0` in the owner's session (the Audio/Sink
+    # Settings index; never the bare form, and no live node need
+    # exist). First snapshot wins: a reinstall
+    # must not overwrite the pre-install configured policy (which
+    # our first pin replaced) with the currently configured sink —
+    # UNLESS the existing sidecar is valid but stale (the
+    # manifest no longer holds any audio records, i.e. a previous
+    # cycle was rolled back but this sidecar's restore was
+    # deferred/failed). Retain unreadable or malformed baselines. A legacy v1 sidecar is a
+    # valid existing snapshot for first-wins purposes (its restore
+    # semantics are handled in restore_wpctl_default). An
+    # unknown/inconsistent captured state is a CAPTURE FAILURE
+    # (rc 1): install step 4 then skips the pin instead of pinning
+    # blind with no snapshot to restore from. A write failure also
+    # refuses (rc 1); the write is temp-file + rename in the backup
+    # dir. The temp is chmod 0644 (not the mktemp-default 0600)
+    # before the rename: the content (state/node name) is
+    # non-secret, and the documented non-root ./setup.sh flow must
+    # be able to READ the sudo-created sidecar back as the invoking
+    # user — the first-wins classification above and the restore
+    # reads below run unprivileged. 0644 also matches the manifest
+    # readability design in lib/backup.sh (the manifest stays
+    # readable by the invoking user; the sudo'd writers remain the
+    # authoritative checks).
+    local cap_state="$1" cap_name="${2:-}" user="${3:-}"
+    WPCTL_SIDECAR_CREATED=0
+    WPCTL_SIDECAR_PATH=""
+    WPCTL_SIDECAR_DISCARDED=0
+    WPCTL_SIDECAR_DISCARD_FAILED=0
+    [ -n "$user" ] || user="$(get_real_user 2> /dev/null || true)"
+    [ -n "$user" ] || user="$(id -un 2> /dev/null || true)"
+    case "$cap_state" in
+        configured)
+            if [ -z "$cap_name" ] || [[ "$cap_name" == *$'\n'* || "$cap_name" == *$'\r'* ]]; then
+                log_warn "Cannot snapshot wpctl configured default: state is 'configured' but the node name is empty or multi-line; no wpctl default snapshot taken."
+                return 1
+            fi
+            ;;
+        unset)
+            if [ -n "$cap_name" ]; then
+                log_warn "Cannot snapshot wpctl configured default: state is 'unset' but a node name ('$cap_name') was supplied; no wpctl default snapshot taken."
+                return 1
+            fi
+            ;;
+        *)
+            log_warn "Cannot snapshot wpctl configured default: unknown captured state '${cap_state:-<empty>}' (expected 'configured' or 'unset'); no wpctl default snapshot taken."
+            return 1
+            ;;
+    esac
+    if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        log_warn "Cannot snapshot wpctl default for invalid user '$user'."
+        return 1
+    fi
+    local sidecar tmpfile audio_rc=0
+    sidecar="$(wpctl_default_sidecar "$user")"
+    if [ -e "$sidecar" ] || [ -L "$sidecar" ]; then
+        parse_wpctl_sidecar "$sidecar"
+        if [ "$WPCTL_SIDECAR_STATE" = "malformed" ] || [ "$WPCTL_SIDECAR_STATE" = "unreadable" ]; then
+            log_warn "Existing wpctl default sidecar $sidecar is $WPCTL_SIDECAR_STATE. Repair it before retrying. Keeping the snapshot and skipping the pin."
+            return 1
+        fi
+        manifest_has_audio_records || audio_rc=$?
+        if [ "$audio_rc" -ne 1 ]; then
+            audio_sync_snapshot "$sidecar" || return 1
+            log_info "Keeping first wpctl default snapshot: $sidecar"
+            return 0
+        fi
+        log_warn "Existing wpctl default sidecar $sidecar is stale (manifest has no audio records); replacing it."
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if [ "$cap_state" = "configured" ]; then
+            log_dryrun "Would snapshot wpctl configured default sink '$cap_name' for $user to $sidecar"
+        else
+            log_dryrun "Would snapshot wpctl configured default for $user as unset (no configured sink) to $sidecar"
+        fi
+        return 0
+    fi
+    backup_prepare_store || return 1
+    tmpfile="$(sudo mktemp "$BACKUP_BASE_DIR/.wpctl-default-XXXXXX" 2> /dev/null || true)"
+    [ -n "$tmpfile" ] || return 1
+    if ! sudo chmod 0644 "$tmpfile" 2> /dev/null; then
+        sudo rm -f "$tmpfile" 2> /dev/null || true
+        return 1
+    fi
+    if ! {
+        printf '%s\n' "$cap_state"
+        printf '%s\n' "$cap_name"
+    } | sudo tee "$tmpfile" > /dev/null; then
+        sudo rm -f "$tmpfile" 2> /dev/null || true
+        return 1
+    fi
+    if [ "$audio_rc" = 1 ]; then
+        sudo mv -T "$tmpfile" "$sidecar" || {
+            sudo rm -f "$tmpfile"
+            return 1
+        }
+    elif sudo ln -T "$tmpfile" "$sidecar"; then
+        sudo rm -f "$tmpfile" || true
+    else
+        sudo rm -f "$tmpfile" 2> /dev/null || true
+        return 1
+    fi
+    audio_sync_snapshot "$sidecar" || return 1
+    WPCTL_SIDECAR_CREATED=1
+    WPCTL_SIDECAR_PATH="$sidecar"
+}
+
+wpctl_discard_just_created_sidecar() {
+    # $1 = short reason the pin did not happen (e.g. "pin failed",
+    # "SSM4567 sink not found", "restart refused or unavailable").
+    # Remove ONLY a sidecar written by THIS install run
+    # (WPCTL_SIDECAR_CREATED=1, path in WPCTL_SIDECAR_PATH): when the
+    # pin never happens on a completed install, the final "uninstall
+    # will not restore a previous default" banner must be TRUE, so
+    # the just-captured snapshot must not linger as a restore trap
+    # (a later uninstall would otherwise restore over a default this
+    # run never replaced). A pre-existing first-wins sidecar is
+    # never removed here. Checked rm: on failure warn that it may
+    # still restore at uninstall and should be removed manually.
+    # Best-effort: always returns 0 so discarding cannot abort an
+    # otherwise complete install under errexit.
+    local reason="${1:-the SSM4567 pin did not happen}" sidecar_path=""
+    if [ "${WPCTL_SIDECAR_CREATED:-0}" != "1" ]; then
+        WPCTL_SIDECAR_DISCARDED=0
+        return 0
+    fi
+    sidecar_path="${WPCTL_SIDECAR_PATH:-}"
+    if [ -z "$sidecar_path" ]; then
+        WPCTL_SIDECAR_DISCARDED=0
+        WPCTL_SIDECAR_DISCARD_FAILED=1
+        log_warn "Could not remove the just-snapshotted wpctl default sidecar (<unknown path>) ($reason); it may restore at uninstall; remove it manually."
+        return 0
+    fi
+    if ! sudo rm -f "$sidecar_path" 2> /dev/null; then
+        WPCTL_SIDECAR_DISCARDED=0
+        WPCTL_SIDECAR_DISCARD_FAILED=1
+        log_warn "Could not remove the just-snapshotted wpctl default sidecar $sidecar_path ($reason); it remains, may restore at uninstall, and should be removed manually."
+        return 0
+    fi
+    WPCTL_SIDECAR_DISCARDED=1
+    WPCTL_SIDECAR_DISCARD_FAILED=0
+    log_info "Removed the just-snapshotted wpctl default sidecar $sidecar_path ($reason); uninstall will not restore a previous default for this run."
+    return 0
+}
+
+wpctl_pin_skipped_banner_text() {
+    # $1 = banner kind ("empty" for the empty-sinks warning,
+    # otherwise the final banner); $2 = real user, used only to
+    # derive the candidate sidecar path when WPCTL_SIDECAR_PATH is
+    # empty (no sidecar written this run). Prints the pin-skipped
+    # warning truthfully for the state at call time: a discarded
+    # sidecar (WPCTL_SIDECAR_DISCARDED=1) or no candidate sidecar at
+    # all means uninstall will not restore a previous default for
+    # this run; any other still-present candidate (a pre-existing
+    # first-wins sidecar the discard never touched, or a just-created
+    # sidecar whose discard rm failed) WILL restore at uninstall, so
+    # the banner says that instead.
+    local kind="${1:-final}" candidate=""
+    if [ -n "${WPCTL_SIDECAR_PATH:-}" ]; then
+        candidate="$WPCTL_SIDECAR_PATH"
+    else
+        candidate="$(wpctl_default_sidecar "${2:-}")"
+    fi
+    # A recorded discard failure overrides DISCARDED in the
+    # (otherwise inconsistent) both-set state; the existence test
+    # still gates the variant on the file actually being present
+    # (a failed discard leaves it in place).
+    if { [ "${WPCTL_SIDECAR_DISCARDED:-0}" != "1" ] || [ "${WPCTL_SIDECAR_DISCARD_FAILED:-0}" = "1" ]; } && [ -e "$candidate" ]; then
+        case "$kind" in
+            empty)
+                printf '%s\n' "No default sink captured (session may be unavailable or no default set); SSM4567 pin skipped — an earlier captured default remains and uninstall will restore it."
+                ;;
+            *)
+                printf '%s\n' "SSM4567 was not pinned this run; a previously captured default sidecar remains ($candidate) and uninstall will restore it."
+                ;;
+        esac
+    else
+        case "$kind" in
+            empty)
+                printf '%s\n' "No default sink captured (session may be unavailable or no default set); SSM4567 pin skipped — uninstall will not restore a previous default."
+                ;;
+            *)
+                printf '%s\n' "SSM4567 default sink was not pinned this run (see warnings above); uninstall will not restore a previous default for this run."
+                ;;
+        esac
+    fi
+    return 0
+}
+
+wpctl_log_sidecar_retained_for_rollback() {
+    # Early-abort paths only (install steps 1-2, before the final
+    # pin-skipped banner exists): the just-captured sidecar is kept
+    # deliberately, because the install is partially applied and IS
+    # the captured pre-install policy a --uninstall rollback should
+    # restore. Log that retention honestly (the aborting rc=1 path
+    # prints no "will not restore" banner).
+    if [ "${WPCTL_SIDECAR_CREATED:-0}" = "1" ] && [ -n "${WPCTL_SIDECAR_PATH:-}" ]; then
+        log_info "Previous configured default was captured to $WPCTL_SIDECAR_PATH; uninstall will restore it."
+    fi
+    return 0
+}
+
+restore_wpctl_default() {
+    # Restore the pre-install CONFIGURED wpctl default policy from
+    # each sidecar as its owning user, by node.name only:
+    #   configured / legacy-named: if not already configured,
+    #     resolve the captured node.name
+    #     against the live `status -n` Sinks section; pin ONLY on a
+    #     unique exact match. Unresolvable or ambiguous (duplicate
+    #     node.name) fails closed: NO pin (never a stored id, never a
+    #     friendly description), sidecar KEPT, rc 1.
+    #   unset: if the current configured policy is already unset,
+    #     succeed; if a sink is currently configured, clear ONLY the
+    #     Audio/Sink configured entry with `wpctl clear-default 0`
+    #     in the owner's session (the Settings index, NOT a node id;
+    #     never the bare form that clears sources/video too). No
+    #     live-sink resolution: the entry is removed by index even
+    #     if its sink is gone or its name is duplicated.
+    #     Unavailable/unparseable current Settings fails closed,
+    #     sidecar kept, rc 1.
+    #   legacy-idonly (v1 sidecar without a line-2 name): fail
+    #     closed with manual-recovery instructions; the stored
+    #     session-scoped id is NEVER pinned (it may now belong to a
+    #     different node). Sidecar kept, rc 1.
+    # Only remove snapshots after verifying the configured policy.
+    local sidecar base user rc=0 live_status resolved_id res_rc
+    local state prior_name cur_out cur_name why desired
+    for sidecar in "$BACKUP_BASE_DIR"/wpctl-default-*.txt; do
+        [ -e "$sidecar" ] || [ -L "$sidecar" ] || continue
+        base="$(basename "$sidecar")"
+        user="${base#wpctl-default-}"
+        user="${user%.txt}"
+        parse_wpctl_sidecar "$sidecar"
+        state="$WPCTL_SIDECAR_STATE"
+        prior_name="$WPCTL_SIDECAR_NAME"
+        if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then state=malformed; fi
+        if [ "$state" = "malformed" ] || [ "$state" = "unreadable" ]; then
+            log_warn "Keeping $state wpctl default sidecar $sidecar for manual recovery. Repair it and retry --uninstall."
+            if [ "${DRY_RUN:-0}" != "1" ]; then rc=1; fi
+            continue
+        fi
+        if [ "$state" = "legacy-idonly" ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_dryrun "Would fail to restore wpctl configured default for $user: legacy sidecar $sidecar holds only a pre-install session-scoped id (no node name); the stored id is never pinned; sidecar would be kept for manual recovery"
+            else
+                log_warn "Cannot restore wpctl configured default for $user automatically: sidecar $sidecar is a legacy name-less snapshot holding only the pre-install session-scoped id ${WPCTL_SIDECAR_LEGACY_ID:-<unknown>} from an old session; that id may now belong to a different node and is never pinned. Set the desired default manually (wpctl set-default <live-node-id> to pin a sink, or wpctl clear-default 0 to clear the configured Audio/Sink default), then remove $sidecar. Sidecar kept for manual recovery."
+                rc=1
+            fi
+            continue
+        fi
+        # A later retry may change the policy when it restarts this session.
+        # Keep this owner's snapshot until the restart obligation clears.
+        local pending_restart="$BACKUP_BASE_DIR/audio-restart-$user.pending"
+        if [ "${DRY_RUN:-0}" != 1 ] && ! path_absent "$pending_restart"; then
+            if validate_restart_marker "$pending_restart"; then
+                log_warn "Deferring wpctl policy restore for $user until the pending session restart completes. Keeping $sidecar for retry."
+            fi
+            rc=1
+            continue
+        fi
+        # Bounded readiness poll (after the uninstall restart above;
+        # read-only, also in dry-run so the preview is accurate):
+        # proceed on timeout — the empty-status resolutions below
+        # fail closed and keep the sidecar. The strict status helper
+        # returns 1 with empty output when the owner's session is
+        # unreachable — guarded so errexit cannot trip on refusal.
+        wpctl_wait_ready_for_user "$user" || true
+        desired="unset"
+        if [ "$state" != "unset" ]; then desired=$'configured\n'"$prior_name"; fi
+        cur_out="$(capture_wpctl_configured "$user")" || cur_out=""
+        if [ -z "$cur_out" ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_dryrun "Would fail to restore wpctl configured default for $user: could not determine the current configured default; sidecar would be kept for retry"
+            else
+                log_warn "Cannot restore wpctl configured default for $user: could not determine the current configured default (session unavailable or unparseable Settings); sidecar kept for retry/manual recovery."
+                rc=1
+            fi
+            continue
+        fi
+        if [ "$cur_out" = "$desired" ]; then
+            # Settings retain the configured name even when a USB or
+            # Bluetooth sink is offline. A cleanup retry needs no node.
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_dryrun "Would restore wpctl configured default for $user (already ${prior_name:-unset}); sidecar would be removed"
+                continue
+            fi
+            log_info "wpctl configured default for $user is already ${prior_name:-unset}."
+        elif [ "$state" = "unset" ]; then
+            cur_name="${cur_out#*$'\n'}"
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_dryrun "Would clear wpctl configured Audio/Sink default for $user (currently '$cur_name') via clear-default 0"
+                continue
+            fi
+            if ! wpctl_clear_default_for_user "$user"; then
+                log_warn "Could not clear wpctl configured Audio/Sink default for $user (currently '$cur_name'); sidecar kept for retry."
+                rc=1
+                continue
+            fi
+        else
+            live_status="$(wpctl_status_for_user "$user" status -n)" || live_status=""
+            res_rc=0
+            resolved_id="$(wpctl_unique_sink_id_for_name "$live_status" "$prior_name")" || res_rc=$?
+            if [ "$res_rc" -ne 0 ]; then
+                why="no longer present in the session"
+                if [ "$res_rc" -eq 2 ]; then why="is ambiguous (multiple sinks share the node name)"; fi
+                if [ "${DRY_RUN:-0}" = "1" ]; then
+                    log_dryrun "Would fail to restore wpctl configured default for $user: configured sink '$prior_name' $why; sidecar would be kept for retry"
+                else
+                    log_warn "Cannot restore wpctl configured default for $user: configured sink '$prior_name' $why; sidecar kept for retry/manual recovery."
+                    rc=1
+                fi
+                continue
+            fi
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_dryrun "Would set configured default to $prior_name for $user"
+                continue
+            fi
+            if ! wpctl_set_default_for_user "$user" "$resolved_id"; then
+                log_warn "Could not restore wpctl configured default sink $resolved_id ('$prior_name') for $user; sidecar kept for retry."
+                rc=1
+                continue
+            fi
+        fi
+        if [ "$cur_out" != "$desired" ]; then
+            if ! wpctl_wait_configured "$user" "$desired"; then
+                log_warn "Could not verify wpctl configured default '${prior_name:-unset}' for $user; sidecar kept for retry."
+                rc=1
+                continue
+            fi
+            log_success "Restored wpctl configured default '${prior_name:-unset}' for $user."
+        fi
+        if ! sudo rm -f "$sidecar" 2> /dev/null; then
+            log_warn "Restored wpctl configured default for $user but could not remove sidecar $sidecar; retry --uninstall."
+            rc=1
+        fi
+    done
+    return "$rc"
 }
 
 show_help() {
@@ -208,6 +1370,78 @@ show_help() {
     echo "  --dry-run, -n      Preview changes without modifying the system"
     echo "  --allow-unverified Allow mutation on unverified (non-Chell) hardware (env: CROS_ENABLEMENT_ALLOW_UNVERIFIED=1)"
     echo "  --help, -h         Show this help message"
+    echo ""
+    echo "Rollback / Uninstall (--uninstall):"
+    echo "  Restores audio changes tracked in the manifest: system WirePlumber/UCM"
+    echo "  configs (files co-owned with other components, e.g."
+    echo "  50-disable-suspend.conf shared with power, are only released by this"
+    echo "  uninstall and left in place), the invoking (real) user's removed legacy"
+    echo "  WirePlumber overrides (~/.config/wireplumber/wireplumber.conf.d or the"
+    echo "  \$XDG_CONFIG_HOME equivalent; \$XDG_CONFIG_HOME is honored only when"
+    echo "  queryable from the real user's session and inside their home. An"
+    echo "  uncertain lookup skips migration. Uninstall restores by the record's"
+    echo "  owner), BOTH pre-install ALSA states captured before install"
+    echo "  changes anything: the persisted /var/lib/alsa/asound.state baseline"
+    echo "  (or its recorded absence, so uninstall removes the alsactl-created"
+    echo "  file) AND the live mixer controls (best-effort alsactl store; if"
+    echo "  live capture fails, that outcome is recorded for the install cycle,"
+    echo "  only the persisted baseline is restored on uninstall (post-install"
+    echo "  controls are never recaptured or applied), and live controls never"
+    echo "  saved and not captured cannot be"
+    echo "  recovered; when the original live capture was unavailable and no"
+    echo "  persisted baseline exists either, uninstall warns that there is no"
+    echo "  original ALSA baseline to reapply and leaves the live mixer unchanged"
+    echo "  until reboot/login; live reload uses alsactl -I, no init fallback: a failed"
+    echo "  reload is reported and stays pending -- re-running --uninstall"
+    echo "  retries it once the deferred rollback can complete; if the pending"
+    echo "  reapply marker cannot be persisted, uninstall aborts BEFORE rollback"
+    echo "  (records intact) -- fix backup-directory permissions and re-run; if the"
+    echo "  manifest is corrupt and ALSA ownership cannot be proven, the mixer is"
+    echo "  left untouched -- repair the manifest and re-run), and the"
+    echo "  previous wpctl CONFIGURED default policy (the persisted WirePlumber"
+    echo "  Audio/Sink selection captured before install changes, NOT the"
+    echo "  effective sink automatic priority selection picked). An already"
+    echo "  matching policy succeeds even offline. Changing it requires a"
+    echo "  unique sink by node name and a verified policy read-back. A"
+    echo "  captured unset policy clears install's pin with"
+    echo "  \`wpctl clear-default 0\` (the Audio/Sink Settings index —"
+    echo "  sources/video untouched, and the currently configured sink"
+    echo "  need not still exist). A failed policy read-back retains the snapshot"
+    echo "  for retry/manual recovery. Legacy named snapshots restore by name"
+    echo "  only; id-only ones fail closed (their stored session-scoped id is"
+    echo "  never pinned; kept for manual recovery). Friendly descriptions are"
+    echo "  never used as identity. Only the"
+    echo "  invoking user's home is migrated at install; uninstall restores"
+    echo "  tracked legacy records by their recorded owner (whoever runs it);"
+    echo "  untracked files of other users are not touched. Install commits"
+    echo "  removed=false together with the baseline backup before removing a legacy"
+    echo "  override (true only after verified removal). Even after a confirmed"
+    echo "  removal, uninstall preserves a recreated override. It checks the current"
+    echo "  file: a present file is preserved (including later edits) instead of"
+    echo "  overwriting it with the recorded backup, an absent file is restored"
+    echo "  from the backup (or dropped when it never pre-existed), and an absent"
+    echo "  file with no usable backup fails with the record kept for recovery."
+    echo "  If the configured default could not be captured (no active PipeWire"
+    echo "  session at install), the SSM4567 pin is skipped entirely and"
+    echo "  uninstall will not change the default sink on account of that run"
+    echo "  (an earlier captured default may still be restored). If a change is needed"
+    echo "  and the previous sink is missing or ambiguous, that step"
+    echo "  fails, the current default is left unchanged, and the snapshot is"
+    echo "  kept; re-run uninstall after login if the wpctl restore was deferred."
+    echo "  Before the wpctl restore, PipeWire/WirePlumber is restarted in each"
+    echo "  sidecar or restored override owner's session (invalid names skipped with a"
+    echo "  warning; the invoking user's session is also restarted -- once -- when"
+    echo "  audio manifest records roll back)."
+    echo "  Recorded backups live under the backup directory"
+    echo "  (/var/backups/cros-enablement by default; override:"
+    echo "  CROS_ENABLEMENT_BACKUP_DIR -- must match the value used at install, or"
+    echo "  recorded paths are rejected); if backups were moved/deleted, the"
+    echo "  affected records fail loudly and are kept for manual recovery --"
+    echo "  uninstall does not silently succeed for them. The backup store itself"
+    echo "  stays admin/root-controlled; restored files keep their original"
+    echo "  owner/group, and parents recreated during restore get the recorded"
+    echo "  ancestor uid/gid/mode (legacy records without that metadata fall back"
+    echo "  to the backup counterpart's owner)."
 }
 
 # ---- AVS preflight helpers (independent of lib/syscheck) ----
@@ -321,18 +1555,18 @@ check_audio_status() {
         # descriptions are only a fallback because the WirePlumber config
         # that adds "(SSM4567)" may not be loaded yet.
         local _wp_check _wp_names _sink_section
-        _wp_check="$(wpctl_as_real_user 1 status)"
-        _wp_names="$(wpctl_as_real_user 1 status -n)"
+        _wp_check="$(wpctl_as_real_user 1 status)" || _wp_check=""
+        _wp_names="$(wpctl_as_real_user 1 status -n)" || _wp_names=""
         log_info "PipeWire Sinks/Sources:"
         if [ -n "$_wp_check" ]; then
             printf '%s\n' "$_wp_check" | sed -n '/Audio/,/Video/{/^Video/d;p}' | head -n 40 | while IFS= read -r line; do log_info "  $line"; done
         fi
         _sink_section=""
         if [ -n "$_wp_names" ]; then
-            _sink_section="$(printf '%s\n' "$_wp_names" | sed -n '/Sinks:/,/Sources:/p')"
+            _sink_section="$(wpctl_sinks_section "$_wp_names")"
         fi
         if [ -z "$_sink_section" ] && [ -n "$_wp_check" ]; then
-            _sink_section="$(printf '%s\n' "$_wp_check" | sed -n '/Sinks:/,/Sources:/p')"
+            _sink_section="$(wpctl_sinks_section "$_wp_check")"
         fi
         if printf '%s\n' "$_sink_section" | grep -qi "ssm4567"; then
             log_success "  PipeWire Speaker sink (SSM4567) active"
@@ -356,18 +1590,475 @@ check_audio_status() {
     return $miss
 }
 
-uninstall_audio() {
-    log_section "Uninstalling Chell AVS Audio Configs"
-    # Tri-state, not [ ! -f ]: a directory/FIFO/dangling symlink/permission-
-    # hidden manifest is NOT absent and must go through rollback (which
-    # classifies it), while a truly absent manifest stays an idempotent
-    # no-op so `setup.sh --uninstall --dry-run` passes on a clean system.
-    local absent_rc=0
-    manifest_path_absent || absent_rc=$?
-    if [ "$absent_rc" -eq 0 ]; then
-        log_warn "No install manifest found at $MANIFEST_FILE; nothing to roll back."
+restart_pw_for_user() {
+    # $1=user — restart PipeWire/WirePlumber in that user's session.
+    # Returns 0 on success, 1 when the restart was attempted and failed,
+    # 2 when the username cannot be resolved or this process cannot act
+    # as root, and 3 when a resolved user's runtime directory is absent
+    # (verified no live user session). Refusals never fall back into the
+    # invoker's session (strict, like wpctl_status_for_user).
+    # An EMPTY user keeps the legacy invoker-session behavior: a bare
+    # `systemctl --user restart pipewire wireplumber` in the caller's
+    # own session. The sudo form uses `env VAR=...` (canonical)
+    # instead of `sudo VAR=...`, which depends on the SETENV sudoers
+    # tag; it is non-interactive (-n) because callers are
+    # best-effort. NOTE: deliberately does NOT use get_real_user_uid
+    # (lib/distro.sh): that helper falls back to a literal 1000 on
+    # failure, which could restart the WRONG user's session.
+    local user="${1:-}" uid me euid rc
+    # Attempt failures are NORMALISED to rc=1 below (any non-zero
+    # systemctl/sudo status); rc=2 is only for a refusal (no attempt).
+    if [ -z "$user" ]; then
+        rc=0
+        systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        return 1
+    fi
+    uid="$(id -u "$user" 2> /dev/null || true)"
+    case "$uid" in
+        '' | *[!0-9]*) return 2 ;;
+    esac
+    if [ "$user" = "root" ]; then
+        euid="$(id -u 2> /dev/null || true)"
+        if [ "$euid" != "0" ]; then return 2; fi
+        if [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
+            rc=0
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
+            [ "$rc" -eq 0 ] && return 0
+            return 1
+        fi
+        local runtime_absent=0
+        path_absent "$CROS_RUNTIME_DIR_BASE/0" || runtime_absent=$?
+        [ "$runtime_absent" -eq 0 ] && return 3
+        return 2
+    fi
+    if [ ! -d "$CROS_RUNTIME_DIR_BASE/$uid" ]; then
+        local runtime_absent=0
+        path_absent "$CROS_RUNTIME_DIR_BASE/$uid" || runtime_absent=$?
+        [ "$runtime_absent" -eq 0 ] && return 3
+        return 2
+    fi
+    me="$(id -un 2> /dev/null || true)"
+    rc=0
+    if [ "$user" = "$me" ]; then
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
+    else
+        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" systemctl --user restart pipewire wireplumber 2> /dev/null || rc=$?
+    fi
+    [ "$rc" -eq 0 ] && return 0
+    return 1
+}
+
+wpctl_sidecar_owners() {
+    # Print the distinct owners of pending wpctl default sidecars,
+    # one per line, in glob order. Owner validity is the same
+    # filename check restore_wpctl_default applies
+    # (^[a-z_][a-z0-9_-]*$); sidecars with an invalid owner name are
+    # skipped with a warning (the restore step still warns about and
+    # removes them — no restart is owed for a session that cannot be
+    # named). Content is deliberately not parsed: a valid-owner
+    # malformed-content sidecar may cause one harmless extra restart,
+    # the same trade-off as the old any-sidecar probe. stdout carries
+    # ONLY the owner lines (warnings go to stderr/log), so callers
+    # may capture via $( ). Collect BEFORE any restore step runs:
+    # a successful restore deletes its sidecar.
+    local sidecar base user seen=" "
+    for sidecar in "$BACKUP_BASE_DIR"/wpctl-default-*.txt; do
+        [ -e "$sidecar" ] || continue
+        base="$(basename "$sidecar")"
+        user="${base#wpctl-default-}"
+        user="${user%.txt}"
+        if ! [[ "$user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            log_warn "Skipping PipeWire/WirePlumber restart for invalid wpctl sidecar owner '$user' ($sidecar); the sidecar restore will handle it."
+            continue
+        fi
+        case "$seen" in
+            *" $user "*) continue ;;
+        esac
+        seen="$seen$user "
+        printf '%s\n' "$user"
+    done
+}
+
+restart_pw_for_users() {
+    # $* = users whose PipeWire/WirePlumber sessions to restart, in
+    # order (one restart per entry; an EMPTY entry keeps the legacy
+    # invoker-session form of restart_pw_for_user). Each user goes
+    # through the strict restart_pw_for_user (an explicit owner is
+    # restarted in THEIR session only, never the invoker's). A failed
+    # attempt retains that owner's durable marker and fails uninstall;
+    # a successful restart or a verified absent runtime directory clears
+    # only that owner's marker. Dry-run previews one line per user.
+    local user pending rc=0 failed=0 marker="$BACKUP_BASE_DIR/audio-restart-"
+    for user in "$@"; do
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            if [ -n "$user" ]; then
+                log_dryrun "Would restart PipeWire/WirePlumber for $user"
+            else
+                log_dryrun "Would restart PipeWire/WirePlumber for the real user session"
+            fi
+            continue
+        fi
+        pending=0
+        if [ -n "$user" ] && ! path_absent "$marker$user.pending"; then
+            if ! validate_restart_marker "$marker$user.pending"; then
+                failed=1
+                continue
+            fi
+            pending=1
+        fi
+        rc=0
+        restart_pw_for_user "$user" || rc=$?
+        case "$rc" in
+            0)
+                if [ "$pending" = 1 ]; then
+                    clear_override_restart_owner "$user" || failed=1
+                fi
+                ;;
+            3)
+                log_info "No runtime session exists for $user; no PipeWire/WirePlumber restart is owed."
+                if [ "$pending" = 1 ]; then
+                    clear_override_restart_owner "$user" || failed=1
+                fi
+                ;;
+            2)
+                if [ "$pending" = 1 ]; then
+                    log_warn "Could not resolve or safely address PipeWire/WirePlumber session for $user; the restart remains pending for retry."
+                    failed=1
+                else
+                    log_warn "Could not resolve or safely address PipeWire/WirePlumber session for $user; continuing best-effort."
+                fi
+                ;;
+            *)
+                if [ "$pending" = 1 ]; then
+                    log_warn "Could not restart PipeWire/WirePlumber for $user; the restart remains pending for retry."
+                    failed=1
+                elif [ -n "$user" ]; then
+                    log_warn "Could not restart PipeWire/WirePlumber for $user; continuing best-effort."
+                else
+                    log_warn "Could not restart PipeWire/WirePlumber for the current session; the audio session may stay down until next login."
+                fi
+                ;;
+        esac
+    done
+    return "$failed"
+}
+
+restart_pw_for_real_user() {
+    # Restart PipeWire/WirePlumber for the real user's session via
+    # restart_pw_for_users/restart_pw_for_user (the ONE helper
+    # install step 4 also uses). An empty real user keeps the legacy
+    # invoker-session form. Forwards restart_pw_for_users status.
+    local real_user
+    real_user="$(get_real_user)"
+    restart_pw_for_users "$real_user"
+}
+
+# Real reads use the same privileges as the copy. A preview retries only
+# permission failures with cached credentials, never an interactive prompt.
+audio_read_probe() {
+    if [ "${DRY_RUN:-0}" = 1 ]; then
+        manifest_python "$@"
+    else
+        sudo python3 -c "$@"
+    fi
+}
+
+alsa_baseline_type() {
+    audio_read_probe "$_MANIFEST_PY_HELPERS"'
+path, base, recorded = sys.argv[1:]
+try:
+    if recorded == "true":
+        verify_backup_snapshot(base, path)
+    st = os.lstat(path)
+except FileNotFoundError:
+    print("absent")
+except PermissionError:
+    sys.exit(3)
+except OSError as exc:
+    sys.exit(f"Cannot inspect ALSA baseline: {exc}")
+else:
+    print("regular" if stat.S_ISREG(st.st_mode) and st.st_size else "unsupported")
+' "$1" "$BACKUP_BASE_DIR" "$2"
+}
+
+alsa_journal_source() {
+    # prepare: emit a validated journal. read: return only its verified
+    # source path. The persisted source is the original recorded backup,
+    # which rollback copies and retains. Never read the mutable target.
+    audio_read_probe "$_MANIFEST_PY_HELPERS"'
+import hashlib, os, sys
+from pathlib import Path
+
+mode, base, target, live, marker, *args = sys.argv[1:]
+keys = ["target", "source_kind", "was_existing", "live_capture", "backup_path", "sha256"]
+try:
+    if mode == "prepare":
+        kind, existing, capture, backup = args
+        expected = None
+    else:
+        path = Path(marker)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError("invalid journal file")
+        lines = path.read_text().splitlines()
+        if len(lines) != 1 + len(keys) or lines[0] != "pending ALSA reapply v2":
+            raise ValueError("unknown or incomplete journal")
+        fields = [line.partition(": ") for line in lines[1:]]
+        if [k for k, sep, value in fields if sep] != keys:
+            raise ValueError("invalid journal fields")
+        saved, kind, existing, capture, backup, expected = [f[2] for f in fields]
+        if saved != target:
+            raise ValueError("journal target mismatch")
+    if existing not in ("true", "false", "unknown"):
+        raise ValueError("invalid baseline status")
+    if kind == "live" and capture == "captured":
+        source = live
+    elif kind == "persisted" and existing in ("true", "unknown") and capture in ("unknown", "unavailable"):
+        source = backup
+    elif kind == "none" and existing == "false" and capture == "unavailable" and backup == "-":
+        source = ""
+    else:
+        raise ValueError("inconsistent ALSA source and capture status")
+    digest = "-"
+    if source:
+        path = Path(source)
+        if kind == "persisted":
+            verify_backup_snapshot(base, source)
+        if (not path.is_absolute() or not stat.S_ISREG(path.lstat().st_mode)
+                or not path.resolve().is_relative_to(Path(base).resolve())
+                or path.resolve() in (Path(target).resolve(), Path(marker).resolve())
+                or (kind == "persisted" and path.resolve() == Path(live).resolve())):
+            raise ValueError(f"missing or unsafe {kind} source {source}")
+        with path.open("rb") as stream:
+            if not os.fstat(stream.fileno()).st_size:
+                raise ValueError(f"empty source {source}")
+            digest = hashlib.sha256(stream.read()).hexdigest()
+    if mode == "prepare":
+        print("pending ALSA reapply v2")
+        for key, value in zip(keys, [target, kind, existing, capture, backup, digest]):
+            if value.splitlines() != [value]:
+                raise ValueError("invalid journal value")
+            print(f"{key}: {value}")
+    elif digest != expected:
+        raise ValueError(f"changed source {source}")
+    else:
+        print(source)
+except PermissionError:
+    sys.exit(3)
+except (OSError, RuntimeError, ValueError) as exc:
+    sys.exit(f"ALSA journal {marker}: {exc}")
+' "$1" "$BACKUP_BASE_DIR" "$ASOUND_STATE" "$(alsa_live_snapshot_path)" "$(alsa_reapply_pending_path)" "${@:2}"
+}
+
+alsa_write_reapply_marker() {
+    local reason="$1" marker tmp payload
+    marker="$(alsa_reapply_pending_path)"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would write ALSA reapply pending marker $marker ($reason)"
         return 0
     fi
+    payload="$(alsa_journal_source prepare "$2" "$3" "$4" "${5:--}")" || return 1
+    backup_prepare_store || return 1
+    # Publish a complete file atomically without replacing a prior
+    # obligation. A crash before publication leaves the manifest intact.
+    tmp="$(sudo mktemp "$marker.XXXXXX")" || return 1
+    if ! printf '%s\n' "$payload" | sudo tee "$tmp" > /dev/null \
+        || ! sudo chmod 0644 "$tmp" || ! sudo ln -T "$tmp" "$marker"; then
+        sudo rm -f "$tmp" || true
+        log_warn "Could not write ALSA reapply pending marker $marker ($reason)."
+        return 1
+    fi
+    sudo rm -f "$tmp" || log_warn "Remove leftover temporary ALSA journal $tmp manually."
+    # Publication alone does not authorize rollback. The caller reopens
+    # and syncs the journal and verified source together, including retries.
+    return 0
+}
+
+alsa_write_live_capture_unavailable() {
+    # $1=reason — persist the live-capture-unavailable sentinel
+    # (see alsa_live_capture_unavailable_path). Existence-only
+    # semantics, first-write-wins, modelled on
+    # alsa_write_reapply_marker. A failure blocks mixer changes.
+    # Dry-run only previews (rc=0). Callers
+    # additionally avoid invoking this in dry-run.
+    local reason="${1:-live capture failed}" sentinel ts
+    sentinel="$(alsa_live_capture_unavailable_path)"
+    if [ -e "$sentinel" ] || [ -L "$sentinel" ]; then
+        [ -f "$sentinel" ] && [ ! -L "$sentinel" ] || return 1
+        audio_sync_snapshot "$sentinel" || return 1
+        return 0
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would write live-capture-unavailable record $sentinel ($reason)"
+        return 0
+    fi
+    ts="$(date '+%Y-%m-%d %H:%M:%S %z' 2> /dev/null || printf '%s' 'unknown-time')"
+    if ! backup_prepare_store 2> /dev/null; then
+        log_warn "Could not record the live-capture outcome at $sentinel ($reason); a later reinstall may recapture mutated live controls — fix backup-directory permissions."
+        return 1
+    fi
+    local tmp
+    tmp="$(sudo mktemp "$sentinel.XXXXXX")" || return 1
+    if ! {
+        printf '%s\n' "live ALSA capture unavailable since $ts"
+        printf '%s\n' "reason: $reason"
+        printf '%s\n' "fallback: persisted asound.state baseline retained for this install cycle"
+    } | sudo tee "$tmp" > /dev/null 2>&1 || ! sudo chmod 0644 "$tmp" || ! sudo ln -T "$tmp" "$sentinel"; then
+        sudo rm -f "$tmp" || true
+        log_warn "Could not record the live-capture outcome at $sentinel ($reason); a later reinstall may recapture mutated live controls — fix backup-directory permissions."
+        return 1
+    fi
+    sudo rm -f "$tmp" || true
+    audio_sync_snapshot "$sentinel" || return 1
+    return 0
+}
+
+alsa_reapply_from_file() {
+    # $1=state file to reapply — `alsactl -I -f <file> restore` (-I:
+    # never fall back to initializing cards when the file cannot be
+    # applied; -f binds the exact file read, never a manifest-path
+    # guess). On alsactl success, remove the pending marker (checked
+    # rm: a stale marker just makes a later uninstall retry this same
+    # idempotent restore once), then remove the live snapshot too —
+    # the snapshot's lifetime is bound to this install cycle, so a
+    # stale live file from a completed cycle must never be first-wins
+    # kept by the next install (snapshot_alsa_live_state also
+    # recapture-checks any leftover). The live snapshot is deleted
+    # ONLY after the marker removal succeeds (or no marker exists):
+    # if the marker rm fails, BOTH the marker and the live snapshot
+    # stay, so the retry re-derives the reapply from the same live
+    # source instead of falling back to the persisted file (which
+    # may be absent after a was_existing=false rollback, or stale
+    # vs the live tweaks the snapshot captured). On alsactl failure
+    # the marker is KEPT for retry and rc=1 is returned so the
+    # uninstall reports the failure honestly instead of claiming a
+    # best-effort success.
+    # Non-dry-run only (callers preview in dry-run).
+    # The live-capture-unavailable sentinel is deleted under the
+    # same marker-removal gate as the live snapshot: if the marker
+    # rm fails, BOTH the live snapshot and the sentinel stay, so
+    # the retry re-derives the same source decision (a persisted
+    # fallback with the sentinel present must not lose the
+    # sentinel while the marker survives, or a later retry could
+    # prefer a bogus live snapshot). The sentinel is additionally
+    # gated on the live snapshot being verified gone (! -e && ! -L
+    # after its rm): a failed live rm (or a file that remains)
+    # keeps the sentinel, or the next run would read the bogus
+    # live snapshot as an owed orphan-live reapply.
+    local state_file="$1" marker live_file sentinel_file reapply_rc=0 marker_removed=1 live_removed=1
+    marker="$(alsa_reapply_pending_path)"
+    live_file="$(alsa_live_snapshot_path)"
+    sentinel_file="$(alsa_live_capture_unavailable_path)"
+    # Recheck after rollback, immediately before invoking alsactl.
+    local verified
+    if ! verified="$(alsa_journal_source read)" || [ "$verified" != "$state_file" ] || [ -z "$verified" ]; then
+        log_warn "ALSA source changed during rollback. Keep $marker and recover $state_file manually before retrying."
+        return 1
+    fi
+    if sudo alsactl -I -f "$state_file" restore 2> /dev/null; then
+        log_info "Reapplied ALSA mixer state from $state_file (alsactl -I -f restore)."
+        if [ -e "$marker" ] || [ -L "$marker" ]; then
+            if ! sudo rm -f "$marker" 2> /dev/null; then
+                log_warn "ALSA state reapplied but could not remove pending-reapply marker $marker; keeping the live snapshot $live_file and the live-capture-unavailable record $sentinel_file so a later --uninstall retries the same alsactl restore from the same source — remove $marker manually."
+                reapply_rc=1
+                marker_removed=0
+            elif { [ -e "$marker" ] || [ -L "$marker" ]; }; then
+                log_warn "ALSA state reapplied but could not remove pending-reapply marker $marker (still present after the removal attempt); keeping the live snapshot $live_file and the live-capture-unavailable record $sentinel_file so a later --uninstall retries the same alsactl restore from the same source — remove $marker manually."
+                reapply_rc=1
+                marker_removed=0
+            fi
+        fi
+        if [ "$marker_removed" = "1" ] && { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+            if ! sudo rm -f "$live_file" 2> /dev/null; then
+                log_warn "ALSA state reapplied but could not remove live snapshot $live_file; stale live snapshot remains; next install will recapture-check it before reuse — remove $live_file manually."
+                reapply_rc=1
+                live_removed=0
+            elif { [ -e "$live_file" ] || [ -L "$live_file" ]; }; then
+                log_warn "ALSA state reapplied but could not remove live snapshot $live_file (still present after the removal attempt); stale live snapshot remains; next install will recapture-check it before reuse — remove $live_file manually."
+                reapply_rc=1
+                live_removed=0
+            fi
+        fi
+        if [ "$marker_removed" = "1" ] && [ "$live_removed" = "1" ] && { [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; }; then
+            if ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                log_warn "ALSA state reapplied but could not remove live-capture-unavailable record $sentinel_file; it remains and will suppress live-snapshot preference until removed — remove $sentinel_file manually."
+                reapply_rc=1
+            fi
+        elif [ "$marker_removed" = "1" ] && { [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; }; then
+            log_warn "ALSA state reapplied but the live snapshot $live_file remains; keeping the live-capture-unavailable record $sentinel_file so it continues to suppress the stale live snapshot — remove $live_file and $sentinel_file manually."
+        fi
+        return "$reapply_rc"
+    fi
+    log_warn "alsactl -I -f $state_file restore failed; the ALSA reapply stays pending for retry (marker kept when present) — re-run --uninstall after resolving the failure. The restored $ASOUND_STATE file will also apply at next boot/login, but a failed restore is NOT an init fallback."
+    return 1
+}
+
+# A partial rollback consumes successful records, so retain each owner
+# independently until the session restart pass. mkdir is exclusive.
+pending_override_owners() {
+    local marker owner
+    for marker in "$BACKUP_BASE_DIR"/audio-restart-*.pending; do
+        [ -e "$marker" ] || [ -L "$marker" ] || continue
+        owner="${marker##*/audio-restart-}"
+        owner="${owner%.pending}"
+        if [[ "$owner" =~ ^[a-z_][a-z0-9_-]*$ ]]; then printf '%s\n' "$owner"; fi
+    done
+}
+
+validate_restart_marker() {
+    local marker="$1" kind
+    if ! kind="$(audio_read_probe '
+import os, stat, sys
+try:
+    mode = os.lstat(sys.argv[1]).st_mode
+except PermissionError:
+    sys.exit(3)
+except OSError:
+    sys.exit(2)
+if not stat.S_ISDIR(mode):
+    print("invalid")
+else:
+    try:
+        with os.scandir(sys.argv[1]) as entries:
+            print("directory" if next(entries, None) is None else "invalid")
+    except PermissionError:
+        sys.exit(3)
+    except OSError:
+        sys.exit(2)
+' "$marker")"; then
+        kind=unknown
+    fi
+    case "$kind" in
+        directory) return 0 ;;
+        invalid) log_warn "Invalid restart marker $marker (it must be an empty directory). Inspect it and move it aside manually, then recreate an empty marker directory at that path before retrying --uninstall." ;;
+        *) log_warn "Cannot verify restart marker $marker. Check backup directory access and retry --uninstall." ;;
+    esac
+    return 1
+}
+
+clear_override_restart_owner() {
+    local owner="$1" marker="$BACKUP_BASE_DIR/audio-restart-$1.pending"
+    [ "${DRY_RUN:-0}" != 1 ] || return 0
+    [[ "$owner" =~ ^[a-z_][a-z0-9_-]*$ ]] || return 1
+    validate_restart_marker "$marker" || return 1
+    sudo rmdir "$marker" || {
+        log_warn "Could not clear restart marker $marker for $owner. Check its permissions and contents before retrying --uninstall."
+        return 1
+    }
+}
+
+uninstall_audio() {
+    log_section "Uninstalling Chell AVS Audio Configs"
+    local rc=0 restore_rc=0 alsa_rc=0 pre_asound="absent" pre_attr="false" pre_removed="absent" pre_shared="false" removed_false_suppress=0 marker_pre=0 sentinel_pre=0 live_available=0 marker_needed=0 marker_reason="" live_file="" marker_file="" sentinel_file="" post_asound="absent" need_wp_restart=0 audio_rec_rc=0 pending_source="" alsa_live_orphan=0 alsa_uncertain=0 alsa_clear_failed=0 cleanup_marker_removed=1 cleanup_live_gone=1 tol_attr="false" tol_was="absent" tol_backup="" uncertain_warn="Cannot determine ALSA ownership for asound.state (manifest corrupt/unreadable and no attributable audio asound record, live snapshot, or recorded backup evidence); mixer untouched — repair the install manifest and re-run --uninstall." sidecar_owners="" restart_users="" real_user_for_restart="" audio_records_trigger=0
+    local absent_rc=0 mixer_source_status="" preview_unknown=0
+    # Sourced callers can bypass the CLI lock. Never treat an unreadable
+    # directory as an empty set of restart markers and saved policies.
+    if { [ ! -r "$BACKUP_BASE_DIR" ] || [ ! -x "$BACKUP_BASE_DIR" ]; } && ! path_absent "$BACKUP_BASE_DIR"; then
+        log_warn "Cannot enumerate recovery markers at $BACKUP_BASE_DIR. Check read and search access before retrying --uninstall."
+        [ "${DRY_RUN:-0}" = 1 ] && return 0
+        return 1
+    fi
+    manifest_path_absent || absent_rc=$?
     if [ "$absent_rc" -eq 2 ]; then
         if [ "${DRY_RUN:-0}" = "1" ]; then
             log_warn "Unreadable install manifest at $MANIFEST_FILE; dry-run preview only, a real uninstall would abort."
@@ -376,11 +2067,783 @@ uninstall_audio() {
             return 1
         fi
     fi
-    local rc=0
+    live_file="$(alsa_live_snapshot_path)"
+    marker_file="$(alsa_reapply_pending_path)"
+    sentinel_file="$(alsa_live_capture_unavailable_path)"
+    if [ -e "$marker_file" ] || [ -L "$marker_file" ]; then
+        marker_pre=1
+    fi
+    # Live-capture-unavailable sentinel: this cycle's original live
+    # capture failed, so the persisted fallback is the decision even
+    # if a bogus/promoted live file happens to be present. A sentinel
+    # therefore suppresses live preference (and the orphan-live
+    # reading below) for this run.
+    if [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; then
+        sentinel_pre=1
+    fi
+    if [ -s "$live_file" ] && [ "$sentinel_pre" != "1" ]; then
+        live_available=1
+    fi
+    # Pre-read (before rollback) the asound.state record state AND
+    # its audio attribution — the ALSA reapply below must run only
+    # for an audio-attributable record this run (or a pending marker
+    # from an earlier attempt) actually restored: was_existing=false
+    # means rollback removes the file alsactl created (only a live
+    # snapshot can still be reapplied then), no record means a bare
+    # re-run/legacy manifest must not clobber live mixer tweaks with
+    # an unconditional alsactl restore (A11), and a record owned only
+    # by another component must not trigger audio's reapply at all.
+    # Tokens are carried in $pre_asound/$pre_attr/$pre_removed/
+    # $pre_shared: "corrupt"/"unknown" (fail-closed on an
+    # unparsable/malformed manifest) is worded as unreadable below,
+    # distinct from "absent".
+    if [ "$absent_rc" != 0 ]; then
+        read -r pre_asound pre_attr pre_removed pre_shared <<< "$(manifest_asound_pre_read "$ASOUND_STATE")"
+    fi
+    [ -n "$pre_asound" ] || pre_asound="absent"
+    [ -n "$pre_attr" ] || pre_attr="false"
+    [ -n "$pre_removed" ] || pre_removed="absent"
+    [ -n "$pre_shared" ] || pre_shared="false"
+    # Tolerant evidence scan (read-only): ignores sibling
+    # user/components malformation and was_existing typing, so a
+    # corrupt strict pre-read caused by an UNRELATED malformed
+    # record does not erase an attributable audio asound record
+    # (used for the corrupt marker decision below and for the
+    # marker's attributable content fields). Skipped with no
+    # manifest file (defaults already read as no evidence).
+    if [ "$absent_rc" != 0 ]; then
+        {
+            IFS= read -r tol_attr || true
+            IFS= read -r tol_was || true
+            IFS= read -r tol_backup || true
+            IFS= read -r mixer_source_status || true
+        } <<< "$(manifest_asound_tolerant_evidence "$ASOUND_STATE")"
+        [ -n "$tol_attr" ] || tol_attr="false"
+        [ -n "$tol_was" ] || tol_was="absent"
+    fi
+    # removed=false suppression: an attributable record install never
+    # removed (explicit removed=false, or a non-bool removed readable
+    # only as the conservative "false" token) means rollback preserves
+    # the current file untouched — there is nothing install took away
+    # to reapply, so neither a new marker nor any alsactl restore (live
+    # or persisted) may run for this record. A stale pre-existing
+    # marker, the live snapshot AND the live-capture-unavailable
+    # sentinel are cleared BEFORE rollback (checked rm; failure
+    # sets alsa_rc=1 and trips the fail-closed gate below) so
+    # neither can owe a
+    # reapply on the next run when this run's rollback drops the
+    # record but then fails on a sibling: if the clear waited for the
+    # post-rollback suppress branch, a sibling failure would return
+    # before it and the retry (record already gone) would apply the
+    # preserved state from the stale marker, or — with only the
+    # marker cleared — auto-apply the stale live snapshot via the
+    # orphan-live reading below, clobbering user tweaks since
+    # install. Deleting the live snapshot here too makes the
+    # orphan-live reading unambiguous: only legacy
+    # marker-write-failure cycles (which never reached a suppressed
+    # clear) leave a live snapshot behind as an owed reapply. The
+    # post-rollback suppress branch below keeps its clearing as an
+    # idempotent backstop. The sentinel is cleared LAST, only once
+    # the marker and the live snapshot are verified gone (! -e &&
+    # ! -L after their rms): deleting it while a bogus live file
+    # remains would let a later run read that file as an owed
+    # orphan-live reapply (the fail-closed gate below also keeps
+    # the record intact, so the retry re-enters this suppression).
+    # Dry-run previews only (the post-rollback dry branch announces
+    # the removals; nothing is deleted here).
+    if [ "$pre_attr" = "true" ] && [ "$pre_removed" = "false" ]; then
+        removed_false_suppress=1
+        cleanup_marker_removed=1
+        cleanup_live_gone=1
+        if [ "${DRY_RUN:-0}" != "1" ] && { [ -e "$marker_file" ] || [ -L "$marker_file" ]; }; then
+            if ! sudo rm -f "$marker_file" 2> /dev/null; then
+                log_warn "Could not remove stale alsactl reapply marker $marker_file before rollback (record was never removed by install); remove it manually."
+                alsa_rc=1
+                alsa_clear_failed=1
+                cleanup_marker_removed=0
+            elif { [ -e "$marker_file" ] || [ -L "$marker_file" ]; }; then
+                log_warn "Could not remove stale alsactl reapply marker $marker_file before rollback (record was never removed by install; still present after the removal attempt); remove it manually."
+                alsa_rc=1
+                alsa_clear_failed=1
+                cleanup_marker_removed=0
+            else
+                log_info "Removed stale alsactl reapply marker $marker_file (record was never removed by install)."
+            fi
+        fi
+        if [ "${DRY_RUN:-0}" != "1" ] && { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+            if ! sudo rm -f "$live_file" 2> /dev/null; then
+                log_warn "Could not remove stale live ALSA snapshot $live_file before rollback (record was never removed by install); remove it manually."
+                alsa_rc=1
+                alsa_clear_failed=1
+                cleanup_live_gone=0
+            elif { [ -e "$live_file" ] || [ -L "$live_file" ]; }; then
+                log_warn "Could not remove stale live ALSA snapshot $live_file before rollback (record was never removed by install; still present after the removal attempt); remove it manually."
+                alsa_rc=1
+                alsa_clear_failed=1
+                cleanup_live_gone=0
+            else
+                log_info "Removed stale live ALSA snapshot $live_file (record was never removed by install)."
+                live_available=0
+            fi
+        fi
+        if [ "${DRY_RUN:-0}" != "1" ] && { [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; }; then
+            if [ "$cleanup_marker_removed" != "1" ] || [ "$cleanup_live_gone" != "1" ]; then
+                log_warn "Keeping live-capture-unavailable record $sentinel_file before rollback until the stale marker and live snapshot are removed (record was never removed by install); remove it manually once they are gone."
+                alsa_rc=1
+                alsa_clear_failed=1
+            elif ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                log_warn "Could not remove live-capture-unavailable record $sentinel_file before rollback (record was never removed by install); remove it manually."
+                alsa_rc=1
+                alsa_clear_failed=1
+            else
+                log_info "Removed live-capture-unavailable record $sentinel_file (record was never removed by install)."
+                sentinel_pre=0
+            fi
+        fi
+    fi
+    # Fail-closed suppression gate: a failed pre-clear above must
+    # not let rollback drop the record while the failed-to-clear
+    # marker/live/sentinel survives to owe a bogus reapply on the
+    # retry. Abort before rollback with the record intact; the
+    # retry re-enters suppression and re-clears. Dry-run previews
+    # only (nothing is cleared there).
+    if [ "$removed_false_suppress" = "1" ] && [ "$alsa_clear_failed" = "1" ] && [ "${DRY_RUN:-0}" != "1" ]; then
+        log_warn "Could not clear stale ALSA reapply artifacts before rollback; aborting before rollback so the asound record stays intact — fix backup-directory permissions (or remove $marker_file, $live_file and $sentinel_file manually) and re-run --uninstall."
+        return 1
+    fi
+    # Orphan live snapshot (retry honesty when a previous run could
+    # not persist its marker): a non-empty live snapshot with NO
+    # asound record (pre-read absent) and NO pending marker at
+    # uninstall start is treated as a pending reapply owed from a
+    # previous attempt — the marker is (re)written below and the
+    # live snapshot is reapplied after a successful rollback. The
+    # ambiguity is inherent: a leftover live snapshot normally only
+    # remains when a cycle did not complete cleanly (successful
+    # reapplies delete it, and a suppressed removed=false cycle
+    # deletes it above too, so it cannot masquerade as an owed
+    # reapply on the next run — only legacy marker-write-failure
+    # cycles leave one behind here). A sentinel present at start
+    # voids the orphan reading too: that live file is a stale or
+    # bogus leftover of a cycle whose original capture was
+    # unavailable, never an owed reapply. Treating it as owed risks one
+    # idempotent reapply if it is somehow stale; treating it as
+    # stale would silently drop a genuinely owed reapply when the
+    # previous run's marker write failed. Uninstall-first therefore
+    # prefers the owed reading; install-first still discards it via
+    # the stale guard in snapshot_alsa_live_state. Suppression above
+    # voids the orphan reading for this run (a removed=false record
+    # is present, so pre_asound is not absent anyway).
+    if [ "$removed_false_suppress" != "1" ] && [ "$pre_asound" = "absent" ] && [ "$marker_pre" != "1" ] && [ "$sentinel_pre" != "1" ] && [ -s "$live_file" ]; then
+        alsa_live_orphan=1
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Would treat leftover live ALSA snapshot $live_file as a pending reapply (no asound record and no pending-reapply marker) and run alsactl -I -f $live_file restore after rollback"
+        else
+            log_info "Treating leftover live ALSA snapshot $live_file as a pending reapply (no asound record and no pending-reapply marker at uninstall start); it will be reapplied after rollback."
+        fi
+    fi
+    # Pending-reapply marker: persist BEFORE rollback when this run
+    # may restore an attributable asound record — was_existing=true
+    # (persisted file is the reapply source) OR was_existing=false
+    # with a non-empty live snapshot (rollback removes the persisted
+    # file alsactl created, so the live snapshot is the ONLY reapply
+    # source; without the marker a sibling failure or a failed
+    # restore would lose the owed reapply) — or a marker already
+    # exists from a previous attempt. Rollback may restore
+    # asound.state yet still fail on a sibling record, and the
+    # retry's pre-read (record already gone) must still know the
+    # alsactl reapply is owed. A corrupt pre-read writes the marker
+    # only with attributable evidence (the tolerant scan finds an
+    # audio asound record, or a usable live snapshot is present);
+    # corrupt WITHOUT evidence writes no marker — ALSA ownership
+    # cannot be proven, so the mixer is left untouched, the run
+    # fails honestly, and repairing the manifest + retrying is the
+    # recovery (a bogus conservative marker would later reload the
+    # CURRENT asound.state and clobber unsaved tweaks). A
+    # removed=false attributable record never writes a marker
+    # (suppression above). The sentinel suppresses the live source
+    # everywhere below: was_existing=false with the sentinel owes
+    # nothing (no persisted baseline, live unavailable), while
+    # was_existing=true owes the persisted source.
+    if [ "$removed_false_suppress" = "1" ]; then
+        marker_needed=0
+    elif [ "$marker_pre" = "1" ]; then
+        marker_needed=1
+        marker_reason="pending ALSA reapply from a previous uninstall attempt"
+    elif [ "$pre_asound" = "true" ] && [ "$pre_attr" = "true" ]; then
+        marker_needed=1
+        marker_reason="attributable was_existing=true asound record present before rollback"
+    elif [ "$pre_asound" = "false" ] && [ "$pre_attr" = "true" ] && [ "$live_available" = "1" ]; then
+        marker_needed=1
+        marker_reason="attributable was_existing=false asound record with a live snapshot present before rollback"
+    elif [ "$pre_asound" = "corrupt" ] && [ "$tol_attr" = "true" ] && [ "$tol_was" != "false" ]; then
+        marker_needed=1
+        marker_reason="corrupt pre-read but attributable audio asound record present"
+    elif [ "$pre_asound" = "corrupt" ] && [ "$live_available" = "1" ]; then
+        marker_needed=1
+        marker_reason="corrupt pre-read but live ALSA snapshot present"
+    elif [ "$alsa_live_orphan" = "1" ]; then
+        marker_needed=1
+        marker_reason="leftover live ALSA snapshot with no asound record or pending marker (orphan live snapshot)"
+    fi
+    # Corrupt without attributable evidence: no marker, no alsactl
+    # reapply may run, and the run fails honestly (non-dry).
+    # Rollback still proceeds on its own terms — structural
+    # corruption makes it fail before modifying anything, a
+    # malformed sibling keeps its record while any real audio
+    # records (none attributable here) would roll back normally.
+    # After repair + retry the pre-read is clean, no marker/live
+    # evidence exists, and nothing is reloaded: zero alsactl.
+    # Dry-run only previews (rc stays 0).
+    if [ "$pre_asound" = "corrupt" ] && [ "$marker_needed" != "1" ] && [ "$removed_false_suppress" != "1" ]; then
+        alsa_uncertain=1
+        log_warn "$uncertain_warn"
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            alsa_rc=1
+        fi
+    fi
+    if [ "$marker_needed" = 1 ] && [ "$marker_pre" = 0 ] && [ "$live_available" = 0 ] && [ "$mixer_source_status" = file-only ]; then
+        log_warn "ALSA backup supports file rollback only. Cannot reapply mixer state from an empty or non-regular file."
+        marker_needed=0
+        if [ "${DRY_RUN:-0}" != 1 ]; then alsa_rc=1; fi
+    fi
+    if [ "$marker_needed" = "1" ] && [ "$marker_pre" != "1" ]; then
+        local marker_source_kind marker_was_content marker_live_capture_content marker_backup_arg
+        if [ "$live_available" = "1" ]; then
+            marker_source_kind="live"
+            pending_source="$live_file"
+        else
+            marker_source_kind="persisted"
+            pending_source="$tol_backup"
+        fi
+        if [ "$pre_asound" = "true" ] || [ "$pre_asound" = "false" ]; then
+            marker_was_content="$pre_asound"
+        elif [ "$tol_was" = "true" ] || [ "$tol_was" = "false" ]; then
+            marker_was_content="$tol_was"
+        else
+            marker_was_content="unknown"
+        fi
+        if [ "$sentinel_pre" = "1" ]; then
+            marker_live_capture_content="unavailable"
+        elif [ -s "$live_file" ]; then
+            marker_live_capture_content="captured"
+        else
+            marker_live_capture_content="unknown"
+        fi
+        marker_backup_arg="$tol_backup"
+        if ! alsa_write_reapply_marker "$marker_reason" "$marker_source_kind" "$marker_was_content" "$marker_live_capture_content" "$marker_backup_arg"; then
+            # Fail-closed gate: the marker could not be persisted,
+            # so abort BEFORE rollback_component (and before the
+            # no-manifest completion below). Rollback persists its
+            # successes incrementally with no transaction — a
+            # sibling failure would consume the asound record and
+            # the persisted-only obligation would be unrecoverable
+            # (no live orphan could re-derive it). Record intact,
+            # live/sentinel retained; fixing the backup dir and
+            # re-running --uninstall completes the cycle.
+            if [ "${DRY_RUN:-0}" != "1" ]; then
+                log_warn "pending reapply could not be persisted (marker $marker_file); aborting before rollback so the asound record stays intact — verify the original snapshot is a nonempty regular file inside the backup directory and check backup-dir permissions before retrying."
+                return 1
+            fi
+        fi
+    fi
+    if [ "$marker_needed" = "1" ] && { [ "$marker_pre" = "1" ] || [ "${DRY_RUN:-0}" != "1" ]; }; then
+        local journal_rc=0
+        pending_source="$(alsa_journal_source read)" || journal_rc=$?
+        if [ "$journal_rc" = 3 ] && [ "${DRY_RUN:-0}" = 1 ]; then
+            preview_unknown=1
+        elif [ "$journal_rc" != 0 ]; then
+            log_warn "Cannot verify pending ALSA source. Keep $marker_file and restore the original snapshot manually before retrying --uninstall. The published journal has not passed its sync check."
+            return 1
+        else
+            audio_sync_snapshot "$marker_file" ${pending_source:+"$pending_source"} || return 1
+        fi
+    fi
+    if [ "$absent_rc" -eq 0 ]; then
+        # The wpctl sidecar can outlive a manually deleted manifest, so
+        # still attempt its restore before the no-op return — restarting
+        # the session first (best effort) so wpctl can reach it, same
+        # order as the manifest path. With no sidecar there is nothing
+        # to do at all (and no restart): a clean system is an
+        # idempotent no-op and `setup.sh --uninstall --dry-run` passes.
+        local sidecar found_sidecar=0 sidecar_owners=""
+        for sidecar in "$BACKUP_BASE_DIR"/wpctl-default-*.txt; do
+            if [ -e "$sidecar" ] || [ -L "$sidecar" ]; then
+                found_sidecar=1
+                break
+            fi
+        done
+        if [ "$found_sidecar" = "1" ] || [ -n "$(pending_override_owners)" ]; then
+            # Collect owners BEFORE the restore deletes sidecars and
+            # restart EACH owner's own session (never the invoker's
+            # on an explicit owner's behalf); invalid owners are
+            # skipped+warned by the collector. A sidecar-only run
+            # with no valid owner restarts nobody — the restore
+            # below reports malformed sidecars. The restart
+            # precedes the restore so wpctl can reach each session;
+            # the restore additionally polls per owner for readiness.
+            sidecar_owners="$({
+                wpctl_sidecar_owners
+                pending_override_owners
+            } | awk 'NF && !seen[$0]++')"
+            if [ -n "$sidecar_owners" ]; then
+                # Validated usernames contain no spaces or glob
+                # characters, so word-splitting is the intended
+                # one-owner-per-argument expansion.
+                # shellcheck disable=SC2086
+                restart_pw_for_users $sidecar_owners || restore_rc=1
+            fi
+            restore_wpctl_default || restore_rc=1
+        fi
+        # A journal outlives the manifest. Only an explicit no-baseline
+        # outcome may enter stale cleanup without applying a snapshot.
+        if [ "$marker_needed" = "1" ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                if [ "$preview_unknown" = 1 ]; then
+                    log_dryrun "Pending ALSA recovery is indeterminate without read access to the snapshot."
+                elif [ -n "$pending_source" ]; then
+                    log_dryrun "Would run alsactl -I -f $pending_source restore to reapply the pending ALSA state and remove marker $marker_file"
+                else
+                    local stale_suffix=""
+                    if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                        stale_suffix="; would remove live ALSA snapshot $live_file"
+                    fi
+                    if [ "$sentinel_pre" = "1" ]; then
+                        stale_suffix="$stale_suffix; would remove live-capture-unavailable record $sentinel_file"
+                    fi
+                    log_dryrun "Would remove stale ALSA reapply marker $marker_file (no ALSA state left to reapply)$stale_suffix"
+                fi
+            elif [ -n "$pending_source" ]; then
+                alsa_reapply_from_file "$pending_source" || restore_rc=1
+            else
+                # Removal order: stale marker first (checked rm),
+                # then any bogus live snapshot (checked rm,
+                # verified gone), and the sentinel LAST, only
+                # once both are gone. If the marker rm fails the
+                # sentinel is retained even though the live file
+                # is gone (the retry's stale-marker branch cleans
+                # up); if the live file remains, retaining the
+                # sentinel stops the next run reading it as an
+                # owed orphan-live reapply.
+                log_info "No live ALSA snapshot and no $ASOUND_STATE to reapply; removing stale pending-reapply marker $marker_file."
+                cleanup_marker_removed=1
+                cleanup_live_gone=1
+                if [ -e "$marker_file" ] || [ -L "$marker_file" ]; then
+                    if ! sudo rm -f "$marker_file" 2> /dev/null; then
+                        log_warn "Could not remove stale ALSA reapply marker $marker_file; remove it manually."
+                        restore_rc=1
+                        cleanup_marker_removed=0
+                    elif { [ -e "$marker_file" ] || [ -L "$marker_file" ]; }; then
+                        log_warn "Could not remove stale ALSA reapply marker $marker_file (still present after the removal attempt); remove it manually."
+                        restore_rc=1
+                        cleanup_marker_removed=0
+                    fi
+                fi
+                if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                    if ! sudo rm -f "$live_file" 2> /dev/null; then
+                        log_warn "Could not remove stale live ALSA snapshot $live_file; remove it manually."
+                        restore_rc=1
+                        cleanup_live_gone=0
+                    elif { [ -e "$live_file" ] || [ -L "$live_file" ]; }; then
+                        log_warn "Could not remove stale live ALSA snapshot $live_file (still present after the removal attempt); remove it manually."
+                        restore_rc=1
+                        cleanup_live_gone=0
+                    fi
+                fi
+                if [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; then
+                    if [ "$cleanup_marker_removed" != "1" ] || [ "$cleanup_live_gone" != "1" ]; then
+                        log_warn "Keeping live-capture-unavailable record $sentinel_file until the stale marker and live snapshot are gone; a later --uninstall will remove it then — remove $sentinel_file manually only once $marker_file and $live_file are gone."
+                    elif ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                        log_warn "Could not remove live-capture-unavailable record $sentinel_file; remove it manually."
+                        restore_rc=1
+                    fi
+                fi
+            fi
+        elif [ "$sentinel_pre" = "1" ]; then
+            # Sentinel-only stale leftover (no record, no marker):
+            # a completed cycle whose sentinel cleanup failed.
+            # No alsactl — applying the CURRENT asound.state on
+            # the sentinel alone would clobber unsaved tweaks.
+            # Checked-remove a bogus live snapshot FIRST
+            # (verified gone) and the sentinel only afterwards:
+            # deleting the sentinel while the live file remains
+            # would let the next run apply it as orphan-live.
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                local stale_suffix=""
+                if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                    stale_suffix="; would remove live ALSA snapshot $live_file"
+                fi
+                log_dryrun "Would remove stale live-capture-unavailable record $sentinel_file (no asound record, no pending-reapply marker, and no ALSA reapply owed)$stale_suffix"
+            else
+                log_warn "A live-capture-unavailable record $sentinel_file remains with no asound record or pending-reapply marker; removing it without applying any ALSA state."
+                cleanup_live_gone=1
+                if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                    if ! sudo rm -f "$live_file" 2> /dev/null; then
+                        log_warn "Could not remove stale live ALSA snapshot $live_file; remove it manually."
+                        restore_rc=1
+                        cleanup_live_gone=0
+                    elif { [ -e "$live_file" ] || [ -L "$live_file" ]; }; then
+                        log_warn "Could not remove stale live ALSA snapshot $live_file (still present after the removal attempt); remove it manually."
+                        restore_rc=1
+                        cleanup_live_gone=0
+                    fi
+                fi
+                if [ "$cleanup_live_gone" = "1" ]; then
+                    if ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                        log_warn "Could not remove live-capture-unavailable record $sentinel_file; remove it manually."
+                        restore_rc=1
+                    fi
+                else
+                    log_warn "Keeping live-capture-unavailable record $sentinel_file until the stale live snapshot $live_file is removed; a later --uninstall will remove it then — remove $sentinel_file manually only once $live_file is gone."
+                fi
+            fi
+        fi
+        log_warn "No install manifest found at $MANIFEST_FILE; nothing to roll back."
+        return "$restore_rc"
+    fi
+    # Restart only affected sessions, each in its owner's own
+    # session: collect the distinct VALID sidecar owners BEFORE
+    # rollback (the wpctl restore later deletes the sidecars) and
+    # restart each of them via the strict per-user helper — an
+    # explicit owner's session is never replaced by the invoker's.
+    # The invoking (real) user's session joins that set ONLY when
+    # the audio-records trigger fires (rc 0 = audio records present,
+    # checked BEFORE rollback drops them; rc 2 = corrupt-ish
+    # manifest, e.g. a malformed record of another component: the
+    # per-record rollback may still succeed, a restart is
+    # best-effort/harmless, and skipping it would lose the
+    # WirePlumber reload for audio configs that do roll back — so
+    # rc 2 also counts as "audio-triggered"), and only once when
+    # the real user already owns a sidecar. An
+    # unrelated-component-only manifest with no valid sidecar owner
+    # must not bounce any session. Sidecars with an invalid owner
+    # name are skipped+warned by the collector (the restore step
+    # retains them); their content is not parsed here — at worst
+    # one unnecessary (harmless, best-effort) restart for a
+    # valid-owner malformed sidecar.
+    sidecar_owners="$(wpctl_sidecar_owners)"
+    audio_rec_rc=0
+    manifest_has_audio_records || audio_rec_rc=$?
+    if [ "$audio_rec_rc" -ne 1 ]; then
+        audio_records_trigger=1
+    fi
+    # Include potential restore owners even if a target still exists.
+    # Shared releases defer the reload to the final owner.
+    local override_owners
+    if ! override_owners="$(manifest_audio_override_owners)"; then
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            log_error "Cannot determine WirePlumber override owners from $MANIFEST_FILE. Check manifest and home directory access before retrying --uninstall."
+            return 1
+        fi
+        log_warn "Cannot determine WirePlumber override owners. A real uninstall would abort before rollback."
+        override_owners=""
+    fi
+    local owner
+    if [ "${DRY_RUN:-0}" != 1 ]; then
+        while read -r owner; do
+            [ -n "$owner" ] || continue
+            backup_prepare_store || return 1
+            local restart_dir="$BACKUP_BASE_DIR/audio-restart-$owner.pending"
+            if path_absent "$restart_dir"; then
+                sudo mkdir "$restart_dir" || return 1
+            else
+                validate_restart_marker "$restart_dir" || return 1
+            fi
+            audio_sync_snapshot "$restart_dir" || return 1
+        done <<< "$override_owners"
+    fi
+    override_owners="$(
+        printf '%s\n' "$override_owners"
+        pending_override_owners
+    )"
+    restart_users="$(printf '%s\n' "$sidecar_owners" "$override_owners" | awk 'NF && !seen[$0]++')"
+    real_user_for_restart=""
+    if [ "$audio_records_trigger" = "1" ]; then
+        real_user_for_restart="$(get_real_user)"
+        if [ -n "$real_user_for_restart" ] && ! [[ "$real_user_for_restart" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+            log_warn "Skipping PipeWire/WirePlumber restart for invalid real user name '$real_user_for_restart' (from get_real_user); the restart is best-effort, so other affected sessions are unaffected."
+        elif [ -n "$real_user_for_restart" ] && ! printf '%s\n' "$restart_users" | grep -qxF -- "$real_user_for_restart"; then
+            restart_users="${restart_users:+$restart_users
+}$real_user_for_restart"
+        fi
+    fi
+    need_wp_restart=0
+    if [ -n "$restart_users" ] || [ "$audio_records_trigger" = "1" ]; then
+        need_wp_restart=1
+    fi
     rollback_component "audio" || rc=1
     if [ "$rc" -ne 0 ]; then
-        log_error "Audio rollback failed; not pruning directories or restarting services."
+        log_error "Audio rollback failed; ALSA/WirePlumber restore deferred until rollback succeeds; re-run --uninstall."
         return "$rc"
+    fi
+    # Generic rollback may leave out-of-scope records while returning zero.
+    # Keep the sidecars until every audio-owned record has been released.
+    if [ "${DRY_RUN:-0}" != "1" ] && ! manifest_verify_component_released audio; then
+        log_error "Audio rollback incomplete; audio records remain or the manifest cannot be verified. ALSA/WirePlumber restore deferred; repair the manifest or scope and rerun --uninstall."
+        return 1
+    fi
+    # Restart PipeWire/WirePlumber FIRST (A5), but only the affected
+    # sessions (need_wp_restart above): a restart after the
+    # alsactl/wpctl restores below would renumber nodes and could
+    # reapply WirePlumber's own default over the restored one;
+    # restarting first also brings a down session up so the wpctl
+    # restore can reach it (instead of destroying its sidecar). The
+    # wpctl restore itself additionally polls per owner for session
+    # readiness before resolving (wpctl_wait_ready_for_user in
+    # restore_wpctl_default). Each sidecar owner is restarted in
+    # their own session via the strict helper; the invoking real
+    # user is in the set only when audio records triggered it
+    # (union built above, deduped). An empty real user (audio
+    # trigger with no detected real user) keeps the legacy
+    # invoker-session restart via restart_pw_for_real_user.
+    if [ "$need_wp_restart" = "1" ]; then
+        if [ -n "$restart_users" ]; then
+            # Sidecar owners are regex-validated by
+            # wpctl_sidecar_owners and the real user is gated by
+            # the same username regex above before joining the
+            # union, so every token here contains no spaces or
+            # glob characters and word-splitting is the intended
+            # expansion; downstream strict gates in
+            # restart_pw_for_user contain any bogus token that
+            # somehow reaches them.
+            # shellcheck disable=SC2086
+            restart_pw_for_users $restart_users || restore_rc=1
+        fi
+        if [ "$audio_records_trigger" = "1" ] && [ -z "$real_user_for_restart" ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_dryrun "Would restart PipeWire/WirePlumber for the real user session"
+            else
+                restart_pw_for_real_user || restore_rc=1
+            fi
+        fi
+    elif [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would skip PipeWire/WirePlumber restart (no wpctl sidecar and no audio manifest records)"
+    fi
+    # Reapply the journal's verified source with alsactl -I -f.
+    # Prefer the live snapshot to preserve unsaved controls. When
+    # capture failed, use the recorded backup, since the active state
+    # file can change between attempts. -I prevents fallback to init.
+    # Defer while another owner still holds the record and retain
+    # the journal until reapply succeeds.
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        # Dry-run rollback does not drop records, so preview from
+        # the pre-read + marker + live snapshot instead of a
+        # post-rollback read.
+        if [ "$removed_false_suppress" = "1" ]; then
+            local dry_sentinel_suffix=""
+            if [ "$sentinel_pre" = "1" ]; then
+                dry_sentinel_suffix="; would remove live-capture-unavailable record $sentinel_file"
+            fi
+            if [ "$marker_pre" = "1" ]; then
+                if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                    log_dryrun "Would remove stale alsactl reapply marker $marker_file (record was never removed by install); would remove live ALSA snapshot $live_file; would not run alsactl restore$dry_sentinel_suffix"
+                else
+                    log_dryrun "Would remove stale alsactl reapply marker $marker_file (record was never removed by install); would not run alsactl restore$dry_sentinel_suffix"
+                fi
+            elif { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                log_dryrun "Would preserve current ALSA state (asound record was never removed by install; preserving current state); would remove live ALSA snapshot $live_file; would not run alsactl restore$dry_sentinel_suffix"
+            else
+                log_dryrun "Would preserve current ALSA state (asound record was never removed by install; preserving current state); would not run alsactl restore$dry_sentinel_suffix"
+            fi
+        elif [ "$pre_shared" = "true" ] && [ "$pre_attr" = "true" ] && { [ "$pre_asound" = "true" ] || [ "$pre_asound" = "false" ]; }; then
+            log_dryrun "Would defer alsactl restore (shared record; last owner restores)"
+        elif [ "$preview_unknown" = 1 ]; then
+            log_dryrun "Pending ALSA recovery is indeterminate without read access to the snapshot."
+        elif [ "$mixer_source_status" = file-only ] && [ "$marker_needed" = 0 ]; then
+            log_dryrun "Would restore the ALSA file without a mixer replay."
+        elif [ -n "$pending_source" ]; then
+            log_dryrun "Would run alsactl -I -f $pending_source restore to reapply the pre-install ALSA mixer state"
+        elif [ "$sentinel_pre" = "1" ]; then
+            local dry_live_suffix=""
+            if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                dry_live_suffix="; would remove live ALSA snapshot $live_file"
+            fi
+            log_dryrun "Would skip alsactl restore (original live ALSA capture was unavailable for this install cycle and no persisted asound.state baseline exists to reapply)$dry_live_suffix; would remove live-capture-unavailable record $sentinel_file"
+        elif [ "$marker_pre" = "1" ] || [ "$marker_needed" = "1" ]; then
+            log_dryrun "Would remove stale ALSA reapply marker $marker_file (no live snapshot and no $ASOUND_STATE to reapply)"
+        elif [ "$pre_asound" = "false" ]; then
+            log_dryrun "Would skip alsactl restore ($ASOUND_STATE did not exist before install and was removed by rollback)"
+        elif [ "$pre_asound" = "corrupt" ]; then
+            log_dryrun "Would skip alsactl restore (asound.state record status unreadable (corrupt manifest?))"
+        elif [ "$pre_asound" = "true" ]; then
+            log_dryrun "Would skip alsactl restore (asound.state record is not owned by audio)"
+        else
+            log_dryrun "Would skip alsactl restore (no asound.state record rolled back)"
+        fi
+    else
+        post_asound="$(manifest_asound_pre_read "$ASOUND_STATE")"
+        post_asound="${post_asound%% *}"
+        [ -n "$post_asound" ] || post_asound="absent"
+        if [ "$removed_false_suppress" = "1" ]; then
+            log_info "asound record was never removed by install; preserving current state (no alsactl restore)."
+            # Backstop for the pre-rollback clear (above): only a
+            # marker (live snapshot or sentinel) that still exists
+            # now (the pre-clear failed, or one appeared since) is
+            # retried here; one the pre-clear already removed skips
+            # this branch entirely.
+            cleanup_marker_removed=1
+            cleanup_live_gone=1
+            if [ -e "$marker_file" ] || [ -L "$marker_file" ]; then
+                if ! sudo rm -f "$marker_file" 2> /dev/null; then
+                    log_warn "could not remove stale reapply marker $marker_file (record was never removed by install); remove it manually."
+                    alsa_rc=1
+                    cleanup_marker_removed=0
+                elif { [ -e "$marker_file" ] || [ -L "$marker_file" ]; }; then
+                    log_warn "could not remove stale reapply marker $marker_file (record was never removed by install; still present after the removal attempt); remove it manually."
+                    alsa_rc=1
+                    cleanup_marker_removed=0
+                else
+                    log_info "Removed stale alsactl reapply marker $marker_file (record was never removed by install)."
+                fi
+            fi
+            if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                if ! sudo rm -f "$live_file" 2> /dev/null; then
+                    log_warn "could not remove stale live ALSA snapshot $live_file (record was never removed by install); remove it manually."
+                    alsa_rc=1
+                    cleanup_live_gone=0
+                elif { [ -e "$live_file" ] || [ -L "$live_file" ]; }; then
+                    log_warn "could not remove stale live ALSA snapshot $live_file (record was never removed by install; still present after the removal attempt); remove it manually."
+                    alsa_rc=1
+                    cleanup_live_gone=0
+                else
+                    log_info "Removed stale live ALSA snapshot $live_file (record was never removed by install)."
+                fi
+            fi
+            if [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; then
+                if [ "$cleanup_marker_removed" != "1" ] || [ "$cleanup_live_gone" != "1" ]; then
+                    log_warn "Keeping live-capture-unavailable record $sentinel_file until the stale marker and live snapshot are removed (record was never removed by install); remove it manually once they are gone."
+                    alsa_rc=1
+                elif ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                    log_warn "could not remove live-capture-unavailable record $sentinel_file (record was never removed by install); remove it manually."
+                    alsa_rc=1
+                else
+                    log_info "Removed live-capture-unavailable record $sentinel_file (record was never removed by install)."
+                fi
+            fi
+        elif [ "$post_asound" = "true" ] || [ "$post_asound" = "false" ] || [ "$post_asound" = "corrupt" ]; then
+            # Record still present (or status still unreadable): not
+            # restored by this run.
+            if [ "$pre_asound" = "corrupt" ] && { [ "$marker_needed" = "1" ] || [ "$marker_pre" = "1" ]; }; then
+                # Corrupt pre-read owed a reapply (marker written
+                # this run or pre-existing) but the post-rollback
+                # state still cannot prove the record was restored:
+                # defer honestly as a failure, marker kept.
+                log_warn "asound.state record status was unreadable before rollback and is still present/unreadable after it; deferring alsactl reapply and keeping the pending-reapply marker $marker_file; fix the manifest/record, then re-run --uninstall."
+                alsa_rc=1
+            elif [ "$alsa_uncertain" = "1" ]; then
+                # Corrupt without attributable evidence: ownership
+                # still cannot be proven after rollback; reuse the
+                # uncertain warning (not an info-skip) and fail.
+                log_warn "$uncertain_warn"
+                alsa_rc=1
+            elif [ "$marker_pre" = "1" ] || [ "$marker_needed" = "1" ] || { [ "$pre_attr" = "true" ] && { [ "$pre_asound" = "true" ] || [ "$pre_asound" = "false" ]; }; }; then
+                # Shared-deferral wording applies for an attributable
+                # record still present regardless of was_existing
+                # true/false: the file was NOT removed/restored yet.
+                if [ "$marker_pre" = "1" ] || [ "$marker_needed" = "1" ]; then
+                    log_warn "asound.state record was not restored by this uninstall (still present in the manifest — audio released its share or the record was retained); skipping alsactl reapply for now and keeping the pending-reapply marker $marker_file until the last owning component rolls back; re-run --uninstall after that."
+                else
+                    log_warn "asound.state record was not restored by this uninstall (still present in the manifest — audio released its share or the record was retained); skipping alsactl reapply for now until the last owning component rolls back; re-run --uninstall after that."
+                fi
+            elif [ "$pre_asound" = "true" ]; then
+                log_info "asound.state record is not owned by audio (or was not rolled back by this run); skipping alsactl restore."
+            elif [ "$pre_asound" = "false" ]; then
+                log_info "asound.state record was not rolled back by this run; skipping alsactl restore."
+            else
+                log_info "asound.state record status unreadable (corrupt manifest?); skipping alsactl restore."
+            fi
+        elif [ -n "$pending_source" ]; then
+            alsa_reapply_from_file "$pending_source" || alsa_rc=1
+        elif [ "$sentinel_pre" = "1" ]; then
+            # Sentinel present and neither source owed (live
+            # suppressed, no persisted baseline): explicit
+            # unavailable-baseline outcome, no invented reload.
+            # Checked-remove any stale marker, then a bogus
+            # live snapshot (verified gone), and the sentinel
+            # itself LAST, only once both are gone: deleting it
+            # while a bogus live file remains would let the
+            # next run apply that file as orphan-live.
+            log_warn "Original live ALSA capture was unavailable for this install cycle and no persisted asound.state baseline exists; there is no original ALSA baseline to reapply — live mixer state is unchanged until reboot/login."
+            cleanup_marker_removed=1
+            cleanup_live_gone=1
+            if [ -e "$marker_file" ] || [ -L "$marker_file" ]; then
+                if ! sudo rm -f "$marker_file" 2> /dev/null; then
+                    log_warn "Could not remove stale ALSA reapply marker $marker_file; remove it manually."
+                    alsa_rc=1
+                    cleanup_marker_removed=0
+                elif { [ -e "$marker_file" ] || [ -L "$marker_file" ]; }; then
+                    log_warn "Could not remove stale ALSA reapply marker $marker_file (still present after the removal attempt); remove it manually."
+                    alsa_rc=1
+                    cleanup_marker_removed=0
+                fi
+            fi
+            if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                if ! sudo rm -f "$live_file" 2> /dev/null; then
+                    log_warn "Could not remove stale live ALSA snapshot $live_file; remove it manually."
+                    alsa_rc=1
+                    cleanup_live_gone=0
+                elif { [ -e "$live_file" ] || [ -L "$live_file" ]; }; then
+                    log_warn "Could not remove stale live ALSA snapshot $live_file (still present after the removal attempt); remove it manually."
+                    alsa_rc=1
+                    cleanup_live_gone=0
+                fi
+            fi
+            if [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; then
+                if [ "$cleanup_marker_removed" != "1" ] || [ "$cleanup_live_gone" != "1" ]; then
+                    log_warn "Keeping live-capture-unavailable record $sentinel_file until the stale marker and live snapshot are gone; a later --uninstall will remove it then — remove $sentinel_file manually only once $marker_file and $live_file are gone."
+                    alsa_rc=1
+                elif ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                    log_warn "Could not remove live-capture-unavailable record $sentinel_file; remove it manually."
+                    alsa_rc=1
+                fi
+            fi
+        elif [ "$marker_pre" = "1" ] || [ "$marker_needed" = "1" ]; then
+            # Marker owed (previous attempt, or written this run for
+            # a corrupt/attributable pre-read), but nothing to
+            # reapply: no live snapshot and no restored persisted
+            # file.
+            log_info "No live ALSA snapshot and no $ASOUND_STATE to reapply; removing stale pending-reapply marker $marker_file."
+            cleanup_marker_removed=1
+            cleanup_live_gone=1
+            if ! sudo rm -f "$marker_file" 2> /dev/null; then
+                log_warn "Could not remove stale ALSA reapply marker $marker_file; remove it manually."
+                alsa_rc=1
+                cleanup_marker_removed=0
+            elif { [ -e "$marker_file" ] || [ -L "$marker_file" ]; }; then
+                log_warn "Could not remove stale ALSA reapply marker $marker_file (still present after the removal attempt); remove it manually."
+                alsa_rc=1
+                cleanup_marker_removed=0
+            fi
+            if { [ -e "$live_file" ] || [ -L "$live_file" ]; } && [ "$live_file" != "$ASOUND_STATE" ]; then
+                if ! sudo rm -f "$live_file" 2> /dev/null; then
+                    log_warn "Could not remove stale live ALSA snapshot $live_file; remove it manually."
+                    alsa_rc=1
+                    cleanup_live_gone=0
+                elif { [ -e "$live_file" ] || [ -L "$live_file" ]; }; then
+                    log_warn "Could not remove stale live ALSA snapshot $live_file (still present after the removal attempt); remove it manually."
+                    alsa_rc=1
+                    cleanup_live_gone=0
+                fi
+            fi
+            if [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; then
+                if [ "$cleanup_marker_removed" != "1" ] || [ "$cleanup_live_gone" != "1" ]; then
+                    log_warn "Keeping live-capture-unavailable record $sentinel_file until the stale marker and live snapshot are gone; remove $sentinel_file manually only once $marker_file and $live_file are gone."
+                    alsa_rc=1
+                elif ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                    log_warn "Could not remove live-capture-unavailable record $sentinel_file; remove it manually."
+                    alsa_rc=1
+                fi
+            fi
+        elif [ "$pre_asound" = "false" ]; then
+            log_info "asound.state did not exist before install and was removed; live mixer state is unchanged until reboot."
+        elif [ "$pre_asound" = "corrupt" ]; then
+            if [ "$alsa_uncertain" = "1" ]; then
+                log_warn "$uncertain_warn"
+            else
+                log_info "asound.state record status unreadable (corrupt manifest?); skipping alsactl restore."
+            fi
+        else
+            log_info "No asound.state record rolled back; skipping alsactl restore."
+        fi
     fi
     # Extra cleanup for empty conf.d dirs that were never tracked (if user
     # manually created). Never remove the package-owned conf.d parent: only
@@ -392,18 +2855,24 @@ uninstall_audio() {
     else
         log_dryrun "Would prune empty $UCM_DST/conf.d/avs_* if empty"
     fi
-    if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "Would restart PipeWire/WirePlumber for the real user session"
-    else
-        log_success "Audio configs rolled back. Restarting PipeWire/WirePlumber..."
-        local real_user real_uid
-        real_user="$(get_real_user)"
-        real_uid="$(get_real_user_uid)"
-        if [ -n "$real_user" ] && [ -d "/run/user/$real_uid" ]; then
-            sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$real_uid" systemctl --user restart pipewire wireplumber 2> /dev/null || true
-        fi
-        log_success "Rollback complete."
+    # Restore the pre-install wpctl default sink (sidecar; handles its
+    # own dry-run preview, keeps the sidecar on failure for retry).
+    # A failed restore fails the uninstall rc honestly.
+    restore_wpctl_default || restore_rc=1
+    # Marker/sentinel persistence failures fail closed above
+    # (gate aborts before rollback), so the final rc folds only
+    # the restore/ALSA outcomes reached here.
+    if [ "$restore_rc" -ne 0 ] || [ "$alsa_rc" -ne 0 ]; then
+        rc=1
     fi
+    if [ "$rc" -eq 0 ]; then
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            log_success "Rollback complete."
+        fi
+    else
+        log_warn "Rollback incomplete: the items above were deferred (see warnings); re-run --uninstall after resolving them (e.g. log in so the wpctl default can be restored)."
+    fi
+    return "$rc"
 }
 
 fix_ucm_fallbacks() {
@@ -642,7 +3111,283 @@ fix_ucm_pcm_index() {
     return "$fail"
 }
 
+snapshot_alsa_live_state() {
+    # Capture the CURRENT live mixer controls to the independent live
+    # snapshot (`sudo alsactl -f <live> store`) before install mutates
+    # them. The persisted $ASOUND_STATE snapshot (snapshot_asound_state,
+    # which runs first and remains the authoritative abort-gate) can be
+    # stale vs unsaved live tweaks — or absent while live controls
+    # exist — so uninstall prefers this file when reapplying.
+    # Best-effort: first non-empty snapshot wins (a reinstall must not
+    # overwrite the pre-install live state with install-mutated
+    # controls), UNLESS the non-empty file is a stale leftover from a
+    # completed previous cycle: the pre-read (captured by
+    # snapshot_asound_state BEFORE backup_file_manifest_aware writes
+    # this cycle's record, or read here for direct callers) shows no
+    # asound record at all (state=absent) AND no pending-reapply
+    # marker exists — then no cycle is in progress, so warn, remove
+    # the stale file and recapture. An attributable record present
+    # or a marker present means a cycle IS in progress: first-wins
+    # keep. A corrupt pre-read also keeps (conservative: staleness
+    # cannot be proven). An EMPTY leftover file (failed partial
+    # store) is removed and retried once on a fresh cycle. A capture
+    # failure warns and CONTINUES — uninstall then falls back to
+    # the persisted-file snapshot — and records the unavailable
+    # outcome in the live-capture-unavailable sentinel. Failure to persist that outcome aborts install.
+    # Recapture gate: with live absent/empty, ANY cycle evidence
+    # (sentinel, marker, attributable asound record, corrupt
+    # pre-read) forbids capturing — the live controls may already
+    # be install-mutated, and promoting them would make uninstall
+    # reapply the mutation. The sole exception is a stale context
+    # (pre-read absent, no marker, not corrupt): artifacts then
+    # belong to a completed cycle, so a sentinel alone is stale
+    # and cleared before a fresh capture. Capture is therefore
+    # allowed only for a fresh cycle. This store is read-only
+    # w.r.t. the running system (it writes only backup-dir files),
+    # so it runs after the persisted snapshot's abort checks,
+    # still before any mutation. Dry-run previews only: no
+    # alsactl call, no file.
+    local live_file marker_file sentinel_file pre_state="${1:-}" pre_attr="${2:-}" marker_present=0 sentinel_present=0 live_nonempty=0 cycle_evidence=0 stale_context=0 sentinel_clear_failed=0
+    live_file="$(alsa_live_snapshot_path)"
+    marker_file="$(alsa_reapply_pending_path)"
+    sentinel_file="$(alsa_live_capture_unavailable_path)"
+    # Passed pre-read wins (snapshot_asound_state captured it
+    # BEFORE the aware writer created this cycle's record);
+    # direct callers with no args re-read here — in ALL branches,
+    # since the gate needs it even when no live file exists.
+    if [ -z "$pre_state" ] || [ -z "$pre_attr" ]; then
+        read -r pre_state pre_attr <<< "$(manifest_asound_pre_read "$ASOUND_STATE" | cut -d ' ' -f 1,2)"
+    fi
+    if [ -e "$marker_file" ] || [ -L "$marker_file" ]; then
+        marker_present=1
+    fi
+    if [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; then
+        sentinel_present=1
+    fi
+    if [ -s "$live_file" ]; then
+        live_nonempty=1
+    fi
+    if [ "$marker_present" = "1" ] || [ "$sentinel_present" = "1" ] || [ "$live_nonempty" = "1" ] || { { [ "$pre_state" = "true" ] || [ "$pre_state" = "false" ]; } && [ "$pre_attr" = "true" ]; } || [ "$pre_state" = "corrupt" ]; then
+        cycle_evidence=1
+    fi
+    if [ "$pre_state" = "absent" ] && [ "$marker_present" != "1" ]; then
+        stale_context=1
+    fi
+    if [ "$live_nonempty" = "1" ]; then
+        if [ "$stale_context" != "1" ]; then
+            audio_sync_snapshot "$live_file" || return 1
+            log_info "Keeping first live ALSA mixer snapshot: $live_file"
+            return 0
+        fi
+        # Stale leftover from a completed cycle: remove it (and
+        # any stale sentinel) and recapture below instead of
+        # first-wins keeping it.
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            local stale_sentinel_suffix=""
+            if [ "$sentinel_present" = "1" ]; then
+                stale_sentinel_suffix="; would remove live-capture-unavailable record $sentinel_file"
+            fi
+            log_dryrun "Would remove stale ALSA live snapshot $live_file and recapture live mixer state$stale_sentinel_suffix"
+            return 0
+        fi
+        if ! sudo rm -f "$live_file" 2> /dev/null; then
+            log_warn "Could not remove stale ALSA live snapshot $live_file; attempting to recapture live mixer state anyway (a successful store overwrites it)."
+        else
+            log_warn "Stale ALSA live snapshot $live_file was left over from a completed install cycle (no asound record and no pending-reapply marker); removing it and recapturing the current live mixer state."
+        fi
+        if [ "$sentinel_present" = "1" ]; then
+            if ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+                sentinel_clear_failed=1
+                log_warn "Could not remove stale live-capture-unavailable record $sentinel_file; attempting to recapture live mixer state anyway."
+            else
+                log_info "Removed stale live-capture-unavailable record $sentinel_file."
+                sentinel_present=0
+            fi
+        fi
+    elif [ "$cycle_evidence" = "1" ] && [ "$stale_context" != "1" ]; then
+        # Live absent/empty but a cycle is already in progress (or
+        # corruption prevents proving otherwise): NEVER recapture —
+        # the live controls may already be install-mutated, and
+        # promoting them to the "preinstall" snapshot would make
+        # uninstall reapply the mutation. Record the unavailable
+        # outcome durably (sentinel) and keep the persisted
+        # fallback. Deliberately conservative even when a previous
+        # install aborted before any mixer mutation: there is no
+        # durable proof the mixer was untouched (recover via
+        # --uninstall; a fresh --install then recaptures cleanly).
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Would retain the original live-capture outcome (unavailable) and not recapture live mixer state"
+            return 0
+        fi
+        log_warn "Original live ALSA capture is unavailable for this install cycle; retaining the persisted-file fallback and not recapturing mutated live controls."
+        alsa_write_live_capture_unavailable "live capture already unavailable for this install cycle (cycle evidence present); recapture forbidden" || return 1
+        if [ -e "$live_file" ] || [ -L "$live_file" ]; then
+            sudo rm -f "$live_file" 2> /dev/null || true
+        fi
+        return 0
+    elif [ "$sentinel_present" = "1" ]; then
+        # Stale sentinel only (stale context, above): no cycle is
+        # in progress, so clear it and capture fresh below.
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Would remove stale live-capture-unavailable record $sentinel_file and recapture live mixer state"
+            return 0
+        fi
+        if ! sudo rm -f "$sentinel_file" 2> /dev/null; then
+            sentinel_clear_failed=1
+            log_warn "Could not remove stale live-capture-unavailable record $sentinel_file; attempting to recapture live mixer state anyway."
+        else
+            log_warn "Stale live-capture-unavailable record $sentinel_file was left over from a completed install cycle (no asound record and no pending-reapply marker); removing it and recapturing the current live mixer state."
+            sentinel_present=0
+        fi
+    fi
+    # Fresh capture (or a stale-leftover recapture falling
+    # through): an EMPTY leftover live file is removed + retried.
+    if [ -e "$live_file" ] || [ -L "$live_file" ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Would remove empty ALSA live snapshot $live_file and recapture live mixer state"
+            return 0
+        fi
+        if ! sudo rm -f "$live_file" 2> /dev/null; then
+            log_warn "Could not capture live mixer state to $live_file (empty leftover could not be removed); uninstall will fall back to the persisted-file snapshot; recording this live-capture outcome for the current install cycle — later reinstalls will not recapture already-mutated live controls."
+            alsa_write_live_capture_unavailable "empty leftover live snapshot could not be removed" || return 1
+            return 0
+        fi
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would capture live ALSA mixer state with sudo alsactl -f $live_file store (best effort)"
+        return 0
+    fi
+    if ! backup_prepare_store 2> /dev/null; then
+        log_warn "Could not capture live mixer state to $live_file (backup dir unavailable); uninstall will fall back to the persisted-file snapshot."
+        alsa_write_live_capture_unavailable "backup dir unavailable for live capture" || return 1
+        return 0
+    fi
+    if sudo alsactl -f "$live_file" store 2> /dev/null && [ -s "$live_file" ]; then
+        # Strong stale-sentinel variant: a stale sentinel whose
+        # removal failed must not coexist with a fresh capture —
+        # discard the just-stored snapshot (fail-safe: persisted
+        # fallback for this cycle) rather than letting uninstall
+        # ignore a legit live snapshot until manual removal.
+        if [ "$sentinel_clear_failed" = "1" ] || [ -e "$sentinel_file" ] || [ -L "$sentinel_file" ]; then
+            sudo rm -f "$live_file" 2> /dev/null || true
+            log_warn "Captured live ALSA mixer state to $live_file but could not remove the stale live-capture-unavailable record $sentinel_file; discarding the just-captured live snapshot so the unavailable outcome stands for this cycle — remove $sentinel_file manually."
+            return 0
+        fi
+        audio_sync_snapshot "$live_file" || return 1
+        log_info "Captured live ALSA mixer state to $live_file"
+        return 0
+    fi
+    # Failed or produced nothing: drop any partial file, then
+    # record the unavailable outcome in the sentinel — it (plus
+    # the cycle-evidence gate) is what stops a later reinstall
+    # from promoting already-mutated controls. That block lasts
+    # only for this cycle: uninstall ends it and a fresh install
+    # recaptures cleanly.
+    if [ -e "$live_file" ] || [ -L "$live_file" ]; then
+        sudo rm -f "$live_file" 2> /dev/null || true
+    fi
+    log_warn "Could not capture live mixer state to $live_file (alsactl store failed or produced no state; no sound cards?); uninstall will fall back to the persisted-file snapshot; recording this live-capture outcome for the current install cycle — later reinstalls will not recapture already-mutated live controls."
+    alsa_write_live_capture_unavailable "alsactl store failed or produced no state" || return 1
+    return 0
+}
+
+snapshot_asound_state() {
+    # Snapshot $ASOUND_STATE before anything mutates mixer state
+    # (alsactl init, fix_mixers, alsactl store) in install_audio (#48).
+    # backup_file_manifest_aware is first-wins (a reinstall keeps the
+    # pre-install state) and records was_existing=false when the file
+    # is absent, so rollback removes a state file alsactl created.
+    # Raw amixer sets in fix_mixers need no per-control snapshot: their
+    # persistent result IS asound.state, and uninstall reapplies the
+    # pre-install state to the running cards with alsactl -I restore —
+    # preferring the live snapshot captured just below (best-effort,
+    # see snapshot_alsa_live_state).
+    #
+    # A9 hard stop: a tracked record with was_existing=true whose
+    # recorded backup file has been deleted must abort BEFORE any
+    # mutation (this snapshot is install's first step now) instead of
+    # silently refreshing the baseline or keeping first-wins pointing
+    # at a missing backup forever (uninstall deadlock). Manual
+    # recovery is required; dry-run previews the abort as a warning.
+    local recorded_state recorded_backup recorded_rc=0 live_pre_state="" live_pre_attr=""
+    local pending
+    pending="$(alsa_reapply_pending_path)"
+    if [ -e "$pending" ] || [ -L "$pending" ]; then
+        log_warn "An ALSA reapply is pending at $pending. Complete --uninstall before starting another install cycle."
+        [ "${DRY_RUN:-0}" = "1" ] && return 0
+        return 1
+    fi
+    recorded_state="$(manifest_record_was_existing "$ASOUND_STATE")"
+    if [ "$recorded_state" = "corrupt" ]; then
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_warn "ALSA state record for $ASOUND_STATE is corrupt (corrupt manifest, or a matched record with missing/non-boolean was_existing); a real install would abort here. Fix or remove the corrupt manifest record manually, then retry."
+            return 0
+        fi
+        log_error "ALSA state record for $ASOUND_STATE is corrupt (corrupt manifest, or a matched record with missing/non-boolean was_existing); refusing to snapshot. Fix or remove the corrupt manifest record manually, then retry."
+        return 1
+    fi
+    if [ "$recorded_state" = "true" ]; then
+        recorded_backup="$(manifest_recorded_backup_path "$ASOUND_STATE")" || recorded_rc=$?
+        if [ "$recorded_rc" -eq 2 ]; then
+            if [ "${DRY_RUN:-0}" = "1" ]; then
+                log_warn "Cannot verify the recorded ALSA state backup for $ASOUND_STATE (corrupt/unreadable manifest); a real install would abort here. Fix or remove the manifest manually, then retry."
+                return 0
+            fi
+            log_error "Cannot verify the recorded ALSA state backup for $ASOUND_STATE (corrupt/unreadable manifest); refusing to snapshot. Fix or remove the manifest manually, then retry."
+            return 1
+        fi
+    fi
+    # Capture the asound pre-read BEFORE the aware writer creates or
+    # refreshes this cycle's record: snapshot_alsa_live_state's
+    # stale-leftover guard must judge whether a cycle was already in
+    # progress before this install, not merely reflect the record
+    # this very call is about to write.
+    local baseline="$ASOUND_STATE" removed _shared
+    read -r live_pre_state live_pre_attr removed _shared <<< "$(manifest_asound_pre_read "$ASOUND_STATE")"
+    if [ "$removed" = false ]; then
+        log_error "ALSA state has an incomplete removal record. Resolve it before installing."
+        return 1
+    fi
+    local baseline_type="" expected=""
+    if [ "$recorded_state" = true ]; then baseline="$recorded_backup"; fi
+    if [ -z "$baseline" ]; then
+        baseline_type=absent
+    elif ! baseline_type="$(alsa_baseline_type "$baseline" "$recorded_state")"; then
+        if [ "${DRY_RUN:-0}" = 1 ]; then
+            log_warn "ALSA baseline is indeterminate without read access to $baseline."
+            return 0
+        fi
+        log_error "Cannot verify ALSA baseline $baseline. Refusing to change mixer state."
+        return 1
+    fi
+    if [ "$baseline_type" = absent ] && [ "$recorded_state" = true ]; then
+        log_warn "ALSA state backup for $ASOUND_STATE was recorded (was_existing=true) but ${baseline:-<no backup recorded>} no longer exists. A real install would abort. Restore the backup or remove the stale manifest record manually, then retry."
+        [ "${DRY_RUN:-0}" = 1 ] && return 0
+        return 1
+    fi
+    if [ "$baseline_type" != regular ] && [ "$baseline_type" != absent ]; then
+        log_error "Unsupported ALSA baseline $baseline. Expected a nonempty regular file."
+        [ "${DRY_RUN:-0}" = 1 ] && return 0
+        return 1
+    fi
+    if [ "$recorded_state" = absent ]; then expected="$baseline_type"; fi
+    if ! backup_file_manifest_aware "$ASOUND_STATE" "audio" 0 "" "" "" "$expected"; then
+        log_error "Failed to snapshot ALSA state $ASOUND_STATE; refusing to mutate mixer state without a rollback snapshot."
+        return 1
+    fi
+    # Flush the snapshot tree and manifest, including newly created parents.
+    if [ "${DRY_RUN:-0}" != 1 ] && ! sudo sync -f -- "$BACKUP_BASE_DIR" "$MANIFEST_FILE"; then
+        log_error "Could not sync the persisted ALSA backup and manifest. Published recovery data may be incomplete. Verify the original against a trusted copy before retrying."
+        return 1
+    fi
+    # Persisted snapshot succeeded (the authoritative abort-gate
+    # above): missing controls are tolerated. A captured snapshot
+    # must reach disk before changing controls.
+    snapshot_alsa_live_state "$live_pre_state" "$live_pre_attr" || return 1
+}
+
 fix_mixers() {
+    local mixer_rc=0
     log_info "Unmuting & setting ALSA mixers (using ALSA IDs) ..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "amixer -cSSM4567 cset name='DSP Volume' 1500000000 / name='Left Master Playback Volume' 191"
@@ -652,41 +3397,108 @@ fix_mixers() {
     # SSM4567 - speakers (use name= syntax; sset fallback for locale)
     # Note: DSP Volume range is 0..2147483647 (need large value, 120 would be mute)
     if amixer -cSSM4567 info > /dev/null 2>&1; then
-        sudo -u "$(get_real_user)" amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 sset 'DSP' 80% 2> /dev/null || true
+        sudo -u "$(get_real_user)" amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 sset 'DSP' 80% 2> /dev/null || mixer_rc=1
         if amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null | grep -q "values=0"; then
-            amixer -cSSM4567 cset name='DSP Volume' 2147483647 2> /dev/null || true
+            amixer -cSSM4567 cset name='DSP Volume' 2147483647 2> /dev/null || mixer_rc=1
         fi
-        amixer -cSSM4567 cset name='Left Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Left Master' 80% 2> /dev/null || true
-        amixer -cSSM4567 cset name='Right Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Right Master' 80% 2> /dev/null || true
-        amixer -cSSM4567 cset name='Left Speaker Switch' on 2> /dev/null || true
-        amixer -cSSM4567 cset name='Right Speaker Switch' on 2> /dev/null || true
-        amixer -cSSM4567 cset name='Left Amplifier Boost Switch' on 2> /dev/null || true
-        amixer -cSSM4567 cset name='Right Amplifier Boost Switch' on 2> /dev/null || true
-        log_success "  SSM4567 mixer unmuted"
+        amixer -cSSM4567 cset name='Left Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Left Master' 80% 2> /dev/null || mixer_rc=1
+        amixer -cSSM4567 cset name='Right Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Right Master' 80% 2> /dev/null || mixer_rc=1
+        amixer -cSSM4567 cset name='Left Speaker Switch' on 2> /dev/null || mixer_rc=1
+        amixer -cSSM4567 cset name='Right Speaker Switch' on 2> /dev/null || mixer_rc=1
+        amixer -cSSM4567 cset name='Left Amplifier Boost Switch' on 2> /dev/null || mixer_rc=1
+        amixer -cSSM4567 cset name='Right Amplifier Boost Switch' on 2> /dev/null || mixer_rc=1
+        if [ "$mixer_rc" = 0 ]; then log_success "  SSM4567 mixer unmuted"; fi
     fi
     # NAU8825 - headphones
     if amixer -cNAU8825 info > /dev/null 2>&1; then
-        amixer -cNAU8825 cset name='Headphone Volume' 63,63 2> /dev/null || amixer -cNAU8825 sset 'Headphone' 100% 2> /dev/null || true
-        amixer -cNAU8825 cset name='Mic Volume' 255 2> /dev/null || amixer -cNAU8825 sset 'Mic' 100% 2> /dev/null || true
-        log_success "  NAU8825 mixer set"
+        amixer -cNAU8825 cset name='Headphone Volume' 63,63 2> /dev/null || amixer -cNAU8825 sset 'Headphone' 100% 2> /dev/null || mixer_rc=1
+        amixer -cNAU8825 cset name='Mic Volume' 255 2> /dev/null || amixer -cNAU8825 sset 'Mic' 100% 2> /dev/null || mixer_rc=1
+        if [ "$mixer_rc" = 0 ]; then log_success "  NAU8825 mixer set"; fi
     fi
     # DMIC (range 0..2147483647, needs large value)
     if amixer -cDMIC info > /dev/null 2>&1; then
-        amixer -cDMIC cset name='DMIC Volume' 1500000000 2> /dev/null || amixer -cDMIC sset 'DMIC' 80% 2> /dev/null || amixer -cDMIC cset name='DMIC Volume' 2147483647 2> /dev/null || true
-        log_success "  DMIC mixer set"
+        amixer -cDMIC cset name='DMIC Volume' 1500000000 2> /dev/null || amixer -cDMIC sset 'DMIC' 80% 2> /dev/null || amixer -cDMIC cset name='DMIC Volume' 2147483647 2> /dev/null || mixer_rc=1
+        if [ "$mixer_rc" = 0 ]; then log_success "  DMIC mixer set"; fi
     fi
-    sudo alsactl store 2> /dev/null || true
+    sudo alsactl store 2> /dev/null || mixer_rc=1
+    return "$mixer_rc"
+}
+
+# The original uid/gid/mode and xattrs live in a root-private timestamp
+# directory. Only the digest crosses into the unprivileged removal process.
+# Never use privileged reads on the live override or follow a final link.
+legacy_override_digest() {
+    local mode="$1" path="$2" user="${3:-}" home="${4:-}" expected="${5:-}"
+    local -a runner=(sudo)
+    if [ "${DRY_RUN:-0}" = 1 ]; then
+        [ "$mode" = backup ] || return 1
+        runner+=(-n)
+    fi
+    if [ "$mode" != backup ]; then runner+=(-u "$user"); fi
+    local code="$_MANIFEST_PY_HELPERS"'
+import hashlib, os, stat, sys
+mode, path, base, home, expected = sys.argv[1:]
+if mode == "backup":
+    parent, name = os.path.split(path)
+    base = os.path.realpath(base)
+    if base == "/" or name in ("", ".", "..") or not os.path.realpath(parent).startswith(base + "/"):
+        sys.exit("Unconfined override backup")
+else:
+    parent, name = os.path.split(path)
+    fd = os.open(parent, os.O_DIRECTORY | os.O_PATH)
+    pinned = os.readlink(f"/proc/self/fd/{fd}")
+    if os.path.commonpath([home, pinned]) != home:
+        sys.exit("Legacy parent escaped home")
+    path = f"/proc/self/fd/{fd}/{name}"
+try:
+    if mode == "backup":
+        verify_backup_snapshot(base, path)
+    st = os.lstat(path)
+except FileNotFoundError:
+    sys.exit(4)
+except OSError as exc:
+    sys.exit(f"Cannot verify override: {exc}")
+attrs = sorted((key, os.getxattr(path, key, follow_symlinks=False))
+               for key in os.listxattr(path, follow_symlinks=False)
+               if key.startswith(("user.", "security.", "system.posix_acl_")))
+digest = hashlib.sha256(repr((st.st_mode, st.st_uid, st.st_gid, attrs)).encode())
+if stat.S_ISREG(st.st_mode):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        if not os.path.samestat(st, os.fstat(stream.fileno())):
+            sys.exit("Override replaced while opening")
+        for block in iter(lambda: stream.read(65536), b""):
+            digest.update(block)
+elif stat.S_ISLNK(st.st_mode):
+    digest.update(os.fsencode(os.readlink(path)))
+else:
+    sys.exit("Unsupported override type")
+if mode != "remove":
+    print(digest.hexdigest())
+'
+    # Only an unprivileged invocation receives the unlink operation.
+    if [ "$mode" = remove ]; then
+        code+='
+current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+if digest.hexdigest() != expected or not os.path.samestat(st, current) or st.st_ctime_ns != current.st_ctime_ns:
+    sys.exit(3)
+os.unlink(name, dir_fd=fd)
+'
+    fi
+    "${runner[@]}" python3 -I -c "$code" "$mode" "$path" "$BACKUP_BASE_DIR" "$home" "$expected"
 }
 
 deploy_wireplumber() {
     log_info "Deploying WirePlumber configs ..."
-    local fail=0
+    # Per-file failures (missing source, backup/shared registration,
+    # install, legacy backup/verify/remove) accumulate into rc;
+    # remaining files are still attempted, and install_audio aborts
+    # honestly on rc != 0 instead of logging a false "complete"
+    # (A8/C1; shared-registration failure counts as deploy failure).
+    local rc=0
     for src in "$WP_SRC_AVS" "$WP_SRC_DISABLE"; do
         if [ ! -f "$src" ]; then
-            # Deployment is incomplete: fail so the legacy per-user cleanup
-            # (which would otherwise run) is skipped and the caller aborts.
-            log_error "  Source missing: $src; deployment incomplete"
-            fail=1
+            log_warn "  Source missing: $src"
+            rc=1
             continue
         fi
         local dst
@@ -701,7 +3513,7 @@ deploy_wireplumber() {
         fi
         if ! backup_file_manifest_aware "$dst" "audio"; then
             log_error "  Failed to back up $dst; not deploying it"
-            fail=1
+            rc=1
             continue
         fi
         if [ "${DRY_RUN:-0}" = "1" ]; then
@@ -710,52 +3522,284 @@ deploy_wireplumber() {
             log_success "  Installed: $dst"
         else
             log_error "  Failed to install: $dst"
-            fail=1
+            rc=1
         fi
     done
-    if [ "$fail" -ne 0 ]; then
-        # Do not touch the user's legacy overrides when the system-wide
-        # configs were not deployed correctly.
-        log_error "  WirePlumber deployment failed; leaving legacy per-user configs in place."
-        return "$fail"
+    if [ "$rc" -ne 0 ]; then
+        log_error "WirePlumber deployment failed; leaving legacy per-user configs in place."
+        return "$rc"
     fi
-    # Clean up legacy per-user WirePlumber override that shadows /etc (review finding)
-    local real_user real_uid
+    # Clean up legacy per-user WirePlumber override that shadows /etc
+    # (review finding). Scope (A6): only the invoking (real) user's
+    # config dir is cleaned and recorded; other users' homes are
+    # intentionally untouched (their overrides, if any, are theirs to
+    # remove). The config dir resolves the real user's
+    # XDG_CONFIG_HOME (queried from that user's manager environment
+    # via systemctl --user show-environment; strictly validated)
+    # and uses ~/.config only when the query confirms it is unset.
+    # Each legacy file is backed up
+    # first via backup_file_manifest_aware (%N-precision timestamp
+    # under $BACKUP_BASE_DIR, so same-second installs cannot
+    # overwrite) with a user-scoped manifest record (user=$real_user,
+    # backup_path = that timestamped copy); uninstall then restores
+    # it with the owner's uid/gid instead of losing the user's
+    # settings (#48). If the backup or the manifest record fails, the
+    # legacy file is left in place.
+    local real_user home_dir xdg_config_home try_uid home_real xdg_real
     real_user="$(get_real_user)"
-    real_uid="$(get_real_user_uid)"
-    if [ -n "$real_user" ] && [ "$real_user" != "root" ]; then
-        local home_dir
-        home_dir=$(getent passwd "$real_user" | cut -d: -f6)
-        [ -z "$home_dir" ] && home_dir="/home/$real_user"
-        for legacy in "$home_dir/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf" \
-            "$home_dir/.config/wireplumber/wireplumber.conf.d/50-avs-chell.conf"; do
-            if [ -f "$legacy" ]; then
-                log_warn "  Found legacy per-user WirePlumber config shadowing /etc: $legacy"
-                if [ "${DRY_RUN:-0}" = "1" ]; then
-                    log_dryrun "Would backup & remove $legacy (shadowing /etc)"
-                else
-                    local ts
-                    ts=$(date '+%Y%m%d_%H%M%S')
-                    local backup_path="$BACKUP_BASE_DIR/${ts}${legacy}"
-                    if sudo mkdir -p "$(dirname "$backup_path")" \
-                        && sudo cp -a "$legacy" "$backup_path" 2> /dev/null; then
-                        # Remove as the owning user to avoid root-owned leftover
-                        if sudo -u "$real_user" rm -f "$legacy" 2> /dev/null || sudo rm -f "$legacy" 2> /dev/null; then
-                            log_success "  Removed legacy per-user config (backed up to $backup_path)"
-                        else
-                            log_warn "  Backed up but could not remove $legacy"
-                        fi
+    if [ -z "$real_user" ] || [ "$real_user" = "root" ]; then
+        log_warn "  Skipping legacy per-user WirePlumber cleanup: no non-root real user (real_user='${real_user:-<empty>}')."
+        return "$rc"
+    fi
+    log_info "Migrating only $real_user's WirePlumber overrides; other users are untouched."
+    home_dir="$(getent passwd "$real_user" | cut -d: -f6)"
+    if [[ "$home_dir" != /* || "$home_dir" = / ]]; then
+        log_warn "Could not determine the home directory for $real_user. Leaving per-user overrides untouched."
+        return 1
+    fi
+    xdg_config_home="$home_dir/.config"
+    try_uid="$(id -u "$real_user" 2> /dev/null || true)"
+    case "$try_uid" in
+        '' | *[!0-9]*) try_uid="" ;;
+    esac
+    # Only a successful query without an XDG_CONFIG_HOME line permits
+    # the default location. Query the user
+    # manager's own environment (`systemctl --user
+    # show-environment`, canonical for the session): a `printenv`
+    # under `sudo -u` would only reflect sudo's PAM session, whose
+    # environment is not imported from the user's logind session, so
+    # it could miss an XDG_CONFIG_HOME the user manager carries.
+    # show-environment prints one NAME=value line per variable, so
+    # take the first exact `XDG_CONFIG_HOME=` prefix match.
+    local queried_env="" xdg_env_line=""
+    local xdg_warning="Could not determine $real_user's XDG_CONFIG_HOME. Leaving per-user overrides untouched. Verify the session and retry --install."
+    if [ -n "$try_uid" ] && [ -d "$CROS_RUNTIME_DIR_BASE/$try_uid" ]; then
+        local -a session_cmd=()
+        if [ "$real_user" != "$(id -un)" ]; then session_cmd=(sudo -n -u "$real_user"); fi
+        if ! queried_env="$("${session_cmd[@]}" env -u DBUS_SESSION_BUS_ADDRESS XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$try_uid" systemctl --user show-environment 2> /dev/null)"; then
+            log_warn "$xdg_warning"
+            return 1
+        fi
+        while IFS= read -r xdg_env_line; do
+            case "$xdg_env_line" in
+                XDG_CONFIG_HOME=*)
+                    xdg_config_home="${xdg_env_line#XDG_CONFIG_HOME=}"
+                    break
+                    ;;
+            esac
+        done <<< "$queried_env"
+    elif [ -n "$try_uid" ] && path_absent "$CROS_RUNTIME_DIR_BASE/$try_uid"; then
+        log_warn "  No runtime session for $real_user. Deferring per-user WirePlumber migration. Re-run --install after login."
+        return "$rc"
+    else
+        log_warn "$xdg_warning"
+        return 1
+    fi
+    if [[ "$xdg_config_home" != /* || "/$xdg_config_home/" == */../* ]] \
+        || ! home_real="$(realpath -m -- "$home_dir")" \
+        || ! xdg_real="$(realpath -m -- "$xdg_config_home")" \
+        || [[ "$home_real" = / || ("$xdg_real" != "$home_real" && "$xdg_real" != "$home_real/"*) ]]; then
+        log_warn "$xdg_warning"
+        return 1
+    fi
+    local legacy legacy_force recorded_backup recorded_rc=0 post_backup post_rc=0
+    local tracked_rc=0 removed_readback="" removed_readback_rc=0
+    local backup_digest live_digest digest_rc
+    local legacy_parent_real legacy_home_real legacy_parent_ok=0
+    for legacy in "$xdg_config_home/wireplumber/wireplumber.conf.d/50-avs-rules.conf" \
+        "$xdg_config_home/wireplumber/wireplumber.conf.d/50-avs-chell.conf"; do
+        # -e misses dangling symlinks; -L catches them so they are
+        # recorded + removed like regular files (A10). A dangling
+        # link whose TARGET is outside the home still records: the
+        # manifest writer scope-checks the link's parent-resolved
+        # location, not its target (lib/backup.sh), and rollback
+        # restores the link itself — whether the target is absent
+        # at rollback OR present as an outside-pointing symlink
+        # (the final component is never resolved; the link is
+        # replaced as a link, never followed). (A parent component
+        # resolving outside the home is still rejected and leaves
+        # the file in place.)
+        if [ ! -e "$legacy" ] && [ ! -L "$legacy" ]; then
+            if [ "$(manifest_record_was_existing "$legacy")" = true ]; then
+                recorded_backup="$(manifest_recorded_backup_path "$legacy")" || recorded_backup=""
+                if [ "${DRY_RUN:-0}" = 1 ]; then
+                    if [ -n "$recorded_backup" ] && sudo -n true 2> /dev/null && legacy_override_digest backup "$recorded_backup" > /dev/null 2>&1; then
+                        log_dryrun "Verified legacy override backup for $legacy"
                     else
-                        log_warn "  Backup failed; leaving $legacy in place"
+                        log_dryrun "Legacy override recovery is indeterminate until the saved backup for $legacy is verified."
                     fi
+                elif [ -z "$recorded_backup" ] || ! legacy_override_digest backup "$recorded_backup" > /dev/null; then
+                    log_warn "Missing or invalid backup for $legacy"
+                    rc=1
                 fi
             fi
-        done
-    fi
-    return "$fail"
+            continue
+        fi
+        # Never rm -rf a real user directory that happens to sit at
+        # the legacy path; warn and leave it (counts as a failure: it
+        # keeps shadowing /etc). A symlink to a directory is NOT a
+        # real directory: it falls through to the normal handling
+        # below and is recorded + removed as a link (cp -a preserves
+        # the link, rm removes the link itself, never its target).
+        if [ -d "$legacy" ] && [ ! -L "$legacy" ]; then
+            log_warn "  Legacy WirePlumber path $legacy is a directory; leaving it in place (remove it manually if it shadows /etc)"
+            rc=1
+            continue
+        fi
+        if [ ! -f "$legacy" ] && [ ! -L "$legacy" ]; then
+            log_warn "  Refusing special file $legacy"
+            rc=1
+            continue
+        fi
+        log_warn "  Found legacy per-user WirePlumber config shadowing /etc: $legacy"
+        if [ "${DRY_RUN:-0}" = "1" ]; then
+            log_dryrun "Would backup & remove $legacy (shadowing /etc)"
+            continue
+        fi
+        # Transaction flag (#48 finding 3 / R3-2): when the target is
+        # already tracked, commit removed=false BEFORE the drift
+        # reads below and fail closed if that journal write fails —
+        # no backup, no rm, file left, entry rc=1 (prior baseline and
+        # flag byte-preserved on failure). This closes the window
+        # where a prior removed=true survived while a recreated/
+        # drifted file sat present (crash during the old warn+ignore
+        # pre-mark). Untracked targets skip the pre-mark: the aware
+        # call below creates the record with removed=false atomically
+        # in the same write as the baseline (backup_file_manifest_
+        # aware $5 -> manifest_add_entry $8), and the read-back
+        # verification after it pins that contract. Rollback also
+        # preserves a present user override if the pre-mark fails
+        # or is interrupted while the prior true flag still stands.
+        tracked_rc=0
+        manifest_has_target "$legacy" || tracked_rc=$?
+        if [ "$tracked_rc" -gt 1 ]; then
+            log_warn "  Cannot tell whether $legacy is tracked (manifest corrupt/unreadable); leaving it in place"
+            rc=1
+            continue
+        fi
+        if [ "$tracked_rc" -eq 0 ]; then
+            if ! manifest_set_removed_flag "$legacy" "audio" false; then
+                log_warn "  Could not mark $legacy removed=false before backup; aborting this entry without backing up or removing it (journal write failed; prior baseline retained)"
+                rc=1
+                continue
+            fi
+        fi
+        # Reinstall guard: this loop only runs for files that exist
+        # now. If a tracked override was recreated by the user with
+        # NEW content/type/target/mode (or its recorded backup is
+        # gone), a force-0 aware call would keep the stale first
+        # backup and the rm below would delete the new content
+        # unrestored. Refresh the baseline then; an identical
+        # recreate (or an untracked first sighting, where force is
+        # equivalent) keeps force=0/first-wins. Empty recorded
+        # backup with rc=0 (untracked) also selects force=1; a
+        # corrupt/unreadable manifest instead yields rc=2 and skips
+        # this entry (legacy file left in place) rather than
+        # reaching the aware call at all. backup_file uses cp -a, so
+        # the recorded backup carries the original type/mode/link.
+        recorded_rc=0
+        recorded_backup="$(manifest_recorded_backup_path "$legacy")" || recorded_rc=$?
+        if [ "$recorded_rc" -eq 2 ]; then
+            # Corrupt/unreadable manifest (rc=2, warning on
+            # stderr): untracked cannot be assumed, so skip this
+            # entry and leave the legacy file in place (same failure
+            # posture as a failed backup).
+            log_warn "  Cannot tell whether $legacy is tracked (manifest corrupt/unreadable); leaving it in place"
+            rc=1
+            continue
+        fi
+        legacy_force=1
+        if [ -n "$recorded_backup" ]; then
+            digest_rc=0
+            backup_digest="$(legacy_override_digest backup "$recorded_backup")" || digest_rc=$?
+            if [ "$digest_rc" = 0 ]; then
+                if ! live_digest="$(legacy_override_digest live "$legacy" "$real_user" "$(realpath -m -- "$home_dir")")"; then
+                    log_warn "Cannot read $legacy for comparison. Check permissions."
+                    rc=1
+                    continue
+                fi
+                if [ "$live_digest" = "$backup_digest" ]; then legacy_force=0; fi
+            elif [ "$digest_rc" != 4 ]; then
+                log_warn "  Invalid legacy backup $recorded_backup"
+                rc=1
+                continue
+            fi
+        fi
+        if ! backup_file_manifest_aware "$legacy" "audio" "$legacy_force" "$real_user" false; then
+            log_warn "  Backup failed; leaving $legacy in place (possible symlinked ~/.config/home outside the recorded user's home; it will keep shadowing the new config)"
+            rc=1
+            continue
+        fi
+        # Fail-closed read-back verification (replaces the old
+        # warn+ignore post-backup mark): require the attributable
+        # record to read back exactly removed=false before any rm is
+        # attempted. Anything else (absent/true/invalid/unreadable/
+        # corrupt) aborts this entry rc=1 with the file left in
+        # place. This pins the $5/$8 threading contract against a
+        # writer that preserves-not-sets.
+        removed_readback_rc=0
+        removed_readback="$(manifest_recorded_removed_flag "$legacy" "audio")" || removed_readback_rc=$?
+        if [ "$removed_readback_rc" -ne 0 ] || [ "$removed_readback" != "false" ]; then
+            log_warn "  Backed up $legacy but could not verify removed=false in the install manifest (read-back '${removed_readback:-<empty>}' rc=$removed_readback_rc); leaving it in place (no removal attempted)"
+            rc=1
+            continue
+        fi
+        # Parent-scope recheck before any removal: the legacy parent
+        # must still resolve under the real user's home (a parent
+        # swapped for an outside symlink after the backup would
+        # otherwise let the rm below delete through the escape —
+        # realpath -m, so a missing parent component still resolves
+        # lexically). Refusal leaves the file and flag=false in place.
+        legacy_parent_real="$(realpath -m -- "$(dirname "$legacy")" 2> /dev/null || true)"
+        legacy_home_real="$(realpath -m -- "$home_dir" 2> /dev/null || true)"
+        legacy_parent_ok=0
+        if [ -n "$legacy_parent_real" ] && [ -n "$legacy_home_real" ]; then
+            case "$legacy_parent_real" in
+                "$legacy_home_real" | "$legacy_home_real"/*) legacy_parent_ok=1 ;;
+            esac
+        fi
+        if [ "$legacy_parent_ok" != "1" ]; then
+            log_warn "  Legacy WirePlumber path $legacy parent ${legacy_parent_real:-<unresolvable>} is outside $real_user's home ${legacy_home_real:-<unresolvable>}; leaving it in place (removed flag stays false)"
+            rc=1
+            continue
+        fi
+        # Race guard (A10): between the comparison/backup above and the rm
+        # below, the user (or another process) may rewrite the legacy
+        # file; deleting it would lose those edits unrestored.
+        # Re-verify against the backup recorded for THIS target
+        # (manifest read, not BACKUP_LAST_PATH: on a first-wins aware
+        # return BACKUP_LAST_PATH keeps a PREVIOUS target's value).
+        # Any drift: leave the file, count the failure, move on.
+        post_rc=0
+        post_backup="$(manifest_recorded_backup_path "$legacy")" || post_rc=$?
+        if [ "$post_rc" -ne 0 ] || [ -z "$post_backup" ] || ! backup_digest="$(legacy_override_digest backup "$post_backup")"; then
+            log_warn "  Backed up $legacy but cannot verify it is unchanged (recorded backup unavailable); leaving it in place"
+            rc=1
+            continue
+        fi
+        if legacy_override_digest remove "$legacy" "$real_user" "$legacy_home_real" "$backup_digest"; then
+            if [ -e "$legacy" ] || [ -L "$legacy" ]; then
+                log_warn "  Removed $legacy but it is still present; treating as a removal failure (removed flag stays false)"
+                rc=1
+            elif ! manifest_set_removed_flag "$legacy" "audio" true; then
+                log_warn "  Removed $legacy but could not mark it removed=true in the install manifest; counting as failure (uninstall will restore from the recorded backup if the file stays absent, or preserve a recreated file)"
+                rc=1
+            else
+                log_success "  Removed legacy per-user config $legacy (backup recorded in install manifest)"
+            fi
+        elif [ "$?" = 3 ]; then
+            log_warn "  $legacy changed during backup; leaving the new content in place (re-run --install to migrate it)"
+            rc=1
+        else
+            log_warn "  Backed up but could not remove $legacy"
+            rc=1
+        fi
+    done
+    return "$rc"
 }
 
 install_audio() {
+    local partial=0
     log_section "Installing AVS Audio for HP Chromebook 13 G1 (Chell)"
 
     # Mutation gate (#42): exact Chell only, unless --allow-unverified or
@@ -765,47 +3809,138 @@ install_audio() {
         return 1
     fi
     syscheck_require_mutation_allowed audio || return 1
+    if [ "${1:-}" = --lock-store ]; then audio_lock_store || return 1; fi
     log_info "Preflight: AVS modules & firmware"
     check_avs_modules_local || log_warn "Some AVS modules not loaded - will attempt to continue"
     check_avs_firmware_local || log_warn "AVS firmware check failed - will attempt to continue"
 
+    # Snapshot asound.state FIRST (A8/C1): backup-only preflight,
+    # before ANY other mutation (the checks above are read-only), so a
+    # snapshot failure aborts with nothing applied — no half-install
+    # hiding behind a late abort after UCM/WirePlumber changes. The
+    # alsactl init/fix_mixers/store step at step 3 below stays where
+    # it is; its snapshot already exists by then.
+    if ! snapshot_asound_state; then
+        log_error "ALSA state snapshot failed; aborting install before any changes."
+        return 1
+    fi
+
+    # Capture the CONFIGURED wpctl default policy BEFORE any
+    # graph-affecting mutation (UCM/WP steps, mixer init, restart):
+    # the *-marked sink in wpctl status is the EFFECTIVE selection,
+    # which automatic priority selection may have picked on its own;
+    # the persisted pre-install policy is the Settings >
+    # Default Configured Devices Audio/Sink entry (or its observed
+    # absence). Capturing after the step-4 restart would snapshot
+    # whatever the mutations already produced. The sidecar is
+    # written NOW (first-wins); the SSM4567 pin itself still happens
+    # at step 4, after the restart, and only when this capture
+    # succeeded (wpctl_pin_allowed) — an unavailable capture skips
+    # the pin rather than pinning blind with nothing to restore from.
+    local wpctl_pin_allowed=0 wpctl_cap_user="" wpctl_cap_out="" wpctl_cap_rc=0 wpctl_cap_state="" wpctl_cap_name=""
+    # Reset this run's sidecar-created tracking: the capture below
+    # may fail before snapshot_wpctl_default runs, and a stale
+    # CREATED=1 from an earlier install_audio call in this process
+    # must never make the step-4 discard helper remove a
+    # pre-existing sidecar.
+    WPCTL_SIDECAR_CREATED=0
+    WPCTL_SIDECAR_PATH=""
+    WPCTL_SIDECAR_DISCARDED=0
+    WPCTL_SIDECAR_DISCARD_FAILED=0
+    wpctl_cap_user="$(get_real_user 2> /dev/null || true)"
+    [ -n "$wpctl_cap_user" ] || wpctl_cap_user="$(id -un 2> /dev/null || true)"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would capture the configured wpctl default (node name, or observed unset) for ${wpctl_cap_user:-the real user} and snapshot it before any changes; the SSM4567 pin at step 4 runs only if that capture succeeds"
+    else
+        wpctl_cap_out="$(capture_wpctl_configured "$wpctl_cap_user")" || wpctl_cap_rc=$?
+        if [ "$wpctl_cap_rc" -ne 0 ]; then
+            log_warn "Could not capture the previous configured wpctl default for ${wpctl_cap_user:-the real user} (no usable WirePlumber session or unparseable Settings); SSM4567 will NOT be pinned and uninstall will not restore a previous configured default for this run."
+        else
+            wpctl_cap_state="$(printf '%s\n' "$wpctl_cap_out" | sed -n '1p')"
+            wpctl_cap_name="$(printf '%s\n' "$wpctl_cap_out" | sed -n '2p')"
+            if snapshot_wpctl_default "$wpctl_cap_state" "$wpctl_cap_name" "$wpctl_cap_user"; then
+                wpctl_pin_allowed=1
+            else
+                log_warn "Could not snapshot the previous configured wpctl default for ${wpctl_cap_user:-the real user}; SSM4567 will NOT be pinned and uninstall will not restore a previous configured default for this run."
+            fi
+        fi
+    fi
+
+    # Early-abort retention (steps 1-2): an abort below returns rc 1
+    # AFTER changes may already be applied (UCM fixes, recorded
+    # backups) and BEFORE the final pin-skipped banner. A
+    # just-captured sidecar is deliberately KEPT on those paths: the
+    # install is partially applied, the sidecar IS the captured
+    # pre-install policy, and a --uninstall rollback of the partial
+    # install should restore it. The "uninstall will not restore"
+    # banner only prints on the completed-install path, which early
+    # aborts never reach. (Steps 1-2 are the only post-capture
+    # aborts; step 3's alsactl/mixer work is best-effort and does not
+    # return failure here.)
     log_step 1 5 "Fixing UCM fallbacks & PCM indices..."
     if ! fix_ucm_fallbacks; then
         log_error "UCM fallback symlinks could not be created; aborting install."
+        wpctl_log_sidecar_retained_for_rollback
         return 1
     fi
     if ! fix_ucm_pcm_index; then
         log_error "UCM PCM indices are not usable for this kernel; aborting install (run --check)."
+        wpctl_log_sidecar_retained_for_rollback
         return 1
     fi
 
     log_step 2 5 "Deploying WirePlumber configs..."
     if ! deploy_wireplumber; then
-        log_error "WirePlumber configuration deployment failed; aborting install."
+        log_error "WirePlumber deployment incomplete (steps already applied: UCM fixes, recorded backups); run --uninstall to roll back, then retry"
+        wpctl_log_sidecar_retained_for_rollback
         return 1
     fi
 
     log_step 3 5 "Initializing ALSA controls..."
+    # asound.state was snapshotted before any mutation (top of this
+    # function), so uninstall can restore the pre-install mixer state.
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "sudo alsactl init"
     else
-        sudo alsactl init 2>&1 | head -n 20 || true
-        fix_mixers
+        sudo alsactl init 2>&1 | sed -n '1,20p'
+        if [ "${PIPESTATUS[0]}" != 0 ]; then partial=1; fi
+        fix_mixers || partial=1
     fi
 
     log_step 4 5 "Restarting PipeWire & WirePlumber..."
-    local real_user real_uid ssm_sink wp_status wp_names sink_section restarted=0
+    local real_user real_uid ssm_sink wp_status wp_names sink_section restarted=0 restart_rc=0 pin_done=0 ssm_count=0
     real_user="$(get_real_user)"
     real_uid="$(get_real_user_uid)"
     if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would pin SSM4567 sink if found (the configured-default capture is previewed at the top of install)"
         log_dryrun "Restart PipeWire & WirePlumber for user $real_user (UID: $real_uid)"
     else
-        if [ -n "$real_user" ] && [ "$real_user" != "root" ] && [ -d "/run/user/$real_uid" ]; then
-            sudo -u "$real_user" XDG_RUNTIME_DIR="/run/user/$real_uid" systemctl --user restart pipewire wireplumber 2> /dev/null || true
-            restarted=1
-        elif systemctl --user restart wireplumber 2> /dev/null; then
-            restarted=1
-        fi
+        # ONE strict restart helper (shared with uninstall): explicit
+        # users resolve their uid via id -u and require
+        # /run/user/<uid> (no literal-1000 fallback, no SETENV-tag
+        # sudo form); an empty user keeps the invoker-session restart.
+        restart_pw_for_user "$real_user" || restart_rc=$?
+        case "$restart_rc" in
+            0)
+                restarted=1
+                ;;
+            1)
+                # Restart was attempted and failed. Warn (previously
+                # the explicit-user branch silently swallowed this).
+                # Pre-existing observable behavior preserved: for an
+                # explicit user restarted was forced to 1 even on
+                # failure (the old `|| true` branch), so the
+                # poll/snapshot/pin below still run best-effort; only
+                # the empty-user fallback keeps its honest 0.
+                log_warn "Could not restart PipeWire/WirePlumber for ${real_user:-the current session}; the audio session may stay down until next login."
+                if [ -n "$real_user" ]; then
+                    restarted=1
+                fi
+                ;;
+            *)
+                log_warn "No usable PipeWire session for user $real_user (uid unresolved or no /run/user/<uid>); skipping the restart and default-sink pin this run."
+                ;;
+        esac
         if [ "$restarted" = "1" ]; then
             # WirePlumber needs 2-5s to rebuild the graph; wait before first poll
             log_info "Waiting for PipeWire graph rebuild..."
@@ -813,34 +3948,75 @@ install_audio() {
             # Poll the Sinks section only (a Device: entry must not satisfy
             # the check and skip the default-sink pin below).
             for _ in $(seq 1 15); do
-                wp_names="$(wpctl_as_real_user 1 status -n)"
-                if printf '%s\n' "$wp_names" | sed -n '/Sinks:/,/Sources:/p' | grep -qi "ssm4567"; then
+                wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
+                if wpctl_sinks_section "$wp_names" | grep -qi "ssm4567"; then
                     break
                 fi
                 sleep 1
             done
-            wp_names="$(wpctl_as_real_user 1 status -n)"
-            wp_status="$(wpctl_as_real_user 1 status)"
-            sink_section="$(printf '%s\n' "$wp_names" | sed -n '/Sinks:/,/Sources:/p')"
-            if [ -z "$sink_section" ]; then
-                sink_section="$(printf '%s\n' "$wp_status" | sed -n '/Sinks:/,/Sources:/p')"
-            fi
+            wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
+            # A description cannot establish the node name needed to verify a pin.
+            sink_section="$(wpctl_sinks_section "$wp_names")"
             # Best-effort: lock default sink to SSM4567 HiFi to clear stale
             # stereo-fallback. Takes the first sink in the Sinks section.
             ssm_sink="$(printf '%s\n' "$sink_section" | grep -i "ssm4567" | head -n1 | sed -E 's/^[^0-9]*([0-9]+)\..*/\1/')"
             case "$ssm_sink" in '' | *[!0-9]*) ssm_sink="" ;; esac
+            ssm_count="$(printf '%s\n' "$sink_section" | grep -ci "ssm4567" || true)"
+            case "$ssm_count" in '' | *[!0-9]*) ssm_count=0 ;; esac
             if [ -n "$ssm_sink" ]; then
-                if wpctl_set_default "$ssm_sink"; then
-                    log_info "Pinned default sink to SSM4567 ($ssm_sink)."
-                else
-                    log_info "SSM4567 sink $ssm_sink found, but set-default failed; leaving default unchanged."
+                # Warn only — the pin choice (first match) is unchanged.
+                if [ "$wpctl_pin_allowed" = "1" ] && [ "$ssm_count" -gt 1 ]; then
+                    log_warn "Multiple SSM4567 sinks found ($ssm_count); pinning first match ($ssm_sink)."
                 fi
+                # The configured-default capture/snapshot already ran
+                # at the top of install_audio, before any mutation
+                # (#48). Pin ONLY when that capture succeeded
+                # (wpctl_pin_allowed): pinning blind would
+                # irreversibly replace the previous configured
+                # policy with nothing to restore from.
+                local expected_sink
+                expected_sink="$(wpctl_sink_entries "$wp_names" | awk -F '\t' -v id="$ssm_sink" '$1 == id {print $2}')"
+                if [ "$wpctl_pin_allowed" != "1" ]; then
+                    log_warn "Could not capture the previous configured default; SSM4567 will NOT be pinned."
+                elif [ -z "$expected_sink" ]; then
+                    log_warn "Cannot identify the SSM4567 node. Leaving the default unchanged."
+                    wpctl_discard_just_created_sidecar "unknown sink name"
+                elif wpctl_set_default "$ssm_sink"; then
+                    if wpctl_wait_configured "$wpctl_cap_user" "configured"$'\n'"$expected_sink"; then
+                        pin_done=1
+                        log_info "Pinned default sink to SSM4567 ($ssm_sink)."
+                    else
+                        partial=1
+                        log_warn "Cannot verify configured SSM4567 policy. Retaining the original snapshot."
+                    fi
+                else
+                    log_warn "SSM4567 sink $ssm_sink found, but set-default failed; leaving default unchanged."
+                    # The pin did not happen, so a sidecar written by
+                    # THIS run must not linger as a restore trap
+                    # (first-wins would keep it and a later uninstall
+                    # would "restore" over a default we never
+                    # replaced). A pre-existing sidecar stays.
+                    partial=1
+                    wpctl_discard_just_created_sidecar "pin failed"
+                fi
+            elif [ -z "$sink_section" ]; then
+                # Discard first, so the banner reports the
+                # post-discard truth (a failed/pre-existing sidecar
+                # still restores at uninstall).
+                wpctl_discard_just_created_sidecar "no sink captured at pin time"
+                log_warn "$(wpctl_pin_skipped_banner_text empty "$real_user")"
             else
                 log_info "SSM4567 sink not found, leaving default unchanged."
+                wpctl_discard_just_created_sidecar "SSM4567 sink not found"
             fi
-            log_success "PipeWire & WirePlumber restarted."
+            if [ "$restart_rc" = "1" ]; then
+                log_warn "PipeWire/WirePlumber restart may have failed; polling existing session."
+            else
+                log_success "PipeWire & WirePlumber restarted."
+            fi
         else
             log_info "No active user session; changes will take effect after next login/reboot."
+            wpctl_discard_just_created_sidecar "restart refused or unavailable"
         fi
     fi
 
@@ -851,11 +4027,11 @@ install_audio() {
         fi
         # NOTE: when run via sudo, bare `wpctl status` sees root's (empty)
         # session; wpctl_as_real_user queries the real user's session.
-        wp_status="$(wpctl_as_real_user 1 status)"
-        wp_names="$(wpctl_as_real_user 1 status -n)"
-        sink_section="$(printf '%s\n' "$wp_names" | sed -n '/Sinks:/,/Sources:/p')"
+        wp_status="$(wpctl_as_real_user 1 status)" || wp_status=""
+        wp_names="$(wpctl_as_real_user 1 status -n)" || wp_names=""
+        sink_section="$(wpctl_sinks_section "$wp_names")"
         if [ -z "$sink_section" ]; then
-            sink_section="$(printf '%s\n' "$wp_status" | sed -n '/Sinks:/,/Sources:/p')"
+            sink_section="$(wpctl_sinks_section "$wp_status")"
         fi
         if printf '%s\n' "$sink_section" | grep -qi "ssm4567"; then
             log_success "PipeWire Speaker sink (SSM4567) verified!"
@@ -864,17 +4040,75 @@ install_audio() {
         fi
         # Show default sink (first '*' line of the Sinks section; friendly names, not alsa_output)
         local default_sink
-        default_sink=$(printf '%s\n' "$wp_status" | sed -n '/Sinks:/,/Sources:/p' | grep -E '\*' | head -n1 | sed -E 's/^[^0-9]*//')
+        default_sink="$(wpctl_default_sink_line "$wp_status" | sed -E 's/^\*[[:space:]]*//')"
         if [ -n "$default_sink" ]; then
             log_info "Default sink: $default_sink"
         fi
         log_info "Test: speaker-test -D plughw:SSM4567,0 -c2 -l1  (or pw-play /usr/share/sounds/alsa/Front_Left.wav)"
     fi
 
+    if [ "${DRY_RUN:-0}" != "1" ] && [ "$pin_done" != "1" ]; then
+        log_warn "$(wpctl_pin_skipped_banner_text final "$real_user")"
+    fi
+    if [ "$partial" != 0 ]; then
+        log_warn "Audio installation incomplete. Check ALSA mixer settings and WirePlumber policy."
+        return 1
+    fi
     log_success "AVS audio configuration complete! 🔊"
 }
 
+# Hold a private advisory lock in the trusted backup directory for the CLI
+# process lifetime, including stale sidecar checks, replacement and cleanup.
+audio_lock_store() {
+    [ "${DRY_RUN:-0}" != 1 ] || return 0
+    backup_prepare_store || return 1
+    if [ ! -r "$BACKUP_BASE_DIR" ] || [ ! -x "$BACKUP_BASE_DIR" ]; then
+        log_error "Cannot access audio backups at $BACKUP_BASE_DIR. Run as root or ask an administrator for read and search access to the backup directory and search access through its parents. Keep write access restricted to administrators."
+        return 1
+    fi
+    # Only the lock holder runs elevated. Its stdin is a private pipe
+    # closed automatically when the CLI exits. Never unlink the lock file:
+    # a new inode would allow a second process to bypass a held lock.
+    local reply
+    coproc AUDIO_LOCK {
+        exec sudo -n python3 -I -c '
+import fcntl, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+st = os.fstat(fd)
+if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+        or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600):
+    sys.exit("Unsafe audio lock file: expected a private regular file")
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("Another audio operation holds the recovery lock")
+print("locked", flush=True)
+sys.stdin.buffer.read(1)
+' "$BACKUP_BASE_DIR/.audio.lock"
+    }
+    if ! IFS= read -r -t 10 reply <&"${AUDIO_LOCK[0]}" || [ "$reply" != locked ]; then
+        log_error "Unable to lock $BACKUP_BASE_DIR for audio recovery. Check sudo access, .audio.lock permissions and concurrent audio operations."
+        return 1
+    fi
+}
+
 main() {
+    # A sourced dispatcher must release the coprocess descriptors on return.
+    (
+        trap audio_unlock_store EXIT
+        audio_dispatch "$@"
+    )
+}
+
+audio_unlock_store() {
+    local pid="${AUDIO_LOCK_PID:-}" input="${AUDIO_LOCK[1]:-}"
+    if [ -n "$pid" ] && [ -n "$input" ]; then
+        exec {input}>&-
+        wait "$pid" || true
+    fi
+}
+
+audio_dispatch() {
     local action="install"
     while [ $# -gt 0 ]; do
         case "$1" in
@@ -911,9 +4145,9 @@ main() {
     done
 
     case "$action" in
-        install) install_audio ;;
+        install) install_audio --lock-store ;;
         check) check_audio_status ;;
-        uninstall) uninstall_audio ;;
+        uninstall) audio_lock_store && uninstall_audio ;;
     esac
 }
 
