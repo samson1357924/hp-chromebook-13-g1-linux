@@ -221,13 +221,13 @@ wpctl_as_real_user() {
     real_user="$(get_real_user 2> /dev/null || true)"
     me="$(id -un 2> /dev/null || true)"
     if [ -z "$real_user" ]; then
-        wpctl "$@" 2> /dev/null || return 1
+        timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
         return 0
     fi
     if [ "$real_user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
         if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
-            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || return 1
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
             return 0
         fi
         return 1
@@ -238,10 +238,10 @@ wpctl_as_real_user() {
     esac
     [ -d "$CROS_RUNTIME_DIR_BASE/$real_uid" ] || return 1
     if [ "$real_user" = "$me" ]; then
-        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || return 1
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
     else
         [ "$noninteractive" = "1" ] && sudo_args=(-n)
-        sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || return 1
+        timeout -k 1s 3s sudo "${sudo_args[@]}" -u "$real_user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$real_uid" wpctl "$@" 2> /dev/null || return 1
     fi
 }
 
@@ -520,7 +520,7 @@ wpctl_wait_configured() {
 
 wpctl_wait_ready_for_user() {
     # $1=user — bounded readiness poll after a PipeWire/WirePlumber
-    # restart (~5s: up to 10 status reads, 0.5s apart): return 0 as
+    # restart (up to 10 time-limited reads, 0.5s apart): return 0 as
     # soon as a status read is non-empty; rc 1 on timeout. Callers
     # PROCEED on timeout (guard the call with || true) — their
     # existing empty-status failure paths keep the sidecar for retry
@@ -546,14 +546,14 @@ wpctl_status_for_user() {
     # (root: euid 0 and /run/user/0), else return 1 (empty output)
     # without touching any session. An empty user keeps the
     # invoker-session behavior. Callers capturing output must guard
-    # the assignment (`out="$(wpctl_status_for_user ...)" || true`)
+    # the assignment (`out="$(wpctl_status_for_user ...)" || out=""`)
     # so the refusal status cannot trip errexit.
     local user="$1"
     shift
     local uid me euid
     me="$(id -un 2> /dev/null || true)"
     if [ -z "$user" ]; then
-        wpctl "$@" 2> /dev/null || return 1
+        timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
         return 0
     fi
     uid="$(id -u "$user" 2> /dev/null || true)"
@@ -563,16 +563,16 @@ wpctl_status_for_user() {
     if [ "$user" = "root" ]; then
         euid="$(id -u 2> /dev/null || true)"
         if [ "$euid" = "0" ] && [ -d "$CROS_RUNTIME_DIR_BASE/0" ]; then
-            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" wpctl "$@" 2> /dev/null || return 1
+            XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/0" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
             return 0
         fi
         return 1
     fi
     [ -d "$CROS_RUNTIME_DIR_BASE/$uid" ] || return 1
     if [ "$user" = "$me" ]; then
-        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || return 1
+        XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" timeout -k 1s 3s wpctl "$@" 2> /dev/null || return 1
     else
-        sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || return 1
+        timeout -k 1s 3s sudo -n -u "$user" env XDG_RUNTIME_DIR="$CROS_RUNTIME_DIR_BASE/$uid" wpctl "$@" 2> /dev/null || return 1
     fi
 }
 

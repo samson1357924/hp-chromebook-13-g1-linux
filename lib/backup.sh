@@ -4924,7 +4924,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
         except OSError as e:
             if rec_user:
                 try:
-                    pw = resolved_service_accounts.get(rec_user) or pwd.getpwnam(rec_user)
+                    pw = cached_owner(rec_user)
                     return (pw.pw_uid, pw.pw_gid)
                 except KeyError:
                     print(f"Warning: cannot resolve user {rec_user!r} for ownership of restored {restored_path} (backup counterpart {counterpart_path} unavailable: {e}); keeping current owner", file=sys.stderr)
@@ -5010,7 +5010,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                 elif rec_user:
                     print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir}; falling back to record user {rec_user!r} for its ownership", file=sys.stderr)
                     try:
-                        _pw = resolved_service_accounts.get(rec_user) or pwd.getpwnam(rec_user)
+                        _pw = cached_owner(rec_user)
                         _new_owner = (_pw.pw_uid, _pw.pw_gid)
                     except KeyError:
                         print(f"Warning: ancestors metadata for {target} has no valid entry for newly created parent directory {_new_dir} and record user {rec_user!r} cannot be resolved; keeping current owner", file=sys.stderr)
@@ -5051,7 +5051,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                     _new_owner = _counterpart_owner(_counterpart_dir, _new_dir)
                 elif rec_user:
                     try:
-                        _pw = resolved_service_accounts.get(rec_user) or pwd.getpwnam(rec_user)
+                        _pw = cached_owner(rec_user)
                         _new_owner = (_pw.pw_uid, _pw.pw_gid)
                     except KeyError:
                         print(f"Warning: cannot resolve user {rec_user!r} for ownership of newly created parent directory {_new_dir} (mapped backup counterpart {_counterpart_dir} is outside the backup base); keeping current owner", file=sys.stderr)
@@ -5556,10 +5556,22 @@ for svc in services:
         service_failures += 1
         remaining_services.append(svc)
 
-def lookup_service_account(user):
+# A missing account historically permits the conventional home scope for
+# standalone files. A timeout or malformed response never permits it.
+missing_account = object()
+
+def cached_owner(user):
+    account = rollback_accounts[user]
+    if account is missing_account or account is None:
+        raise KeyError(user)
+    return account
+
+def lookup_rollback_account(user):
     try:
         result = subprocess.run(["getent", "passwd", user], stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, text=True, timeout=5)
+        if result.returncode == 2 and not result.stdout:
+            return missing_account
         lines = result.stdout.splitlines()
         fields = lines[0].split(":") if len(lines) == 1 else []
         if (result.returncode or len(fields) != 7 or fields[0] != user
@@ -5573,7 +5585,7 @@ def lookup_service_account(user):
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
 
-resolved_service_accounts = {}
+rollback_accounts = {}
 service_users = set()
 for svc in phased_services:
     try:
@@ -5619,10 +5631,10 @@ for svc in phased_services:
             # target user manager.
             # Resolve the account once, in a bounded subprocess, before any
             # service mutation. Reuse this home for dependent file scope.
-            if svc_user not in resolved_service_accounts:
-                resolved_service_accounts[svc_user] = lookup_service_account(svc_user)
-            account = resolved_service_accounts[svc_user]
-            if account is None:
+            if svc_user not in rollback_accounts:
+                rollback_accounts[svc_user] = lookup_rollback_account(svc_user)
+            account = rollback_accounts[svc_user]
+            if account is None or account is missing_account:
                 print(f"  [FAILED] cannot determine UID and home for user {svc_user!r} for {name}; retaining service record and wants links.", file=sys.stderr)
                 service_failures += 1
                 continue
@@ -5918,13 +5930,15 @@ for rec_index, rec in enumerate(records):
         # equal the post-flip live key (which the effective arm alone
         # would pass and then act on the new referent); the quarantine
         # key below remains the effective key.
-        # Pending and unknown-state services skip manager access, but
-        # their file records still need a bounded account lookup.
-        if rec_user in service_users and rec_user not in resolved_service_accounts:
-            resolved_service_accounts[rec_user] = lookup_service_account(rec_user)
-        account = resolved_service_accounts.get(rec_user)
-        account_failed = rec_user in resolved_service_accounts and account is None
-        record_home = account.pw_dir if account else None
+        # The service can already be gone on a file-only retry. Bound
+        # every lookup and never re-enter NSS to resolve ownership.
+        if rec_user and rec_user not in rollback_accounts:
+            rollback_accounts[rec_user] = lookup_rollback_account(rec_user)
+        account = rollback_accounts.get(rec_user)
+        user_unit = "/.config/systemd/user/" in os.path.normpath(target)
+        account_failed = bool(rec_user) and (account is None or
+            (account is missing_account and (rec_user in service_users or user_unit)))
+        record_home = "" if account is missing_account else (account.pw_dir if account else None)
         if current_key != initial_key or (frozen_key is not None and current_key != frozen_key):
             snapshot_detail = f"; in-run snapshot was {frozen_key}" if frozen_key is not None and frozen_key != initial_key else ""
             print(f"  [FAILED] target {target} changed during rollback (was {initial_key}, now {current_key}{snapshot_detail}); keeping record and leaving the target untouched. record quarantined for manual review; remove _rollback_quarantine and _canonical_key only after repairing the manifest.", file=sys.stderr)

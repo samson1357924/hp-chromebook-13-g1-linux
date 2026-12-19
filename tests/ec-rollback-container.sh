@@ -1434,16 +1434,18 @@ pwd.getpwnam = forbidden_lookup
 original = subprocess.run
 def run(args, *rest, **kwargs):
     if args[:2] == ["getent", "passwd"]:
+        if os.environ["HOME_FAULT"] == "missing":
+            return subprocess.CompletedProcess(args, 2, "", "")
         if os.environ["HOME_FAULT"] == "timeout":
             raise subprocess.TimeoutExpired(args, 5)
         return subprocess.CompletedProcess(args, 0, "other:x:0:0::/root:/bin/sh\n", "")
     return original(args, *rest, **kwargs)
 subprocess.run = run
 PY_HOME
-    mkdir -p "$sandbox/root"
-    : > "$sandbox/root/home-check.service"
+    mkdir -p "$sandbox/root/.config/systemd/user"
+    : > "$sandbox/root/.config/systemd/user/home-check.service"
     cat > "$sandbox/manifest/install-manifest.json" << JSON
-{"records":[{"target":"$sandbox/root/home-check.service","user":"root","component":"demo","was_existing":false,"backup_path":""}],"services":[{"name":"home-check.service","component":"demo","user":"root","was_enabled":false,"was_active":false}]}
+{"records":[{"target":"$sandbox/root/.config/systemd/user/home-check.service","user":"root","component":"demo","was_existing":false,"backup_path":""}],"services":[{"name":"home-check.service","component":"demo","user":"root","was_enabled":false,"was_active":false}]}
 JSON
     for fault in timeout mismatch; do
         rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
@@ -1457,6 +1459,21 @@ JSON
         assert_eq 1 "$(manifest_record_count "$sandbox")" "account resolver $fault retains file record"
         assert_eq 1 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["services"]))' "$sandbox/manifest/install-manifest.json")" "account resolver $fault preserves service"
         if [ ! -s "$sandbox/systemctl.log" ]; then ok; else fail "account resolver $fault contacted a user manager"; fi
+    done
+    # A legacy unknown-state service is consumed before file recovery.
+    # The second attempt must still use a bounded file-only lookup.
+    sed -i 's/"was_enabled":/"state_unknown":true,"was_enabled":/' "$sandbox/manifest/install-manifest.json"
+    for fault in timeout timeout mismatch missing; do
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" STUB_SYSTEMCTL_LOG="$2/systemctl.log" HOME_FAULT="$3"
+            source "$1/lib/backup.sh"
+            rollback_component demo
+        ' "$fault")"
+        assert_eq 1 "$rc" "$fault lookup leaves file rollback incomplete"
+        assert_contains "cannot verify home" "$(cat "$sandbox/out.txt")" "$fault lookup avoids unbounded lookup"
+        assert_eq 1 "$(manifest_record_count "$sandbox")" "$fault lookup retains dependent record"
+        assert_eq 0 "$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("services", [])))' "$sandbox/manifest/install-manifest.json")" "$fault has no pending service"
+        if [ -f "$sandbox/root/.config/systemd/user/home-check.service" ]; then ok; else fail "$fault removed the unit"; fi
     done
     rm -rf "$sandbox"
 }
