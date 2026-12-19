@@ -3238,25 +3238,52 @@ assert_eq "99" "$(wpctl_unique_sink_id_for_name "$novol_status" "alsa_output.no-
 bracket_status=$'Audio\n  Sinks:\n  31. blue[usb] [vol: 0.90]\n  32. blue [vol: 0.85]'
 assert_eq "31" "$(wpctl_unique_sink_id_for_name "$bracket_status" 'blue[usb]')" "T15 preserves brackets in sink names"
 assert_eq "32" "$(wpctl_unique_sink_id_for_name "$bracket_status" blue)" "T15 bracket suffix distinguishes sinks"
-if (
-    wpctl() {
-        printf 'Settings\n  Default Configured Devices:\n'
-        return 1
-    }
-    capture_wpctl_configured ""
-); then
-    fail "T15 failed status with partial output cannot establish unset policy"
+# Model a stalled status request that emitted apparently valid Settings.
+reset_sandbox
+mkdir -p "$SANDBOX/timeout-bin"
+cat > "$SANDBOX/timeout-bin/timeout" << 'EOF'
+#!/bin/sh
+if [ "$*" = "-k 1s 3s sudo -n -u alice env XDG_RUNTIME_DIR=$CROS_RUNTIME_DIR_BASE/1000 wpctl status" ] ||
+    [ "$*" = "-k 1s 3s wpctl status" ]; then
+    printf 'Settings\n  Default Configured Devices:\n'
+    : > "$SANDBOX/timeout-observed"
+    exit 124
+fi
+exit 2
+EOF
+chmod +x "$SANDBOX/timeout-bin/timeout"
+printf 'unset\n\n' > "$SIDECAR"
+if PATH="$SANDBOX/timeout-bin:$PATH" restore_wpctl_default; then
+    fail "T15 a timeout with partial output cannot establish unset policy"
 else
     ok
 fi
+assert_success test -e "$SANDBOX/timeout-observed"
+assert_success test -f "$SIDECAR"
+assert_no_call "clear-default" "T15 timed-out status preserves policy"
+# Exercise the real timeout against a hung client with partial output.
+mkdir -p "$SANDBOX/hung-bin"
+cat > "$SANDBOX/hung-bin/wpctl" << 'EOF'
+#!/bin/sh
+printf 'Settings\n  Default Configured Devices:\n'
+: > "$SANDBOX/hung-started"
+exec /bin/sleep 8
+EOF
+chmod +x "$SANDBOX/hung-bin/wpctl"
+if PATH="$SANDBOX/hung-bin:$PATH" capture_wpctl_configured ""; then
+    fail "T15 stalled wpctl must not return an unset policy"
+else
+    ok
+fi
+assert_success test -e "$SANDBOX/hung-started"
 if (
     sleep() { :; }
-    wpctl() {
-        printf 'Settings\n  Default Configured Devices:\n'
+    capture_wpctl_configured() {
         if [ -e "$SANDBOX/propagated" ]; then
-            printf '    Audio/Sink blue[usb]\n'
+            printf 'configured\nblue[usb]\n'
         else
             touch "$SANDBOX/propagated"
+            printf 'unset\n'
         fi
     }
     wpctl_wait_configured "" $'configured\nblue[usb]'
