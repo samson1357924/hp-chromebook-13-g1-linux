@@ -24,7 +24,7 @@ chmod +x setup.sh
 ### (1) 安裝套件依賴
 
 ```bash
-sudo dnf install -y linux-firmware pipewire wireplumber alsa-ucm alsa-utils
+sudo dnf install -y linux-firmware pipewire wireplumber alsa-ucm alsa-utils python3
 ```
 
 > [!NOTE]

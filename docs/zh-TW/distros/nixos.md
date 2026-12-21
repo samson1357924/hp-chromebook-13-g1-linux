@@ -10,7 +10,7 @@ NixOS 採用不可變（Immutable）與純宣告式（Declarative）系統架構
 
 ## 1. 硬體設定範例 (`hp-chromebook-13-g1.nix` – Chell)
 
-套用範例前，請將本儲存庫的 `keyboard/90-chromebook-keyboard.hwdb` 複製到 Nix 模組旁。相對路徑以該模組為基準。
+套用範例前，請將本儲存庫的 `keyboard/90-chromebook-keyboard.hwdb` 複製到 Nix 模組旁。相對路徑以該模組為基準。若使用 Git 管理的 Nix flake，請在重新建置前先對該模組與 hwdb 檔案執行 `git add`，並在需要可重現 flake 時一併 commit。
 
 ```nix
 { config, pkgs, ... }:

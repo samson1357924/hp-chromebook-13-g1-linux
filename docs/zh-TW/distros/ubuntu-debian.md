@@ -25,15 +25,30 @@ chmod +x setup.sh
 
 ```bash
 sudo apt update
-sudo apt install -y pipewire wireplumber alsa-ucm-conf alsa-utils
+sudo apt install -y pipewire wireplumber alsa-ucm-conf alsa-utils python3
 
-# Ubuntu only
+# 只執行適用於你的發行版的那一行：
+# Ubuntu / Linux Mint / Pop!_OS only
 sudo apt install -y linux-firmware
+
+# Debian 13 (Trixie) only — requires the non-free-firmware component
+sudo apt install -y firmware-intel-sound
+
+# Debian 12 (Bookworm): the base version lacks AVS firmware, so install
+# the bookworm-backports version with a compatible kernel, then verify
+# that intel/avs/skl/ is present
+sudo apt install -y -t bookworm-backports firmware-intel-sound
 ```
 
 > [!NOTE]
 > Chell（HP Chromebook 13 G1）使用 Intel AVS（`snd_soc_avs`），不是 SOF。
-> Ubuntu 的音訊韌體位於 `linux-firmware` 提供的 `/lib/firmware/intel/avs/`；請勿為音訊安裝 `firmware-sof-signed`。
+> Ubuntu、Linux Mint 與 Pop!_OS 的音訊韌體是 `linux-firmware` 提供的 `/lib/firmware/intel/avs/`；
+> Debian 則是 `firmware-intel-sound`；請勿為音訊安裝 `firmware-sof-signed`。
+> Debian 12（Bookworm）基礎儲存庫的該套件不含 AVS 韌體：請使用
+> bookworm-backports 版本並搭配相容的內核，再確認 `intel/avs/skl/` 已存在。
+> 若 `apt` 回報找不到 `firmware-intel-sound`，請先在你的 APT 來源中啟用
+> `non-free-firmware` 元件（Debian 12 以上），Debian 12 還需啟用
+> `bookworm-backports` 套件系列，之後重新執行 `sudo apt update` 與安裝指令。
 
 ### (2) 部署音訊 UCM 配置
 

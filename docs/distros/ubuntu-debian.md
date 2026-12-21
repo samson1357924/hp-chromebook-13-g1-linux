@@ -21,16 +21,30 @@ chmod +x setup.sh
 
 ```bash
 sudo apt update
-sudo apt install -y pipewire wireplumber alsa-ucm-conf alsa-utils
+sudo apt install -y pipewire wireplumber alsa-ucm-conf alsa-utils python3
 
-# Ubuntu only
+# Run only the line for your distro:
+# Ubuntu / Linux Mint / Pop!_OS only
 sudo apt install -y linux-firmware
+
+# Debian 13 (Trixie) only — requires the non-free-firmware component
+sudo apt install -y firmware-intel-sound
+
+# Debian 12 (Bookworm): the base version lacks AVS firmware, so install
+# the bookworm-backports version with a compatible kernel, then verify
+# that intel/avs/skl/ is present
+sudo apt install -y -t bookworm-backports firmware-intel-sound
 ```
 
 > [!NOTE]
 > Chell (HP Chromebook 13 G1) uses Intel AVS (`snd_soc_avs`), not SOF.
-> On Ubuntu, audio firmware is `/lib/firmware/intel/avs/` from `linux-firmware`;
-> do not install `firmware-sof-signed` for audio.
+> On Ubuntu, Linux Mint and Pop!_OS, audio firmware is `/lib/firmware/intel/avs/` from `linux-firmware`;
+> on Debian it is from `firmware-intel-sound`; do not install `firmware-sof-signed` for audio.
+> Debian 12 (Bookworm) base does not ship AVS firmware in that package: use the
+> bookworm-backports version with a compatible kernel, then verify `intel/avs/skl/` is present.
+> If `apt` reports that `firmware-intel-sound` cannot be located, first enable the
+> `non-free-firmware` component (Debian 12+) and, on Debian 12, the
+> `bookworm-backports` suite in your APT sources, then re-run `sudo apt update` and the install command.
 
 ### (2) Deploy Audio UCM Configuration
 

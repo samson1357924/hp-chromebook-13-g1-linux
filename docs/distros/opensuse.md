@@ -21,7 +21,7 @@ chmod +x setup.sh
 
 ```bash
 sudo zypper install -y kernel-firmware pipewire wireplumber \
-                       alsa-ucm-conf alsa-utils
+                       alsa-ucm-conf alsa-utils python3
 ```
 
 > [!NOTE]

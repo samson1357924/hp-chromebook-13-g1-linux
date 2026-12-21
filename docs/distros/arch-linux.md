@@ -21,7 +21,7 @@ chmod +x setup.sh
 
 ```bash
 sudo pacman -S --needed linux-firmware pipewire pipewire-pulse \
-                        wireplumber alsa-ucm-conf alsa-utils
+                        wireplumber alsa-ucm-conf alsa-utils python
 ```
 
 > [!NOTE]

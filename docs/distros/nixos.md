@@ -9,7 +9,7 @@ the following settings into your `/etc/nixos/configuration.nix` or Nix Flake.
 
 ## 1. Example Hardware Configuration (`hp-chromebook-13-g1.nix` – Chell)
 
-Copy `keyboard/90-chromebook-keyboard.hwdb` from this repository beside the Nix module before applying the example. The relative path is resolved from that module.
+Copy `keyboard/90-chromebook-keyboard.hwdb` from this repository beside the Nix module before applying the example. The relative path is resolved from that module. For Git-backed flakes, `git add` the module and hwdb file (and commit them if you need reproducible flakes) before rebuilding.
 
 ```nix
 { config, pkgs, ... }:

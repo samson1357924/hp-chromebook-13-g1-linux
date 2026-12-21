@@ -20,7 +20,7 @@ chmod +x setup.sh
 ### (1) Install Package Dependencies
 
 ```bash
-sudo dnf install -y linux-firmware pipewire wireplumber alsa-ucm alsa-utils
+sudo dnf install -y linux-firmware pipewire wireplumber alsa-ucm alsa-utils python3
 ```
 
 > [!NOTE]
