@@ -5042,6 +5042,107 @@ def _verify_parent_still_in_scope(target, expected_prefixes):
     if not _prefix_contains(parent_now, expected_prefixes):
         raise RuntimeError(f"target {target} parent {parent_now} is no longer within its expected scope (possible symlink swap); refusing to mutate")
 
+def _capture_expected_parent(canonical_key):
+    # Frozen parent identity, captured by the rollback caller at
+    # drift-check time from the frozen canonical target key (never
+    # recomputed inside restore): (canonical parent path, parent
+    # (dev, ino) or None when the parent does not exist yet, nearest
+    # existing ancestor path, ancestor (dev, ino)). The ancestor
+    # anchor binds the fresh-parent case: a parent that does not exist
+    # at capture time has no inode to pin, but its canonical path plus
+    # the verified existing ancestor still detects an alias flip that
+    # redirects pathname creation into another tree.
+    canonical_parent = os.path.dirname(canonical_key) or "/"
+    anchor_path = canonical_parent
+    while True:
+        try:
+            anchor_st = os.stat(anchor_path)
+            break
+        except (FileNotFoundError, NotADirectoryError):
+            # NotADirectoryError means a parent component is a
+            # non-directory, so no usable parent directory exists at
+            # or below that component: treat it like a missing parent
+            # and ascend to the nearest stat-able ancestor. This stays
+            # fail-closed downstream: makedirs through the file
+            # refuses, the post-makedirs _verify_expected_parent
+            # (allow-missing off, so it stats the parent) and the
+            # O_DIRECTORY opens in _open_expected_parent all refuse,
+            # so the record is retained pre-publication rather than
+            # acted on.
+            # PermissionError deliberately propagates instead: denial
+            # is not evidence of absence (the component may exist
+            # behind a search-denied ancestor), and ascending would
+            # fabricate a missing-parent anchor above an unverified
+            # existing component, downgrading parent_id to None and
+            # weakening the inode binding if permissions change
+            # mid-window. The per-record handler keeps the record.
+            ancestor = os.path.dirname(anchor_path)
+            if ancestor == anchor_path:
+                raise RuntimeError(f"target parent {canonical_parent} has no existing ancestor")
+            anchor_path = ancestor
+    anchor_id = (anchor_st.st_dev, anchor_st.st_ino)
+    parent_id = anchor_id if anchor_path == canonical_parent else None
+    return (canonical_parent, parent_id, anchor_path, anchor_id)
+
+def _verify_expected_parent(target, expected_parent, allow_missing_parent=False):
+    # Revalidate the live parent against the frozen identity: the
+    # canonical parent path must be unchanged, the frozen ancestor
+    # must still be the same inode at the same canonical path, and a
+    # parent that existed at capture must still be the same inode.
+    # With allow_missing_parent, a parent that did not exist at
+    # capture (parent_id None) need not exist yet (pre-makedirs); its
+    # canonical path and anchor are still checked.
+    if expected_parent is None:
+        return
+    canonical_parent, parent_id, anchor_path, anchor_id = expected_parent
+    parent_now = os.path.dirname(_target_key(target))
+    if parent_now != canonical_parent:
+        raise RuntimeError(f"target {target} parent changed during restore: frozen parent {canonical_parent} now resolves to {parent_now}; refusing to mutate")
+    try:
+        anchor_now = os.stat(anchor_path)
+    except OSError as exc:
+        raise RuntimeError(f"target {target} frozen ancestor {anchor_path} unavailable during restore: {exc}") from exc
+    if (anchor_now.st_dev, anchor_now.st_ino) != anchor_id:
+        raise RuntimeError(f"target {target} frozen ancestor {anchor_path} changed during restore; refusing to mutate")
+    if parent_id is None and allow_missing_parent:
+        return
+    try:
+        parent_now_st = os.stat(canonical_parent)
+    except OSError as exc:
+        raise RuntimeError(f"target {target} frozen parent {canonical_parent} unavailable during restore: {exc}") from exc
+    if parent_id is not None and (parent_now_st.st_dev, parent_now_st.st_ino) != parent_id:
+        raise RuntimeError(f"target {target} frozen parent {canonical_parent} changed during restore; refusing to mutate")
+
+def _open_expected_parent(expected_parent):
+    # Open the frozen canonical parent by walking from the verified
+    # anchor fd (O_NOFOLLOW per component), so an alias flip of the
+    # pathname parent cannot redirect the pin: the returned fd is the
+    # directory under the captured ancestor inode, and its final
+    # identity must match the captured parent inode when one exists.
+    canonical_parent, parent_id, anchor_path, anchor_id = expected_parent
+    fd = os.open(anchor_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        anchor_now = os.fstat(fd)
+        if (anchor_now.st_dev, anchor_now.st_ino) != anchor_id:
+            raise RuntimeError(f"frozen ancestor {anchor_path} changed before parent open; refusing to mutate")
+        rel = os.path.relpath(canonical_parent, anchor_path)
+        if rel != ".":
+            for component in rel.split(os.sep):
+                if component in ("", "."):
+                    continue
+                next_fd = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+        if parent_id is not None:
+            final_now = os.fstat(fd)
+            if (final_now.st_dev, final_now.st_ino) != parent_id:
+                raise RuntimeError(f"frozen parent {canonical_parent} changed before parent open; refusing to mutate")
+        return fd
+    except BaseException:
+        with suppress(OSError):
+            os.close(fd)
+        raise
+
 def user_home_candidates(user, resolved_home=None):
     # Home candidates for wants-symlink cleanup, derived from the base
     # canonical single-home scope (user_scope_prefixes above): the one
@@ -5428,30 +5529,65 @@ def _fsync_dir_best_effort(d):
         pass
 
 @contextmanager
-def _user_leaf_parent(target, prefixes):
+def _user_leaf_parent(target, prefixes, expected_parent=None):
     parent, leaf = os.path.split(target)
     if leaf in ("", ".", ".."):
         raise RuntimeError("invalid user file target")
-    pfd = os.open(parent, os.O_PATH | os.O_DIRECTORY)
+    # Same frozen-parent binding as the system path: verify the
+    # canonical parent and anchor before opening, pin the parent by
+    # walking from the verified anchor fd, and re-check the pinned
+    # identity after the open. Residual window: a parent freshly
+    # created by pathname makedirs in restore_backup (parent_id was
+    # None at capture) is bound by the canonical-path/anchor checks
+    # around creation plus the created-inode check threaded in as
+    # expected_parent; an alias flip during makedirs itself can at
+    # most create empty directories in the wrong tree, never publish.
+    _verify_expected_parent(target, expected_parent)
+    if expected_parent is not None:
+        pfd = _open_expected_parent(expected_parent)
+    else:
+        pfd = os.open(parent, os.O_PATH | os.O_DIRECTORY)
     try:
-        if not _prefix_contains(os.readlink(f"/proc/self/fd/{pfd}"), prefixes):
+        pinned_parent = os.readlink(f"/proc/self/fd/{pfd}")
+        if not _prefix_contains(pinned_parent, prefixes):
             raise RuntimeError("user file parent outside its recorded scope")
         _verify_parent_still_in_scope(target, prefixes)
+        _verify_expected_parent(target, expected_parent)
+        if expected_parent is not None:
+            if pinned_parent != expected_parent[0]:
+                raise RuntimeError("user file parent changed during rollback")
+            if expected_parent[1] is not None:
+                pinned_st = os.fstat(pfd)
+                if (pinned_st.st_dev, pinned_st.st_ino) != expected_parent[1]:
+                    raise RuntimeError("user file parent changed during rollback")
         if not os.path.samestat(os.fstat(pfd), os.stat(parent)):
             raise RuntimeError("user file parent changed during rollback")
         yield pfd, leaf
     finally:
         os.close(pfd)
 
-def _remove_user_leaf(target, prefixes):
+def _remove_user_leaf(target, prefixes, expected_parent=None):
     # An absent parent or leaf is already reconciled. Permission errors
     # and directory conflicts must keep the record. Never recurse.
     try:
         os.lstat(target)
     except FileNotFoundError:
+        # The pathname lstat above cannot distinguish the leaf
+        # legitimately absent under the frozen parent from an alias
+        # flipped (after the drift-check capture) to a same-scope
+        # tree that lacks the leaf. Revalidate the frozen parent
+        # identity before consuming the record: a mismatch raises
+        # and the caller retains the record (the frozen file in the
+        # original tree is then not orphaned). allow_missing_parent
+        # keeps the legitimate case working: a parent that did not
+        # exist at capture (parent_id None) and is still absent under
+        # the verified anchor is already reconciled, while a parent
+        # that existed at capture must still be that same inode.
+        _verify_expected_parent(target, expected_parent, allow_missing_parent=True)
         print(f"  [NOTE] {target} was created by install and is already gone; dropping record.")
         return
-    with _user_leaf_parent(target, prefixes) as (pfd, leaf):
+    with _user_leaf_parent(target, prefixes, expected_parent) as (pfd, leaf):
+        _verify_expected_parent(target, expected_parent)
         os.unlink(leaf, dir_fd=pfd)
         try:
             os.stat(leaf, dir_fd=pfd, follow_symlinks=False)
@@ -5460,10 +5596,10 @@ def _remove_user_leaf(target, prefixes):
             return
         raise RuntimeError(f"user file {target} still exists after removal")
 
-def _restore_user_leaf(source, target, prefixes):
+def _restore_user_leaf(source, target, prefixes, expected_parent=None):
     # The parent is writable by the session owner. Pin it and the private
     # staging directory, and never reopen a staged regular file by name.
-    with _user_leaf_parent(target, prefixes) as (pfd, leaf), ExitStack() as stack:
+    with _user_leaf_parent(target, prefixes, expected_parent) as (pfd, leaf), ExitStack() as stack:
         pinned = f"/proc/self/fd/{pfd}"
         stage = tempfile.mkdtemp(dir=pinned, prefix=".rollback-")
         dfd = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -5507,10 +5643,16 @@ def _restore_user_leaf(source, target, prefixes):
                 _copystat_entry(source, f"/proc/self/fd/{fd}")
                 os.fsync(fd)
         _verify_parent_still_in_scope(target, prefixes)
+        _verify_expected_parent(target, expected_parent)
+        if expected_parent is not None and expected_parent[1] is not None:
+            pinned_st = os.fstat(pfd)
+            if (pinned_st.st_dev, pinned_st.st_ino) != expected_parent[1]:
+                raise RuntimeError("user restore parent changed before publication")
         if not os.path.samestat(os.fstat(pfd), os.stat(os.path.dirname(target))):
             raise RuntimeError("user restore parent changed before publication")
         os.replace("entry", leaf, src_dir_fd=dfd, dst_dir_fd=pfd)
         created = False
+        _verify_expected_parent(target, expected_parent)
         _fsync_dir_best_effort(pinned)
 
 def _discard_restore_entry(dfd):
@@ -5546,6 +5688,12 @@ def _cleanup_restore_stage(pfd, stage, directory, dfd, marker, parent):
     # Cleanup must never replace a build error or invalidate a verified
     # publication. Do not remove a replacement at the old stage name.
     try:
+        if directory is None:
+            # The initial lstat failed, so the stage identity was never
+            # verified: warn (via the handler below) and preserve it
+            # rather than removing an unverified directory or leaking
+            # it silently.
+            raise RuntimeError("restore stage identity unverified")
         if marker is not None:
             _discard_restore_entry(dfd)
             with suppress(FileNotFoundError):
@@ -5613,7 +5761,7 @@ def _exchange_restore_entry(dfd, pfd, leaf):
         err = ctypes.get_errno()
         raise OSError(err, os.strerror(err), leaf)
 
-def restore_backup(original_backup, target, rec_user=None, expected_prefixes=None, rec_ancestors=None):
+def restore_backup(original_backup, target, rec_user=None, expected_prefixes=None, rec_ancestors=None, expected_parent=None):
     # Atomic restore: build the restored content at a unique temp sibling
     # in the target parent directory, then rename it into place. Any
     # validation/copy failure removes only the temp and leaves the
@@ -5640,6 +5788,12 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
     # out of scope since. The caller keeps the record (per-record
     # failure) and siblings proceed.
     _verify_parent_still_in_scope(target, expected_prefixes)
+    # Frozen-parent recheck before makedirs: expected_parent was
+    # captured by the caller at drift-check time (canonical parent
+    # path + dev/ino of the parent when it existed, else of its
+    # nearest existing ancestor). A same-scope alias flip since the
+    # drift check is refused here instead of pinning the wrong tree.
+    _verify_expected_parent(target, expected_parent, allow_missing_parent=True)
     # Ownership helper (used for newly created parents below and for
     # the restored entries after the swap): the lstat owner of the
     # backup counterpart ALWAYS wins (cp -a preserved the original
@@ -5676,6 +5830,19 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
         _cursor = _next_cursor
     if parent:
         os.makedirs(parent, exist_ok=True)
+    # Revalidate the frozen parent immediately after makedirs: an
+    # alias flipped during creation (after the pre-makedirs check
+    # passed) must be refused before any chown, staging or pinning
+    # touches the wrong tree; at most empty directories were created
+    # there. When the parent did not exist at capture time, bind the
+    # just-created parent inode (stated via its frozen canonical
+    # path, under the verified anchor) for the fd-level checks below
+    # and in the user-leaf path.
+    _verify_expected_parent(target, expected_parent)
+    effective_parent = expected_parent
+    if expected_parent is not None and expected_parent[1] is None and parent:
+        _created_parent = os.stat(expected_parent[0])
+        effective_parent = (expected_parent[0], (_created_parent.st_dev, _created_parent.st_ino), expected_parent[2], expected_parent[3])
     if missing_parents and os.geteuid() == 0:
         # TOCTOU recheck before chowning the new chain, mirroring the
         # restored-entry ownership below.
@@ -5722,6 +5889,7 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
             # A missing scope root may itself need restoration. Never
             # apply recorded metadata to its out-of-scope ancestors.
             _verify_parent_still_in_scope(target, expected_prefixes)
+            _verify_expected_parent(target, effective_parent)
             if expected_prefixes is not None and not _prefix_contains(_target_key(_new_dir), expected_prefixes):
                 continue
             if os.path.islink(_new_dir):
@@ -5797,6 +5965,10 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
                 pinned = os.readlink(f"/proc/self/fd/{ancestor_fd}")
                 if expected_prefixes is not None and not _prefix_contains(pinned, expected_prefixes):
                     raise RuntimeError(f"recreated directory {_new_dir} moved outside scope")
+                if effective_parent is not None:
+                    _expected_new_dir = os.path.normpath(os.path.join(effective_parent[0], os.path.relpath(_new_dir, parent)))
+                    if pinned != _expected_new_dir:
+                        raise RuntimeError(f"recreated directory {_new_dir} moved outside its frozen parent")
                 if _new_owner is not None:
                     os.fchown(ancestor_fd, *_new_owner)
                 if _new_mode is not None:
@@ -5804,19 +5976,33 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
             finally:
                 os.close(ancestor_fd)
     if rec_user:
-        return _restore_user_leaf(original_backup, target, expected_prefixes)
+        return _restore_user_leaf(original_backup, target, expected_prefixes, effective_parent)
     import fcntl, hashlib
     leaf = os.path.basename(target)
     prefix = ".rollback-" + hashlib.sha256(os.fsencode(leaf)).hexdigest() + "-"
     with ExitStack() as stack:
-        pfd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY)
+        if effective_parent is not None:
+            # Pin the frozen parent from the verified anchor fd so a
+            # pathname alias flip cannot redirect the pin.
+            pfd = _open_expected_parent(effective_parent)
+        else:
+            pfd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, pfd)
         pinned = f"/proc/self/fd/{pfd}"
 
         def verify_parent():
             _verify_parent_still_in_scope(target, expected_prefixes)
-            if expected_prefixes is not None and not _prefix_contains(os.readlink(pinned), expected_prefixes):
+            pinned_parent = os.readlink(pinned)
+            if expected_prefixes is not None and not _prefix_contains(pinned_parent, expected_prefixes):
                 raise RuntimeError(f"pinned parent of {target} outside scope")
+            if effective_parent is not None:
+                _verify_expected_parent(target, effective_parent)
+                if pinned_parent != effective_parent[0]:
+                    raise RuntimeError(f"pinned parent of {target} changed during restore")
+                if effective_parent[1] is not None:
+                    pinned_st = os.fstat(pfd)
+                    if (pinned_st.st_dev, pinned_st.st_ino) != effective_parent[1]:
+                        raise RuntimeError(f"pinned parent of {target} changed during restore")
             if not os.path.samestat(os.fstat(pfd), os.stat(parent or ".")):
                 raise RuntimeError(f"parent of {target} changed during restore")
 
@@ -5829,13 +6015,14 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
             stage = tempfile.mkdtemp(dir=pinned, prefix=prefix)
         finally:
             os.umask(previous_mask)
-        directory = os.lstat(stage)
-        if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid():
-            raise RuntimeError("unsafe system restore staging directory")
         dfd = None
         marker = None
         disposable = True
+        directory = None
         try:
+            directory = os.lstat(stage)
+            if not stat.S_ISDIR(directory.st_mode) or directory.st_uid != os.geteuid():
+                raise RuntimeError("unsafe system restore staging directory")
             dfd = os.open(stage, os.O_DIRECTORY | os.O_NOFOLLOW)
             stack.callback(os.close, dfd)
             fcntl.flock(dfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -6757,6 +6944,14 @@ for rec_index, rec in enumerate(records):
             failures += 1
             attributable_failures += 1
             continue
+        # Drift check passed (current == initial == frozen): capture
+        # the frozen canonical parent identity NOW, from the initial
+        # key, and thread it into restore/_remove_user_leaf. The
+        # identity is never recomputed from the live tree inside
+        # restore, so a same-scope alias flip after this check but
+        # before the parent fd is pinned is detected and refuses
+        # (record retained) instead of restoring into the wrong tree.
+        expected_parent = _capture_expected_parent(initial_key)
         # Normalize trailing slashes before every filesystem operation
         # below: a slashed symlink-to-dir otherwise reads as a real dir
         # (isdir true, islink false), so the delete branch would rmtree
@@ -6894,7 +7089,7 @@ for rec_index, rec in enumerate(records):
                 print(f"  [NOTE] {target}: install never removed this target; preserving current file and dropping record.")
                 continue
         if rec_user and not was_existing:
-            _remove_user_leaf(target, expected_prefixes)
+            _remove_user_leaf(target, expected_prefixes, expected_parent)
             continue
         if not os.path.lexists(target):
             if not was_existing:
@@ -6913,7 +7108,7 @@ for rec_index, rec in enumerate(records):
                 failures += 1
                 continue
             print(f"  [RESTORING MISSING FILE] {original_backup} -> {target}")
-            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None, expected_prefixes, _validated_ancestors(rec, target))
+            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None, expected_prefixes, _validated_ancestors(rec, target), expected_parent)
             continue
         if not was_existing:
             _verify_parent_still_in_scope(target, expected_prefixes)
@@ -6931,7 +7126,7 @@ for rec_index, rec in enumerate(records):
         original_backup = find_backup(rec, target)
         if original_backup:
             print(f"  [RESTORING PREVIOUS BACKUP] {original_backup} -> {target}")
-            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None, expected_prefixes, _validated_ancestors(rec, target))
+            restore_backup(original_backup, target, rec_user if isinstance(rec_user, str) else None, expected_prefixes, _validated_ancestors(rec, target), expected_parent)
         else:
             print(f"  [FAILED] {target} existed prior to install but no backup was found; leaving intact and keeping record.", file=sys.stderr)
             remaining_records.append(rec)

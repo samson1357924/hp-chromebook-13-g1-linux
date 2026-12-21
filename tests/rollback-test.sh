@@ -20558,6 +20558,280 @@ PYHOOK
     assert_eq '0' "$(find "$sandbox/etc" -maxdepth 1 -name '.rollback-*' | wc -l | tr -d ' ')" 'marker setup failure removes stage'
 }
 
+# Flip a same-scope parent alias after the caller drift check but
+# before restore pins the parent (hooked at the makedirs call inside
+# restore_backup). The frozen canonical parent identity must refuse
+# the restore: both trees byte-unchanged, record retained, no stage
+# left in the wrong parent. Covers file replace and directory exchange.
+test_restore_alias_flip_after_drift_check() {
+    local sandbox rc kind target_rel a_leaf b_leaf
+    for kind in file directory; do
+        make_sandbox sandbox
+        mkdir -p "$sandbox/etc/a" "$sandbox/etc/b" "$sandbox/manifest"
+        if [ "$kind" = file ]; then
+            printf 'A-baseline\n' > "$sandbox/etc/a/file"
+            printf 'B-unrelated\n' > "$sandbox/etc/b/file"
+            target_rel='alias/file'
+            a_leaf="$sandbox/etc/a/file"
+            b_leaf="$sandbox/etc/b/file"
+        else
+            mkdir -p "$sandbox/etc/a/tree" "$sandbox/etc/b/tree"
+            printf 'A-baseline\n' > "$sandbox/etc/a/tree/data"
+            printf 'B-unrelated\n' > "$sandbox/etc/b/tree/data"
+            target_rel='alias/tree'
+            a_leaf="$sandbox/etc/a/tree/data"
+            b_leaf="$sandbox/etc/b/tree/data"
+        fi
+        ln -s "$sandbox/etc/a" "$sandbox/etc/alias"
+        run_sandboxed "$sandbox" '
+            source "$1/lib/backup.sh"
+            backup_file_manifest_aware "$2/etc/'"$target_rel"'" demo
+        '
+        printf 'A-current\n' > "$a_leaf"
+        install_sudo_shim "$sandbox"
+        cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os
+real_makedirs = os.makedirs
+def flip_makedirs(name, *args, **kwargs):
+    result = real_makedirs(name, *args, **kwargs)
+    alias = os.environ.get('FLIP_ALIAS', '')
+    marker = os.environ.get('INJECT_MARKER', '')
+    if alias and name == alias and marker and not os.path.exists(marker):
+        os.unlink(alias)
+        os.symlink(os.environ['FLIP_TO'], alias)
+        open(marker, 'w').close()
+    return result
+os.makedirs = flip_makedirs
+PYHOOK
+        rc="$(run_sandboxed_timeout "$sandbox" 20 '
+            export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" FLIP_ALIAS="$2/etc/alias" FLIP_TO="$2/etc/b" INJECT_MARKER="$2/injected"
+            source "$1/lib/backup.sh"
+            rollback_component demo
+        ')"
+        assert_eq '1' "$rc" "alias flip after drift check ($kind): rollback fails"
+        if [ -e "$sandbox/injected" ]; then ok; else fail "alias flip injection ran ($kind)"; fi
+        assert_eq 'A-current' "$(cat "$a_leaf")" "alias flip after drift check ($kind): original tree unchanged"
+        assert_eq 'B-unrelated' "$(cat "$b_leaf")" "alias flip after drift check ($kind): unrelated tree unchanged"
+        assert_eq '1' "$(manifest_record_count "$sandbox")" "alias flip after drift check ($kind): manifest record retained"
+        assert_eq '0' "$(find "$sandbox/etc" -name '.rollback-*' | wc -l | tr -d ' ')" "alias flip after drift check ($kind): no stage left in either parent"
+    done
+}
+
+# The initial stage lstat failing must preserve the unverified stage
+# WITH a cleanup warning (never silently leaked, never removed): the
+# restore fails, the target and manifest are untouched, and a retry
+# without the hook succeeds while leaving the preserved stage alone.
+test_restore_stage_lstat_failure_preserves_stage() {
+    local sandbox target rc
+    make_sandbox sandbox
+    target="$sandbox/etc/demo.conf"
+    mkdir -p "$sandbox/etc" "$sandbox/manifest"
+    printf 'original\n' > "$target"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/demo.conf" demo
+    '
+    printf 'current\n' > "$target"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os
+real_lstat = os.lstat
+def fail_stage_lstat(path, *args, **kwargs):
+    if isinstance(path, str) and '.rollback-' in path and '/fd/' in path:
+        raise OSError('injected stage lstat failure')
+    return real_lstat(path, *args, **kwargs)
+os.lstat = fail_stage_lstat
+os.supports_dir_fd.add(fail_stage_lstat)
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '1' "$rc" 'stage lstat failure reports failure'
+    assert_contains 'injected stage lstat failure' "$(cat "$sandbox/out.txt")" 'stage lstat failure hook ran'
+    assert_contains 'Warning: restore stage cleanup failed' "$(cat "$sandbox/out.txt")" 'stage lstat failure warns instead of leaking silently'
+    assert_contains 'restore stage identity unverified' "$(cat "$sandbox/out.txt")" 'stage lstat failure explains preserved stage'
+    assert_eq 'current' "$(cat "$target")" 'stage lstat failure preserves target'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" 'stage lstat failure preserves manifest'
+    assert_eq '1' "$(find "$sandbox/etc" -maxdepth 1 -type d -name '.rollback-*' | wc -l | tr -d ' ')" 'stage lstat failure preserves the unverified stage'
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH"
+        unset PYTHONPATH
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'retry after stage lstat failure succeeds'
+    assert_eq 'original' "$(cat "$target")" 'retry after stage lstat failure restores target'
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'retry after stage lstat failure clears manifest record'
+    assert_eq '1' "$(find "$sandbox/etc" -maxdepth 1 -type d -name '.rollback-*' | wc -l | tr -d ' ')" 'retry after stage lstat failure leaves preserved stage alone'
+}
+
+# A user-leaf remove whose leaf is absent only because the parent
+# alias flipped (after the drift-check capture, hooked at the remove
+# lstat) to a same-scope tree lacking the leaf must NOT consume the
+# record as "already gone": the frozen parent check refuses, the
+# record is retained without a drift quarantine, and the file in the
+# original tree survives. The control leg pins the legitimate
+# absent-leaf case still dropping the record under the correct parent.
+test_remove_user_leaf_alias_flip_absent_leaf() {
+    local sandbox home target a_leaf rc
+    # Control: leaf absent under the correct (frozen) parent.
+    make_sandbox sandbox
+    home="$sandbox/home/testuser"
+    mkdir -p "$home/a" "$home/b" "$sandbox/manifest" "$sandbox/stub"
+    target="$home/alias/newfile"
+    ln -s "$home/a" "$home/alias"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'PYEOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": False, "backup_path": "", "user": "testuser"}],
+           "services": [], "groups": []},
+          open(sys.argv[1], "w"), indent=2)
+PYEOF
+    cat > "$sandbox/stub/getent" << EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+    passwd) printf 'testuser:x:1000:1000::$home:/bin/bash\n' ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/getent"
+    install_sudo_shim "$sandbox"
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'absent user leaf under correct parent rolls back cleanly'
+    assert_contains 'already gone' "$(cat "$sandbox/out.txt")" 'absent user leaf under correct parent drops as already gone'
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'absent user leaf under correct parent drops the record'
+    # Flip leg: leaf present in the original tree, alias flips to a
+    # same-scope tree without the leaf at the remove lstat.
+    make_sandbox sandbox
+    home="$sandbox/home/testuser"
+    mkdir -p "$home/a" "$home/b" "$sandbox/manifest" "$sandbox/stub"
+    target="$home/alias/newfile"
+    a_leaf="$home/a/newfile"
+    printf 'install-created\n' > "$a_leaf"
+    ln -s "$home/a" "$home/alias"
+    python3 - "$sandbox/manifest/install-manifest.json" "$target" << 'PYEOF'
+import json, sys
+json.dump({"version": "2.0",
+           "records": [{"target": sys.argv[2], "component": "demo", "was_existing": False, "backup_path": "", "user": "testuser"}],
+           "services": [], "groups": []},
+          open(sys.argv[1], "w"), indent=2)
+PYEOF
+    cat > "$sandbox/stub/getent" << EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+    passwd) printf 'testuser:x:1000:1000::$home:/bin/bash\n' ;;
+esac
+exit 0
+EOF
+    chmod +x "$sandbox/stub/getent"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os
+real_lstat = os.lstat
+def flip_lstat(path, *args, **kwargs):
+    flip_target = os.environ.get('FLIP_TARGET', '')
+    alias = os.environ.get('FLIP_ALIAS', '')
+    marker = os.environ.get('INJECT_MARKER', '')
+    if flip_target and path == flip_target and alias and marker and not os.path.exists(marker):
+        os.unlink(alias)
+        os.symlink(os.environ['FLIP_TO'], alias)
+        open(marker, 'w').close()
+    return real_lstat(path, *args, **kwargs)
+os.lstat = flip_lstat
+os.supports_dir_fd.add(flip_lstat)
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" FLIP_TARGET="$2/home/testuser/alias/newfile" FLIP_ALIAS="$2/home/testuser/alias" FLIP_TO="$2/home/testuser/b" INJECT_MARKER="$2/injected"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '1' "$rc" 'user leaf alias flip to tree without leaf fails rollback'
+    if [ -e "$sandbox/injected" ]; then ok; else fail 'user leaf alias flip injection ran'; fi
+    assert_contains 'frozen parent' "$(cat "$sandbox/out.txt")" 'user leaf alias flip refused by frozen parent check'
+    assert_not_contains 'already gone' "$(cat "$sandbox/out.txt")" 'user leaf alias flip is not consumed as already gone'
+    assert_eq 'install-created' "$(cat "$a_leaf")" 'user leaf alias flip preserves file in original tree'
+    assert_eq '1' "$(manifest_record_count "$sandbox")" 'user leaf alias flip retains manifest record'
+    assert_eq '<absent>' "$(manifest_record_field "$sandbox" "$target" "_rollback_quarantine")" 'user leaf alias flip keeps record without drift quarantine'
+    rm "$home/alias"
+    ln -s "$home/a" "$home/alias"
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH"
+        unset PYTHONPATH
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'retry with alias restored succeeds'
+    if [ ! -e "$a_leaf" ]; then ok; else fail 'retry with alias restored removes the install-created leaf'; fi
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'retry with alias restored clears manifest record'
+}
+
+# A post-exchange parent fsync failure (exchange already published the
+# restored tree) must fail the record without consuming it: manifest
+# unchanged, displaced tree preserved in the unmarked stage, and a
+# retry restores without mis-cleaning the ambiguous stage.
+test_restore_directory_post_exchange_fsync_failure() {
+    local sandbox target rc stage
+    make_sandbox sandbox
+    target="$sandbox/etc/tree"
+    mkdir -p "$target" "$sandbox/manifest"
+    printf 'original\n' > "$target/data"
+    run_sandboxed "$sandbox" '
+        source "$1/lib/backup.sh"
+        backup_file_manifest_aware "$2/etc/tree" demo
+    '
+    printf 'displaced-custom\n' > "$target/data"
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+    install_sudo_shim "$sandbox"
+    cat > "$sandbox/stub/sitecustomize.py" << 'PYHOOK'
+import os
+real_fsync = os.fsync
+def fail_after_exchange(fd):
+    try:
+        path = os.readlink(f'/proc/self/fd/{fd}')
+        target = os.path.join(os.environ['TEST_PARENT'], 'tree', 'data')
+        if path == os.environ['TEST_PARENT'] and open(target).read() == 'original\n':
+            open(os.environ['INJECT_MARKER'], 'w').close()
+            raise OSError('injected post-exchange fsync failure')
+    except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
+        pass
+    return real_fsync(fd)
+os.fsync = fail_after_exchange
+PYHOOK
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH" PYTHONPATH="$2/stub" TEST_PARENT="$2/etc" INJECT_MARKER="$2/injected"
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '1' "$rc" 'post-exchange fsync failure reports failure'
+    assert_contains 'injected post-exchange fsync failure' "$(cat "$sandbox/out.txt")" 'post-exchange fsync failure hook ran'
+    assert_eq 'original' "$(cat "$target/data")" 'post-exchange fsync failure: exchange already published restored directory'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" 'post-exchange fsync failure leaves manifest for retry'
+    stage="$(find "$sandbox/etc" -maxdepth 1 -type d -name '.rollback-*' -print -quit)"
+    if [ -n "$stage" ] && [ -f "$stage/entry/data" ]; then ok; else fail 'post-exchange fsync failure retains displaced directory in stage'; fi
+    assert_eq 'displaced-custom' "$(cat "$stage/entry/data" 2> /dev/null)" 'post-exchange fsync failure stage contains displaced data'
+    rc="$(run_sandboxed_timeout "$sandbox" 20 '
+        export PATH="$2/stub:$PATH"
+        unset PYTHONPATH
+        source "$1/lib/backup.sh"
+        rollback_component demo
+    ')"
+    assert_eq '0' "$rc" 'retry after post-exchange fsync failure succeeds'
+    assert_eq 'original' "$(cat "$target/data")" 'retry after post-exchange fsync failure leaves restored target'
+    assert_eq 'displaced-custom' "$(cat "$stage/entry/data" 2> /dev/null)" 'retry preserves ambiguous displaced data'
+    assert_eq '0' "$(manifest_record_count "$sandbox")" 'retry after post-exchange fsync failure clears manifest record'
+}
+
+run_test test_restore_directory_post_exchange_fsync_failure
+run_test test_restore_alias_flip_after_drift_check
+run_test test_restore_stage_lstat_failure_preserves_stage
+run_test test_remove_user_leaf_alias_flip_absent_leaf
 run_test test_restore_marker_setup_failure
 run_test test_restore_exchange_unavailable
 run_test test_restore_file_over_directory

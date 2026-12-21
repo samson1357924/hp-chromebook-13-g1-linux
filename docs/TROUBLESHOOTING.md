@@ -17,8 +17,9 @@ recorded rollback coverage. Backups remain under the configured backup directory
 manifest or verify records and backups for manual recovery. When a system restore replaces an existing entry and either side is a directory,
 it requires `renameat2` / `RENAME_EXCHANGE` support. Interrupted restores can
 leave ambiguous `.rollback-*` stages containing displaced data. Inspect them
-before removal. Automatic cleanup only runs under a trusted parent owned by the
-restoring user without group or world write access. See [Recovering a corrupt manifest or interrupted restore](UNINSTALL.md#recovering-a-corrupt-manifest-or-interrupted-restore)
+before removal. Automatic recovery sweep of interrupted marked builds only runs
+under a trusted parent owned by the restoring user without group or world write
+access; unmarked or ambiguous stages are retained for inspection. See [Recovering a corrupt manifest or interrupted restore](UNINSTALL.md#recovering-a-corrupt-manifest-or-interrupted-restore)
 for the full recovery procedure.
 
 ## 🖥️ Graphics & Display
