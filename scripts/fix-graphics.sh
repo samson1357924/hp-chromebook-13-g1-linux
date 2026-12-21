@@ -489,8 +489,15 @@ PYEOF
 # Standalone and older installations may lack the backup library helper.
 # Match lib/backup.sh by locking the parent directory until Python exits,
 # before even reading the ownership and mode for the replacement.
+# WARNING (heredoc expansion): the standalone writers below use UNQUOTED
+# <<PYEOF heredocs expanding ${_GRAPHICS_MANIFEST_LOCK_PY}. Their embedded
+# Python (and this lock body) must NEVER contain a literal dollar sign
+# or backtick: the shell would expand/substitute it before Python runs.
+# Keep both characters out of those bodies (tests/manifest-lock-test.sh
+# asserts this statically); do not add them to strings here.
 read -r -d '' _GRAPHICS_MANIFEST_LOCK_PY << 'PY' || true
 import os, sys
+_LOCK_FDS = []
 def lock_manifest(mp):
     import fcntl, time
     try:
@@ -499,6 +506,7 @@ def lock_manifest(mp):
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _LOCK_FDS.append(fd)
                 return True
             except BlockingIOError:
                 left = deadline - time.monotonic()
@@ -542,6 +550,7 @@ graphics_reinsert_service_record() {
         py_runner=(sudo python3)
     fi
     local reinsert_rc=0
+    # WARNING: unquoted <<PYEOF below -- embedded Python must never contain $ or backticks (see _GRAPHICS_MANIFEST_LOCK_PY note).
     "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << PYEOF || reinsert_rc=$?
 ${_GRAPHICS_MANIFEST_LOCK_PY}
 import json, stat
@@ -623,6 +632,7 @@ graphics_upsert_service_record() {
         py_runner=(sudo python3)
     fi
     local upsert_rc=0
+    # WARNING: unquoted <<PYEOF below -- embedded Python must never contain $ or backticks (see _GRAPHICS_MANIFEST_LOCK_PY note).
     "${py_runner[@]}" - "$manifest_file" "$enabled" "$active" << PYEOF || upsert_rc=$?
 ${_GRAPHICS_MANIFEST_LOCK_PY}
 import json, stat
@@ -800,6 +810,7 @@ graphics_remove_service_record() {
         py_runner=(sudo python3)
     fi
     local remove_rc=0
+    # WARNING: unquoted <<PYEOF below -- embedded Python must never contain $ or backticks (see _GRAPHICS_MANIFEST_LOCK_PY note).
     "${py_runner[@]}" - "$manifest_file" << PYEOF || remove_rc=$?
 ${_GRAPHICS_MANIFEST_LOCK_PY}
 import json, stat

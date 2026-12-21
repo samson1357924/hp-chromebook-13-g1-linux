@@ -325,9 +325,18 @@ def reject_non_object_records(data, mp, code):
             sys.exit(code)
 
 # Lock the stable parent directory because atomic replace changes the file
-# inode. Each writer runs in a dedicated Python process. Keep its raw fd
-# open until exit, including across rollback side effects and both saves.
-# The standalone graphics writers use the same lock and timeout.
+# inode. Each writer runs in a dedicated Python process; keep lock fds in
+# _LOCK_FDS until exit, including across rollback side effects and both
+# saves. The standalone graphics writers use the same lock and timeout.
+# The 5s timeout is fail-closed (writers rc1, probes rc2): retry only
+# after the holder finishes -- a long rollback keeps this lock for its
+# whole snapshot->final-save transaction, so never split that under
+# separate locks. Group removal does gpasswd -d before manifest lock
+# bookkeeping; a crash in between retries via stale-record cleanup.
+# Requires a local filesystem and a trusted manifest directory: os.open
+# follows a symlinked parent with no inode revalidation (known boundary).
+_LOCK_FDS = []
+
 def lock_manifest(mp, *, allow_missing_parent=False, probe=False):
     import fcntl, time
     try:
@@ -336,6 +345,7 @@ def lock_manifest(mp, *, allow_missing_parent=False, probe=False):
         while True:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _LOCK_FDS.append(fd)
                 return True
             except BlockingIOError:
                 left = deadline - time.monotonic()
@@ -1719,9 +1729,17 @@ backup_file_manifest_aware() {
     # the installed file as the original. Force refresh (explicit opt-in) is
     # used when the target has reverted to a package-provided file (e.g.
     # after an alsa-ucm-conf upgrade) so rollback restores the upgraded file.
-    local target="$1" component="$2" force="${3:-0}" user="${4:-}"
+    local target="${1:-}" component="${2:-}" force="${3:-0}" user="${4:-}"
     local removed_arg="${5:-}"
     local ancestors_arg="${6:-}"
+    if [ -z "$target" ]; then
+        log_error "backup_file_manifest_aware requires a non-empty target."
+        return 4
+    fi
+    if [ -z "$component" ]; then
+        log_error "backup_file_manifest_aware requires a non-empty component for $target."
+        return 4
+    fi
     local quoted_removed="" quoted_target=""
     case "$removed_arg" in
         "" | true | false) ;;
@@ -3233,6 +3251,8 @@ sys.exit(4)
         log_info "udev rules still reference group '$1'; keeping '$2' in it."
         return 0
     fi
+    # gpasswd -d runs before manifest_remove_group_record takes the
+    # manifest lock; dying in between retries via stale-record cleanup.
     if sudo gpasswd -d "$2" "$1" 2> /dev/null; then
         log_info "Removed '$2' from group '$1'."
     else
@@ -3323,6 +3343,21 @@ manifest_pending_set() {
     # and save_or_exit dumps it back, so pending_ec_restoration — and
     # any other unknown key — survives every writer and the rollback
     # rewrites); a corrupt manifest fails without modification.
+    # All three flags are required 0/1 (rc4 before any write): an empty
+    # or bogus flag must never silently read as 0 and clear the marker.
+    local battery="${1:-}" fan="${2:-}" daemon_reload="${3:-}"
+    if [ "$battery" != "0" ] && [ "$battery" != "1" ]; then
+        log_error "manifest_pending_set requires the battery flag to be 0 or 1."
+        return 4
+    fi
+    if [ "$fan" != "0" ] && [ "$fan" != "1" ]; then
+        log_error "manifest_pending_set requires the fan flag to be 0 or 1."
+        return 4
+    fi
+    if [ "$daemon_reload" != "0" ] && [ "$daemon_reload" != "1" ]; then
+        log_error "manifest_pending_set requires the daemon_reload flag to be 0 or 1."
+        return 4
+    fi
     if ! command -v python3 > /dev/null 2>&1; then
         log_warn "python3 not found; cannot record pending EC restoration state in $MANIFEST_FILE."
         return 1
@@ -3344,7 +3379,7 @@ if pending:
 else:
     data.pop("pending_ec_restoration", None)
 save_or_exit(mp, data)
-' "$MANIFEST_FILE" "${1:-0}" "${2:-0}" "${3:-0}"
+' "$MANIFEST_FILE" "$battery" "$fan" "$daemon_reload"
 }
 
 manifest_has_ec_records_or_services() {
@@ -3780,6 +3815,9 @@ for part in os.path.dirname(sys.argv[1]).split("/"):
 manifest_add_entry() {
     # $1=target $2=component $3=was_existing $4=backup_path
     # [$5=refresh mode] [$6=user] [$7=require-existing]
+    # $3 must be 0 or 1 (rc4 before any write, incl. dry-run), except the
+    # internal require-existing merge ($7=1 with $5=0) where "" is
+    # accepted and ignored (register_dependency_if_tracked).
     # Mode $5:
     #   omitted  = legacy replace/replace-baseline semantics for existing
     #              direct 4-arg callers (main compatibility);
@@ -3834,6 +3872,27 @@ manifest_add_entry() {
         require_existing="$user"
         user=""
     fi
+    # was_existing is the rollback decision (restore-original vs delete):
+    # empty/bogus must never coerce to false and mint an empty-backup
+    # record for a pre-existing file. The sole legal empty form is the
+    # require-existing merge above, which ignores $3 entirely.
+    case "$was_existing" in
+        0 | 1) ;;
+        "")
+            if [ "$require_existing" = "1" ] && [ "$refresh_mode" = "0" ]; then
+                : # legal internal merge: record must exist, $3 ignored
+            else
+                log_error "manifest_add_entry requires a was_existing argument of 0 or 1 for $target (component $component); got an empty value."
+                return 4
+            fi
+            ;;
+        *)
+            local quoted_was_existing=""
+            printf -v quoted_was_existing '%q' "$was_existing"
+            log_error "Invalid was_existing $quoted_was_existing for manifest record of $target (component $component); refusing to record it (expected 0 or 1)."
+            return 4
+            ;;
+    esac
     local quoted_user="" quoted_target=""
     # See backup_file_manifest_aware: =~ ^...$ matches before a
     # trailing newline, so reject control chars explicitly first.
@@ -4001,6 +4060,13 @@ ancestors_list = validated_ancestors(target, ancestors_arg)
 if rec_user and not re.fullmatch(r"[a-z_][a-z0-9_-]*", rec_user):
     print(f"Error: invalid user {rec_user!r} for manifest record of {target}", file=sys.stderr)
     sys.exit(1)
+# Mirror the bash guard before any write: bogus/empty was_existing must
+# never mint was_existing=false. Only the require-existing merge
+# (require_existing + refresh_mode "0") may pass "" (ignored there).
+if sys.argv[4] not in ("0", "1"):
+    if not (sys.argv[4] == "" and require_existing and refresh_mode == "0"):
+        print(f"Error: invalid was_existing {sys.argv[4]!r} for manifest record of {target}; refusing to record it (expected 0 or 1)", file=sys.stderr)
+        sys.exit(1)
 
 data = load_for_write_or_exit(manifest_path)
 data.setdefault("version", "2.0")
@@ -4244,17 +4310,28 @@ manifest_set_removed_flag() {
     local target="${1:-}"
     local component="${2:-}"
     local removed="${3:-}"
+    # Missing/empty arguments are usage errors (rc4, before any write
+    # incl. dry-run, which this function validates before previewing);
+    # a non-empty invalid flag value keeps the historical rc1.
+    if [ -z "$target" ]; then
+        log_error "manifest_set_removed_flag requires a non-empty target argument."
+        return 4
+    fi
+    if [ -z "$component" ]; then
+        log_error "manifest_set_removed_flag requires a non-empty component argument for $target."
+        return 4
+    fi
+    if [ -z "$removed" ]; then
+        log_error "manifest_set_removed_flag requires a removed flag argument (true or false) for $target (component $component); got an empty value."
+        return 4
+    fi
     case "$removed" in
         true | false) ;;
         *)
-            log_error "Invalid removed flag value '${removed:-<empty>}' for manifest record of $target; expected true or false."
+            log_error "Invalid removed flag value '${removed}' for manifest record of $target; expected true or false."
             return 1
             ;;
     esac
-    if [ -z "$target" ] || [ -z "$component" ]; then
-        log_error "manifest_set_removed_flag requires a target and a component."
-        return 1
-    fi
     if [ "${DRY_RUN:-0}" = "1" ]; then
         local action
         action="$(manifest_python "$_MANIFEST_PY_HELPERS"'
@@ -4297,16 +4374,18 @@ manifest_clear_deploy_pending() {
     # Clear deploy_pending markers after successful deployment. Fail closed:
     # manifest must exist/parse, and every named target/service must match a
     # pending record for this component+scope. File-only completion never
-    # touches service markers.
+    # touches service markers. Missing/empty required arguments rc4
+    # before any write; dry-run keeps its historical rc0 preview return
+    # (see the dry-run pins in tests/manifest-required-args-test.sh).
     [ "${DRY_RUN:-0}" = "1" ] && return 0
     local comp="${1:-}" user="${2:-}" svc_name="${3:-}" t1="${4:-}" t2="${5:-}"
     if [ -z "$comp" ]; then
-        log_error "Cannot clear deploy_pending: component is required."
-        return 1
+        log_error "Cannot clear deploy_pending: component argument is required."
+        return 4
     fi
     if [ -z "$svc_name" ] && [ -z "$t1" ] && [ -z "$t2" ]; then
-        log_error "Cannot clear deploy_pending for component '$comp': no service name or target specified."
-        return 1
+        log_error "Cannot clear deploy_pending for component '$comp': a service_name, target1 or target2 argument is required (none specified)."
+        return 4
     fi
     sudo python3 -c "$_MANIFEST_PY_HELPERS"'
 mp, comp, user, svc_name, t1, t2 = sys.argv[1:7]
@@ -4394,6 +4473,8 @@ else:
 }
 
 rollback_component() {
+    # Contract: empty/omitted $1 means "all" (legacy callers rely on
+    # it); do not tighten '' to a usage error without migrating them.
     local target_comp="${1:-all}"
     log_section "Rolling Back / Uninstalling [$target_comp]"
 

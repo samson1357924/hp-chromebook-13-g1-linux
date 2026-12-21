@@ -6,7 +6,15 @@ set -eu
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 sandbox="$(mktemp -d)"
 holder=""
+rollback_bg=""
+stretch_release=""
+fresh_a=""
+fresh_b=""
 cleanup() {
+    [ -z "$stretch_release" ] || : >> "$stretch_release" 2> /dev/null || true
+    [ -z "$rollback_bg" ] || kill "$rollback_bg" 2> /dev/null || true
+    [ -z "$fresh_a" ] || kill "$fresh_a" 2> /dev/null || true
+    [ -z "$fresh_b" ] || kill "$fresh_b" 2> /dev/null || true
     [ -z "$holder" ] || kill "$holder" 2> /dev/null || true
     rm -rf "$sandbox"
 }
@@ -24,6 +32,41 @@ fail() {
     printf 'FAIL: %s\n' "$*" >&2
     exit 1
 }
+# Static regression assert for the graphics standalone heredocs: their
+# unquoted <<PYEOF bodies (minus the intentional lock expansion line)
+# and the _GRAPHICS_MANIFEST_LOCK_PY body itself must contain no '$'
+# or '`', or the shell would expand/substitute them before Python runs.
+python3 - "$root/scripts/fix-graphics.sh" << 'PY' || fail 'graphics heredoc bodies contain $ or backtick'
+import sys
+
+lines = open(sys.argv[1]).read().splitlines()
+lock_bodies = []
+writer_bodies = []
+i = 0
+while i < len(lines):
+    if "_GRAPHICS_MANIFEST_LOCK_PY" in lines[i] and "<< 'PY'" in lines[i]:
+        body = []
+        i += 1
+        while i < len(lines) and lines[i] != "PY":
+            body.append(lines[i])
+            i += 1
+        lock_bodies.append("\n".join(body))
+    elif "<< PYEOF" in lines[i]:
+        body = []
+        i += 1
+        while i < len(lines) and lines[i] != "PYEOF":
+            body.append(lines[i])
+            i += 1
+        if any("${_GRAPHICS_MANIFEST_LOCK_PY}" in line for line in body):
+            kept = [line for line in body if "${_GRAPHICS_MANIFEST_LOCK_PY}" not in line]
+            writer_bodies.append("\n".join(kept))
+    i += 1
+assert len(lock_bodies) == 1, lock_bodies
+assert len(writer_bodies) == 3, len(writer_bodies)
+for body in lock_bodies + writer_bodies:
+    assert "$" not in body, body
+    assert "`" not in body, body
+PY
 lock_parent() {
     rm -f "$sandbox/ready" "$sandbox/release"
     python3 - "$CROS_ENABLEMENT_MANIFEST_DIR" "$sandbox" << 'PY' &
@@ -143,4 +186,143 @@ wait "$service_pid" || fail 'service commit failed after rollback'
 wait "$group_pid" || fail 'group commit failed after rollback'
 manifest_service_record_state demo.service audio || fail 'lost service baseline'
 manifest_group_recorded demo testing audio || fail 'lost group baseline'
+# Deterministic rollback-holder contention: a PATH-stubbed systemctl
+# blocks rollback's first service call (disable, under the manifest
+# lock) until released, so both writers below must time out against a
+# lock held by a real rollback -- no sleep-based synchronisation. The
+# service record is legacy false/false, so stop succeeds right after
+# release and the was_existing=false file record is removed afterwards.
+# PermissionError -> sudo-retry rc3 is skipped: this harness's sudo
+# stub only execs its arguments, so a credential-dropping denial
+# cannot be simulated portably (a chmod-based denial is uid-dependent).
+mkdir -p "$sandbox/bin"
+stretch_ready="$sandbox/stretch-ready"
+stretch_release="$sandbox/stretch-release"
+export CROS_STRETCH_READY="$stretch_ready" CROS_STRETCH_RELEASE="$stretch_release"
+rm -f "$stretch_ready" "$stretch_release"
+cat > "$sandbox/bin/systemctl" << 'EOS'
+#!/bin/sh
+: > "$CROS_STRETCH_READY"
+count=0
+while [ ! -e "$CROS_STRETCH_RELEASE" ] && [ "$count" -lt 3000 ]; do
+    sleep .01
+    count=$((count + 1))
+done
+exit 0
+EOS
+chmod +x "$sandbox/bin/systemctl"
+# Extract only the standalone upsert writer (plus its path helpers and
+# the shared lock body) from fix-graphics.sh: sourcing the script
+# itself would run its installer main path.
+python3 - "$root/scripts/fix-graphics.sh" "$sandbox/graphics-writers.sh" << 'PY' || fail 'could not extract graphics standalone writer'
+import sys
+
+lines = open(sys.argv[1]).read().splitlines()
+
+def grab_function(name):
+    header = name + "() {"
+    for i, line in enumerate(lines):
+        if line == header:
+            block = [line]
+            for follow in lines[i + 1:]:
+                block.append(follow)
+                if follow == "}":
+                    return block
+            break
+    sys.exit("missing function " + name)
+
+def grab_lock():
+    for i, line in enumerate(lines):
+        if "_GRAPHICS_MANIFEST_LOCK_PY" in line and "<< 'PY'" in line:
+            block = [line]
+            for follow in lines[i + 1:]:
+                block.append(follow)
+                if follow == "PY":
+                    return block
+            break
+    sys.exit("missing graphics lock block")
+
+blocks = [
+    grab_function("graphics_manifest_file"),
+    grab_function("graphics_path_absent"),
+    grab_lock(),
+    grab_function("graphics_upsert_service_record"),
+]
+with open(sys.argv[2], "w") as f:
+    for block in blocks:
+        f.write("\n".join(block) + "\n")
+PY
+stretch_target="$sandbox/stretch-rollback.conf"
+printf 'custom\n' > "$stretch_target"
+manifest_add_entry "$stretch_target" keyboard 0 '' 0 > /dev/null 2>&1 || fail 'stretch setup file record failed'
+python3 - "$MANIFEST_FILE" << 'PY' || fail 'stretch setup service record failed'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+data["services"].append({
+    "name": "demo.service",
+    "component": "keyboard",
+    "was_enabled": False,
+    "was_active": False,
+})
+with open(sys.argv[1], "w") as f:
+    json.dump(data, f, indent=2)
+PY
+(
+    export PATH="$sandbox/bin:$PATH"
+    rollback_component keyboard > "$sandbox/stretch-rollback.out" 2>&1
+) &
+rollback_bg=$!
+for _ in {1..1000}; do
+    [ ! -e "$stretch_ready" ] || break
+    kill -0 "$rollback_bg" 2> /dev/null || fail 'stretch rollback exited before systemctl stub ready'
+    sleep .01
+done
+[ -e "$stretch_ready" ] || fail 'stretch rollback did not reach systemctl stub'
+cp "$MANIFEST_FILE" "$sandbox/stretch-before"
+rc=0
+manifest_add_entry "$sandbox/stretch-timeout" audio 0 '' 0 > "$sandbox/stretch-lib.out" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail 'lib writer succeeded against rollback-held lock'
+grep -Fq "Error: timed out waiting for manifest lock on $MANIFEST_FILE" "$sandbox/stretch-lib.out" || fail 'lib writer did not report manifest lock timeout'
+rc=0
+(
+    # shellcheck source=/dev/null
+    source "$sandbox/graphics-writers.sh"
+    graphics_upsert_service_record 0 0
+) > "$sandbox/stretch-graphics.out" 2>&1 || rc=$?
+[ "$rc" -ne 0 ] || fail 'graphics standalone writer succeeded against rollback-held lock'
+grep -Fq "Error: timed out waiting for manifest lock on $MANIFEST_FILE" "$sandbox/stretch-graphics.out" || fail 'graphics standalone writer did not report manifest lock timeout'
+cmp -s "$sandbox/stretch-before" "$MANIFEST_FILE" || fail 'writers under contention modified manifest'
+[ -e "$stretch_target" ] || fail 'rollback touched target before releasing stub'
+: > "$stretch_release"
+wait "$rollback_bg" || fail 'stretch rollback failed after release'
+rollback_bg=""
+[ ! -e "$stretch_target" ] || fail 'post-rollback stretch target still exists'
+python3 - "$MANIFEST_FILE" "$stretch_target" << 'PY' || fail 'post-rollback stretch records remain'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+assert not any(isinstance(r, dict) and r.get("target") == sys.argv[2] for r in data.get("records", []))
+assert not any(
+    isinstance(s, dict) and s.get("name") == "demo.service" and s.get("component") == "keyboard"
+    for s in data.get("services", []))
+PY
+# Fresh-parent race: with the manifest directory gone, two first
+# writers race to create it (mkdir -p before locking) and both merge.
+rm -rf "$CROS_ENABLEMENT_MANIFEST_DIR"
+(manifest_add_entry "$sandbox/fresh-a" audio 0 '' 0 > "$sandbox/fresh-a.out" 2>&1) &
+fresh_a=$!
+(manifest_add_entry "$sandbox/fresh-b" graphics 0 '' 0 > "$sandbox/fresh-b.out" 2>&1) &
+fresh_b=$!
+wait "$fresh_a" || fail 'fresh-parent first writer failed'
+fresh_a=""
+wait "$fresh_b" || fail 'fresh-parent second writer failed'
+fresh_b=""
+python3 - "$MANIFEST_FILE" "$sandbox/fresh-a" "$sandbox/fresh-b" << 'PY' || fail 'fresh-parent writers lost a record'
+import json, sys
+with open(sys.argv[1]) as f:
+    records = json.load(f)["records"]
+targets = {r["target"] for r in records if isinstance(r, dict)}
+assert sys.argv[2] in targets and sys.argv[3] in targets, targets
+PY
 printf 'manifest lock tests passed\n'
