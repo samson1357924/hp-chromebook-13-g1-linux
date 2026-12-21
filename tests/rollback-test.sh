@@ -20247,9 +20247,15 @@ test_backup_scope_boundaries() {
     assert_contains "No removed flag change" "$(cat "$sandbox/scope.out")" "preview flags an absent owner as a no-op"
 }
 
-# Restore a directory baseline over a changed destination type. Never follow
-# a destination symlink or remove unrelated rollback-looking entries.
-test_restore_directory_over_other_types() {
+# A directory baseline over a non-directory destination is a deliberate
+# conflict (the pre-exchange os.replace contract): rollback fails, keeps
+# the record and leaves the destination untouched, so removing the
+# conflicting entry and retrying restores the directory. Exchanging here
+# would delete the displaced entry during stage cleanup and consume the
+# record, breaking consumers that defer work until rollback succeeds
+# (audio's deferred ALSA restore). Never follow a destination symlink or
+# remove unrelated rollback-looking entries while refusing.
+test_restore_directory_over_other_types_conflict() {
     local sandbox target rc kind
     for kind in file symlink; do
         make_sandbox sandbox
@@ -20270,16 +20276,42 @@ test_restore_directory_over_other_types() {
         fi
         mkdir -p "$sandbox/etc/.rollback-unrelated"
         printf 'unrelated\n' > "$sandbox/etc/.rollback-unrelated/keep"
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            export DRY_RUN=1
+            source "$1/lib/backup.sh"
+            rollback_component demo
+        ')"
+        assert_eq "0" "$rc" "directory-over-$kind preview succeeds (rc=0)"
+        assert_contains 'would fail: a directory backup cannot replace' "$(cat "$sandbox/out.txt")" "directory-over-$kind preview predicts conflict failure"
+        assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "directory-over-$kind preview leaves manifest unchanged"
         rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
             source "$1/lib/backup.sh"
             rollback_component demo
         ')"
-        assert_eq "0" "$rc" "directory restore over $kind succeeds"
-        if [ -d "$target" ] && [ ! -L "$target" ]; then ok; else fail "directory restore over $kind produces real directory"; fi
+        assert_eq "1" "$rc" "directory restore over $kind fails as a conflict"
+        assert_contains 'directory backup cannot replace non-directory entry' "$(cat "$sandbox/out.txt")" "directory-over-$kind failure names the conflict"
+        if [ "$kind" = file ]; then
+            assert_eq 'changed type' "$(cat "$target")" "directory-over-file preserves the conflicting file"
+        else
+            if [ -L "$target" ]; then ok; else fail "directory-over-symlink preserves the conflicting link"; fi
+            assert_eq "$sandbox/outside" "$(readlink "$target" 2> /dev/null || true)" "directory-over-symlink preserves the conflicting link target"
+        fi
+        assert_eq 'referent' "$(cat "$sandbox/outside/keep")" "directory-over-$kind preserves symlink referent"
+        assert_eq 'unrelated' "$(cat "$sandbox/etc/.rollback-unrelated/keep")" "directory-over-$kind preserves unrelated orphan"
+        assert_eq "1" "$(manifest_record_count "$sandbox")" "directory restore over $kind keeps the record for retry"
+        assert_eq "0" "$(find "$sandbox/etc" -maxdepth 1 -name '.rollback-*' ! -name '.rollback-unrelated' | wc -l | tr -d ' ')" "directory-over-$kind conflict leaves no restore stage behind"
+        rm "$target"
+        rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
+            source "$1/lib/backup.sh"
+            rollback_component demo
+        ')"
+        assert_eq "0" "$rc" "directory restore over $kind succeeds after conflict removal"
+        if [ -d "$target" ] && [ ! -L "$target" ]; then ok; else fail "directory restore over $kind produces real directory after retry"; fi
         assert_eq 'original' "$(cat "$target/nested/data" 2> /dev/null)" "directory restore over $kind restores contents"
-        assert_eq 'referent' "$(cat "$sandbox/outside/keep")" "directory restore over $kind preserves symlink referent"
-        assert_eq 'unrelated' "$(cat "$sandbox/etc/.rollback-unrelated/keep")" "directory restore over $kind preserves unrelated orphan"
-        assert_eq "0" "$(manifest_record_count "$sandbox")" "directory restore over $kind removes record"
+        assert_eq 'referent' "$(cat "$sandbox/outside/keep")" "retry over $kind preserves symlink referent"
+        assert_eq 'unrelated' "$(cat "$sandbox/etc/.rollback-unrelated/keep")" "retry over $kind preserves unrelated orphan"
+        assert_eq "0" "$(manifest_record_count "$sandbox")" "directory restore over $kind removes record after retry"
     done
 }
 
@@ -20839,7 +20871,7 @@ run_test test_restore_exchange_cleanup_failure
 run_test test_restore_directory_killed_after_exchange
 run_test test_restore_parent_swap_at_rename
 run_test test_restore_directory_killed_build_retry
-run_test test_restore_directory_over_other_types
+run_test test_restore_directory_over_other_types_conflict
 run_test test_backup_scope_boundaries
 run_test test_restore_existing
 run_test test_remove_new_file

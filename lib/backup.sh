@@ -4927,7 +4927,9 @@ for rec_index, rec in enumerate(records):
             print(f"Dry-run rollback preview: record {target} would be REMOVED (created by install) and its record dropped; a removal failure would keep the record and fail the rollback.")
         else:
             backup = preview_find_backup(rec, target)
-            if backup:
+            if backup and os.path.isdir(backup) and not os.path.islink(backup) and not (os.path.isdir(target) and not os.path.islink(target)):
+                print(f"Dry-run rollback preview: record {target} would fail: a directory backup cannot replace the existing non-directory entry; the record would be kept and the rollback would fail (partial rollback).")
+            elif backup:
                 print(f"Dry-run rollback preview: record {target} would be RESTORED from {backup} and its record dropped; a restore failure would keep the record and fail the rollback.")
             else:
                 print(f"Dry-run rollback preview: record {target} would fail: it existed before install and no usable backup was found; the record would be kept and the rollback would fail (partial rollback).")
@@ -5752,7 +5754,9 @@ def _recover_restore_builds(pfd, prefix):
 
 def _exchange_restore_entry(dfd, pfd, leaf):
     # Linux RENAME_EXCHANGE handles nonempty directories and mixed types
-    # atomically. Failure must never fall back to a two-rename gap.
+    # atomically. Failure must never fall back to a two-rename gap. The
+    # caller gates the one mixed case that must stay a conflict: a
+    # directory entry over an existing non-directory target.
     import ctypes
     rename = ctypes.CDLL(None, use_errno=True).renameat2
     rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -6066,6 +6070,20 @@ def restore_backup(original_backup, target, rec_user=None, expected_prefixes=Non
             except FileNotFoundError:
                 old = None
             new = os.stat("entry", dir_fd=dfd, follow_symlinks=False)
+            if old is not None and stat.S_ISDIR(new.st_mode) and not stat.S_ISDIR(old.st_mode):
+                # Deliberate conflict (pre-exchange contract): a directory
+                # backup cannot replace an existing non-directory entry.
+                # Exchanging here would publish the directory, delete the
+                # displaced file/symlink in stage cleanup and consume the
+                # record, breaking retry-after-removing-the-conflict
+                # semantics that rollback consumers (e.g. the audio
+                # deferred ALSA restore) rely on. Fail before any swap: the
+                # finally cleanup discards the built entry, the target stays
+                # untouched and the caller keeps the record for retry once
+                # the conflicting entry is removed. Directory-over-directory
+                # and file/symlink-over-directory remain exchangeable, as
+                # they were under the previous rename-aside swap.
+                raise RuntimeError(f"directory backup cannot replace non-directory entry {target}; remove the conflicting entry and re-run rollback to restore it")
             if old and (stat.S_ISDIR(old.st_mode) or stat.S_ISDIR(new.st_mode)):
                 disposable = False
                 try:

@@ -49,7 +49,12 @@ existing entry is a directory, it requires Linux `renameat2` with
 `RENAME_EXCHANGE` support in the C library, kernel, and target filesystem. If
 exchange is unavailable or fails, rollback reports an error and retains the
 manifest record for retry. Inspect the destination and restore manually if
-necessary.
+necessary. One combination is deliberately not exchanged: a directory
+backup over an existing non-directory entry (a regular file, symlink, or
+other non-directory entry) is reported as a conflict, the entry is left
+untouched and the record is kept. Remove the conflicting entry and re-run
+the uninstall to restore the directory; exchanging instead would delete
+the displaced entry and consume the record that the retry depends on.
 
 An interrupted system restore can leave `.rollback-*` directories in the
 restored target's parent. On retry, rollback removes only safely identifiable,

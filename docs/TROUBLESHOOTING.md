@@ -15,7 +15,10 @@ A corrupt manifest prevents reliable automatic rollback. Deleting it discards
 recorded rollback coverage. Backups remain under the configured backup directory
 (default `/var/backups/cros-enablement/<timestamp><target>`). Restore a trusted
 manifest or verify records and backups for manual recovery. When a system restore replaces an existing entry and either side is a directory,
-it requires `renameat2` / `RENAME_EXCHANGE` support. Interrupted restores can
+it requires `renameat2` / `RENAME_EXCHANGE` support — except a directory
+backup over an existing non-directory entry, which is a reported conflict
+that keeps the entry and its manifest record until the conflicting entry
+is removed and the uninstall is re-run. Interrupted restores can
 leave ambiguous `.rollback-*` stages containing displaced data. Inspect them
 before removal. Automatic recovery sweep of interrupted marked builds only runs
 under a trusted parent owned by the restoring user without group or world write
