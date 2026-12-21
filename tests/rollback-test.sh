@@ -5322,6 +5322,35 @@ EOF
     assert_file_unchanged "$manifest" "$sandbox/manifest.before" "contradiction refusal preserves the manifest"
 }
 
+# Shared owners are visible, but contradictory ownership is labeled as
+# untrusted and invalid lists never produce a partial listing.
+test_list_shared_owners() {
+    local sandbox rc out bad
+    make_sandbox sandbox
+    mkdir -p "$sandbox/backups" "$sandbox/manifest"
+    cat > "$sandbox/manifest/install-manifest.json" << 'JSON'
+{"records":[{"target":"/legacy","component":"audio"},{"target":"/empty","component":"power","components":[]},{"target":"/shared","component":"audio","components":["audio","power","odd\nname","a\"b","\\","\\n","a,b","\u001b","\u202e"]},{"target":"/mismatch","component":"graphics","components":["audio","power"]}],"services":[],"groups":[]}
+JSON
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+    rc=0
+    run_list "$sandbox" || rc=$?
+    assert_eq '0' "$rc" 'list shared owners succeeds'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before.json" 'successful list leaves the manifest unchanged'
+    assert_eq '  [1] Component: audio | Target: /legacy | Installed: -' "$(sed -n '/^  \[1\] /p' "$sandbox/list.out")" 'legacy record line has no Owners suffix'
+    assert_eq '  [2] Component: power | Target: /empty | Installed: -' "$(sed -n '/^  \[2\] /p' "$sandbox/list.out")" 'empty owner list line has no Owners suffix'
+    assert_eq '  [3] Component: audio | Target: /shared | Installed: - | Owners: ["audio", "power", "odd\nname", "a\"b", "\\", "\\n", "a,b", "\x1b", "\u202e"]' "$(sed -n '/^  \[3\] /p' "$sandbox/list.out")" 'all owners are safely escaped'
+    assert_eq '  [4] Component: graphics | Target: /mismatch | Installed: - | Owners (untrusted: first owner differs from component): ["audio", "power"]' "$(sed -n '/^  \[4\] /p' "$sandbox/list.out")" 'mismatch is explicitly untrusted'
+    for bad in 'null' '"audio"' '["audio", ""]' '["audio", 1]'; do
+        printf '{"records":[{"target":"/ok","component":"audio"},{"target":"/bad","component":"audio","components":%s}]}' "$bad" > "$sandbox/manifest/install-manifest.json"
+        cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
+        rc=0
+        run_list "$sandbox" || rc=$?
+        assert_corrupt_list_result "$sandbox" "$rc" "$sandbox/before.json" 'components must be a list of non-empty strings'
+    done
+    out="$(bash "$REPO_ROOT/scripts/backup-restore.sh" --help)"
+    assert_contains '(audio, ec, graphics, keyboard, power, all)' "$out" 'rollback help lists supported components'
+}
+
 # ---------------------------------------------------------------------------
 # 61. backup-restore.sh --list shows every record of a populated manifest
 # ---------------------------------------------------------------------------
@@ -20339,6 +20368,7 @@ run_test test_baseline_consumers
 run_test test_baseline_canonical_cross_and_writer_guards
 run_test test_rollback_baseline_parent_dir_transition
 run_test test_rollback_baseline_parent_transition_writefault
+run_test test_list_shared_owners
 run_test test_list_populated
 run_test test_list_empty
 run_test test_list_no_manifest
