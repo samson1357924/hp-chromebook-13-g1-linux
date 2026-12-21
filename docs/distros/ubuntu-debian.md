@@ -21,25 +21,37 @@ chmod +x setup.sh
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential meson ninja-build pkg-config \
-                    libglib2.0-dev libgusb-dev libpixman-1-dev \
-                    libgudev-1.0-dev libudev-dev libjson-glib-dev \
-                    libgirepository1.0-dev gobject-introspection \
-                    fprintd libpam-fprintd linux-firmware \
-                    pipewire wireplumber alsa-ucm-conf
+sudo apt install -y pipewire wireplumber alsa-ucm-conf alsa-utils python3
+
+# Run only the line for your distro:
+# Ubuntu / Linux Mint / Pop!_OS only
+sudo apt install -y linux-firmware
+
+# Debian 13 (Trixie) only — requires the non-free-firmware component
+sudo apt install -y firmware-intel-sound
+
+# Debian 12 (Bookworm): the base version lacks AVS firmware, so install
+# the bookworm-backports version with a compatible kernel, then verify
+# that intel/avs/skl/ is present
+sudo apt install -y -t bookworm-backports firmware-intel-sound
 ```
 
 > [!NOTE]
 > Chell (HP Chromebook 13 G1) uses Intel AVS (`snd_soc_avs`), not SOF.
-> Audio firmware is `/lib/firmware/intel/avs/` from `linux-firmware`;
-> do not install `firmware-sof-signed` for audio.
+> On Ubuntu, Linux Mint and Pop!_OS, audio firmware is `/lib/firmware/intel/avs/` from `linux-firmware`;
+> on Debian it is from `firmware-intel-sound`; do not install `firmware-sof-signed` for audio.
+> Debian 12 (Bookworm) base does not ship AVS firmware in that package: use the
+> bookworm-backports version with a compatible kernel, then verify `intel/avs/skl/` is present.
+> If `apt` reports that `firmware-intel-sound` cannot be located, first enable the
+> `non-free-firmware` component (Debian 12+) and, on Debian 12, the
+> `bookworm-backports` suite in your APT sources, then re-run `sudo apt update` and the install command.
 
 ### (2) Deploy Audio UCM Configuration
 
 ```bash
-sudo ./audio/install-audio.sh --install
+sudo bash ./audio/install-audio.sh --install
 # Verifies AVS modules/firmware, UCM fallbacks + PCM indices (,1/,2 -> ,0), mixer unmute, WirePlumber priority.
-./audio/diagnose-audio.sh
+bash ./audio/diagnose-audio.sh
 ```
 
 ### (3) Deploy Keyboard Top-Row Mapping
@@ -48,29 +60,4 @@ sudo ./audio/install-audio.sh --install
 sudo cp keyboard/90-chromebook-keyboard.hwdb /etc/udev/hwdb.d/
 sudo systemd-hwdb update
 sudo udevadm trigger --subsystem-match=input
-```
-
-### (4) Compile and Install the Fingerprint Driver
-
-```bash
-# Set up udev permissions
-sudo cp fingerprint/60-cros-fp.rules /etc/udev/rules.d/
-sudo usermod -aG plugdev "$USER"
-sudo udevadm control --reload-rules && sudo udevadm trigger
-
-# Run the automated install script to compile and install
-./fingerprint/install-fingerprint.sh
-```
-
-> [!IMPORTANT]
-> Do **not** run `pam-auth-update --enable fprintd`. That profile injects
-> `pam_fprintd` into `common-auth`, which `gdm-password` includes — on
-> unlock GDM forks the `gdm-password` and `gdm-fingerprint` workers
-> concurrently and both try to Claim the single fprintd device, so the lock
-> screen shows no fingerprint prompt (GNOME/gdm#1071). The installer keeps
-> fingerprint **only in `/etc/pam.d/sudo`**; if you already enabled it in
-> `common-auth`, remove it:
-
-```bash
-sudo pam-auth-update --remove fprintd
 ```

@@ -16,7 +16,7 @@ show_help() {
     echo ""
     echo "Options:"
     echo "  --list, -l          List all manifest records and backups (default)"
-    echo "  --rollback [COMP]   Rollback a specific component (audio, fingerprint, keyboard, all)"
+    echo "  --rollback [COMP]   Rollback a specific component (audio, ec, graphics, keyboard, power, all)"
     echo "  --help, -h          Show this help message"
 }
 
@@ -67,6 +67,9 @@ for rec in records:
     if not isinstance(rec.get("component"), str) or not isinstance(rec.get("target"), str) or ("installed_at" in rec and not isinstance(rec.get("installed_at"), str)):
         print(f"Error: manifest {manifest_path} is corrupt: a record is corrupt: component/target/installed_at must be strings", file=sys.stderr)
         sys.exit(1)
+    if "components" in rec and (not isinstance(rec["components"], list) or any(not isinstance(owner, str) or not owner for owner in rec["components"])):
+        print(f"Error: manifest {manifest_path} is corrupt: components must be a list of non-empty strings", file=sys.stderr)
+        sys.exit(1)
 # Escape backslash first so literal "\n" text is distinguishable from an
 # actual newline. Beyond C0/DEL above, o>=128 categories: Cc=C1 controls,
 # Cf=format/bidi controls, Zl/Zp=line/paragraph separators, Cs=surrogates.
@@ -97,7 +100,14 @@ def field(value):
 try:
     lines = ["Total installed entries: %s" % len(records)]
     for i, rec in enumerate(records, 1):
-        lines.append("  [%d] Component: %s | Target: %s | Installed: %s" % (i, field(rec.get("component")), field(rec.get("target")), field(rec.get("installed_at"))))
+        line = "  [%d] Component: %s | Target: %s | Installed: %s" % (i, field(rec.get("component")), field(rec.get("target")), field(rec.get("installed_at")))
+        owners = rec.get("components", [])
+        if owners:
+            # Quote each escaped string so separators inside names are unambiguous.
+            rendered = ", ".join("\"" + field(owner).replace("\"", "\\\"") + "\"" for owner in owners)
+            label = "Owners" if owners[0] == rec["component"] else "Owners (untrusted: first owner differs from component)"
+            line += " | %s: [%s]" % (label, rendered)
+        lines.append(line)
     payload = ("\n".join(lines) + "\n").encode(getattr(sys.stdout, "encoding", None) or "utf-8", errors="backslashreplace")
 except Exception as e:
     print(f"Error: could not render manifest {manifest_path}: {e}", file=sys.stderr)
