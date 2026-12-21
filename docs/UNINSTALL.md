@@ -18,12 +18,13 @@ Before uninstalling, inspect what is recorded:
 bash ./scripts/backup-restore.sh --list
 ```
 
-`--list` prints the full `components` owner list when present, alongside the
+`--list` prints the full `components` owner list when non-empty, alongside the
 legacy `component`; records with `components` absent or `[]` remain listable and use the legacy
 `component` as the sole owner. A list whose first owner differs from `component` is labeled
 untrusted because the legacy field controls rollback attribution. A malformed
 `components` value (not a list of non-empty strings) makes `--list` fail with
-no partial listing. See [Shared Files, Upgrades, and
+no partial listing. The `--list` output is a human-readable diagnostic, not a
+machine-readable format; the manifest JSON is authoritative. See [Shared Files, Upgrades, and
 Downgrades](#shared-files-upgrades-and-downgrades) for details.
 
 Run uninstall as your normal user (the scripts use `sudo` internally) or
@@ -358,7 +359,7 @@ before install. This is order-independent, and the full
 the modprobe conf). To see all owners, inspect the `components` list of the
 target's record in the manifest file;
 `bash ./scripts/backup-restore.sh --list` prints the full `components` owner
-list when present. A first-owner mismatch is labeled untrusted; malformed list
+list when non-empty. A first-owner mismatch is labeled untrusted; malformed list
 shape aborts the listing without partial output.
 
 The baseline restored by the last owner is the record's recorded backup
@@ -371,7 +372,7 @@ first-install original.
 `scripts/backup-restore.sh` is the lower-level manifest tool:
 `bash ./scripts/backup-restore.sh --list` lists records and backups, and
 `bash ./scripts/backup-restore.sh --rollback [COMP]` rolls back one component
-(`all` when omitted). As noted above, `--list` shows the `components` owner list when present;
+(`all` when omitted). As noted above, `--list` shows the `components` owner list when non-empty;
 records with `components` absent or `[]` remain listable with the legacy
 `component` as the sole owner. A
 first-owner mismatch is labeled untrusted, while malformed list shape aborts

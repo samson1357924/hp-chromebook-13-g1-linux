@@ -18,7 +18,7 @@ manifest 中供重試，且 rollback 會以非零狀態結束，因此若服務�
 bash ./scripts/backup-restore.sh --list
 ```
 
-`--list` 若有 `components` 欄位，會列出完整擁有者清單及舊版 `component`；`components` 未提供或為 `[]` 的舊版記錄仍可列出，並以舊版 `component` 作為唯一擁有者。首位擁有者與 `component` 不同時會標示為不可信，因 rollback 歸屬依據舊版欄位。`components` 若不是由非空字串組成的清單，`--list` 會失敗且不輸出部分結果。共享檔案詳見下方「共享檔案、升級與降級」。
+`--list` 在 `components` 非空時，會列出完整擁有者清單及舊版 `component`；`components` 未提供或為 `[]` 的舊版記錄仍可列出，並以舊版 `component` 作為唯一擁有者。首位擁有者與 `component` 不同時會標示為不可信，因 rollback 歸屬依據舊版欄位。`components` 若不是由非空字串組成的清單，`--list` 會失敗且不輸出部分結果。`--list` 的輸出是供人閱讀的診斷資訊，不是機器可讀格式；以 manifest JSON 為準。共享檔案詳見下方「共享檔案、升級與降級」。
 
 請以一般使用者執行解除安裝（腳本內部會使用 `sudo`），或從與安裝時相同
 的帳號執行 `sudo bash setup.sh --uninstall`。腳本透過 `get_real_user()`
@@ -288,7 +288,7 @@ UKI（Type #2 條目）的命令列內建於 `.efi` 映像：不要手動編輯�
 結果與順序無關，全自動 `bash ./setup.sh --uninstall` 也只會還原／移除每個共享檔案
 一次（其順序先解除 power 再解除 graphics，因此 graphics 為 modprobe conf 的最後
 擁有者）。要查看全部擁有者，請檢查 manifest 檔案中該目標記錄的 `components`
-清單；`bash ./scripts/backup-restore.sh --list` 若有 `components` 欄位，會列出完整擁有者。首位擁有者與舊版 `component` 不同時會標示為不可信；清單格式錯誤時會中止且不輸出部分結果。
+清單；`bash ./scripts/backup-restore.sh --list` 在 `components` 非空時，會列出完整擁有者。首位擁有者與舊版 `component` 不同時會標示為不可信；清單格式錯誤時會中止且不輸出部分結果。
 
 最後擁有者還原的基線是該筆記錄所記錄的備份（最初為首次安裝備份），但
 force-refresh 重新建立基線會取代已記錄的基線（例如音訊安裝器在套件升級或檔案
@@ -298,7 +298,7 @@ force-refresh 重新建立基線會取代已記錄的基線（例如音訊安裝
 `scripts/backup-restore.sh` 是較低階的 manifest 工具：
 `bash ./scripts/backup-restore.sh --list` 列出記錄與備份，
 `bash ./scripts/backup-restore.sh --rollback [COMP]` 還原單一元件
-（省略時為 `all`）。如上所述，`--list` 會顯示 `components` 擁有者清單（若存在）；`components` 未提供或為 `[]` 的舊版記錄仍可列出，並以舊版 `component` 作為唯一擁有者。首位擁有者不符時會標示為不可信；清單格式錯誤時會中止且不輸出部分結果。
+（省略時為 `all`）。如上所述，`--list` 在 `components` 非空時，會顯示 `components` 擁有者清單；`components` 未提供或為 `[]` 的舊版記錄仍可列出，並以舊版 `component` 作為唯一擁有者。首位擁有者不符時會標示為不可信；清單格式錯誤時會中止且不輸出部分結果。
 
 **重複或損壞的記錄不會自動合併**：同一目標出現兩筆有效記錄屬於損壞狀態。
 目標查詢、驗證與寫入器會拒絕同一目標的重複記錄；

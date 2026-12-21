@@ -5329,16 +5329,17 @@ test_list_shared_owners() {
     make_sandbox sandbox
     mkdir -p "$sandbox/backups" "$sandbox/manifest"
     cat > "$sandbox/manifest/install-manifest.json" << 'JSON'
-{"records":[{"target":"/legacy","component":"audio"},{"target":"/empty","component":"power","components":[]},{"target":"/shared","component":"audio","components":["audio","power","odd\nname"]},{"target":"/mismatch","component":"graphics","components":["audio","power"]}],"services":[],"groups":[]}
+{"records":[{"target":"/legacy","component":"audio"},{"target":"/empty","component":"power","components":[]},{"target":"/shared","component":"audio","components":["audio","power","odd\nname","a\"b","\\","\\n","a,b","\u001b","\u202e"]},{"target":"/mismatch","component":"graphics","components":["audio","power"]}],"services":[],"groups":[]}
 JSON
+    cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
     rc=0
     run_list "$sandbox" || rc=$?
     assert_eq '0' "$rc" 'list shared owners succeeds'
-    out="$(cat "$sandbox/list.out")"
-    assert_contains '[1] Component: audio | Target: /legacy | Installed: -' "$out" 'legacy owner shown'
-    assert_contains '[2] Component: power | Target: /empty | Installed: -' "$out" 'empty owner list uses legacy owner'
-    assert_contains 'Owners: ["audio", "power", "odd\nname"]' "$out" 'all owners are safely escaped'
-    assert_contains 'Owners (untrusted: first owner differs from component): ["audio", "power"]' "$out" 'mismatch is explicitly untrusted'
+    assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/before.json" 'successful list leaves the manifest unchanged'
+    assert_eq '  [1] Component: audio | Target: /legacy | Installed: -' "$(sed -n '/^  \[1\] /p' "$sandbox/list.out")" 'legacy record line has no Owners suffix'
+    assert_eq '  [2] Component: power | Target: /empty | Installed: -' "$(sed -n '/^  \[2\] /p' "$sandbox/list.out")" 'empty owner list line has no Owners suffix'
+    assert_eq '  [3] Component: audio | Target: /shared | Installed: - | Owners: ["audio", "power", "odd\nname", "a\"b", "\\", "\\n", "a,b", "\x1b", "\u202e"]' "$(sed -n '/^  \[3\] /p' "$sandbox/list.out")" 'all owners are safely escaped'
+    assert_eq '  [4] Component: graphics | Target: /mismatch | Installed: - | Owners (untrusted: first owner differs from component): ["audio", "power"]' "$(sed -n '/^  \[4\] /p' "$sandbox/list.out")" 'mismatch is explicitly untrusted'
     for bad in 'null' '"audio"' '["audio", ""]' '["audio", 1]'; do
         printf '{"records":[{"target":"/ok","component":"audio"},{"target":"/bad","component":"audio","components":%s}]}' "$bad" > "$sandbox/manifest/install-manifest.json"
         cp "$sandbox/manifest/install-manifest.json" "$sandbox/before.json"
