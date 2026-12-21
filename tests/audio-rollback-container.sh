@@ -1549,7 +1549,8 @@ test_user_rescope_shared_and_dry() {
     assert_eq "ORIGINAL" "$(cat "$target")" "system-to-user upgrade: upgraded record rolls back under the hatch home"
     assert_eq "0" "$(manifest_record_count "$sandbox")" "system-to-user upgrade: record dropped after rollback"
 
-    #   (b) forced re-scope via manifest_add_entry refresh.
+    #   (b) forced re-scope via manifest_add_entry refresh. was_existing=0
+    #       reproduces the legacy "" seed semantics ("" coerced to False).
     make_test_sandbox
     sandbox="$LAST_TEST_SANDBOX"
     mkdir -p "$sandbox/home/bob" "$sandbox/backups/manual"
@@ -1565,7 +1566,7 @@ EOF
 
     rc="$(run_hatch_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_entry "$2/home/bob/rescope.conf" "audio" "" "" "1" "bob"
+        manifest_add_entry "$2/home/bob/rescope.conf" "audio" "0" "" "1" "bob"
     ')"
     assert_eq "0" "$rc" "force re-scope: force refresh with user=bob on a bob-home target succeeds"
     assert_contains "overwrites existing user scope" "$(cat "$sandbox/out.txt")" "force re-scope: scope overwrite warning reported"
@@ -1589,7 +1590,7 @@ EOF
 
     rc="$(run_hatch_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         source "$1/lib/backup.sh"
-        manifest_add_entry "$2/home/alice/rescope.conf" "audio" "" "" "1" "bob"
+        manifest_add_entry "$2/home/alice/rescope.conf" "audio" "0" "" "1" "bob"
     ')"
     assert_eq "1" "$rc" "force re-scope rejection: force user=bob on an alice-home target fails (rc=1)"
     assert_file_unchanged "$sandbox/manifest/install-manifest.json" "$sandbox/manifest.before" "force re-scope rejection: manifest unchanged after the refused force refresh"
