@@ -446,7 +446,18 @@ fi
 
 # Redirect the installed-library candidate in fixture copies only, keeping
 # the zero-library case independent of EC libraries on the test host.
-sed -i 's|/usr/local/lib/c640-ec|$ROOT_DIR/no-installed-ec|g' "$ISOLATED_BIN"
+sed -i 's|/usr/local/lib/c640-ec|$ROOT_DIR/no-installed-ec|g' "$ISOLATED_BIN" || {
+    echo "FAIL: isolated setup error: sed could not redirect the installed-library candidate in $ISOLATED_BIN" >&2
+    exit 1
+}
+if ! grep -qF '$ROOT_DIR/no-installed-ec' "$ISOLATED_BIN"; then
+    echo "FAIL: isolated setup error: sed replacement not found in $ISOLATED_BIN" >&2
+    exit 1
+fi
+if [ -e "$ISOLATED_ROOT/no-installed-ec" ]; then
+    echo "FAIL: isolated setup error: isolated candidate path already exists: $ISOLATED_ROOT/no-installed-ec" >&2
+    exit 1
+fi
 
 # Copy with a custom logger (defines every log_* plus the loaded guard)
 # but no syscheck/backup: fallback loggers must NOT override it.
@@ -454,7 +465,18 @@ CUSTOM_ROOT="$SANDBOX/custom-logger"
 CUSTOM_BIN="$CUSTOM_ROOT/bin/fix-graphics.sh"
 mkdir -p "$CUSTOM_ROOT/bin" "$CUSTOM_ROOT/lib"
 cp "$GRAPHICS_SCRIPT" "$CUSTOM_BIN"
-sed -i 's|/usr/local/lib/c640-ec|$ROOT_DIR/no-installed-ec|g' "$CUSTOM_BIN"
+sed -i 's|/usr/local/lib/c640-ec|$ROOT_DIR/no-installed-ec|g' "$CUSTOM_BIN" || {
+    echo "FAIL: custom-logger setup error: sed could not redirect the installed-library candidate in $CUSTOM_BIN" >&2
+    exit 1
+}
+if ! grep -qF '$ROOT_DIR/no-installed-ec' "$CUSTOM_BIN"; then
+    echo "FAIL: custom-logger setup error: sed replacement not found in $CUSTOM_BIN" >&2
+    exit 1
+fi
+if [ -e "$CUSTOM_ROOT/no-installed-ec" ]; then
+    echo "FAIL: custom-logger setup error: isolated candidate path already exists: $CUSTOM_ROOT/no-installed-ec" >&2
+    exit 1
+fi
 cat > "$CUSTOM_ROOT/lib/logger.sh" << 'EOF'
 _LIB_LOGGER_SH_LOADED=1
 log_info() { printf 'CUSTOMLOG info: %s\n' "$*" >&2; }
@@ -3750,6 +3772,29 @@ assert_stub_not_contains_re "$UNIT_MV_RE" "12b no unit mv after tee failure"
 assert_stub_not_contains "systemctl daemon-reload" "12b no daemon-reload after tee failure"
 assert_stub_not_contains "systemctl enable chell-cdclk-fix.service" "12b no enable after tee failure"
 
+# 12b2 Modprobe embedded-fallback staging tee fails (default path):
+#     RC2_BIN has no power/ tree, so the embedded options branch runs
+#     (fix-graphics.sh:3101); its staging tee failure must abort before
+#     the success claim and before any GRUB regeneration, with the
+#     initramfs retry marker (written first, :3091) retained.
+reset_install_state
+MODPROBE_FIXTURE_CONF="$SANDBOX/modprobe.d/99-hp-chell-power.conf"
+RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/ /etc/ /usr/" CROS_GRAPHICS_MODPROBE_CONF="$MODPROBE_FIXTURE_CONF" CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN="*tee -- $SANDBOX/modprobe.d/.chell-cdclk.tmp.*" STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" 2>&1)"
+RUN_RC=$?
+assert_run_rc 1 "12b2 modprobe staging tee failure aborts"
+assert_run_contains "Failed to write $MODPROBE_FIXTURE_CONF" "12b2 modprobe tee failure wording"
+assert_run_not_contains "Installed $MODPROBE_FIXTURE_CONF" "12b2 no success after modprobe tee failure"
+assert_stub_contains_re 'tee -- '"$SANDBOX"'/modprobe\.d/\.chell-cdclk\.tmp\.[0-9]+' "12b2 modprobe staging tee attempted"
+assert_stub_contains_re 'rm -f '"$SANDBOX"'/modprobe\.d/\.chell-cdclk\.tmp\.[0-9]+$' "12b2 modprobe staging cleanup after tee failure"
+assert_stub_not_contains_re 'mv -fT '"$SANDBOX"'/modprobe\.d/\.chell-cdclk\.tmp\.[0-9]+ '"$SANDBOX"'/modprobe\.d/99-hp-chell-power\.conf$' "12b2 no modprobe mv after tee failure"
+assert_stub_not_contains "update-grub" "12b2 no GRUB regeneration after modprobe tee failure"
+assert_stub_not_contains "grub-mkconfig" "12b2 no grub-mkconfig after modprobe tee failure"
+if [ -f "$CROS_ENABLEMENT_MANIFEST_DIR/graphics-initramfs-regen.pending" ]; then
+    ok
+else
+    fail "12b2 initramfs pending-regen marker retained after modprobe tee failure"
+fi
+
 # 12c Unit staging chmod fails: cleanup still runs, no mv.
 reset_install_state
 RUN_OUT="$(CROS_ENABLEMENT_ALLOW_UNVERIFIED=1 CROS_DMI_DIR="$DMI_EXACT" MANIFEST_HAS_TARGET_RC=1 STUB_SUDO_FAIL_PATTERN='*chmod 644 /etc/systemd/system/.chell-cdclk.tmp.*' STUB_STATE_DIR="$RC2_STATE_DIR" ROLLBACK_STUB_LOG="$ROLLBACK_STUB_LOG_FILE" PATH="$SANDBOX/stubbin:$PATH" STUB_LOG="$STUB_LOG_FILE" bash "$RC2_BIN" --install-service 2>&1)"
@@ -5595,10 +5640,44 @@ if (
     log_error() { printf '%s\n' "$*" >&2; }
     mkdir -p "$writer_dir"
     printf 'payload\n' | graphics_atomic_write_file "$writer_dir/output" 644
-) && [ "$(cat "$writer_dir/output")" = payload ] && [ ! -e "$SANDBOX/injected" ]; then
+) && [ "$(cat "$writer_dir/output")" = payload ] && [ "$(stat -c %a "$writer_dir/output")" = 644 ] && [ ! -e "$SANDBOX/injected" ]; then
     ok
 else
-    fail "atomic writer preserves special characters in staging path"
+    fail "atomic writer preserves special-character path content or mode"
+fi
+
+# Writer failure: a failing tee (partial staging write) must return
+# nonzero, leave the destination unchanged and sweep the staging file.
+# The sudo shim execs its arguments, so a tee() function intercepts the
+# writer's `sudo tee -- <staging>` call ($2 is the staging path).
+writer_fail_dir="$SANDBOX/writer-failure"
+mkdir -p "$writer_fail_dir"
+printf 'sentinel\n' > "$writer_fail_dir/output"
+# shellcheck source=/dev/null
+if (
+    cd "$SANDBOX"
+    source "$writer_functions"
+    sudo() { "$@"; }
+    tee() {
+        printf 'partial' > "${2}"
+        return 1
+    }
+    log_error() { printf '%s\n' "$*" >&2; }
+    printf 'payload\n' | graphics_atomic_write_file "$writer_fail_dir/output" 644 2> /dev/null
+); then
+    fail "atomic writer returns nonzero when staging tee fails"
+else
+    ok
+fi
+if [ "$(cat "$writer_fail_dir/output")" = sentinel ]; then
+    ok
+else
+    fail "atomic writer tee failure leaves destination unchanged"
+fi
+if [ -z "$(find "$writer_fail_dir" -name '.chell-cdclk.tmp.*' -print -quit)" ]; then
+    ok
+else
+    fail "atomic writer tee failure sweeps staging residue"
 fi
 
 echo "graphics installed-layout tests: $PASS passed, $FAIL failed"
