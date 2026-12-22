@@ -155,7 +155,7 @@ done
 boot_file="$(ucm_ssm4567_bootsequence_file)"
 boot_all_191=1
 for boot_side in Left Right; do
-    boot_values="$(sed -nE "s/.*name='${boot_side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$boot_file" 2> /dev/null || true)"
+    boot_values="$(ssm4567_boot_master_values "$boot_file" "$boot_side")"
     if [ -z "$boot_values" ]; then
         boot_all_191=0
     else

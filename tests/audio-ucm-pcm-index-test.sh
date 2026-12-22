@@ -1220,6 +1220,72 @@ else
     ok
 fi
 
+# o) Same-line duplicates: one line holds Left 255 followed by Left 191
+#    (+ Right 191). Per-line greedy extraction used to see only the last
+#    (191), so check falsely passed and fix was a no-op. Now check fails
+#    (the stale 255 is visible) and fix patches every occurrence to 191.
+reset_boot_sandbox
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 255\" cset \"name='Left Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$UCM_DST/$BOOT_REL"
+if check_ucm_ssm4567_bootsequence; then
+    fail "check should fail on a same-line Left 255 masked by a following Left 191"
+else
+    ok
+fi
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+mkdir -p "$SANDBOX/expected/$(dirname "$BOOT_REL")"
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 191\" cset \"name='Left Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$SANDBOX/expected/$BOOT_REL"
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "same-line BootSequence values must all be rewritten to 191"
+assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "same-line BootSequence patch should create exactly one new backup"
+
+# p) Same-line Left 200 followed by Left 191 (+ Right 191): the 200 must
+#    be classified malformed, not masked by the trailing 191. Fix fails
+#    without a backup or a write, and check fails too.
+reset_boot_sandbox
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 200\" cset \"name='Left Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$UCM_DST/$BOOT_REL"
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-sameline-200.conf"
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0
+if fix_ucm_ssm4567_bootsequence; then
+    fail "BootSequence fix should fail on a same-line Left value (200) masked by a following Left 191"
+else
+    ok
+fi
+assert_files_equal "$SANDBOX/boot-before-sameline-200.conf" "$UCM_DST/$BOOT_REL" "same-line 200 BootSequence file must not be modified"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "same-line 200 BootSequence file must not be backed up"
+if check_ucm_ssm4567_bootsequence; then
+    fail "check should fail on a same-line Left 200 masked by a following Left 191"
+else
+    ok
+fi
+
 echo ""
 echo "audio UCM PCM index tests: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ] || exit 1

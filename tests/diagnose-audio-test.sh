@@ -316,6 +316,27 @@ assert_contains "[WARN] SSM4567 UCM BootSequence Master value missing or unexpec
 assert_contains "unexpected" "$out" "mixed BootSequence 200/191 warning should say unexpected"
 assert_not_contains "[OK] SSM4567 UCM BootSequence Master volume 191 (0 dB)" "$out" "mixed BootSequence 200/191 must not report OK"
 
+# (4c) Same-line Left 200 followed by Left 191 (+ Right 191) must not
+#      report OK: per-line greedy extraction used to see only the 191.
+mkdir -p "$(dirname "$BOOT_DIAG_FILE")"
+printf '%s\n' "cset \"name='Left Master Playback Volume' 200\" cset \"name='Left Master Playback Volume' 191\"" > "$BOOT_DIAG_FILE"
+printf '%s\n' "cset \"name='Right Master Playback Volume' 191\"" >> "$BOOT_DIAG_FILE"
+printf '191\n' > "$SANDBOX/amixer-master-left"
+printf '191\n' > "$SANDBOX/amixer-master-right"
+out="$(run_diag)"
+assert_contains "[WARN] SSM4567 UCM BootSequence Master value missing or unexpected" "$out" "same-line BootSequence 200/191 should warn as missing or unexpected"
+assert_not_contains "[OK] SSM4567 UCM BootSequence Master volume 191 (0 dB)" "$out" "same-line BootSequence 200/191 must not report OK"
+
+# (4d) Same-line Left 255 followed by Left 191 (+ Right 191) warns as
+#      stale 255 via the stale-grep branch, not OK.
+printf '%s\n' "cset \"name='Left Master Playback Volume' 255\" cset \"name='Left Master Playback Volume' 191\"" > "$BOOT_DIAG_FILE"
+printf '%s\n' "cset \"name='Right Master Playback Volume' 191\"" >> "$BOOT_DIAG_FILE"
+printf '191\n' > "$SANDBOX/amixer-master-left"
+printf '191\n' > "$SANDBOX/amixer-master-right"
+out="$(run_diag)"
+assert_contains "[WARN] SSM4567 UCM BootSequence sets Master Playback Volume to 255 (+24 dB, near full-scale)" "$out" "same-line BootSequence 255/191 should warn as stale 255"
+assert_not_contains "[OK] SSM4567 UCM BootSequence Master volume 191 (0 dB)" "$out" "same-line BootSequence 255/191 must not report OK"
+
 # (5) Card absent (amixer info fails): no live WARN, no crash, rc 0.
 write_boot_diag_fixture 191 191
 printf '255\n' > "$SANDBOX/amixer-master-left"

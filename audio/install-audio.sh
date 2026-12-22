@@ -116,6 +116,19 @@ UCM_ZERO_INDEX_RE='hw:\$\{CardId\},0([^0-9]|$)'
 SSM4567_BOOT_STALE_RE="name='(Left|Right) Master Playback Volume'[[:space:]]+255([^0-9]|$)"
 SSM4567_BOOT_OK_RE="name='(Left|Right) Master Playback Volume'[[:space:]]+191([^0-9]|$)"
 
+# Print every SSM4567 BootSequence Master value for one side, one per
+# line. Per-occurrence grep -oE extraction (unlike a per-line greedy sed)
+# keeps same-line duplicates visible. Missing/unreadable/no-match and a
+# non-Left/Right side print nothing and return 0.
+ssm4567_boot_master_values() {
+    local f="${1:-}" side="${2:-}"
+    case "$side" in
+        Left | Right) ;;
+        *) return 0 ;;
+    esac
+    grep -oE "name='${side} Master Playback Volume'[[:space:]]+[0-9]+" "$f" 2> /dev/null | grep -oE '[0-9]+$' || true
+}
+
 avs_obsolete_override() {
     # Print legacy/new for the LAST explicit obsolete_card_names= setting in
     # the kernel cmdline or modprobe.d, or nothing if absent. Only the AVS
@@ -3075,7 +3088,7 @@ check_ucm_ssm4567_bootsequence() {
         return 1
     fi
     for side in Left Right; do
-        values="$(sed -nE "s/.*name='${side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$f" 2> /dev/null)"
+        values="$(ssm4567_boot_master_values "$f" "$side")"
         if [ -z "$values" ]; then
             log_warn "  SSM4567 BootSequence Master Playback Volume is malformed in $f: missing $side element — re-run install-audio.sh --install to patch to 191"
             malformed=1
@@ -3230,7 +3243,7 @@ fix_ucm_ssm4567_bootsequence() {
         return "$fail"
     fi
     for side in Left Right; do
-        values="$(sed -nE "s/.*name='${side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$f" 2> /dev/null)"
+        values="$(ssm4567_boot_master_values "$f" "$side")"
         if [ -z "$values" ]; then
             log_warn "  $f is missing the $side Master Playback Volume BootSequence element"
             malformed=1
@@ -3278,7 +3291,7 @@ fix_ucm_ssm4567_bootsequence() {
         post_ok=0
     fi
     for side in Left Right; do
-        values="$(sed -nE "s/.*name='${side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$f" 2> /dev/null)"
+        values="$(ssm4567_boot_master_values "$f" "$side")"
         if [ -z "$values" ]; then
             post_ok=0
             continue
