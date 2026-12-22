@@ -152,6 +152,29 @@ for f in \
         fi
     fi
 done
+boot_file="$(ucm_ssm4567_bootsequence_file)"
+boot_all_191=1
+for boot_side in Left Right; do
+    boot_values="$(sed -nE "s/.*name='${boot_side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$boot_file" 2> /dev/null || true)"
+    if [ -z "$boot_values" ]; then
+        boot_all_191=0
+    else
+        while IFS= read -r boot_val; do
+            if [ -n "$boot_val" ] && [ "$boot_val" != "191" ]; then
+                boot_all_191=0
+            fi
+        done <<< "$boot_values"
+    fi
+done
+if [ ! -f "$boot_file" ] || [ ! -r "$boot_file" ] || [ ! -s "$boot_file" ]; then
+    echo "  [WARN] SSM4567 top-level UCM conf missing or empty ($boot_file): cannot verify BootSequence gain"
+elif grep -qE "$SSM4567_BOOT_STALE_RE" "$boot_file" 2> /dev/null; then
+    echo "  [WARN] SSM4567 UCM BootSequence sets Master Playback Volume to 255 (+24 dB, near full-scale): $boot_file — re-run install-audio.sh --install"
+elif [ "$boot_all_191" = "1" ]; then
+    echo "  [OK] SSM4567 UCM BootSequence Master volume 191 (0 dB): $boot_file"
+else
+    echo "  [WARN] SSM4567 UCM BootSequence Master value missing or unexpected (expected 255 to patch or 191): $boot_file — re-run install-audio.sh --install"
+fi
 if command -v alsaucm > /dev/null 2>&1; then
     echo "  alsaucm verb check (using ALSA IDs - card numbers are dynamic):"
     for c in SSM4567 NAU8825 HDMI DMIC; do
@@ -176,6 +199,11 @@ done
 if amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null | grep -q "values=0"; then
     echo "  [WARN] SSM4567 DSP Volume is 0 (muted) - run install-audio.sh to unmute"
 fi
+for master_side in Left Right; do
+    if [ "$(ssm4567_master_live_value "$master_side")" = "255" ]; then
+        echo "  [WARN] SSM4567 $master_side Master Playback Volume is 255 (+24 dB, near full-scale) — re-run install-audio.sh --install to set 191"
+    fi
+done
 echo ""
 
 echo "--- [6/6] PipeWire / WirePlumber ---"

@@ -1534,6 +1534,7 @@ check_audio_status() {
 
     log_info "UCM PCM Index:"
     check_ucm_pcm_index || miss=1
+    check_ucm_ssm4567_bootsequence || miss=1
 
     log_info "ALSA Mixers (using ALSA IDs - card numbers are dynamic):"
     for id in SSM4567 NAU8825 DMIC HDMI; do
@@ -1552,6 +1553,13 @@ check_audio_status() {
     else
         log_success "  SSM4567 DSP Volume non-zero"
     fi
+    local master_side master_value
+    for master_side in Left Right; do
+        master_value="$(ssm4567_master_live_value "$master_side")"
+        if [ "$master_value" = "255" ]; then
+            log_warn "  SSM4567 $master_side Master Playback Volume is 255 (+24 dB, near full-scale) — re-run install-audio.sh --install to set 191"
+        fi
+    done
 
     log_info "WirePlumber Configs:"
     local wp_suspend_conf="$WP_DST/50-disable-suspend.conf"
@@ -3026,6 +3034,73 @@ check_ucm_pcm_index() {
         fi
     done < <(ucm_pcm_files)
     return "$miss"
+}
+
+ssm4567_master_live_value() {
+    # Print the live Left/Right Master Playback Volume value on SSM4567,
+    # or nothing when amixer/the card/the control is unavailable.
+    # Callers compare with exact equality ("255"), never substring-match,
+    # so a value such as 2550 cannot be mistaken for the stale 255 gain.
+    local side="${1:-}" value=""
+    case "$side" in
+        Left | Right) ;;
+        *) return 0 ;;
+    esac
+    command -v amixer > /dev/null 2>&1 || return 0
+    amixer -cSSM4567 info > /dev/null 2>&1 || return 0
+    value="$(amixer -cSSM4567 cget name="$side Master Playback Volume" 2> /dev/null | sed -n 's/.*values=\([0-9][0-9]*\).*/\1/p' | head -n1 || true)"
+    if [ -n "$value" ]; then
+        printf '%s\n' "$value"
+    fi
+    return 0
+}
+
+check_ucm_ssm4567_bootsequence() {
+    # Returns 0 only when every Left/Right Master BootSequence value is
+    # the patched 191. A stock 255 (an alsa-ucm-conf update overwriting
+    # the install patch) or a malformed/missing element is a failure so
+    # --check cannot silently regress to +24 dB.
+    local f side val values malformed=0 stale=0
+    f="$(ucm_ssm4567_bootsequence_file)"
+    if [ ! -f "$f" ]; then
+        log_warn "  Missing UCM BootSequence file: $f"
+        return 1
+    fi
+    if [ ! -r "$f" ]; then
+        log_warn "  Cannot read UCM BootSequence file: $f"
+        return 1
+    fi
+    if [ ! -s "$f" ]; then
+        log_warn "  Empty UCM BootSequence file: $f"
+        return 1
+    fi
+    for side in Left Right; do
+        values="$(sed -nE "s/.*name='${side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$f" 2> /dev/null)"
+        if [ -z "$values" ]; then
+            log_warn "  SSM4567 BootSequence Master Playback Volume is malformed in $f: missing $side element — re-run install-audio.sh --install to patch to 191"
+            malformed=1
+            continue
+        fi
+        while IFS= read -r val; do
+            if [ -z "$val" ]; then
+                continue
+            elif [ "$val" != "255" ] && [ "$val" != "191" ]; then
+                log_warn "  SSM4567 BootSequence Master Playback Volume is malformed in $f: unexpected $side value $val (expected 255 or 191) — re-run install-audio.sh --install to patch to 191"
+                malformed=1
+            elif [ "$val" = "255" ]; then
+                stale=1
+            fi
+        done <<< "$values"
+    done
+    if [ "$malformed" = "1" ]; then
+        return 1
+    fi
+    if [ "$stale" = "1" ]; then
+        log_warn "  SSM4567 UCM BootSequence still sets Left/Right Master Playback Volume to 255 (+24 dB, first volume step near full-scale): $f — re-run install-audio.sh --install to patch to 191"
+        return 1
+    fi
+    log_success "  SSM4567 BootSequence Master Playback Volume OK (191): $f"
+    return 0
 }
 
 fix_ucm_pcm_index() {

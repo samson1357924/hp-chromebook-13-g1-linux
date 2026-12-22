@@ -97,9 +97,30 @@ cat > "$SANDBOX/bin/systemctl" << 'EOF'
 printf '%s\n' "$*" >> "$SANDBOX/systemctl.log"
 exit 0
 EOF
-chmod +x "$SANDBOX/bin/sudo" "$SANDBOX/bin/systemctl"
+cat > "$SANDBOX/bin/amixer" << 'EOF'
+#!/bin/sh
+# Env-driven amixer stub for the SSM4567 live-value helper (#90). The
+# card is absent (info fails) unless AMIXER_CARD_PRESENT=1, so unrelated
+# sections keep the hermetic no-card behavior; AMIXER_INFO_FAIL=1 forces
+# an info failure even when a card is otherwise present.
+case "$*" in
+    *info)
+        if [ "${AMIXER_INFO_FAIL:-}" = "1" ]; then exit 1; fi
+        if [ "${AMIXER_CARD_PRESENT:-}" = "1" ]; then exit 0; fi
+        exit 1
+        ;;
+    *"cget name=Left Master Playback Volume"*) printf 'values=%s\n' "${AMIXER_MASTER_LEFT_VALUE:-191}" ;;
+    *"cget name=Right Master Playback Volume"*) printf 'values=%s\n' "${AMIXER_MASTER_RIGHT_VALUE:-191}" ;;
+    *"cget name=DSP Volume"*) printf 'values=%s\n' "${AMIXER_DSP_VALUE:-1500000000}" ;;
+    *scontrols*) printf 'Simple mixer control "DSP",0\n' ;;
+    *contents*) printf 'values=1500000000\n' ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$SANDBOX/bin/sudo" "$SANDBOX/bin/systemctl" "$SANDBOX/bin/amixer"
 export SANDBOX
 export PATH="$SANDBOX/bin:$PATH"
+hash -r 2> /dev/null || true
 
 # shellcheck source=../audio/install-audio.sh
 source "$INSTALLER"
@@ -700,6 +721,7 @@ if (
     check_avs_modules_local() { :; }
     check_avs_firmware_local() { :; }
     check_ucm_pcm_index() { return 1; }
+    check_ucm_ssm4567_bootsequence() { return 0; }
     check_audio_status
 ) > /dev/null 2>&1; then
     fail "check_audio_status should fail when the PCM check fails"
@@ -712,6 +734,7 @@ if (
     check_avs_modules_local() { :; }
     check_avs_firmware_local() { :; }
     check_ucm_pcm_index() { return 0; }
+    check_ucm_ssm4567_bootsequence() { return 0; }
     check_audio_status
 ) > /dev/null 2>&1; then
     ok
@@ -1083,6 +1106,119 @@ DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
 assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "bare Master Playback Volume decoy must stay 255 while Left/Right are patched"
 assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "bare-decoy BootSequence patch should create exactly one new backup"
 assert_eq "$((boot_manifest_before + 1))" "$(boot_manifest_count)" "bare-decoy BootSequence patch should add one manifest record"
+
+# l) check_ucm_ssm4567_bootsequence: a stock 255 fails with a remedy
+#    warning, all-191 passes with no such warning, a missing file fails,
+#    and unexpected values (200/2550) fail as malformed. This is the
+#    --check signal that an alsa-ucm-conf update overwrote the patch.
+reset_boot_sandbox
+write_boot_fixture 255 255
+: > "$WARN_LOG"
+if check_ucm_ssm4567_bootsequence; then
+    fail "check should fail when BootSequence still sets Master to 255"
+else
+    ok
+fi
+assert_contains "SSM4567" "$WARN_LOG" "255 BootSequence warning should name SSM4567"
+assert_contains "BootSequence" "$WARN_LOG" "255 BootSequence warning should name BootSequence"
+assert_contains "255" "$WARN_LOG" "255 BootSequence warning should name the stale value 255"
+assert_contains "re-run install-audio.sh --install" "$WARN_LOG" "255 BootSequence warning should give the remedy"
+reset_boot_sandbox
+write_boot_fixture 191 191
+: > "$WARN_LOG"
+if check_ucm_ssm4567_bootsequence; then
+    ok
+else
+    fail "check should pass when BootSequence Master is 191 on both sides"
+fi
+if grep -q "BootSequence" "$WARN_LOG"; then
+    fail "all-191 BootSequence must not warn"
+else
+    ok
+fi
+reset_boot_sandbox
+rm "$UCM_DST/$BOOT_REL"
+: > "$WARN_LOG"
+if check_ucm_ssm4567_bootsequence; then
+    fail "check should fail when the BootSequence file is missing"
+else
+    ok
+fi
+assert_contains "BootSequence" "$WARN_LOG" "missing BootSequence file should warn"
+reset_boot_sandbox
+write_boot_fixture 200 191
+: > "$WARN_LOG"
+if check_ucm_ssm4567_bootsequence; then
+    fail "check should fail on an unexpected BootSequence value (200)"
+else
+    ok
+fi
+assert_contains "malformed" "$WARN_LOG" "unexpected BootSequence value should be reported as malformed"
+assert_contains "re-run install-audio.sh --install" "$WARN_LOG" "malformed BootSequence warning should give the remedy"
+reset_boot_sandbox
+write_boot_fixture 2550 191
+: > "$WARN_LOG"
+if check_ucm_ssm4567_bootsequence; then
+    fail "check should fail on the boundary value 2550 (not an exact 255/191)"
+else
+    ok
+fi
+assert_contains "malformed" "$WARN_LOG" "boundary BootSequence value should be reported as malformed"
+if grep -qE '^[[:space:]]*check_ucm_ssm4567_bootsequence[[:space:]]*\|\|[[:space:]]*miss=1[[:space:]]*$' "$INSTALLER"; then
+    ok
+else
+    fail "check_audio_status no longer fails on check_ucm_ssm4567_bootsequence"
+fi
+
+# m) ssm4567_master_live_value: env-driven amixer stub (see $SANDBOX/bin).
+#    Exact numeric extraction; empty when the card info guard fails.
+assert_eq "255" "$(
+    export AMIXER_CARD_PRESENT=1
+    export AMIXER_MASTER_LEFT_VALUE=255
+    export AMIXER_MASTER_RIGHT_VALUE=191
+    ssm4567_master_live_value Left
+)" "live helper should extract the Left Master value 255"
+assert_eq "1910" "$(
+    export AMIXER_CARD_PRESENT=1
+    export AMIXER_MASTER_LEFT_VALUE=255
+    export AMIXER_MASTER_RIGHT_VALUE=1910
+    ssm4567_master_live_value Right
+)" "live helper should extract the full Right value 1910, not a 191 substring"
+assert_eq "" "$(
+    export AMIXER_CARD_PRESENT=1
+    export AMIXER_INFO_FAIL=1
+    export AMIXER_MASTER_LEFT_VALUE=255
+    ssm4567_master_live_value Left
+)" "live helper should be empty when the SSM4567 card info fails"
+
+# n) Live warn wiring through the §8 check harness: a live 255 warns but
+#    must not change miss (check_audio_status still returns 0), and a
+#    live Right value of 191 does not warn.
+: > "$WARN_LOG"
+if (
+    make_check_tree
+    check_dmi_board() { :; }
+    check_avs_modules_local() { :; }
+    check_avs_firmware_local() { :; }
+    check_ucm_pcm_index() { return 0; }
+    check_ucm_ssm4567_bootsequence() { return 0; }
+    export AMIXER_CARD_PRESENT=1
+    export AMIXER_MASTER_LEFT_VALUE=255
+    export AMIXER_MASTER_RIGHT_VALUE=191
+    export AMIXER_DSP_VALUE=1500000000
+    check_audio_status
+) > /dev/null 2>&1; then
+    ok
+else
+    fail "check_audio_status must pass when only the live Master value is 255 (warn-only)"
+fi
+assert_contains "SSM4567 Left Master Playback Volume is 255" "$WARN_LOG" "live 255 Master value should warn"
+assert_contains "re-run install-audio.sh --install to set 191" "$WARN_LOG" "live 255 warning should give the remedy"
+if grep -qF "SSM4567 Right Master Playback Volume is 255" "$WARN_LOG"; then
+    fail "live Right Master value 191 must not warn"
+else
+    ok
+fi
 
 echo ""
 echo "audio UCM PCM index tests: $PASS passed, $FAIL failed"
