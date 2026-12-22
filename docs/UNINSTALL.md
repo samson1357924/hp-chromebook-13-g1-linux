@@ -77,7 +77,7 @@ bash setup.sh --uninstall
 
 Removes: (list order is not execution order)
 
-1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest). See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
+1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest, as is the SSM4567 BootSequence `255` -> `191` patch in the top-level `/usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`). See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
 2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
@@ -134,7 +134,8 @@ Removes: (list order is not execution order)
    Rollback restores only the manifest-recorded file backups. A non-force
    reinstall keeps the recorded backup, so rollback restores the version
    recorded when that target was first tracked. **Exception:** before
-   re-patching a changed file (e.g. audio UCM/PCM files or symlink targets
+   re-patching a changed file (e.g. audio UCM/PCM files — including the
+   SSM4567 top-level BootSequence conf — or symlink targets
    after an `alsa-ucm-conf` or other package upgrade, or a package-/user-
    replaced file) the installer refreshes that backup (force-refresh), so
    rollback then restores the refreshed, newer package version rather than
@@ -640,7 +641,9 @@ install changes (and that uninstall therefore has to restore) is:
 
 Uninstall restores, for the records tracked in the manifest:
 
-* the system WirePlumber/UCM configs (files co-owned with other components,
+* the system WirePlumber/UCM configs (including the SSM4567 top-level
+  `Hewlett_Packard-Chell-1.0.conf` BootSequence `255` -> `191` patch,
+  restored from backup; files co-owned with other components,
   e.g. `50-disable-suspend.conf` shared with power, are only released by
   this uninstall and left in place);
 * the invoking (real) user's legacy WirePlumber overrides listed above

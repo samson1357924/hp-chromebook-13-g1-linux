@@ -152,7 +152,7 @@ fi
   speaker-test -D plughw:SSM4567,0 -c2 -l1   # 僅新編號
   ```
 
-  > **`alsa-ucm-conf` 套件更新後請重跑安裝器**：更新會覆寫已修補的 UCM HiFi 檔，`,1`／`,2` 舊索引會回來。請先執行 `bash ./audio/install-audio.sh --check`——新編號：重跑以重新修補；舊編號且 UCM 已為 `,0`：安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
+  > **`alsa-ucm-conf` 套件更新後請重跑安裝器**：更新會覆寫已修補的 UCM HiFi 檔，`,1`／`,2` 舊索引會回來，也可能將頂層 SSM4567 `Hewlett_Packard-Chell-1.0.conf` 的 BootSequence Master 還原為 `255`（+24 dB，第一步近滿刻度；見第 4.1 節）。請先執行 `bash ./audio/install-audio.sh --check`——新編號：重跑以重新修補（BootSequence 回到 `191`，`255` 會由 `--check`／`diagnose-audio.sh` 警告）；舊編號原廠（`,1`／`,2`）：重跑以僅重新修補 gain（BootSequence 回到 `191`，PCM 索引保持不動）；舊編號且 UCM 已為 `,0`：安裝器會於 PCM 步驟依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
   Chell 使用 Intel AVS（`snd_soc_avs`），不需要 SOF UCM（與 c640 的 `sof-rt5682` 不同）。
 
 ### 4.1 登入後喇叭音量極低或無聲
@@ -160,6 +160,7 @@ fi
 * **根本原因**：登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定；重裝/重新開機後 `Left/Right Master` 也會重置到 `15/255 (-65dB)`、`DSP Volume` 回到 `0`，等效靜音但開關顯示 `[on]`。
 * **檢查**：`wpctl get-volume @DEFAULT_AUDIO_SINK@`（diagnose 腳本在低於 `0.2` 時警告）。
 * **解決方法**：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；若 mixer 本身被重置，請先執行 `bash ./audio/install-audio.sh --check`，再重跑 `sudo bash ./audio/install-audio.sh --install`（會設 `Left/Right Master 191`、`DSP 1500000000` 並 `alsactl store`）——舊編號且 UCM 已為 `,0` 時安裝器會依設計中止，請依第 5 節還原原廠／停用 obsolete 代替盲目重跑。
+* **異常大聲（相反面）**：喇叭突然異常大聲，第一段音量即接近滿刻度。**根本原因**：頂層 `/usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` 的 SSM4567 BootSequence 會在每次 HiFi 啟用/登入時把 Left/Right Master 設為 `255`（+24 dB）；6% 第一步為 DSP 端 -24 dB，淨值約 0 dBFS，更高步會削波。**檢查**：`amixer -cSSM4567 cget name='Left Master Playback Volume'`（與 Right）== `255`，且 `grep -E "(Left|Right) Master Playback Volume" /usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`。**解決方法**：重跑 `sudo bash ./audio/install-audio.sh --install`，將該 canonical 檔案的 BootSequence `255` 修補為 `191`（經 manifest 備份，修補可持久、解除安裝/rollback 可還原原始發行版檔案；`alsa-ucm-conf` 更新後重跑 `--install` 會刷新備份基線——rollback 屆時還原更新後的發行版檔案；`alsa-ucm-conf` 更新可能將其還原為 `255`——屆時再重跑）。`bash ./audio/install-audio.sh --check` 與 `bash ./audio/diagnose-audio.sh` 會對 BootSequence/即時 `255` 明確警告。gain 修補與 PCM 編號模式無關、均適用（舊編號原廠 `,1`／`,2`：PCM 索引保持原樣，Master 仍修補為 `191`）；唯一的舊編號例外是 UCM 已改寫為 `,0` 的舊編號情形，安裝器會先於 PCM 步驟中止、永遠到不了 gain 修補——請先修正 `,0` 索引（還原原廠舊編號 `,1`／`,2`，或依第 5 節改用新編號模式），再重跑。
 
 ### 4.2 內建麥克風 (DMIC) 無聲或裝置消失
 

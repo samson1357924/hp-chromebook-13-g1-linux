@@ -7,9 +7,9 @@
 ## 音訊卡與路由
 
 - 音訊卡（請用 ALSA ID，卡號為動態）：`avs_ssm4567`（喇叭 `hw:SSM4567`）、`avs_nau8825`（耳機 `hw:NAU8825`）、`avs_dmic`（麥克風 `hw:DMIC`）、`avs_hdaudio`（HDMI `hw:HDMI`）——SSM4567／NAU8825／DMIC 只暴露 PCM device `0`；`avs_hdaudio` 仍保有 device `0`-`2`（HDMI1-HDMI3）。
-- UCM：發行版 `alsa-ucm-conf` 由 `audio/install-audio.sh` 就地修補（`conf.d` fallback symlink + PCM 索引 `,1`／`,2` -> `,0` + mixer）；Chell 永遠不需要 SOF UCM。
+- UCM：發行版 `alsa-ucm-conf` 由 `audio/install-audio.sh` 就地修補（`conf.d` fallback symlink + PCM 索引 `,1`／`,2` -> `,0` + 頂層 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` 中 SSM4567 BootSequence Master `255` -> `191` + mixer）；Chell 永遠不需要 SOF UCM。
 - WirePlumber：`50-avs-chell.conf` 設定耳機 2000 > 喇叭 1500 > HDMI 500（修復 HDMI 優先權搶佔）。
-- 音量：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`——登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定。
+- 音量：持久旋鈕是 `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`——登入時 WirePlumber 會還原它儲存的節點音量（實測低至 `0.06`）並寫回 `DSP Volume`，覆蓋安裝器設定。codec 端另有相反的缺陷：發行版 SSM4567 BootSequence（頂層 `Hewlett_Packard-Chell-1.0.conf`，不是 `*-HiFi.conf`）會在每次 HiFi 啟用時把 Left/Right Master 設為 `255`（+24 dB），使 6% 第一步（DSP 端 -24 dB）淨值約 0 dBFS、第一步近滿刻度；安裝器以 manifest-aware 備份將 BootSequence `255` 修補為 `191`（約 0 dB，與即時設定同值）。
 
 ## kernel >= 6.16：音訊卡更名與 PCM 重新編號（UCM 為何失效）
 
@@ -21,8 +21,8 @@
 
 | 路線 | 做法 | 取捨 |
 | :--- | :--- | :--- |
-| 本倉庫 UCM 修補（預設） | `sudo ./audio/install-audio.sh --install` — `conf.d` symlink + `,1`／`,2` -> `,0` PCM 索引 + mixer + WirePlumber；用 `./audio/diagnose-audio.sh` 驗證 | 與上游方向一致（新卡名、device `0`）、不需重開機；`alsa-ucm-conf` 更新會覆寫修補檔——更新後請重跑安裝器 |
-| `obsolete_card_names=1`（免重補的替代） | 還原原廠 UCM，於 `/etc/modprobe.d/` 加入 `options snd-intel-dspcfg dsp_driver=4` + `options snd-soc-avs obsolete_card_names=1` 後重開機 | 完全不改 UCM 檔、可存活 `alsa-ucm-conf` 更新；但屬已標記 "obsolete" 的核心選項、需重開機，且與本倉庫的 UCM 修補互斥（須先還原） |
+| 本倉庫 UCM 修補（預設） | `sudo ./audio/install-audio.sh --install` — `conf.d` symlink + `,1`／`,2` -> `,0` PCM 索引 + SSM4567 BootSequence `255` -> `191` + mixer + WirePlumber；用 `./audio/diagnose-audio.sh` 驗證 | 與上游方向一致（新卡名、device `0`）、不需重開機；`alsa-ucm-conf` 更新會覆寫修補檔，也可能將頂層 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` 的 BootSequence Master 還原為 `255`——更新後請重跑安裝器同時重新修補兩者（`--check`／`diagnose-audio.sh` 會對 `255` 警告） |
+| `obsolete_card_names=1`（免重補的替代） | 還原原廠 UCM，於 `/etc/modprobe.d/` 加入 `options snd-intel-dspcfg dsp_driver=4` + `options snd-soc-avs obsolete_card_names=1` 後重開機 | 不修補 PCM 索引（此 fallback 僅涵蓋 PCM 編號；BootSequence gain 修補在此路線仍適用——安裝器與模式無關均會修補 gain），PCM 編號部分可存活 `alsa-ucm-conf` 更新；但屬已標記 "obsolete" 的核心選項、需重開機，且與本倉庫的 PCM 索引修補互斥（須先還原） |
 
 替代路線完整步驟：[audio/docs/upstream.md](https://github.com/samson1357924/hp-chromebook-13-g1-linux/blob/main/audio/docs/upstream.md) §4。上游 UCM 修復：[alsa-ucm-conf PR #571 "Intel: avs: Add new UCMs after recent kernel work"](https://github.com/alsa-project/alsa-ucm-conf/pull/571)——截至 2026-10 仍未合併。
 

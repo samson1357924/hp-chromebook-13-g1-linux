@@ -9,9 +9,9 @@
 * **`alsaucm` parsing is not proof**: `alsaucm -c hw:SSM4567 dump text` exits 0 and prints `Verb.HiFi` even while the profile cannot be built - alsa-lib parses the file without opening the referenced PCM.
 * **Discriminating checks**: `wpctl status` shows only `Dummy Output`; `pw-dump` card profiles are all `off`; `aplay -D hw:SSM4567,1` fails ENOENT on both fixed and unfixed systems (kernel >= 6.16 exposes only device 0, so it is **not** the discriminator — check `wpctl status` and `grep hw:\\${CardId},` in the UCM); a bare `aplay -D hw:SSM4567,0` returns EBUSY while PipeWire's sink holds the PCM, which is expected.
 * **Secondary / historical defects**: HDMI vs speakers priority tie (mitigated by `50-avs-chell.conf`, speakers 1500 > HDMI 500; matters when a display is attached) and missing `conf.d` fallback symlinks (created by the installer).
-* **Volume**: after the sink appears, WirePlumber restores its saved node volume (observed 0.06 = 6%) and overrides the installer's `DSP Volume`; the persistent knob is `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`.
+* **Volume**: after the sink appears, WirePlumber restores its saved node volume (observed 0.06 = 6%) and overrides the installer's `DSP Volume`; the persistent knob is `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`. A second, opposite volume defect also applies: the distro SSM4567 top-level UCM conf BootSequence re-applies Left/Right Master `255` (+24 dB) on every HiFi enable, so the GNOME/WirePlumber first step at 6% (-24 dB at the DSP) nets ≈0 dBFS (first step near full-scale, higher steps clip); the installer patches that BootSequence `255` -> `191` (~0 dB) persistently.
 * **Not firmware**: `/sys/.../avs/fw_version = 9.21.0.4899` with no load errors; Chell uses AVS, never SOF.
-* **Fix**: `sudo ./audio/install-audio.sh --install` (conf.d symlinks + `,1`/`,2` -> `,0` PCM indices + mixers + WirePlumber). **Re-run it after every `alsa-ucm-conf` update** - package upgrades overwrite the patched HiFi files and reintroduce the failure.
+* **Fix**: `sudo ./audio/install-audio.sh --install` (conf.d symlinks + `,1`/`,2` -> `,0` PCM indices + SSM4567 BootSequence Master `255` -> `191` + mixers + WirePlumber). **Re-run it after every `alsa-ucm-conf` update** - package upgrades overwrite the patched HiFi files and may revert the top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` BootSequence to `255`, reintroducing both failures.
 
 ## 2. Affected Environment
 
@@ -56,7 +56,7 @@
 | Theory | Refutation |
 |---|---|
 | SOF firmware missing (`sof-cml.ri` / `firmware-sof-signed`) | Chell uses AVS, not SOF; `lsmod` shows `snd_soc_avs*` (SOF only as an HDA shim); `fw_version = 9.21.0.4899` loads with no errors |
-| Reinstalling `alsa-ucm-conf` fixes it | The opposite: the package restores the stock `,1`/`,2` indices and overwrites the patched HiFi files - re-run the installer after any package update |
+| Reinstalling `alsa-ucm-conf` fixes it | The opposite: the package restores the stock `,1`/`,2` indices, overwrites the patched HiFi files and reverts the top-level SSM4567 `Hewlett_Packard-Chell-1.0.conf` BootSequence Master to `255` - re-run the installer after any package update (it re-patches `255` -> `191` with a manifest-aware backup; uninstall/rollback restores the original distro file, and a package upgrade followed by a re-run refreshes that baseline) |
 | "`Dummy Output` is a SOF single-card issue, not applicable to Chell" | The old `sofrt5682` single-card scenario still does not apply, but on Chell `Dummy Output` (auto_null) is the **symptom** of the failed AVS HiFi profile - see section 3 |
 | DMIC NHLT warning `Endpoint format configuration not found` (x6 per DMIC open) | Warning only - capture works after the PCM index fix (verified with `pw-record` capturing speech) |
 | HDMI/speakers priority tie | Secondary: handled by `50-avs-chell.conf` (speakers 1500 > HDMI 500); only matters when a display with audio is attached |
@@ -73,10 +73,12 @@ wpctl get-volume @DEFAULT_AUDIO_SINK@       # check; values below 0.2 are suspic
 
 `audio/diagnose-audio.sh` warns when the default sink volume is below 0.2.
 
+A second volume defect has the opposite sign. The distro `alsa-ucm-conf` BootSequence in the SSM4567 top-level conf `/usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` (not a `*-HiFi.conf`) sets Left/Right Master Playback Volume to `255` (+24.00 dB) on every HiFi enable/login, undoing the live `191` (~0 dB) that `fix_mixers` sets. With the WirePlumber/GNOME first step at 6% (-24 dB at the DSP) the net gain is -24 + 24 ≈ 0 dBFS, so one volume step is already near full-scale and higher steps clip. The installer patches `255` -> `191` in that canonical file (never via a `conf.d` symlink) with a `backup_file_manifest_aware` snapshot: uninstall/rollback restores the original distro file, and a package upgrade followed by a re-run refreshes the baseline (the same semantics as the PCM-index patches). A file BootSequence `255`/missing/malformed is warn+miss (rc 1) in `audio/install-audio.sh --check` via `check_ucm_ssm4567_bootsequence` -> miss and warned by `audio/diagnose-audio.sh` [4/6]; a live Master `255` is warn-only in `--check` (the `check_audio_status` live section) and in `diagnose-audio.sh` [5/6] (no rc change; diagnose exit stays 0).
+
 ## 7. Fix and Package-Update Caveat
 
 ```bash
-sudo ./audio/install-audio.sh --install    # conf.d symlinks, ,1/,2 -> ,0 PCM indices, mixers, WirePlumber
+sudo ./audio/install-audio.sh --install    # conf.d symlinks, ,1/,2 -> ,0 PCM indices, SSM4567 BootSequence 255 -> 191, mixers, WirePlumber
 ./audio/diagnose-audio.sh                  # 6-dimension verification
 wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5  # if the restored node volume is too low
 speaker-test -D plughw:SSM4567,0 -c2 -l1   # pink noise on both speakers
@@ -84,7 +86,7 @@ speaker-test -D plughw:SSM4567,0 -c2 -l1   # pink noise on both speakers
 
 Verified after the fix (2026-10-19): `wpctl status` shows sink `* Built-in Speakers (SSM4567)` and source `* Internal Digital Mic (DMIC)`; speakers audible (user-confirmed); microphone captured speech via `pw-record`.
 
-> **Package updates reintroduce the failure.** Upgrading `alsa-ucm-conf` overwrites `Intel/avs/**-HiFi.conf`, restoring the stale `,1`/`,2` PCM indices. Re-run `sudo ./audio/install-audio.sh --install` after such updates. This is very likely how this machine regressed before this session.
+> **Package updates reintroduce the failure.** Upgrading `alsa-ucm-conf` overwrites `Intel/avs/**-HiFi.conf`, restoring the stale `,1`/`,2` PCM indices, and may revert the top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` BootSequence Master from `191` back to `255` (+24 dB), making the first volume step near full-scale again. Re-run `sudo ./audio/install-audio.sh --install` after such updates to re-patch both. This is very likely how this machine regressed before this session.
 
 ## 8. Pitfalls
 
@@ -94,6 +96,7 @@ Verified after the fix (2026-10-19): `wpctl status` shows sink `* Built-in Speak
 * **Card numbers are dynamic**: use ALSA IDs, never fixed numbers.
 * **Per-user WirePlumber shadowing**: `~/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf` shadows `/etc`; the install script removes legacy copies.
 * **DMIC NHLT warning**: `Endpoint format configuration not found` (repeated per DMIC open) is harmless; capture works.
+* **SSM4567 BootSequence gain (too loud, opposite sign)**: the top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` BootSequence sets Left/Right Master to `255` (+24 dB) on every HiFi enable, overriding the live `191`; GNOME's 6% first step (-24 dB at the DSP) then nets ≈0 dBFS, so the first step is near full-scale and higher steps clip. Check with `amixer -cSSM4567 cget name='Left Master Playback Volume'` (and Right) plus a grep of the top-level conf; `--check` and `diagnose-audio.sh` warn on `255`. An `alsa-ucm-conf` update may revert the file to `255` - re-run the installer to restore `191`.
 
 ## 9. Fallback Routing Limits (no UCM / no priority fix)
 

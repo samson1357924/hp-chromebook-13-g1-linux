@@ -13,19 +13,24 @@ Chell 使用 **Intel AVS**，由發行版 `alsa-ucm-conf` 原生提供 UCM：
 
 1. **fallback symlink 缺失**：`alsa-lib` 僅搜尋 `conf.d/${Driver}/${CardLongName}.conf` 與 `conf.d/${Driver}/${Driver}.conf`；發行版只提供舊 DMI 名稱 `Hewlett_Packard-Chell-1.0.conf`，缺少新卡名的 `AVS I2S SSM4567.conf` / `avs_ssm4567.conf` 等，缺失時 `alsaucm -c hw:SSM4567 dump text` 報 `-2`。
 2. **PCM device 索引錯誤（kernel >= 6.16 迴歸）**：舊模板的播放索引為 `hw:${CardId},1`（SSM4567/NAU8825，NAU8825 的擷取同為 `,1`），DMIC 擷取為 `hw:${CardId},2`；但 kernel >= 6.16（commit `1581d5c`、`25293be`）把 FE PCM 重新編號：SSM4567/NAU8825/DMIC 僅剩 `hw:${CardId},0` 存在（HDMI 卡仍保有 device `0`-`2`）。索引不符時 PipeWire ACP 無法建立 HiFi profile，卡片只剩 `off`/`pro-audio`，最終只剩靜音的 `Dummy Output`（auto_null）。安裝腳本以邊界安全的 sed 同時把 `,1`、`,2` 改為 `,0`（不誤改 `,10`／`,12`／`,20`）。
+3. **SSM4567 BootSequence codec 增益過高**：發行版頂層檔案 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`（不是 `*-HiFi.conf`）的 BootSequence 會在每次 HiFi 啟用/登入時把 Left/Right Master Playback Volume 設為 `255`（+24.00 dB），覆蓋安裝時即時 mixer 設定的 `191`（約 0 dB，與 live `fix_mixers` 同值）。GNOME 第一步 6%（DSP 端 -24 dB）與 +24 dB 淨值約 0 dBFS，第一步即近滿刻度、更高步會削波。安裝腳本在該 canonical 檔案（絕不經由 `conf.d` symlink）就地將 `255` 修補為 `191`。範圍刻意僅限 SSM4567 喇叭：NAU8825 Mic `255` 與 Headphone `63`（0 dB 上限）均未修改、屬刻意保留。
 
 注意事項：
 
 - `alsaucm -c hw:SSM4567 dump text` 成功（exit 0、顯示 `Verb.HiFi`）**不代表** profile 可用：alsa-lib 只解析檔案、不會開啟 PCM，仍可能因裝置不存在而建構失敗。
-- **`alsa-ucm-conf` 套件更新會覆寫** `Intel/avs/**-HiFi.conf` 的修補，索引回到 `,1`／`,2`，症狀重現；更新後請重跑 `sudo ./audio/install-audio.sh --install`。
+- **`alsa-ucm-conf` 套件更新會覆寫** `Intel/avs/**-HiFi.conf` 的修補，索引回到 `,1`／`,2`，`Dummy Output` 症狀重現；更新也可能將頂層 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` 的 BootSequence Master 還原為 `255`，第一段音量重新變得近滿刻度。更新後請重跑 `sudo ./audio/install-audio.sh --install` 同時重新修補兩者。`audio/install-audio.sh --check` 與 `audio/diagnose-audio.sh` 會對 BootSequence／即時 `255` 明確警告。
 
-修補由 `install-audio.sh` 透過 `backup_file_manifest_aware` 備份後執行：**經本腳本修補的檔案**可經 `install-audio.sh --uninstall` 還原；以手動方式或舊版腳本留下的修補可能沒有備份（例如 DMIC 的 HiFi 檔），這類檔案請改用 `sudo apt install --reinstall alsa-ucm-conf` 還原。
+修補由 `install-audio.sh` 透過 `backup_file_manifest_aware` 備份後執行：**經本腳本修補的檔案**（包含 SSM4567 頂層 conf 的 BootSequence `255` -> `191`）可經 `install-audio.sh --uninstall`／rollback 還原原始發行版檔案；套件升級後若檔案已變更，重跑安裝器會先以 force 刷新該備份基線，rollback 改還原刷新後的較新套件版本（與 PCM 修補相同的語意）。以手動方式或舊版腳本留下的修補可能沒有備份（例如 DMIC 的 HiFi 檔），這類檔案請改用 `sudo apt install --reinstall alsa-ucm-conf` 還原。
 
 驗證：
 
 ```bash
 # 索引檢查（無輸出 = 正確；與 diagnose-audio.sh 相同的邊界安全規則）
 grep -RE 'hw:\$\{CardId\},[12]([^0-9]|$)' /usr/share/alsa/ucm2/Intel/avs/avs_{ssm4567,nau8825,dmic}/*-HiFi.conf
+# BootSequence 檢查（應為 191；255 = +24 dB，未修補或已被套件更新還原）
+grep -E "(Left|Right) Master Playback Volume" /usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf
+amixer -cSSM4567 cget name='Left Master Playback Volume'   # 期望 values=191
+amixer -cSSM4567 cget name='Right Master Playback Volume'  # 期望 values=191
 # UCM 解析（必要條件）
 alsaucm -c hw:SSM4567 dump text | grep -q "Verb.HiFi" && echo "UCM OK"
 alsaucm -c hw:NAU8825 dump text | grep -q "Verb.HiFi" && echo "UCM OK"

@@ -6,7 +6,7 @@
 
 * **Driver**: Intel AVS (`CONFIG_SND_SOC_INTEL_AVS=m`) - in-kernel since 5.18, recommended 6.5+.
 * **Firmware**: `linux-firmware` `/lib/firmware/intel/avs/` + `skl/dsp_basefw.bin.zst` (DSP) + `*-tplg.bin.zst` (topology); Chell runs `fw_version 9.21.0.4899` (verified 2026-10-19).
-* **UCM**: `alsa-ucm-conf` ships AVS configurations under `Intel/avs/avs_{ssm4567,nau8825,dmic}/` + `hdaudioB0D2/`. This repo does **not** mirror SOF UCM; it patches the distro files in place (`conf.d` fallbacks + PCM indices).
+* **UCM**: `alsa-ucm-conf` ships AVS configurations under `Intel/avs/avs_{ssm4567,nau8825,dmic}/` + `hdaudioB0D2/`. This repo does **not** mirror SOF UCM; it patches the distro files in place (`conf.d` fallbacks + PCM indices + SSM4567 BootSequence Master `255` -> `191` in the top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`).
 
 ## 2. Known-Good Environment Table
 
@@ -15,6 +15,8 @@
 | Ubuntu 26.04 LTS (this repo, verified 2026-08-27) | 1.2.15 (ships AVS, but conf.d fallbacks added by `install-audio.sh`) + 50-avs-chell.conf | 1.6.2 | 0.5.13 | skl/dsp_basefw.bin.zst | Speakers (SSM4567) + Headphones (NAU8825) + DMIC working |
 | Ubuntu 26.04.1 (this repo, verified 2026-10-19, kernel 7.0.0-38-generic) | 1.2.15.3-1ubuntu1.7 patched by `install-audio.sh` (conf.d symlinks + `hw:${CardId},1\|,2` -> `,0`) | 1.6.2 | 0.5.13 | 9.21.0.4899 | Speakers (SSM4567) + DMIC verified (speakers audible, mic captured speech); headphones not re-tested; `obsolete_card_names` alternative untested here |
 | Ubuntu 26.04 stock (no patch) | 1.2.15 (no conf.d fallbacks, no PCM index fix, no priority) | 1.6.2 | 0.5.13 | same | kernel >= 6.16: HiFi profile fails, only `Dummy Output`; older kernels: HDMI hijacks default, DSP 0 mute |
+
+* BootSequence gain patch (separate from the verified rows above): SSM4567 BootSequence Master `255` -> `191` patch added 2026-12-22 (issue #90), covered by hermetic tests only; on-hardware verification pending — not hardware-verified.
 
 Add rows with tester + date as new versions are validated.
 
@@ -61,20 +63,20 @@ Trade-offs:
 
 | Approach | Advantages | Drawbacks |
 |---|---|---|
-| Patched UCM (this repo) | Matches the upstream direction (new names, device `0`); no reboot needed; keeps the new topology expectations | Modifies distro files in place; `alsa-ucm-conf` updates overwrite the patches (re-run the installer) |
-| `obsolete_card_names=1` | No UCM file patching; survives `alsa-ucm-conf` updates | Deprecated kernel option ("obsolete"; upstream has not announced a removal timeline); requires a reboot; conflicts with the repo's UCM patches (revert them first) |
+| Patched UCM (this repo) | Matches the upstream direction (new names, device `0`); no reboot needed; keeps the new topology expectations | Modifies distro files in place; `alsa-ucm-conf` updates overwrite the PCM-index patches and may revert the top-level SSM4567 `Hewlett_Packard-Chell-1.0.conf` BootSequence Master to `255` (re-run the installer, which restores `191`; the patch is idempotent - already `191` is a no-op with no new backup) |
+| `obsolete_card_names=1` | No PCM-index patching (fallback covers only PCM numbering; the BootSequence gain patch still applies on this route — the installer patches the gain regardless of mode); survives `alsa-ucm-conf` updates for PCM numbering | Deprecated kernel option ("obsolete"; upstream has not announced a removal timeline); requires a reboot; conflicts with the repo's PCM-index patches (revert them first; BootSequence gain patching still applies) |
 
 ## 5. Upstream History (for reference)
 
 * Old C640 platform used SOF `sofrt5682` with the `WeirdTreeThing/alsa-ucm-conf-cros` mirror - **not applicable to Chell**.
-* Chell AVS support is upstream in kernel and alsa-ucm-conf; this repo's role is **patching gaps** (`conf.d` symlinks + PCM index + WirePlumber priority), not forking UCM.
-* Upstream UCM after the kernel rework is pending in PR #571 (open as of 2026-10); until it ships, distro UCM needs the PCM index patches or the `obsolete_card_names` fallback.
+* Chell AVS support is upstream in kernel and alsa-ucm-conf; this repo's role is **patching gaps** (`conf.d` symlinks + PCM index + SSM4567 BootSequence gain `255` -> `191` + WirePlumber priority), not forking UCM.
+* Upstream UCM after the kernel rework is pending in PR #571 (open as of 2026-10); until it ships, distro UCM needs the PCM index patches or the `obsolete_card_names` fallback — the fallback covers only PCM numbering; the BootSequence gain patch still applies on that route (the installer patches the gain regardless of mode), otherwise speakers remain +24 dB.
 
 ## 6. Contributor Checklist
 
 * [ ] Verify `CONFIG_SND_SOC_INTEL_AVS` enabled in distro kernel (`grep AVS /boot/config-$(uname -r)`)
-* [ ] Track `alsa-ucm-conf` AVS updates: when PR #571 (or an equivalent) ships, the PCM index patches become a no-op; also track removal of `obsolete_card_names`
-* [ ] Re-run `install-audio.sh` after `alsa-ucm-conf` package updates (upgrades overwrite the patched HiFi files)
+* [ ] Track `alsa-ucm-conf` AVS updates: when PR #571 (or an equivalent) ships, the PCM index patches become a no-op; check whether the shipped SSM4567 BootSequence Master is already `191` (then the idempotent BootSequence patch is likewise a no-op) and track removal of `obsolete_card_names`
+* [ ] Re-run `install-audio.sh` after `alsa-ucm-conf` package updates (upgrades overwrite the patched HiFi files and may revert the top-level SSM4567 `Hewlett_Packard-Chell-1.0.conf` BootSequence to `255`; re-running restores `191`)
 * [ ] Test after OS/kernel upgrades, update the Known-Good table
 * [ ] Report AVS topology/UCM issues to `alsa-ucm-conf` or kernel `sound/soc/intel/avs`
 

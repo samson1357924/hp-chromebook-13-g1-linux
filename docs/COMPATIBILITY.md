@@ -13,7 +13,7 @@ Hardware support under Linux for **HP Chromebook 13 G1** (Google **`chell`**, ba
 | **CPU** | Intel Core m7-6Y75 (m3-6Y30/m5-6Y57 options) Skylake-Y 4.5W | `intel_pstate` | 🟢 **Working** | 4 threads, 1.2-3.1GHz, `lscpu` OK |
 | **GPU / Display** | Intel HD Graphics 515 (GT2, 24EU) [8086:191e] | `i915` | 🟢 **Working (2026-08-29)** | `i915` bound to `card1`, `Mesa HD 515` `direct rendering: Yes`, `3200x1800@60 361.31MHz` CDCLK 450MHz FIFO near-zero with `i915.enable_psr=0 fbc=0 dc=0` (via `scripts/fix-graphics.sh`; 0 in last 3 boots, occasional single `FIFO`/`Atomic` in 9 boots, no longer continuous). DRM physical 3200x1800, `xrandr` 3840x2160 is XWayland scaled framebuffer under `scale-monitor-framebuffer`. |
 | **Keyboard Backlight** | ChromeOS EC `chromeos::kbd_backlight` max 100 | `cros_kbd_led_backlight` / `leds_cros_ec` + `61-chromeos-kbd-backlight.rules` | 🟢 **Working (2026-08-29)** | `/sys/class/leds/chromeos::kbd_backlight` + GNOME `Power.Keyboard` `StepUp/Down/Toggle` (+5/step) + `c640-ec-control kblight [PCT]` + `systemd-backlight` verified; uaccess/plugdev deployed. |
-| **Speakers** | SSM4567 I2S Amp (AVS) | `avs_ssm4567` | 🟢 **Working** | `hw:SSM4567,0`; PipeWire sink `Built-in Speakers (SSM4567)` verified 2026-10-19 (kernel >= 6.16 needs the UCM `,1`→`,0` PCM index patch via `audio/install-audio.sh`; re-run after `alsa-ucm-conf` updates) |
+| **Speakers** | SSM4567 I2S Amp (AVS) | `avs_ssm4567` | 🟢 **Working** | `hw:SSM4567,0`; PipeWire sink `Built-in Speakers (SSM4567)` verified 2026-10-19 (kernel >= 6.16 needs the UCM `,1`→`,0` PCM index patch; the SSM4567 BootSequence Master `255`→`191` patch in the top-level `Hewlett_Packard-Chell-1.0.conf` is independent of kernel/numbering and applies on legacy too, via `audio/install-audio.sh`; re-run after `alsa-ucm-conf` updates) |
 | **Headset Jack** | Nuvoton NAU8825 (I2C) | `avs_nau8825` | 🟢 **Working** | `hw:NAU8825,0`, headset playback+capture OK (jack auto-switch not fully evidenced) |
 | **DMIC Array** | Digital Mic | `avs_dmic` | 🟢 **Working** | `hw:DMIC,0`; capture verified 2026-10-19 (`pw-record` peak ≈ -15 dB, speech; ambient-dependent); needs the UCM `,2`→`,0` PCM index fix on kernel >= 6.16 |
 | **Wi-Fi** | Intel 7265 AC [8086:095a] | `iwlwifi` | ⚠️ **Driver bound** | `wlp1s0` present, connected — limited throughput test |
@@ -32,6 +32,6 @@ Hardware support under Linux for **HP Chromebook 13 G1** (Google **`chell`**, ba
 ## 🐧 Kernel & Distro Requirements
 
 * **Kernel**: `>=5.15` recommended `>=6.5` (Ubuntu 26.04 `7.0.0-30` verified 2026-08-29, `7.0.0-14` baseline OK; i915 fixed via `psr=0 fbc=0 dc=0`)
-* **Audio**: PipeWire 1.6.2 + AVS driver (`snd_soc_avs`); no SOF UCM needed unlike c640. Kernel >= 6.16 needs the UCM PCM index patch (`audio/install-audio.sh`) — re-run it after `alsa-ucm-conf` updates
+* **Audio**: PipeWire 1.6.2 + AVS driver (`snd_soc_avs`); no SOF UCM needed unlike c640. Kernel >= 6.16 needs the UCM PCM index patch; the SSM4567 BootSequence `255`→`191` patch is independent of kernel/numbering (applies on legacy too) (`audio/install-audio.sh`) — re-run it after `alsa-ucm-conf` updates
 * **Tested**: Ubuntu 26.04.1 LTS, kernel 7.0.0-30-generic (Wayland, `i915` + `kbd_backlight` verified 2026-08-29), 15Gi RAM
 * **Recovery image**: `chell` (via `chromeos-recovery` tool)

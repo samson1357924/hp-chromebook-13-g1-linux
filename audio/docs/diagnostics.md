@@ -6,7 +6,7 @@
 
 * `alsa-utils`, `pipewire`, `wireplumber`, `pipewire-tools`
 * Run from a normal login session (not via `sudo -i` without `XDG_RUNTIME_DIR`)
-* Since 2026-10, `./audio/diagnose-audio.sh` automates the key checks: stale UCM PCM index (`hw:${CardId},1`/`,2` vs `,0`, boundary-safe), missing speaker sink (`Dummy Output`), and low default-sink volume. It degrades gracefully (exit 0) when tools or a session are unavailable.
+* Since 2026-10, `./audio/diagnose-audio.sh` automates the key checks: stale UCM PCM index (`hw:${CardId},1`/`,2` vs `,0`, boundary-safe), missing speaker sink (`Dummy Output`), low default-sink volume, and the SSM4567 BootSequence/live Master `255` gain ([4/6] file signal, [5/6] live signal). It degrades gracefully (exit 0) when tools or a session are unavailable.
 
 ## 2. Toolchain
 
@@ -73,18 +73,23 @@ arecord -D hw:DMIC,2 -d1 /dev/null 2>&1 | tail -n2   # ENOENT on current kernels
 # Stale PCM index in the UCM files (boundary-safe pattern used by diagnose-audio.sh):
 grep -RE 'hw:\$\{CardId\},[12]([^0-9]|$)' /usr/share/alsa/ucm2/Intel/avs/avs_{ssm4567,nau8825,dmic}/*-HiFi.conf
 # No output = OK; matches are the stale indices that break the ACP profile build.
+# SSM4567 BootSequence gain lives in the TOP-LEVEL conf, not a *-HiFi.conf file,
+# so a *-HiFi.conf-only grep misses it; expect 191 (255 = +24 dB, first step near full-scale):
+grep -E "(Left|Right) Master Playback Volume" /usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf
 ```
 
 ### 2.4 `amixer` + WirePlumber volume
 
 ```bash
 amixer -cSSM4567 cget name='DSP Volume'   # installer sets ~1500000000; range 0..2147483647 (small values like 80 are still mute)
+amixer -cSSM4567 cget name='Left Master Playback Volume'   # expect 191 (~0 dB); 255 = +24 dB BootSequence gain, first step near full-scale
+amixer -cSSM4567 cget name='Right Master Playback Volume'  # expect 191; live 255 is warn-only in --check (check_audio_status live section) and diagnose-audio.sh [5/6] (no rc change; diagnose exit stays 0)
 wpctl get-volume @DEFAULT_AUDIO_SINK@     # WirePlumber node volume; below 0.2 is suspicious
 wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5 # persistent correction
 amixer -cNAU8825 cget iface=CARD,name='Headphone Jack'   # jack detection
 ```
 
-Note: on login WirePlumber restores its saved node volume and writes it to `DSP Volume`, overriding the installer's mixer value (observed 0.06 = 6%, mixer about -24 dB).
+Note: on login WirePlumber restores its saved node volume and writes it to `DSP Volume`, overriding the installer's mixer value (observed 0.06 = 6%, mixer about -24 dB). Separately, the SSM4567 BootSequence in the top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` re-applies Left/Right Master `255` (+24 dB) on every HiFi enable: with the 6% first step (-24 dB at the DSP) the net is ≈0 dBFS, so the first step is near full-scale and higher steps clip. The installer patches the BootSequence `255` -> `191` (same value `fix_mixers` sets live); `--check` and `diagnose-audio.sh` warn explicitly on a file or live `255`.
 
 ### 2.5 `aplay` / `speaker-test`
 
@@ -112,6 +117,7 @@ sudo dmesg | grep -i -E "avs|ssm4567|nau8825"
 * [ ] `aplay -D hw:SSM4567,1 ...` fails ENOENT on both fixed and unfixed systems (not the discriminator); `wpctl status` shows only `Dummy Output`; `pw-dump` cards all `off`
 * [ ] `alsaucm -c hw:SSM4567 dump text` reports `-2` (missing `conf.d` fallbacks - older failure mode; parsing can also succeed while the profile still fails)
 * [ ] `amixer -cSSM4567 cget name='DSP Volume'` shows `values=0`, or `wpctl get-volume @DEFAULT_AUDIO_SINK@` is below 0.2
+* [ ] SSM4567 Left/Right Master = `255` (too loud: first step near full-scale) - file signal: BootSequence in the top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` still `255` (expected `191`), or missing/malformed; live signal: `amixer -cSSM4567 cget name='Left Master Playback Volume'` (and Right) = `255`. Separately: a file BootSequence `255`/missing/malformed is warn+miss (rc 1) in `audio/install-audio.sh --check` via `check_ucm_ssm4567_bootsequence` and warned by `audio/diagnose-audio.sh` [4/6]; a live Master `255` is warn-only in `--check` (the `check_audio_status` live section) and in `diagnose-audio.sh` [5/6] (no rc change; diagnose exit stays 0); fix by re-running `sudo ./audio/install-audio.sh --install`
 * [ ] `/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf` missing
 * [ ] UCM `conf.d` fallback symlinks missing (`ls /usr/share/alsa/ucm2/conf.d/avs_ssm4567/`)
 
@@ -133,7 +139,7 @@ Note: `speaker-test -D hw:SSM4567,0` needs `-c2`; mono WAV via `hw` fails, use `
 3. `systemctl --user restart wireplumber pipewire` (done by the installer)
 4. `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5` if the restored node volume is too low
 5. Re-run `./audio/diagnose-audio.sh` and check `wpctl status` Sinks:
-6. After any `alsa-ucm-conf` package update, repeat step 1 (updates overwrite the patched HiFi files)
+6. After any `alsa-ucm-conf` package update, repeat step 1 (updates overwrite the patched HiFi files and may revert the top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` BootSequence Master to `255` - re-running re-patches it to `191`)
 
 ## 6. Reporting
 
