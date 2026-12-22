@@ -763,6 +763,10 @@ fix_ucm_pcm_index() {
     printf '%s\n' "fix_ucm_pcm_index" >> "$CALL_LOG"
     return 0
 }
+fix_ucm_ssm4567_bootsequence() {
+    printf '%s\n' "fix_ucm_ssm4567_bootsequence" >> "$CALL_LOG"
+    return 0
+}
 sleep() {
     printf 'sleep %s\n' "$*" >> "$CALL_LOG"
 }
@@ -1450,6 +1454,7 @@ e2e_rc=$?
 assert_eq "0" "$e2e_rc" "E2E: install_audio succeeds against stubs"
 assert_call_present "fix_ucm_fallbacks" "E2E: UCM fallback stub ran inside install_audio"
 assert_call_present "fix_ucm_pcm_index" "E2E: UCM PCM-index stub ran inside install_audio"
+assert_call_present "fix_ucm_ssm4567_bootsequence" "E2E: SSM4567 BootSequence stub ran inside install_audio"
 assert_call_before "cp -a $ASOUND_STATE" "alsactl init" "E2E: asound snapshot cp precedes alsactl init"
 assert_call_before "cp -a $ASOUND_STATE" "alsa-live-preinstall.state store" "E2E: persisted snapshot precedes the live alsactl -f store (persisted abort-gate first)"
 assert_call_before "alsa-live-preinstall.state store" "alsactl init" "E2E: live alsactl -f store precedes alsactl init (captured before any mutation)"
@@ -1494,6 +1499,7 @@ assert_no_call "amixer" "E2E-fail: no amixer after snapshot failure"
 assert_no_call "set-default" "E2E-fail: no wpctl pin after snapshot failure"
 assert_no_call "fix_ucm_fallbacks" "E2E-fail: no UCM fallback step after snapshot failure"
 assert_no_call "fix_ucm_pcm_index" "E2E-fail: no UCM PCM-index step after snapshot failure"
+assert_no_call "fix_ucm_ssm4567_bootsequence" "E2E-fail: no SSM4567 BootSequence step after snapshot failure"
 assert_no_call "wpctl-default-alice.txt" "E2E-fail: no configured-default capture/sidecar after the asound snapshot abort (capture runs after it)"
 assert_no_call "wpctl XDG_RUNTIME_DIR=" "E2E-fail: no wpctl session read after the asound snapshot abort"
 assert_file_cmp "$SANDBOX/expected-legacy-chell" "$LEGACY_CHELL" "E2E-fail: legacy WP files untouched by aborted install"

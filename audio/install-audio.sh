@@ -97,11 +97,24 @@ ucm_pcm_files() {
         "$UCM_DST/Intel/avs/avs_dmic/DMIC-4ch-HiFi.conf"
 }
 
+# SSM4567 BootSequence file carrying the Left/Right Master Playback
+# Volume csets. Kept out of ucm_pcm_files() (it has no PCM index);
+# printed as a function so tests can override UCM_DST after sourcing.
+ucm_ssm4567_bootsequence_file() {
+    printf '%s\n' "$UCM_DST/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf"
+}
+
 # Legacy templates ship hw:${CardId},1 (SSM4567/NAU8825 playback and NAU8825
 # capture) and hw:${CardId},2 (DMIC capture). The right boundary keeps
 # multi-digit indices (,10/,12/,20) from matching.
 UCM_STALE_INDEX_RE='hw:\$\{CardId\},[12]([^0-9]|$)'
 UCM_ZERO_INDEX_RE='hw:\$\{CardId\},0([^0-9]|$)'
+
+# SSM4567 BootSequence Master values: stock ships 255 (+24 dB); the
+# installer target is 191. The right boundary keeps values such as
+# 2550/1910 from matching either pattern.
+SSM4567_BOOT_STALE_RE="name='(Left|Right) Master Playback Volume'[[:space:]]+255([^0-9]|$)"
+SSM4567_BOOT_OK_RE="name='(Left|Right) Master Playback Volume'[[:space:]]+191([^0-9]|$)"
 
 avs_obsolete_override() {
     # Print legacy/new for the LAST explicit obsolete_card_names= setting in
@@ -3111,6 +3124,110 @@ fix_ucm_pcm_index() {
     return "$fail"
 }
 
+fix_ucm_ssm4567_bootsequence() {
+    # The SSM4567 BootSequence re-applies Left/Right Master = 255
+    # (+24 dB) whenever HiFi is enabled, undoing the live 191 set by
+    # fix_mixers(). Patch the stock file to 191 persistently (with the
+    # usual manifest-aware backup) in both AVS numbering modes; the
+    # PCM indices are handled separately by fix_ucm_pcm_index().
+    local f fail=0 side val values malformed=0 needs_fix=0 post_ok=1 post_side_has_191=0
+    f="$(ucm_ssm4567_bootsequence_file)"
+    log_info "Fixing SSM4567 BootSequence Master Playback Volume (255 -> 191) ..."
+    if [ ! -f "$f" ]; then
+        log_warn "  Missing UCM BootSequence file: $f"
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            fail=1
+        fi
+        return "$fail"
+    fi
+    if [ ! -r "$f" ]; then
+        log_warn "  Cannot read UCM BootSequence file: $f"
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            fail=1
+        fi
+        return "$fail"
+    fi
+    if [ ! -s "$f" ]; then
+        log_warn "  Empty UCM BootSequence file: $f"
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            fail=1
+        fi
+        return "$fail"
+    fi
+    for side in Left Right; do
+        values="$(sed -nE "s/.*name='${side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$f" 2> /dev/null)"
+        if [ -z "$values" ]; then
+            log_warn "  $f is missing the $side Master Playback Volume BootSequence element"
+            malformed=1
+            continue
+        fi
+        while IFS= read -r val; do
+            if [ -z "$val" ]; then
+                continue
+            elif [ "$val" != "255" ] && [ "$val" != "191" ]; then
+                log_warn "  $f has an unexpected $side Master Playback Volume BootSequence value: $val (expected 255 or 191)"
+                malformed=1
+            elif [ "$val" = "255" ]; then
+                needs_fix=1
+            fi
+        done <<< "$values"
+    done
+    if [ "$malformed" = "1" ]; then
+        log_warn "  SSM4567 BootSequence Master Playback Volume is malformed in $f; not modifying it"
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            fail=1
+        fi
+        return "$fail"
+    fi
+    if [ "$needs_fix" != "1" ]; then
+        log_info "  SSM4567 BootSequence Master Playback Volume already correct (191): $f"
+        return 0
+    fi
+    if ! backup_file_manifest_aware "$f" "audio" 1; then
+        log_error "  Failed to back up $f; not modifying it"
+        return 1
+    fi
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "sed -i -E -e 's/((Left|Right) Master Playback Volume.)[[:space:]]+255([^0-9])/\1 191\3/g' -e 's/((Left|Right) Master Playback Volume.)[[:space:]]+255$/\1 191/' $(printf '%q' "$f")"
+        return 0
+    elif sudo sed -i -E \
+        -e 's/((Left|Right) Master Playback Volume.)[[:space:]]+255([^0-9])/\1 191\3/g' \
+        -e 's/((Left|Right) Master Playback Volume.)[[:space:]]+255$/\1 191/' "$f"; then
+        :
+    else
+        log_error "  Failed to rewrite SSM4567 BootSequence Master Playback Volume in $f"
+        return 1
+    fi
+    post_ok=1
+    if grep -qE "$SSM4567_BOOT_STALE_RE" "$f" 2> /dev/null || ! grep -qE "$SSM4567_BOOT_OK_RE" "$f" 2> /dev/null; then
+        post_ok=0
+    fi
+    for side in Left Right; do
+        values="$(sed -nE "s/.*name='${side} Master Playback Volume'[[:space:]]+([0-9]+).*/\1/p" "$f" 2> /dev/null)"
+        if [ -z "$values" ]; then
+            post_ok=0
+            continue
+        fi
+        post_side_has_191=0
+        while IFS= read -r val; do
+            if [ "$val" = "191" ]; then
+                post_side_has_191=1
+            elif [ -n "$val" ]; then
+                post_ok=0
+            fi
+        done <<< "$values"
+        if [ "$post_side_has_191" != "1" ]; then
+            post_ok=0
+        fi
+    done
+    if [ "$post_ok" != "1" ]; then
+        log_error "  $f still contains a 255 SSM4567 BootSequence Master Playback Volume after the rewrite"
+        return 1
+    fi
+    log_success "  Fixed SSM4567 BootSequence Master Playback Volume: $f"
+    return 0
+}
+
 snapshot_alsa_live_state() {
     # Capture the CURRENT live mixer controls to the independent live
     # snapshot (`sudo alsactl -f <live> store`) before install mutates
@@ -3885,6 +4002,11 @@ install_audio() {
     fi
     if ! fix_ucm_pcm_index; then
         log_error "UCM PCM indices are not usable for this kernel; aborting install (run --check)."
+        wpctl_log_sidecar_retained_for_rollback
+        return 1
+    fi
+    if ! fix_ucm_ssm4567_bootsequence; then
+        log_error "SSM4567 BootSequence Master Playback Volume is not usable; aborting install (run --check)."
         wpctl_log_sidecar_retained_for_rollback
         return 1
     fi

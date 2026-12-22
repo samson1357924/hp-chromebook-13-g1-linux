@@ -597,7 +597,7 @@ fi
 
 # Functional install wiring: install_audio must call the fix (DRY_RUN keeps
 # every other step inert; the real fix is replaced by a marker).
-rm -f "$SANDBOX/install-fix-called"
+rm -f "$SANDBOX/install-fix-called" "$SANDBOX/install-bootsequence-called"
 (
     check_dmi_board() { :; }
     syscheck_require_mutation_allowed() { :; }
@@ -605,6 +605,7 @@ rm -f "$SANDBOX/install-fix-called"
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { :; }
     fix_ucm_pcm_index() { printf 'called\n' > "$SANDBOX/install-fix-called"; }
+    fix_ucm_ssm4567_bootsequence() { printf 'called\n' > "$SANDBOX/install-bootsequence-called"; }
     deploy_wireplumber() { :; }
     get_real_user() { id -un; }
     get_real_user_uid() { id -u; }
@@ -614,6 +615,11 @@ if [ -f "$SANDBOX/install-fix-called" ]; then
     ok
 else
     fail "install_audio did not call fix_ucm_pcm_index"
+fi
+if [ -f "$SANDBOX/install-bootsequence-called" ]; then
+    ok
+else
+    fail "install_audio did not call fix_ucm_ssm4567_bootsequence"
 fi
 
 # A failed PCM index fix must abort install before deploying any config.
@@ -625,6 +631,7 @@ if (
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { :; }
     fix_ucm_pcm_index() { return 1; }
+    fix_ucm_ssm4567_bootsequence() { return 0; }
     deploy_wireplumber() { : > "$SANDBOX/deploy-after-pcm-fail"; }
     get_real_user() { id -un; }
     get_real_user_uid() { id -u; }
@@ -649,6 +656,7 @@ if (
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { return 1; }
     fix_ucm_pcm_index() { : > "$SANDBOX/pcm-after-fallback-fail"; }
+    fix_ucm_ssm4567_bootsequence() { return 0; }
     deploy_wireplumber() { :; }
     get_real_user() { id -un; }
     get_real_user_uid() { id -u; }
@@ -710,6 +718,371 @@ if (
 else
     fail "check_audio_status should pass when all UCM checks pass"
 fi
+
+# ---------------------------------------------------------------------------
+# 11. SSM4567 BootSequence: Master Playback Volume 255 -> 191 (#90)
+# ---------------------------------------------------------------------------
+BOOT_REL="Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf"
+
+write_boot_fixture() {
+    # $1=Left Master value $2=Right Master value (decoys must stay untouched)
+    mkdir -p "$UCM_DST/$(dirname "$BOOT_REL")"
+    {
+        printf '%s\n' 'SectionVerb."HiFi" {'
+        printf '%s\n' '    EnableSequence ['
+        printf '\t%s\n' "        cset \"name='Left Master Playback Volume' $1\""
+        printf '\t%s\n' "        cset \"name='Right Master Playback Volume' $2\""
+        printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+        printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+        printf '%s\n' '    ]'
+        printf '%s\n' '}'
+    } > "$UCM_DST/$BOOT_REL"
+}
+
+write_boot_expected() {
+    mkdir -p "$SANDBOX/expected/$(dirname "$BOOT_REL")"
+    {
+        printf '%s\n' 'SectionVerb."HiFi" {'
+        printf '%s\n' '    EnableSequence ['
+        printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 191\""
+        printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 191\""
+        printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+        printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+        printf '%s\n' '    ]'
+        printf '%s\n' '}'
+    } > "$SANDBOX/expected/$BOOT_REL"
+}
+
+reset_boot_sandbox() {
+    setup_tree
+    rm -f "$AVS_OBSOLETE_PARAM"
+    AVS_KERNEL_RELEASE="7.0.0"
+    write_boot_fixture 255 255
+}
+
+boot_backup_count() {
+    find "$SANDBOX/backups" -type f | wc -l
+}
+
+boot_manifest_count() {
+    if [ ! -f "$SANDBOX/manifest/install-manifest.json" ]; then
+        printf '%s\n' "0"
+        return 0
+    fi
+    python3 - "$SANDBOX/manifest/install-manifest.json" "$UCM_DST/$BOOT_REL" << 'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+print(sum(1 for r in data.get("records", []) if r.get("target") == sys.argv[2]))
+PY
+}
+
+assert_cmp_files() {
+    # $1=expected file $2=actual file $3=message (byte-exact via cmp)
+    if cmp -s "$1" "$2"; then
+        ok
+    else
+        fail "$3"
+    fi
+}
+
+assert_eq "$UCM_DST/$BOOT_REL" "$(ucm_ssm4567_bootsequence_file)" "BootSequence helper must print the canonical Intel path"
+if grep -qE '^[[:space:]]*if ! fix_ucm_ssm4567_bootsequence; then' "$INSTALLER"; then
+    ok
+else
+    fail "install_audio no longer calls fix_ucm_ssm4567_bootsequence"
+fi
+
+# a) 255 -> 191: exact content, exactly one new backup of the original
+# bytes, and a manifest record for the BootSequence target.
+reset_boot_sandbox
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before.conf"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_expected
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "BootSequence must be rewritten 255 -> 191 exactly (Mic/2550 decoys untouched)"
+assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "BootSequence patch should create exactly one new backup"
+boot_backup="$(find "$SANDBOX/backups" -type f -path "*$BOOT_REL" | head -n 1)"
+assert_files_equal "$SANDBOX/boot-before.conf" "$boot_backup" "BootSequence backup must hold the pre-fix 255 bytes"
+assert_eq "$((boot_manifest_before + 1))" "$(boot_manifest_count)" "BootSequence patch should add one manifest record"
+assert_eq "ok" "$(
+    python3 - "$SANDBOX/manifest/install-manifest.json" "$UCM_DST/$BOOT_REL" << 'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+records = [r for r in data.get("records", []) if r.get("target") == sys.argv[2]]
+if len(records) != 1:
+    print(f"boot record count {len(records)} != 1", file=sys.stderr)
+    sys.exit(1)
+r = records[0]
+if r.get("component") != "audio" or r.get("was_existing") is not True:
+    print("boot record component/was_existing mismatch", file=sys.stderr)
+    sys.exit(1)
+print("ok")
+PY
+)" "manifest must list the BootSequence file as component audio/existing"
+
+# b) Dry run: sed is logged, the file/backup/manifest stay untouched.
+reset_boot_sandbox
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-dry.conf"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=1 assert_success fix_ucm_ssm4567_bootsequence
+assert_contains "sed -i" "$DRYRUN_LOG" "BootSequence dry-run must log the sed -i command"
+assert_files_equal "$SANDBOX/boot-before-dry.conf" "$UCM_DST/$BOOT_REL" "BootSequence file was modified during DRY_RUN=1"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "BootSequence DRY_RUN must not create backups"
+assert_eq "$boot_manifest_before" "$(boot_manifest_count)" "BootSequence DRY_RUN must not add a manifest record"
+
+# c) Idempotent: a second run (and a fresh 191 file) changes nothing and
+# creates no backup or manifest record; the first backup still holds 255.
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-after-first.conf"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_files_equal "$SANDBOX/boot-after-first.conf" "$UCM_DST/$BOOT_REL" "second BootSequence run changed the file"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "idempotent BootSequence run must not create a new backup"
+assert_eq "$boot_manifest_before" "$(boot_manifest_count)" "idempotent BootSequence run must not add a manifest record"
+boot_backup="$(find "$SANDBOX/backups" -type f -path "*$BOOT_REL" | head -n 1)"
+assert_contains "name='Left Master Playback Volume' 255" "$boot_backup" "existing BootSequence backup must still point at the original 255 version"
+reset_boot_sandbox
+write_boot_fixture 191 191
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-191.conf"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_files_equal "$SANDBOX/boot-before-191.conf" "$UCM_DST/$BOOT_REL" "already-191 BootSequence file was modified"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "already-191 BootSequence file must not be backed up"
+assert_eq "$boot_manifest_before" "$(boot_manifest_count)" "already-191 BootSequence file must not get a manifest record"
+
+# d) Legacy numbering (obsolete_card_names=1) still patches 255 -> 191.
+reset_boot_sandbox
+printf 'Y\n' > "$AVS_OBSOLETE_PARAM"
+assert_eq "legacy" "$(avs_numbering_mode)" "obsolete_card_names=1 should select legacy numbering for this case"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_expected
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "legacy numbering must still patch BootSequence 255 -> 191"
+
+# e) Missing file fails non-dry and is warn-only in dry-run; an empty file
+# also fails non-dry.
+reset_boot_sandbox
+rm "$UCM_DST/$BOOT_REL"
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0
+if fix_ucm_ssm4567_bootsequence; then
+    fail "BootSequence fix should fail when the BootSequence file is missing"
+else
+    ok
+fi
+DRY_RUN=1 assert_success fix_ucm_ssm4567_bootsequence
+if [ ! -e "$UCM_DST/$BOOT_REL" ]; then ok; else fail "missing BootSequence file must not be created"; fi
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "missing BootSequence file must not be backed up"
+reset_boot_sandbox
+: > "$UCM_DST/$BOOT_REL"
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0
+if fix_ucm_ssm4567_bootsequence; then
+    fail "BootSequence fix should fail on an empty BootSequence file"
+else
+    ok
+fi
+DRY_RUN=1 assert_success fix_ucm_ssm4567_bootsequence
+if [ ! -s "$UCM_DST/$BOOT_REL" ]; then ok; else fail "empty BootSequence file must stay empty"; fi
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "empty BootSequence file must not be backed up"
+
+# f) Malformed values fail without a backup or a write: an unexpected
+# value (200), a missing element, and a boundary decoy (2555).
+reset_boot_sandbox
+write_boot_fixture 200 255
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-malformed.conf"
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0
+if fix_ucm_ssm4567_bootsequence; then
+    fail "BootSequence fix should fail on an unexpected Master value (200)"
+else
+    ok
+fi
+assert_files_equal "$SANDBOX/boot-before-malformed.conf" "$UCM_DST/$BOOT_REL" "malformed BootSequence file (200) must not be modified"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "malformed BootSequence file (200) must not be backed up"
+DRY_RUN=1 assert_success fix_ucm_ssm4567_bootsequence
+assert_files_equal "$SANDBOX/boot-before-malformed.conf" "$UCM_DST/$BOOT_REL" "dry-run malformed BootSequence file (200) must not be modified"
+reset_boot_sandbox
+grep -v "Right Master Playback Volume" "$UCM_DST/$BOOT_REL" > "$SANDBOX/boot-missing-element.conf"
+mv "$SANDBOX/boot-missing-element.conf" "$UCM_DST/$BOOT_REL"
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-malformed.conf"
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0
+if fix_ucm_ssm4567_bootsequence; then
+    fail "BootSequence fix should fail when one Master element is missing"
+else
+    ok
+fi
+assert_files_equal "$SANDBOX/boot-before-malformed.conf" "$UCM_DST/$BOOT_REL" "BootSequence file with a missing element must not be modified"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "BootSequence file with a missing element must not be backed up"
+reset_boot_sandbox
+write_boot_fixture 2555 255
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-malformed.conf"
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0
+if fix_ucm_ssm4567_bootsequence; then
+    fail "BootSequence fix should fail on the boundary decoy value 2555"
+else
+    ok
+fi
+assert_files_equal "$SANDBOX/boot-before-malformed.conf" "$UCM_DST/$BOOT_REL" "boundary decoy BootSequence file (2555) must not be patched"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "boundary decoy BootSequence file (2555) must not be backed up"
+
+# g) Rollback restores the original 255 file byte-exact and removes the
+# record; after a package upgrade refresh it restores the upgraded file.
+reset_boot_sandbox
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-rollback.conf"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+set +e
+rollback_component "audio" > "$SANDBOX/rollback-boot.out" 2>&1
+boot_rollback_rc=$?
+set -e
+assert_eq "0" "$boot_rollback_rc" "BootSequence rollback should succeed"
+assert_cmp_files "$SANDBOX/boot-before-rollback.conf" "$UCM_DST/$BOOT_REL" "BootSequence rollback must restore the original 255 file byte-exact"
+assert_eq "0" "$(boot_manifest_count)" "BootSequence rollback must remove the manifest record"
+
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_fixture 255 255
+printf '%s\n' "Upgraded stock content" >> "$UCM_DST/$BOOT_REL"
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-upgraded.conf"
+boot_backups_before="$(boot_backup_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "upgraded BootSequence file should create one refreshed backup"
+write_boot_expected
+printf '%s\n' "Upgraded stock content" >> "$SANDBOX/expected/$BOOT_REL"
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "upgraded BootSequence file must be patched 255 -> 191 exactly"
+set +e
+rollback_component "audio" > "$SANDBOX/rollback-boot-upgrade.out" 2>&1
+boot_rollback_rc=$?
+set -e
+assert_eq "0" "$boot_rollback_rc" "BootSequence rollback after package upgrade should succeed"
+assert_cmp_files "$SANDBOX/boot-upgraded.conf" "$UCM_DST/$BOOT_REL" "BootSequence rollback should restore the upgraded 255 file byte-exact"
+assert_eq "0" "$(boot_manifest_count)" "BootSequence upgrade rollback must remove the manifest record"
+
+# h) Duplicate lines: every value per side must be classified, not just
+# the first. Left191 followed by Left255 patches all to 191 with one
+# backup; a duplicate 200 is malformed and leaves the file untouched.
+reset_boot_sandbox
+mkdir -p "$SANDBOX/expected/$(dirname "$BOOT_REL")"
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$UCM_DST/$BOOT_REL"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$SANDBOX/expected/$BOOT_REL"
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "duplicate BootSequence lines must all be rewritten to 191"
+assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "duplicate BootSequence patch should create exactly one new backup"
+assert_eq "$((boot_manifest_before + 1))" "$(boot_manifest_count)" "duplicate BootSequence patch should add one manifest record"
+reset_boot_sandbox
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 200\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$UCM_DST/$BOOT_REL"
+cp "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-before-duplicate-200.conf"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0
+if fix_ucm_ssm4567_bootsequence; then
+    fail "BootSequence fix should fail on a duplicate Left value (200)"
+else
+    ok
+fi
+assert_files_equal "$SANDBOX/boot-before-duplicate-200.conf" "$UCM_DST/$BOOT_REL" "duplicate 200 BootSequence file must not be modified"
+assert_eq "$boot_backups_before" "$(boot_backup_count)" "duplicate 200 BootSequence file must not be backed up"
+assert_eq "$boot_manifest_before" "$(boot_manifest_count)" "duplicate 200 BootSequence file must not get a manifest record"
+
+# i) Tab-separated values: a tab between Volume' and 255 patches to 191.
+reset_boot_sandbox
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume'"$'\t'"255\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume'"$'\t'"255\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 2550\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$UCM_DST/$BOOT_REL"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_expected
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "tab-separated BootSequence values must be patched to 191"
+assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "tab-separated BootSequence patch should create exactly one new backup"
+assert_eq "$((boot_manifest_before + 1))" "$(boot_manifest_count)" "tab-separated BootSequence patch should add one manifest record"
+
+# j) Mixed Left191/Right255: success, Left unchanged, Right patched.
+reset_boot_sandbox
+write_boot_fixture 191 255
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_expected
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "mixed BootSequence must keep Left at 191 and patch Right to 191"
+assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "mixed BootSequence patch should create exactly one new backup"
+assert_eq "$((boot_manifest_before + 1))" "$(boot_manifest_count)" "mixed BootSequence patch should add one manifest record"
+
+# k) Bare decoy: a bare Master Playback Volume 255 line (no Left/Right)
+# is not a side element and must stay 255 after Left/Right are patched.
+reset_boot_sandbox
+mkdir -p "$SANDBOX/expected/$(dirname "$BOOT_REL")"
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 255\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$UCM_DST/$BOOT_REL"
+boot_backups_before="$(boot_backup_count)"
+boot_manifest_before="$(boot_manifest_count)"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+{
+    printf '%s\n' 'SectionVerb."HiFi" {'
+    printf '%s\n' '    EnableSequence ['
+    printf '\t%s\n' "        cset \"name='Left Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Right Master Playback Volume' 191\""
+    printf '\t%s\n' "        cset \"name='Mic Volume' 255\""
+    printf '\t%s\n' "        cset \"name='Master Playback Volume' 255\""
+    printf '%s\n' '    ]'
+    printf '%s\n' '}'
+} > "$SANDBOX/expected/$BOOT_REL"
+assert_files_equal "$SANDBOX/expected/$BOOT_REL" "$UCM_DST/$BOOT_REL" "bare Master Playback Volume decoy must stay 255 while Left/Right are patched"
+assert_eq "$((boot_backups_before + 1))" "$(boot_backup_count)" "bare-decoy BootSequence patch should create exactly one new backup"
+assert_eq "$((boot_manifest_before + 1))" "$(boot_manifest_count)" "bare-decoy BootSequence patch should add one manifest record"
 
 echo ""
 echo "audio UCM PCM index tests: $PASS passed, $FAIL failed"

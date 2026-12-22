@@ -4320,6 +4320,7 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo root; }
         get_real_user_uid() { echo 0; }
@@ -4358,6 +4359,7 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo root; }
         get_real_user_uid() { echo 0; }
@@ -4412,6 +4414,7 @@ EOF
             check_avs_firmware_local() { return 0; }
             fix_ucm_fallbacks() { return 0; }
             fix_ucm_pcm_index() { return 0; }
+            fix_ucm_ssm4567_bootsequence() { return 0; }
             fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
             get_real_user() { echo testuser; }
             get_real_user_uid() { echo 1000; }
@@ -4461,6 +4464,7 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
         fix_mixers() { return 0; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
@@ -4505,6 +4509,7 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
