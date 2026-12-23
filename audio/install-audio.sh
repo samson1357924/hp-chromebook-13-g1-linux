@@ -453,8 +453,6 @@ def parse_bootsequence(data):
         if ch in "\r\n":
             expect_key = True
             after_eq = False
-            saw_prefix = False
-            key_dot_cont = False
             i += 1
             continue
         if ch in ";,":
@@ -560,13 +558,24 @@ def parse_bootsequence(data):
         word = text[start:i]
         is_key = expect_key or key_dot_cont or word.startswith(".")
         base_word = word.lstrip("!+-?~")
-        is_prefixed = base_word != word
+        seg_prefixed = False
+        segments = []
+        for seg in word.split("."):
+            if not seg:
+                continue
+            stripped = seg.lstrip("!+-?~")
+            if stripped != seg:
+                seg_prefixed = True
+            if stripped:
+                segments.append(stripped)
+        is_prefixed = seg_prefixed
 
         if is_key and is_prefixed and base_word == "":
             saw_prefix = True
+            if key_dot_cont:
+                expect_key = False
             continue
 
-        segments = [seg for seg in base_word.split(".") if seg]
         has_bs_seg = "BootSequence" in segments
         has_fbs_seg = "FixedBootSequence" in segments
 
@@ -709,9 +718,13 @@ def parse_bootsequence(data):
             continue
 
         next_w_i = skip_ws_comments(text, i)
-        if is_key and (
-            word.endswith(".") or (next_w_i < n and text[next_w_i] == ".")
-        ):
+        if is_key and word.rstrip("!+-?~").endswith("."):
+            expect_key = False
+            key_dot_cont = True
+            saw_prefix = word[-1] in "!+-?~"
+            after_eq = False
+            continue
+        if is_key and (next_w_i < n and text[next_w_i] == "."):
             expect_key = False
             key_dot_cont = True
         elif not is_key:

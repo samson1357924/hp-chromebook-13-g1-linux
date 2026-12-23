@@ -2706,6 +2706,17 @@ run_r2_reject "foo = If.x in BootSequence" "BootSequence [\n\tfoo = If.x\n\tcset
 run_r2_reject "! cset" "BootSequence [\n\t! cset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed cset keyword in BootSequence"
 run_r2_reject "!cset-tlv" "BootSequence [\n\t!cset-tlv \"foo\"\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed cset keyword in BootSequence"
 run_r2_reject "!cset-bin-file" "BootSequence [\n\t!cset-bin-file \"foo\"\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed cset keyword in BootSequence"
+run_r2_reject "SectionVerb.!BootSequence" "SectionVerb.!BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "SectionVerb.+BootSequence" "SectionVerb.+BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "SectionVerb.?BootSequence" "SectionVerb.?BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "SectionVerb.!FixedBootSequence" "SectionVerb.!FixedBootSequence [\n\tcset \"name='Aux Volume' 1\"\n]\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed FixedBootSequence keyword"
+run_r2_reject "If.0.True.!BootSequence" "If.0.True.!BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject '"SectionVerb".!BootSequence' "\"SectionVerb\".!BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "SectionVerb.! BootSequence" "SectionVerb.! BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject 'SectionVerb.!"BootSequence"' "SectionVerb.!\"BootSequence\" [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "quoted BootSequence keyword"
+run_r2_reject '!\nBootSequence [ 191 ]' "!\nBootSequence [ 191 ]\n" "prefixed BootSequence keyword"
+run_r2_reject '! # hi\nBootSequence [ 191 ]' "! # hi\nBootSequence [ 191 ]\n" "prefixed BootSequence keyword"
+run_r2_reject 'SectionVerb.HiFi.\nBootSequence [ 191 ]' "SectionVerb.HiFi.\nBootSequence [ 191 ]\n" "dotted BootSequence keyword"
 
 # Odd-backslash line continuations rejected; even-backslash accepted as ok.
 reset_boot_sandbox
