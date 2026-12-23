@@ -20,11 +20,7 @@ chmod +x setup.sh
 ### (1) Install Package Dependencies
 
 ```bash
-sudo dnf install -y gcc meson ninja-build pkgconf-pkg-config \
-                    glib2-devel libgusb-devel pixman-devel \
-                    libgudev-devel json-glib-devel \
-                    gobject-introspection-devel fprintd fprintd-pam \
-                    linux-firmware pipewire wireplumber alsa-ucm
+sudo dnf install -y linux-firmware pipewire wireplumber alsa-ucm alsa-utils python3
 ```
 
 > [!NOTE]
@@ -35,9 +31,9 @@ sudo dnf install -y gcc meson ninja-build pkgconf-pkg-config \
 ### (2) Deploy Audio UCM Configuration
 
 ```bash
-sudo ./audio/install-audio.sh --install
+sudo bash ./audio/install-audio.sh --install
 # Verifies AVS modules/firmware, UCM fallbacks + PCM indices (,1/,2 -> ,0), mixer unmute, WirePlumber priority.
-./audio/diagnose-audio.sh
+bash ./audio/diagnose-audio.sh
 ```
 
 ### (3) Deploy Keyboard Top-Row Mapping
@@ -46,29 +42,4 @@ sudo ./audio/install-audio.sh --install
 sudo cp keyboard/90-chromebook-keyboard.hwdb /etc/udev/hwdb.d/
 sudo systemd-hwdb update
 sudo udevadm trigger --subsystem-match=input
-```
-
-### (4) Compile the Fingerprint Driver and Configure PAM (authselect)
-
-```bash
-# Compile and install to /usr/lib64 using this project's script
-./fingerprint/install-fingerprint.sh
-```
-
-> [!IMPORTANT]
-> Do **not** run `authselect enable-feature with-fingerprint`. That feature
-> injects `pam_fprintd` into `system-auth`, which `gdm-password` includes —
-> on unlock GDM forks the `gdm-password` and `gdm-fingerprint` workers
-> concurrently and both try to Claim the single fprintd device, so the lock
-> screen shows no fingerprint prompt (GNOME/gdm#1071). Keep fingerprint
-> **only in `/etc/pam.d/sudo`**:
-
-```bash
-# Make sure the with-fingerprint feature stays disabled
-sudo authselect disable-feature with-fingerprint
-sudo authselect apply-changes
-
-# Enable fingerprint for sudo only
-echo 'auth sufficient pam_fprintd.so' | sudo tee /etc/pam.d/sudo
-sudo chmod 0644 /etc/pam.d/sudo
 ```

@@ -18,8 +18,7 @@ manifest 中供重試，且 rollback 會以非零狀態結束，因此若服務�
 bash ./scripts/backup-restore.sh --list
 ```
 
-`--list` 只印出每筆記錄舊版的第一個 `component`，不會列出共享檔案的全部擁有者。
-共享檔案請檢查 manifest 中該檔案的 `components` 清單（見下方「共享檔案、升級與降級」）。
+`--list` 在 `components` 非空時，會列出完整擁有者清單及舊版 `component`；`components` 未提供或為 `[]` 的舊版記錄仍可列出，並以舊版 `component` 作為唯一擁有者。首位擁有者與 `component` 不同時會標示為不可信，因 rollback 歸屬依據舊版欄位。`components` 若不是由非空字串組成的清單，`--list` 會失敗且不輸出部分結果。`--list` 的輸出是供人閱讀的診斷資訊，不是機器可讀格式；以 manifest JSON 為準。共享檔案詳見下方「共享檔案、升級與降級」。
 
 請以一般使用者執行解除安裝（腳本內部會使用 `sudo`），或從與安裝時相同
 的帳號執行 `sudo bash setup.sh --uninstall`。腳本透過 `get_real_user()`
@@ -30,6 +29,30 @@ session 區塊仍會以 `root` 執行（而非略過），且 `root` 不會被�
 `plugdev` 成員資格（成員資格保留）。
 
 ---
+
+## 清單損壞或還原中斷時的復原
+
+若 rollback 回報 manifest 損壞或無法讀取，請先停止其他安裝與解除安裝程序，
+保存 `/var/lib/cros-enablement/install-manifest.json` 和整個備份目錄的副本。
+請從可信副本還原 manifest，或根據已驗證的記錄修復後再重試解除安裝。JSON
+格式正確並不代表記錄及擁有權正確。刪除 manifest 會放棄其已記錄檔案及服務的
+自動還原能力，並不會還原這些項目。預設備份仍保留於
+`/var/backups/cros-enablement/<timestamp><target>`，請檢查並驗證後手動復原。
+若安裝時使用自訂路徑，請使用當時設定的 manifest 與備份目錄。
+
+系統還原需取代既有項目，且備份或既有項目任一為目錄時，需要 C 函式庫、
+Linux 核心及目標檔案系統支援 `renameat2` 的 `RENAME_EXCHANGE`。若無法交換
+或交換失敗，rollback 會回報錯誤並保留 manifest 記錄供重試。請檢查目標，
+必要時手動還原。有一種組合刻意不做交換：目錄備份要取代既有的非目錄項目
+（一般檔案、symlink 或其他非目錄項目）時會回報衝突，該項目保持不變且
+記錄保留。移除衝突項目後重新執行解除安裝即可還原目錄；若改用交換，
+被取代的項目會被刪除，記錄也會被消耗，重試便無從進行。
+
+系統還原中斷時，目標的父目錄可能留下 `.rollback-*` 目錄。重試時只會清除
+可安全識別、私有、未使用且帶有建置標記的該目標暫存目錄，且父目錄必須由執行
+還原的使用者擁有，群組及其他人不得寫入。無標記或狀態不明的
+暫存目錄會刻意保留：不論中斷發生在交換之前或之後，都可能含有被替換的資料。
+移動或移除前請停止並行操作並檢查內容。切勿直接清除所有符合名稱的目錄。
 
 ## 一鍵全自動解除安裝
 
@@ -289,8 +312,7 @@ UKI（Type #2 條目）的命令列內建於 `.efi` 映像：不要手動編輯�
 結果與順序無關，全自動 `bash ./setup.sh --uninstall` 也只會還原／移除每個共享檔案
 一次（其順序先解除 power 再解除 graphics，因此 graphics 為 modprobe conf 的最後
 擁有者）。要查看全部擁有者，請檢查 manifest 檔案中該目標記錄的 `components`
-清單；`bash ./scripts/backup-restore.sh --list` 只印出舊版的第一個 `component`，
-不會列出完整擁有者清單。
+清單；`bash ./scripts/backup-restore.sh --list` 在 `components` 非空時，會列出完整擁有者。首位擁有者與舊版 `component` 不同時會標示為不可信；清單格式錯誤時會中止且不輸出部分結果。
 
 最後擁有者還原的基線是該筆記錄所記錄的備份（最初為首次安裝備份），但
 force-refresh 重新建立基線會取代已記錄的基線（例如音訊安裝器在套件升級或檔案
@@ -300,8 +322,7 @@ force-refresh 重新建立基線會取代已記錄的基線（例如音訊安裝
 `scripts/backup-restore.sh` 是較低階的 manifest 工具：
 `bash ./scripts/backup-restore.sh --list` 列出記錄與備份，
 `bash ./scripts/backup-restore.sh --rollback [COMP]` 還原單一元件
-（省略時為 `all`）。如上所述，`--list` 只顯示舊版的第一個 `component`；
-共享檔案的全部擁有者請查 manifest 的 `components` 欄位。
+（省略時為 `all`）。如上所述，`--list` 在 `components` 非空時，會顯示 `components` 擁有者清單；`components` 未提供或為 `[]` 的舊版記錄仍可列出，並以舊版 `component` 作為唯一擁有者。首位擁有者不符時會標示為不可信；清單格式錯誤時會中止且不輸出部分結果。
 
 **重複或損壞的記錄不會自動合併**：同一目標出現兩筆有效記錄屬於損壞狀態。
 目標查詢、驗證與寫入器會拒絕同一目標的重複記錄；
@@ -317,7 +338,7 @@ force-refresh 重新建立基線會取代已記錄的基線（例如音訊安裝
 非空的 `components` 擁有者清單必須以舊版 `component` 欄位開頭；`components`
 未提供或 `[]` 仍與舊版相容。首位擁有者與 `component` 矛盾的記錄屬於格式錯誤／
 損壞狀態：驗證、讀取器、寫入器與全域服務／群組／移除預檢都會拒絕
-（`backup-restore.sh --list` 仍會像其他損壞記錄一樣列出它），rollback 會逐筆
+（`backup-restore.sh --list` 會將其標示為不可信，因首位擁有者與舊版欄位不符），rollback 會逐筆
 隔離（依舊版 `component` 或 `all` 歸屬，或原樣保留且不讓不相關元件的 rollback
 失敗），manifest 證據解析則退回舊版 `component`，不信任矛盾清單。請手動修復，
 將 `components[0]` 改為等於 `component` 或移除格式錯誤的清單。
