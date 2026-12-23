@@ -153,27 +153,20 @@ for f in \
     fi
 done
 boot_file="$(ucm_ssm4567_bootsequence_file)"
-boot_all_191=1
-for boot_side in Left Right; do
-    boot_values="$(ssm4567_boot_master_values "$boot_file" "$boot_side")"
-    if [ -z "$boot_values" ]; then
-        boot_all_191=0
-    else
-        while IFS= read -r boot_val; do
-            if [ -n "$boot_val" ] && [ "$boot_val" != "191" ]; then
-                boot_all_191=0
-            fi
-        done <<< "$boot_values"
-    fi
-done
-if [ ! -f "$boot_file" ] || [ ! -r "$boot_file" ] || [ ! -s "$boot_file" ]; then
-    echo "  [WARN] SSM4567 top-level UCM conf missing or empty ($boot_file): cannot verify BootSequence gain"
-elif grep -qE "$SSM4567_BOOT_STALE_RE" "$boot_file" 2> /dev/null; then
-    echo "  [WARN] SSM4567 UCM BootSequence sets Master Playback Volume to 255 (+24 dB, near full-scale): $boot_file — re-run install-audio.sh --install"
-elif [ "$boot_all_191" = "1" ]; then
-    echo "  [OK] SSM4567 UCM BootSequence Master volume 191 (0 dB): $boot_file"
+boot_inspect="$(ssm4567_bootsequence_inspect "$boot_file")"
+boot_status=""
+boot_sides=""
+boot_detail=""
+{
+    IFS= read -r boot_status || true
+    IFS= read -r boot_sides || true
+    IFS= read -r boot_detail || true
+} <<< "$boot_inspect"
+boot_msg="$(ssm4567_bootsequence_message "$boot_status" "$boot_sides" "$boot_detail" "$boot_file")"
+if [ "$boot_status" = "ok" ]; then
+    echo "  [OK] $boot_msg"
 else
-    echo "  [WARN] SSM4567 UCM BootSequence Master value missing or unexpected (expected 255 to patch or 191): $boot_file — re-run install-audio.sh --install"
+    echo "  [WARN] $boot_msg"
 fi
 if command -v alsaucm > /dev/null 2>&1; then
     echo "  alsaucm verb check (using ALSA IDs - card numbers are dynamic):"
@@ -189,21 +182,21 @@ echo ""
 
 echo "--- [5/6] ALSA Mixers (using ALSA IDs) ---"
 for card in SSM4567 NAU8825 DMIC; do
-    if amixer -c"$card" info > /dev/null 2>&1; then
+    if LC_ALL=C amixer -c"$card" info > /dev/null 2>&1; then
         echo "  Card $card:"
-        amixer -c"$card" scontrols 2> /dev/null | sed 's/^/    /'
-        amixer -c"$card" contents 2> /dev/null | grep -E "values=" | head -n 20 | sed 's/^/    /'
+        LC_ALL=C amixer -c"$card" scontrols 2> /dev/null | sed 's/^/    /' || true
+        LC_ALL=C amixer -c"$card" contents 2> /dev/null | grep -E "values=" | head -n 20 | sed 's/^/    /' || true
     fi
 done
-# Highlight DSP mute (use name= syntax, ALSA ID)
-if amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null | grep -q "values=0"; then
-    echo "  [WARN] SSM4567 DSP Volume is 0 (muted) - run install-audio.sh to unmute"
-fi
-for master_side in Left Right; do
-    if [ "$(ssm4567_master_live_value "$master_side")" = "255" ]; then
-        echo "  [WARN] SSM4567 $master_side Master Playback Volume is 255 (+24 dB, near full-scale) — re-run install-audio.sh --install to set 191"
-    fi
-done
+live_level=""
+live_msg=""
+while IFS= read -r live_level && IFS= read -r live_msg; do
+    case "$live_level" in
+        ok) echo "  [OK] $live_msg" ;;
+        info) echo "  [INFO] $live_msg" ;;
+        *) echo "  [WARN] $live_msg" ;;
+    esac
+done < <(ssm4567_live_mixer_report)
 echo ""
 
 echo "--- [6/6] PipeWire / WirePlumber ---"
