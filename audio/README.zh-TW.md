@@ -17,7 +17,7 @@ Chell 使用 **Intel AVS** (`snd_soc_avs`) 而非 SOF。獨立多卡架構（卡
 
 > **PCM 索引**：kernel >= 6.16 起，SSM4567/NAU8825/DMIC 僅暴露 PCM device `0`；HDMI 卡（`avs_hdaudio`）仍保有 device `0`-`2`（HDMI1-HDMI3）。UCM 舊模板的 `PlaybackPCM "hw:${CardId},1"`（SSM4567/NAU8825）與 `CapturePCM "hw:${CardId},2"`（DMIC）都是錯誤值，會讓 PipeWire 的 ACP 後端無法建立 HiFi profile——症狀是只剩 `Dummy Output`、程式「播放成功」卻完全無聲。安裝腳本會把兩種索引都改寫為 `hw:${CardId},0`。
 
-> **SSM4567 BootSequence 增益**：發行版頂層 UCM 設定 `/usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`（不是 `*-HiFi.conf`）的 BootSequence 會在每次 HiFi 啟用/登入時把 Left/Right Master Playback Volume 設為 `255`（+24 dB），覆蓋 `fix_mixers` 即時設定的 `191`（約 0 dB）。GNOME 第一步 6%（DSP 端 -24 dB）與 +24 dB 淨值約 0 dBFS，第一步接近滿刻度、更高步會削波。安裝腳本在該 canonical 檔案（絕不經由 `conf.d` symlink）將 `255` 修補為 `191`，並以 `backup_file_manifest_aware` 備份，解除安裝/rollback 會還原原始發行版檔案；套件升級後重跑會刷新該基線（與 PCM 修補的語意相同）。
+> **SSM4567 BootSequence 增益**：發行版頂層 UCM 設定 `/usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`（不是 `*-HiFi.conf`）的 `BootSequence` 會把 Left/Right Master Playback Volume 設為 `255`（+24 dB）；依 ALSA UCM 文件語意，`BootSequence` 會在**初始音效卡設定／`alsactl init`** 且沒有已儲存狀態或重新初始化時執行（並寫入 `/var/lib/alsa/asound.state`；狀態存在後，`alsactl restore` 會還原已儲存值而非重跑 `BootSequence`；注意 `install_audio` 本身會在 `fix_mixers()` 前執行 `alsactl init`），覆蓋 `fix_mixers` 即時設定的 `191`（`0 dB`）。GNOME 第一步 6%（DSP 端 -24 dB）與 +24 dB 相加後淨增益約 0 dB（滿刻度輸入時輸出 0 dBFS），第一步接近滿刻度、更高步會削波。安裝腳本在該 canonical 檔案（絕不經由 `conf.d` symlink；對 symlink、非一般檔案、不可讀、空檔、二進位或格式錯誤檔案 fail-closed 拒絕修改；以 `python3 -I` 嚴格解析頂層 `BootSequence`，並採 `mv -fT` + 盡力而為的目錄 `fsync` + TOCTOU fingerprint 檢查的原子置換）將 `255` 修補為 `191`，並以 `backup_file_manifest_aware` 備份，解除安裝/rollback 會還原原始發行版檔案。`alsa-ucm-conf` 升級將 Master 還原為 `255` 後重跑 `--install` 會先刷新備份基線再修補；若較新套件直接提供內容不同的原生 `191`，重跑 `--install` 會刷新基線以便 `--uninstall` 保留新檔而非還原過期的 `255` 備份（若*未*先重跑 `--install` 就直接 `--uninstall`，仍會還原先前紀錄的基線）；若檔案仍與安裝器修補後的原版完全一致，重跑為 no-op 並保留原始 `255` 備份。
 
 ## 架構圖
 
@@ -39,8 +39,8 @@ PipeWire / WirePlumber ─┤
 | Sink 存在但聲音極小 | WirePlumber 還原了過低的節點音量（實測 0.06 = 6%）並覆蓋 DSP 混音器值 | `wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.5`；用 `wpctl get-volume @DEFAULT_AUDIO_SINK@` 確認 |
 | `amixer -c SSM4567` DSP Volume = 0 | 數位音量靜音 | 重跑 install 腳本；勿用小數值（範圍 `0..2147483647`，`80` 仍是靜音） |
 | 麥克風消失／沒有 `Internal Digital Mic (DMIC)` | DMIC 也有相同的 PCM 索引問題（`CapturePCM "hw:${CardId},2"`） | 重跑 `sudo ./audio/install-audio.sh --install`（將 `,2` 改為 `,0`），再用 `pw-record` 驗證 |
-| 喇叭突然異常大聲；第一段音量接近滿刻度 | SSM4567 BootSequence Left/Right Master = `255`（+24 dB，位於頂層 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`；GNOME 第一步 6% 為 DSP 端 -24 dB，淨值約 0 dBFS，更高步會削波） | 檢查 `amixer -cSSM4567 cget name='Left Master Playback Volume'` 是否為 `255`；重跑 `sudo ./audio/install-audio.sh --install`（將 BootSequence `255` 修補為 `191`） |
-| `apt upgrade` 後又沒聲音 | `alsa-ucm-conf` 更新覆寫了已修補的 `Intel/avs/**-HiFi.conf`，且／或將頂層 `Hewlett_Packard-Chell-1.0.conf` 的 BootSequence Master 還原為 `255` | 重跑 `sudo ./audio/install-audio.sh --install` |
+| 喇叭突然異常大聲；第一段音量接近滿刻度 | SSM4567 BootSequence Left/Right Master = `255`（+24 dB，位於頂層 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`；GNOME 第一步 6% 為 DSP 端 -24 dB，淨增益約 0 dB／滿刻度輸入輸出 0 dBFS，更高步會削波） | 檢查 `amixer -cSSM4567 cget name='Left Master Playback Volume'`（與 Right）是否為 `255`；重跑 `sudo ./audio/install-audio.sh --install`（將 BootSequence `255` 修補為 `191`） |
+| `apt upgrade` 後又沒聲音或異常大聲 | `alsa-ucm-conf` 更新覆寫了已修補的 `Intel/avs/**-HiFi.conf`，且／或將頂層 `Hewlett_Packard-Chell-1.0.conf` 的 BootSequence Master 還原為 `255` | 重跑 `sudo ./audio/install-audio.sh --install` |
 | 預設 Sink 變成 HDMI（例如外接螢幕時） | 沒有 WirePlumber 規則時，HDMI 與喇叭同為 `priority 1000` | 部署 `50-avs-chell.conf`（喇叭 1500 > HDMI 500）並 `wpctl set-default` |
 | 耳機插入無自動切換 | NAU8825 JackControl 未達閾值或 priority 未提升 | 檢查 `amixer -c NAU8825` JackControl，確認 WirePlumber priority 2000（自動切換尚未充分驗證） |
 

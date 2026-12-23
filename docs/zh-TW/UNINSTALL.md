@@ -93,9 +93,13 @@ bash setup.sh --uninstall
 
    Rollback 僅還原清單中已記錄的檔案備份。非 force 重裝會保留已記錄的備份，
    因此 rollback 還原該目標首次被追蹤時記錄的版本。**例外：**在重新修補已變更的檔案前
-   （例如 `alsa-ucm-conf` 或其他套件升級後的 audio UCM/PCM 檔案（包含 SSM4567 頂層 BootSequence conf）或 symlink 目標、
+   （例如 `alsa-ucm-conf` 或其他套件升級後的 audio UCM/PCM 檔案，含 SSM4567 頂層 BootSequence conf，或 symlink 目標、
    或套件/使用者已取代檔案），安裝器會刷新該備份（force-refresh），rollback
-   改為還原刷新後較新的套件版本，而非首次安裝前的原始檔；對共享檔案而言，
+   改為還原刷新後較新的套件版本，而非首次安裝前的原始檔（對 SSM4567
+   頂層 BootSequence conf 而言，若外部更新直接提供內容不同的原生 `191`
+   且重跑 `--install`，也會刷新基線以便 `--uninstall` 保留新檔——若未先重跑
+   `--install` 就直接 `--uninstall`，仍會還原先前紀錄的基線；若檔案仍與安裝器
+   修補後的原版完全一致，重跑為 no-op 並保留原始 `255` 備份）；對共享檔案而言，
    最後擁有者還原的就是該已記錄／刷新後的基線。Rollback 僅涵蓋已記錄的
    目標與服務狀態；成功的服務狀態記錄會被消耗，若 `systemctl` 動作失敗，
    該服務記錄會保留在 manifest 中供重試，且 rollback 會以非零狀態結束

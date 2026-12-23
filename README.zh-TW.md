@@ -33,7 +33,7 @@
 | 元件 | 狀態 | 驅動 / 方案 | 備註 |
 | :--- | :---: | :--- | :--- |
 | **顯示 / GPU** | 🟢 已驗證 | `i915` `psr=0 fbc=0 dc=0` | `3200x1800@60 361.31 MHz` CDCLK 450 MHz，FIFO 近零 — [深度解析](docs/zh-TW/deep-dive/i915-graphics-cdclk.md) |
-| **喇叭 / 麥克風 / 耳機** | 🟢 正常 | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)`，麥克風已驗證 2026-10-19；`alsa-ucm-conf` 更新後請重跑 `audio/install-audio.sh`（可能將 SSM4567 BootSequence `191` 修補還原為 `255`）— [AVS 深度解析](docs/zh-TW/deep-dive/intel-avs-audio.md) |
+| **喇叭 / 麥克風 / 耳機** | 🟢 正常 | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)` 已於 2026-10-19 驗證（僅涵蓋 PCM 索引修正與麥克風／喇叭輸出；SSM4567 BootSequence `255`→`191` 修補 #90 目前僅有 hermetic 測試、尚待實機驗證）；`alsa-ucm-conf` 更新後請重跑 `audio/install-audio.sh`（可能將 SSM4567 BootSequence `191` 修補還原為 `255`）— [AVS 深度解析](docs/zh-TW/deep-dive/intel-avs-audio.md) |
 | **鍵盤頂排 + 背光** | 🟢 / ⚠️ | `hwdb` / `keyd` + `cros_ec` | 背光已驗證；頂排表已檢查；keyd F1-F10/Delete 僅經測試套件（test-io 涵蓋 F1-F10 層與 Delete 和弦 — `search-backspace-delete`、`search-backspace-delete-fast`、`search-backspace-delete-search-released-first`、`search-backspace-delete-no-stuck-modifier`、`backspace-alone`、`alt-backspace-passthrough`（最後一項證明預設未啟用：左側 Alt 穿透、無 `Delete`）；預設行為測試套件 20 項通過（keyd v2.6.0 於 CI；同一擴充矩陣亦於 2026-12-09 在本機以 v2.5.0 驗證），另有單獨標示的啟用左側 Alt 暫存設定 suite（`tests/keyd-alt-enabled/`）5 項通過（另加 2 項共存重跑），絕不併入該 20 項；Delete 另外經靜態測試，230 項檢查；不主張 Delete 經 `evtest` 擷取、實體按鍵或即時 daemon 驗證） |
 | **電源 / EC / 電池 85%** | 🟢 正常 | `cros_ec` + `c640-battery-limit` | `BATTERY_LIMIT=85` 本機，AC 旁路 |
 | **休眠** | ⚠️ 驅動已綁定 | `[s2idle] deep` | `s2idle` 預設，`deep` 可用；上蓋週期待完整驗證 — [實測驗證](docs/zh-TW/verification.md) |
@@ -49,7 +49,7 @@
 - **韌體**：MrChromebox UEFI Full ROM `2606.1`（2026-07-14）— [韌體刷機](docs/zh-TW/FIRMWARE.md)
 - **核心**：`>=5.15` 建議 `>=6.5`（`7.0.0-30` 已驗證 `2026-08-29`，`7.0.0-14` 基線可用）
 - **發行版**：Ubuntu 26.04 / Debian、Fedora、Arch、openSUSE、NixOS — [發行版指南](docs/zh-TW/distros/ubuntu-debian.md)
-- **音訊**：PipeWire `1.6.2` + `snd_soc_avs`（無需 SOF UCM）；kernel >= 6.16 需 UCM PCM 索引修補；SSM4567 BootSequence Master `255` → `191` 修補與 kernel／編號模式無關（舊編號亦適用）——`alsa-ucm-conf` 更新後請重跑 `audio/install-audio.sh`
+- **音訊**：PipeWire `1.6.2` + `snd_soc_avs`（無需 SOF UCM）；kernel >= 6.16 需 UCM PCM 索引修補；SSM4567 BootSequence Master `255` → `191` 修補與 kernel／編號模式無關（舊編號 + 原廠 `,1`／`,2` 會保留 PCM 索引並修補增益；舊編號 + `,0` 會在 PCM 步驟中止）——`alsa-ucm-conf` 更新後請重跑 `audio/install-audio.sh`
 
 ---
 

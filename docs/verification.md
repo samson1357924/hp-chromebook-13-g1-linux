@@ -49,6 +49,7 @@
 
 ## Untested / Needs Fix
 
+* **SSM4567 BootSequence gain patch (#90, pending on-hardware verification)** - the `2026-10-19` audio verification above covers the PCM-index fix plus mic/speaker output only. The top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` `BootSequence` `255` -> `191` gain patch (added `2026-12-22`, hardened in PR #91) is currently covered by hermetic tests only and pending on-hardware verification (initial card setup / `alsactl init`, normal reboot with saved state, and re-login / WirePlumber restart should be verified separately). `alsa-ucm-conf` package updates may also revert `BootSequence` Master back to `255` (+24 dB) — re-run `sudo ./audio/install-audio.sh --install` after updates.
 * **Touchpad gestures**, **suspend resume ([s2idle] default)**, **Type-C DP** (driver bound, functional test pending)
 * **Fingerprint** - N/A (no hardware)
 

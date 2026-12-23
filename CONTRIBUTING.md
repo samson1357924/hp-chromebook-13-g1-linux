@@ -54,7 +54,7 @@ Chell uses **Intel AVS** (`avs_ssm4567` Speakers, `avs_nau8825` Headphones, `avs
 
 #### 3.1 UCM source
 
-* Upstream AVS UCM is in `alsa-ucm-conf` (`Intel/avs/`). This repo **does not mirror** UCM; `audio/install-audio.sh` **patches** distro UCM: creates `conf.d/avs_*/AVS I2S *.conf` fallbacks, rewrites the stale `,1`/`,2` PCM indices to `,0` (kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as device `0` only), and patches the SSM4567 BootSequence Left/Right Master `255` -> `191` in the canonical top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` (never via a `conf.d` symlink; manifest-aware backup, so uninstall/rollback restores the original distro file; after an `alsa-ucm-conf` update, re-running `--install` refreshes the backup baseline — rollback then restores the updated distro file).
+* Upstream AVS UCM is in `alsa-ucm-conf` (`Intel/avs/`). This repo **does not mirror** UCM; `audio/install-audio.sh` **patches** distro UCM: creates `conf.d/avs_*` fallbacks (incl. `AVS I2S *.conf`, `AVS DMIC.conf`, `AVS HDMI.conf`, and driver/DMI aliases), rewrites the stale `,1`/`,2` PCM indices to `,0` (kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as device `0` only; legacy + stock `,1`/`,2` leaves PCM indices untouched and patches gain, while legacy + `,0` aborts at the PCM step), and patches the SSM4567 BootSequence Left/Right Master `255` -> `191` in the canonical top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` (never via a `conf.d` symlink; `python3 -I` strict top-level parser, fail-closed on symlink/non-regular/unreadable/empty/binary/malformed files, atomic staging + `mv -fT` + best-effort directory `fsync` + TOCTOU fingerprint checks; manifest-aware backup, so uninstall/rollback restores the original distro file). After an `alsa-ucm-conf` update reverts Master to `255`, re-running `--install` force-refreshes the backup baseline before patching; when a newer package ships native `191` with distinct content, re-running `--install` refreshes the baseline so `--uninstall` preserves it (running `--uninstall` without re-running `--install` first still restores the previously recorded baseline); when unchanged at the exact installer-patched copy, re-running is a no-op keeping the original `255` backup.
 * Rule: **upstream first, patch second**; when upstream adds fallbacks, the patch becomes no-op.
 
 #### 3.2 Verification flow
@@ -65,6 +65,9 @@ sudo ./audio/install-audio.sh --install   # patches UCM (PCM indices + SSM4567 B
 alsaucm -c hw:SSM4567 dump text | grep Verb.HiFi # parses OK; NOT proof the PCM opens
 wpctl status                              # sink: Built-in Speakers (SSM4567)
 speaker-test -D plughw:SSM4567,0 -c2 -l1          # speakers (must be plughw + -c2)
+bash tests/audio-ucm-pcm-index-test.sh    # hermetic CI regression: UCM PCM index & BootSequence (no root)
+bash tests/diagnose-audio-test.sh         # hermetic CI regression: diagnose-audio.sh behavior (no root)
+bash tests/audio-uninstall-test.sh        # hermetic CI regression: audio uninstall rollback (no root)
 ```
 
 * Pitfall: `hw:SSM4567,0` only accepts 2ch; mono `aplay -D hw:SSM4567,0` fails — use `plughw:SSM4567,0`.

@@ -33,7 +33,7 @@ Turn a stock HP Chromebook 13 G1 (MrChromebox UEFI `2606.1` / Coreboot) into a d
 | Component | Status | Driver / Solution | Notes |
 | :--- | :---: | :--- | :--- |
 | **Display / GPU** | 🟢 Verified | `i915` `psr=0 fbc=0 dc=0` | `3200x1800@60 361.31 MHz` CDCLK 450 MHz, FIFO near-zero — [Deep Dive](docs/deep-dive/i915-graphics-cdclk.md) |
-| **Speakers / Mic / Headset** | 🟢 Working | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)`, mic verified 2026-10-19; re-run `audio/install-audio.sh` after `alsa-ucm-conf` updates (may revert the SSM4567 BootSequence `191` patch to `255`) — [AVS Deep Dive](docs/deep-dive/intel-avs-audio.md) |
+| **Speakers / Mic / Headset** | 🟢 Working | `avs_ssm4567` / `avs_nau8825` / `avs_dmic` | Sink `Built-in Speakers (SSM4567)` + source `Internal Digital Mic (DMIC)` verified 2026-10-19 (PCM-index + mic/speaker output only; SSM4567 BootSequence `255`→`191` patch #90 is hermetic-test-only, pending on-hardware verification); re-run `audio/install-audio.sh` after `alsa-ucm-conf` updates (may revert the SSM4567 BootSequence `191` patch to `255`) — [AVS Deep Dive](docs/deep-dive/intel-avs-audio.md) |
 | **Keyboard top-row + backlight** | 🟢 / ⚠️ | `hwdb` / `keyd` + `cros_ec` | Backlight verified; top-row table-checked; keyd F1-F10/Delete harness-tested only (test-io covers the F1-F10 layer and the Delete chords — `search-backspace-delete`, `search-backspace-delete-fast`, `search-backspace-delete-search-released-first`, `search-backspace-delete-no-stuck-modifier`, `backspace-alone`, `alt-backspace-passthrough` (the last proves the inactive default: Left Alt passthrough, no `Delete`); default behavior suite 20 passed (keyd v2.6.0 in CI; the same expanded matrix was also verified locally on v2.5.0 on 2026-12-09), plus a separate labelled enabled-Left-Alt temp-config suite in `tests/keyd-alt-enabled/` with 5 passed (+2 coexistence re-runs), never merged into the 20; Delete additionally static-tested, 230 checks; no `evtest` capture, physical-keypress, or live-daemon verification claimed for Delete) |
 | **Power / EC / Battery 85%** | 🟢 Working | `cros_ec` + `c640-battery-limit` | `BATTERY_LIMIT=85` local, AC bypass |
 | **Sleep** | ⚠️ Driver bound | `[s2idle] deep` | `s2idle` default, `deep` available; lid cycle pending full verification — [Verification](docs/verification.md) |
@@ -49,7 +49,7 @@ Turn a stock HP Chromebook 13 G1 (MrChromebox UEFI `2606.1` / Coreboot) into a d
 - **Firmware**: MrChromebox UEFI Full ROM `2606.1` (2026-07-14) — [FIRMWARE](docs/FIRMWARE.md)
 - **Kernel**: `>=5.15` recommended `>=6.5` (`7.0.0-30` verified `2026-08-29`, `7.0.0-14` baseline OK)
 - **Distros**: Ubuntu 26.04 / Debian, Fedora, Arch, openSUSE, NixOS — [Distros](docs/distros/ubuntu-debian.md)
-- **Audio**: PipeWire `1.6.2` + `snd_soc_avs` (no SOF UCM); kernel >= 6.16 needs the UCM PCM index patch; the SSM4567 BootSequence Master `255` → `191` patch is independent of kernel/numbering (applies on legacy too) — re-run `audio/install-audio.sh` after `alsa-ucm-conf` updates
+- **Audio**: PipeWire `1.6.2` + `snd_soc_avs` (no SOF UCM); kernel >= 6.16 needs the UCM PCM index patch; the SSM4567 BootSequence Master `255` → `191` patch is independent of kernel/numbering (legacy + stock `,1`/`,2` leaves PCM indices untouched and patches gain; legacy + `,0` aborts at the PCM step) — re-run `audio/install-audio.sh` after `alsa-ucm-conf` updates
 
 ---
 

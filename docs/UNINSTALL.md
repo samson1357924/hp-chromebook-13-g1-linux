@@ -139,7 +139,12 @@ Removes: (list order is not execution order)
    after an `alsa-ucm-conf` or other package upgrade, or a package-/user-
    replaced file) the installer refreshes that backup (force-refresh), so
    rollback then restores the refreshed, newer package version rather than
-   the first-install original; for a shared file, the last owner restores
+   the first-install original (for the SSM4567 BootSequence conf this
+   also applies when an external update ships distinct native-`191`
+   content and you re-run `--install` — running `--uninstall` without
+   re-running `--install` first still restores the previously recorded
+   baseline; an unchanged installer-patched file is a no-op keeping the
+   original `255` backup); for a shared file, the last owner restores
    that recorded/refreshed baseline. Rollback covers only the recorded
    targets and recorded service states; successful service-state records are
    consumed, while a failed `systemctl` action keeps that service record for
