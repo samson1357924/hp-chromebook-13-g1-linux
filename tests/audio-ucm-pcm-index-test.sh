@@ -167,6 +167,8 @@ exit 0
 EOF
 cat > "$SANDBOX/bin/alsactl" << 'EOF'
 #!/bin/sh
+printf '%s\n' "$*" >> "${ALSACTL_LOG:-/dev/null}"
+printf 'alsactl %s\n' "$*" >> "${MIXER_ORDER_LOG:-/dev/null}"
 exit 0
 EOF
 cat > "$SANDBOX/bin/aplay" << 'EOF'
@@ -186,6 +188,7 @@ cat > "$SANDBOX/bin/amixer" << 'EOF'
 # sections keep the hermetic no-card behavior. Enforces -cSSM4567 on cget
 # and valid -c<card> on info so missing/wrong card flags fail loudly.
 printf '%s\n' "$*" >> "${AMIXER_LOG:-/dev/null}"
+printf 'amixer %s\n' "$*" >> "${MIXER_ORDER_LOG:-/dev/null}"
 card_arg="${1:-}"
 subcmd="${2:-}"
 emit_4line() {
@@ -209,6 +212,14 @@ case "$subcmd" in
             printf "Card hw:0 'SSM4567'/'SSM4567'\n"
             exit 0
         fi
+        if [ "${AMIXER_NAU_PRESENT:-}" = "1" ] && [ "$card_arg" = "-cNAU8825" ]; then
+            printf "Card hw:1 'NAU8825'/'NAU8825'\n"
+            exit 0
+        fi
+        if [ "${AMIXER_DMIC_PRESENT:-}" = "1" ] && [ "$card_arg" = "-cDMIC" ]; then
+            printf "Card hw:2 'DMIC'/'DMIC'\n"
+            exit 0
+        fi
         exit 1
         ;;
     scontrols)
@@ -217,6 +228,17 @@ case "$subcmd" in
             *) exit 1 ;;
         esac
         printf "Simple mixer control 'DSP',0\n"
+        exit 0
+        ;;
+    cset)
+        case "${3:-}" in
+            "name=Left Master Playback Volume")
+                [ "${AMIXER_LEFT_CSET_FAIL:-}" = "1" ] && exit 1
+                ;;
+            "name=Right Master Playback Volume")
+                [ "${AMIXER_RIGHT_CSET_FAIL:-}" = "1" ] && exit 1
+                ;;
+        esac
         exit 0
         ;;
     cget)
@@ -2399,7 +2421,7 @@ AMIXER_CARD_PRESENT=1 AMIXER_DSP_RAW=$'numid=1\n  : values=1500\n  : values=1500
 AMIXER_CARD_PRESENT=1 AMIXER_DSP_RAW=$'numid=1\n  ; type=INTEGER,values=1\n' run_mixer_report_case "report DSP missing values" 3 warn "Cannot verify DSP Volume on SSM4567 (unexpected value format)"
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_RIGHT_VALUE=255 run_mixer_report_case "report Right 255" 3 warn "SSM4567 Right Master Playback Volume is 255 (+24 dB, near full-scale)"
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_RIGHT_VALUE=200 run_mixer_report_case "report Right 200" 3 warn "SSM4567 Right Master Playback Volume is 200 (above 191 / 0 dB target)"
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_RIGHT_VALUE=1000000000 run_mixer_report_case "report Right >9 digits" 3 warn "SSM4567 Right Master Playback Volume is 1000000000 (above 191 / 0 dB target)"
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_RIGHT_VALUE=10000000000000000000 run_mixer_report_case "report Right >9 digits" 3 warn "SSM4567 Right Master Playback Volume is 10000000000000000000 (above 191 / 0 dB target)"
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_RIGHT_VALUE=0 run_mixer_report_case "report Right 0 info" 3 info "SSM4567 Right Master Playback Volume is 0 (muted)"
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_RIGHT_VALUE=100 run_mixer_report_case "report Right 100 ok" 3 ok "SSM4567 Right Master Playback Volume is 100 (below 191 / 0 dB target)"
 AMIXER_CARD_PRESENT=1 AMIXER_RIGHT_CGET_FAIL=1 run_mixer_report_case "report Right rc=2" 3 warn "Cannot verify SSM4567 Right Master Playback Volume (control missing or read failed)"
@@ -2529,7 +2551,8 @@ assert_contains "install is incomplete" "$WARN_LOG" "gate partial=1 should state
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=255 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left 255" 0 0 0
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=255 run_install_gate_case "gate live Right 255" 0 0 0
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=200 run_install_gate_case "gate live Right 200" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=1000000000 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left >9 digits" 0 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=10000000000000000000 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left >9 digits" 0 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=10000000000000000000 run_install_gate_case "gate live Right >9 digits" 0 0 0
 AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left rc=2" 0 0 0
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE="191,255" AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left rc=3" 0 0 0
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_RIGHT_CGET_FAIL=1 run_install_gate_case "gate live Right rc=2" 0 0 0
@@ -2607,6 +2630,805 @@ done
 assert_cmp_files "$SANDBOX/matrix3-before/$BOOT_REL" "$UCM_DST/$BOOT_REL" "matrix3 rollback must restore BootSequence byte-exact"
 assert_eq "0" "$(boot_manifest_count)" "matrix3 rollback must remove BootSequence manifest record"
 assert_no_boot_leftovers "matrix3 rollback"
+
+# ---------------------------------------------------------------------------
+# 13. Round 2 tests: fsync-dir, upstream Chell fixture, ALSA overrides,
+#     fix_mixers() safety gate, TOCTOU, and bootsequence_pkg_id provenance
+# ---------------------------------------------------------------------------
+
+# a) Direct fsync-dir unit tests (valid dir -> rc 0, non-dir file -> rc 4;
+#    top-level `except Exception: sys.exit(4)` catches NotADirectoryError).
+fsync_dir="$SANDBOX/fsync-dir-test"
+fsync_file="$SANDBOX/fsync-file-test"
+mkdir -p "$fsync_dir"
+printf 'x\n' > "$fsync_file"
+assert_success python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fsync-dir "$fsync_dir"
+fsync_nondir_rc=0
+set +e
+python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fsync-dir "$fsync_file" > "$SANDBOX/fsync-nondir.out" 2>&1
+fsync_nondir_rc=$?
+set -e
+assert_eq "4" "$fsync_nondir_rc" "fsync-dir on non-directory returns rc=4 (NotADirectoryError caught by __main__)"
+assert_eq "0" "$(wc -c < "$SANDBOX/fsync-nondir.out")" "fsync-dir on non-directory suppresses traceback"
+
+# b) Upstream v1.2.16.1 tab-indented Hewlett_Packard-Chell-1.0.conf byte-for-byte.
+reset_boot_sandbox
+printf 'Syntax 6\n\nSectionUseCase."HiFi" {\n\tFile "/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0-HiFi.conf"\n\tComment "Play HiFi quality Music"\n}\n\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 255"\n\tcset "name='\''Right Master Playback Volume'\'' 255"\n]\n' > "$UCM_DST/$BOOT_REL"
+printf 'Syntax 6\n\nSectionUseCase."HiFi" {\n\tFile "/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0-HiFi.conf"\n\tComment "Play HiFi quality Music"\n}\n\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' > "$SANDBOX/expected/$BOOT_REL"
+assert_boot_patched "upstream v1.2.16.1 tab-indented Chell fixture" "$SANDBOX/expected/$BOOT_REL"
+
+# c) R2-01 ALSA override, dotted, prefix, nested, Include/If, and
+#    line-continuation parser checks (all rejected fail-closed with pinned needles).
+run_r2_reject() {
+    # $1=label $2=content (written verbatim via printf '%b') $3=expected detail needle
+    reset_boot_sandbox
+    printf '%b' "$2" > "$UCM_DST/$BOOT_REL"
+    assert_boot_rejected "r2:$1" "$3"
+}
+
+run_r2_reject "BootSequence.1" "BootSequence.1 \"name='Left Master Playback Volume' 255\"\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted BootSequence.1 keyword"
+run_r2_reject "BootSequence.0 eq" "BootSequence.0 = \"name='Left Master Playback Volume' 255\"\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted BootSequence.0 keyword"
+run_r2_reject "!BootSequence" "!BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "+BootSequence" "+BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "?BootSequence" "?BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "~BootSequence" "~BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "-BootSequence" "-BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "!!BootSequence" "!!BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "! BootSequence" "! BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "~ BootSequence" "~ BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject '! "BootSequence"' "! \"BootSequence\" [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "quoted BootSequence keyword"
+run_r2_reject '!"BootSequence"' "!\"BootSequence\" [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "quoted BootSequence keyword"
+run_r2_reject "+ BootSequence" "+ BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "? BootSequence" "? BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "! FixedBootSequence" "! FixedBootSequence [\n\tcset \"name='Aux Volume' 1\"\n]\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed FixedBootSequence keyword"
+run_r2_reject "! BootSequence.0" "! BootSequence.0 \"x\"\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed BootSequence keyword"
+run_r2_reject "FixedBootSequence.0" "FixedBootSequence.0 \"x\"\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted FixedBootSequence.0 keyword"
+run_r2_reject "!FixedBootSequence" "!FixedBootSequence [\n\tcset \"name='Aux Volume' 1\"\n]\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed FixedBootSequence keyword"
+run_r2_reject "FixedBootSequence brace" "FixedBootSequence { 0 \"x\" }\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "FixedBootSequence not followed by '['"
+run_r2_reject "FixedBootSequence eq brace" "FixedBootSequence = { 0 \"x\" }\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "FixedBootSequence not followed by '['"
+run_r2_reject "If.x.True.BootSequence" "If.x.True.BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted If.x.True.BootSequence keyword"
+run_r2_reject "If.x.False.FixedBootSequence" "If.x.False.FixedBootSequence [\n\tcset \"name='Aux Volume' 1\"\n]\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted If.x.False.FixedBootSequence keyword"
+run_r2_reject '"If".x.True.BootSequence' "\"If\".x.True.BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject 'If.x.True."BootSequence"' "If.x.True.\"BootSequence\" [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "quoted BootSequence keyword"
+run_r2_reject '!"If".x.True.BootSequence' "!\"If\".x.True.BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject "ws before dot BootSequence" "If.x.True .BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject "ws after dot BootSequence" "If.x.True. BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject 'ws after quoted "If"' "\"If\" .x.True.BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject 'ws before quoted "BootSequence"' "If.x.True. \"BootSequence\" [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "quoted BootSequence keyword"
+run_r2_reject "tab after dot BootSequence" "If.x.True.\tBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject "tab before dot BootSequence" "If.x.True\t.BootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject "ws after dot FixedBootSequence" "If.x.False. FixedBootSequence [\n\tcset \"name='Aux Volume' 1\"\n]\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "dotted"
+run_r2_reject "quoted spaced dotted BootSequence" "\"If\". \"x\". \"True\". \"BootSequence\" [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "quoted BootSequence keyword"
+run_r2_reject "nested brace in BootSequence" "BootSequence [\n\t{ cset \"name='Aux Volume' 1\" }\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "nested '{' block inside BootSequence"
+run_r2_reject "nested bracket in BootSequence" "BootSequence [\n\t[ cset \"name='Aux Volume' 1\" ]\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "nested '[' block inside BootSequence"
+run_r2_reject "Include.foo in BootSequence" "BootSequence [\n\tInclude.foo \"bar.conf\"\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "Include directive inside BootSequence"
+run_r2_reject "foo = If.x in BootSequence" "BootSequence [\n\tfoo = If.x\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "If block inside BootSequence"
+run_r2_reject "! cset" "BootSequence [\n\t! cset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed cset keyword in BootSequence"
+run_r2_reject "!cset-tlv" "BootSequence [\n\t!cset-tlv \"foo\"\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed cset keyword in BootSequence"
+run_r2_reject "!cset-bin-file" "BootSequence [\n\t!cset-bin-file \"foo\"\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "prefixed cset keyword in BootSequence"
+
+# Odd-backslash line continuations rejected; even-backslash accepted as ok.
+reset_boot_sandbox
+python3 - "$UCM_DST/$BOOT_REL" << 'PY'
+import sys
+open(sys.argv[1], "wb").write(
+    b"BootSequence [\n"
+    b"\tcset \"name='Aux Volume' 1\\\n\"\n"
+    b"\tcset \"name='Left Master Playback Volume' 191\"\n"
+    b"\tcset \"name='Right Master Playback Volume' 191\"\n"
+    b"]\n"
+)
+PY
+assert_boot_rejected "r2:odd backslash LF" "line continuation"
+
+reset_boot_sandbox
+python3 - "$UCM_DST/$BOOT_REL" << 'PY'
+import sys
+open(sys.argv[1], "wb").write(
+    b"BootSequence [\r\n"
+    b"\tcset \"name='Aux Volume' 1\\\r\n\"\r\n"
+    b"\tcset \"name='Left Master Playback Volume' 191\"\r\n"
+    b"\tcset \"name='Right Master Playback Volume' 191\"\r\n"
+    b"]\r\n"
+)
+PY
+assert_boot_rejected "r2:odd backslash CRLF" "line continuation"
+
+reset_boot_sandbox
+python3 - "$UCM_DST/$BOOT_REL" << 'PY'
+import sys
+open(sys.argv[1], "wb").write(
+    b"BootSequence [\n"
+    b"\tcset \"name='Aux Volume' 1\\\\\\\n\"\n"
+    b"\tcset \"name='Left Master Playback Volume' 191\"\n"
+    b"\tcset \"name='Right Master Playback Volume' 191\"\n"
+    b"]\n"
+)
+PY
+assert_boot_rejected "r2:3-backslash LF" "line continuation"
+
+reset_boot_sandbox
+python3 - "$UCM_DST/$BOOT_REL" << 'PY'
+import sys
+open(sys.argv[1], "wb").write(
+    b"BootSequence [\n"
+    b"\tcset \"name='Aux Volume' 1\\\\\n\"\n"
+    b"\tcset \"name='Left Master Playback Volume' 191\"\n"
+    b"\tcset \"name='Right Master Playback Volume' 191\"\n"
+    b"]\n"
+)
+PY
+: > "$WARN_LOG"
+assert_success check_ucm_ssm4567_bootsequence
+assert_eq "0" "$(wc -l < "$WARN_LOG")" "r2:even backslash (2 backslashes) accepted as ok"
+
+# Valid UCM2 constructs preserved as ok.
+reset_boot_sandbox
+cat > "$UCM_DST/$BOOT_REL" << 'EOF'
+Syntax 6
+Define.X BootSequence
+Define.Y = If.foo
+Define.Z = "foo".bar
+SectionUseCase."HiFi" {
+	File "/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0-HiFi.conf"
+	Comment "Play HiFi quality Music"
+}
+Include.card-init.File "/lib/card-init.conf"
+BootSequence [
+	cset "name='Left Master Playback Volume' 191"
+	cset "name='Right Master Playback Volume' 191"
+]
+EOF
+: > "$WARN_LOG"
+assert_success check_ucm_ssm4567_bootsequence
+assert_eq "0" "$(wc -l < "$WARN_LOG")" "r2:valid UCM2 constructs remain ok"
+
+# d) fix_mixers() safety gate unit tests.
+ALSACTL_LOG="$SANDBOX/alsactl.log"
+MIXER_ORDER_LOG="$SANDBOX/mixer-order.log"
+SUCCESS_LOG="$SANDBOX/success.log"
+export ALSACTL_LOG MIXER_ORDER_LOG
+
+assert_log_before() {
+    # $1=first fixed substring $2=second fixed substring $3=log file $4=label
+    local l1 l2
+    l1="$(grep -n -F -- "$1" "$3" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    l2="$(grep -n -F -- "$2" "$3" 2> /dev/null | head -n 1 | cut -d: -f1)"
+    if [ -n "$l1" ] && [ -n "$l2" ] && [ "$l1" -lt "$l2" ]; then
+        ok
+    else
+        fail "$4 (expected '$1' before '$2' in $3; got lines '$l1' vs '$l2')"
+    fi
+}
+
+assert_all_switches_off() {
+    # $1=label
+    assert_not_contains "Switch on" "$AMIXER_LOG" "$1 leaves switches off"
+    assert_contains "cset name=Left Speaker Switch off" "$AMIXER_LOG" "$1 defensively mutes Left Speaker"
+    assert_contains "cset name=Right Speaker Switch off" "$AMIXER_LOG" "$1 defensively mutes Right Speaker"
+    assert_contains "cset name=Left Amplifier Boost Switch off" "$AMIXER_LOG" "$1 defensively mutes Left Boost"
+    assert_contains "cset name=Right Amplifier Boost Switch off" "$AMIXER_LOG" "$1 defensively mutes Right Boost"
+}
+
+run_fix_mixers_case() {
+    # Runs fix_mixers() with clean logs and DRY_RUN=0; captures rc in FIX_MIXERS_RC.
+    : > "$AMIXER_LOG"
+    : > "$ALSACTL_LOG"
+    : > "$MIXER_ORDER_LOG"
+    : > "$INFO_LOG"
+    : > "$WARN_LOG"
+    : > "$SUCCESS_LOG"
+    FIX_MIXERS_RC=0
+    set +e
+    (
+        log_info() { printf '%s\n' "$*" >> "$INFO_LOG"; }
+        log_success() { printf '%s\n' "$*" >> "$SUCCESS_LOG"; }
+        get_real_user() { id -un; }
+        DRY_RUN=0 fix_mixers
+    )
+    FIX_MIXERS_RC=$?
+    set -e
+}
+
+# Master write + readback 191 -> DSP raised, switches on, alsactl store called, rc 0.
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE=1500000000 run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers ok 191/191 rc"
+assert_contains "cset name=DSP Volume 1500000000" "$AMIXER_LOG" "fix_mixers ok raises DSP Volume"
+assert_contains "cset name=Left Speaker Switch on" "$AMIXER_LOG" "fix_mixers ok enables Left Speaker"
+assert_contains "cset name=Right Speaker Switch on" "$AMIXER_LOG" "fix_mixers ok enables Right Speaker"
+assert_contains "cset name=Left Amplifier Boost Switch on" "$AMIXER_LOG" "fix_mixers ok enables Left Boost"
+assert_contains "cset name=Right Amplifier Boost Switch on" "$AMIXER_LOG" "fix_mixers ok enables Right Boost"
+assert_contains "store" "$ALSACTL_LOG" "fix_mixers ok runs alsactl store"
+assert_not_contains "2147483647" "$AMIXER_LOG" "fix_mixers ok skips 2147483647 fallback when DSP non-zero"
+assert_log_before "cset name=Left Master Playback Volume 191" "cget name=Left Master Playback Volume" "$MIXER_ORDER_LOG" "fix_mixers ok Left set precedes cget"
+assert_log_before "cset name=Right Master Playback Volume 191" "cget name=Right Master Playback Volume" "$MIXER_ORDER_LOG" "fix_mixers ok Right set precedes cget"
+assert_log_before "cget name=Left Master Playback Volume" "cset name=DSP Volume 1500000000" "$MIXER_ORDER_LOG" "fix_mixers ok Left cget precedes DSP raise"
+assert_log_before "cget name=Right Master Playback Volume" "cset name=DSP Volume 1500000000" "$MIXER_ORDER_LOG" "fix_mixers ok Right cget precedes DSP raise"
+assert_log_before "cset name=DSP Volume 1500000000" "cset name=Left Speaker Switch on" "$MIXER_ORDER_LOG" "fix_mixers ok DSP raise precedes Left Speaker on"
+assert_log_before "cset name=DSP Volume 1500000000" "cset name=Right Speaker Switch on" "$MIXER_ORDER_LOG" "fix_mixers ok DSP raise precedes Right Speaker on"
+assert_log_before "cset name=DSP Volume 1500000000" "cset name=Left Amplifier Boost Switch on" "$MIXER_ORDER_LOG" "fix_mixers ok DSP raise precedes Left Boost on"
+assert_log_before "cset name=DSP Volume 1500000000" "cset name=Right Amplifier Boost Switch on" "$MIXER_ORDER_LOG" "fix_mixers ok DSP raise precedes Right Boost on"
+assert_log_before "cset name=Left Speaker Switch on" "alsactl store" "$MIXER_ORDER_LOG" "fix_mixers ok Left Speaker on precedes alsactl store"
+assert_log_before "cset name=Right Speaker Switch on" "alsactl store" "$MIXER_ORDER_LOG" "fix_mixers ok Right Speaker on precedes alsactl store"
+assert_log_before "cset name=Left Amplifier Boost Switch on" "alsactl store" "$MIXER_ORDER_LOG" "fix_mixers ok Left Boost on precedes alsactl store"
+assert_log_before "cset name=Right Amplifier Boost Switch on" "alsactl store" "$MIXER_ORDER_LOG" "fix_mixers ok Right Boost on precedes alsactl store"
+
+# Multi-channel DSP zero -> 2147483647 fallback fires after 1500000000 + cget.
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE="0,100" run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers DSP 0,100 rc"
+assert_contains "cset name=DSP Volume 2147483647" "$AMIXER_LOG" "fix_mixers multi-channel DSP 0,100 triggers 2147483647 fallback"
+assert_log_before "cset name=DSP Volume 1500000000" "cget name=DSP Volume" "$MIXER_ORDER_LOG" "fix_mixers DSP 0,100 sets 1500000000 before cget"
+assert_log_before "cget name=DSP Volume" "cset name=DSP Volume 2147483647" "$MIXER_ORDER_LOG" "fix_mixers DSP 0,100 cgets before 2147483647 fallback"
+
+# Left or Right cset write failure -> unsafe mute + skip alsactl store + rc 1.
+for side_env in AMIXER_LEFT_CSET_FAIL AMIXER_RIGHT_CSET_FAIL; do
+    if [ "$side_env" = "AMIXER_LEFT_CSET_FAIL" ]; then
+        AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CSET_FAIL=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 run_fix_mixers_case
+    else
+        AMIXER_CARD_PRESENT=1 AMIXER_RIGHT_CSET_FAIL=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 run_fix_mixers_case
+    fi
+    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers $side_env rc"
+    assert_not_contains "cset name=DSP Volume" "$AMIXER_LOG" "fix_mixers $side_env skips DSP raise"
+    assert_all_switches_off "fix_mixers $side_env"
+    assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers $side_env skips alsactl store"
+done
+
+# Readback failure (rc=2) on Left or Right -> unsafe mute (all 4) + rc 1.
+for side_cget in AMIXER_LEFT_CGET_FAIL AMIXER_RIGHT_CGET_FAIL; do
+    if [ "$side_cget" = "AMIXER_LEFT_CGET_FAIL" ]; then
+        AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 run_fix_mixers_case
+    else
+        AMIXER_CARD_PRESENT=1 AMIXER_RIGHT_CGET_FAIL=1 run_fix_mixers_case
+    fi
+    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers $side_cget rc=2"
+    assert_not_contains "cset name=DSP Volume" "$AMIXER_LOG" "fix_mixers $side_cget skips DSP raise"
+    assert_all_switches_off "fix_mixers $side_cget"
+    assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers $side_cget skips alsactl store"
+done
+
+for bad_rb in 255 200 "191,255" 10000000000000000000; do
+    AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE="$bad_rb" AMIXER_MASTER_RIGHT_VALUE=191 run_fix_mixers_case
+    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers Left bad readback '$bad_rb' rc"
+    assert_not_contains "cset name=DSP Volume" "$AMIXER_LOG" "fix_mixers Left '$bad_rb' skips DSP raise"
+    assert_all_switches_off "fix_mixers Left '$bad_rb'"
+    assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers Left '$bad_rb' skips alsactl store"
+
+    AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE="$bad_rb" run_fix_mixers_case
+    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers Right bad readback '$bad_rb' rc"
+    assert_not_contains "cset name=DSP Volume" "$AMIXER_LOG" "fix_mixers Right '$bad_rb' skips DSP raise"
+    assert_all_switches_off "fix_mixers Right '$bad_rb'"
+    assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers Right '$bad_rb' skips alsactl store"
+done
+
+# Readback 0/0 -> logs info muted (not "mixer unmuted"), all 4 switches enabled, rc 0.
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=0 AMIXER_MASTER_RIGHT_VALUE=0 run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers 0/0 rc"
+assert_contains "Master Playback Volume is 0 / muted" "$INFO_LOG" "fix_mixers 0/0 logs info muted"
+assert_not_contains "mixer unmuted" "$SUCCESS_LOG" "fix_mixers 0/0 must not log 'mixer unmuted'"
+assert_contains "cset name=Left Speaker Switch on" "$AMIXER_LOG" "fix_mixers 0/0 enables Left Speaker"
+assert_contains "cset name=Right Speaker Switch on" "$AMIXER_LOG" "fix_mixers 0/0 enables Right Speaker"
+assert_contains "cset name=Left Amplifier Boost Switch on" "$AMIXER_LOG" "fix_mixers 0/0 enables Left Boost"
+assert_contains "cset name=Right Amplifier Boost Switch on" "$AMIXER_LOG" "fix_mixers 0/0 enables Right Boost"
+assert_contains "store" "$ALSACTL_LOG" "fix_mixers 0/0 runs alsactl store"
+log_success() { :; }
+
+# Build a PATH that keeps sandbox sudo/alsactl and host tools while omitting amixer.
+noamixer_bin="$SANDBOX/noamixer-bin"
+rm -rf "$noamixer_bin"
+mkdir -p "$noamixer_bin"
+_old_ifs="$IFS"
+IFS=:
+for _d in $PATH; do
+    [ -d "$_d" ] || continue
+    for _t in "$_d"/*; do
+        [ -e "$_t" ] || continue
+        _bn="${_t##*/}"
+        [ "$_bn" = "amixer" ] && continue
+        [ -e "$noamixer_bin/$_bn" ] || ln -s "$_t" "$noamixer_bin/$_bn"
+    done
+done
+IFS="$_old_ifs"
+if [ -x "$noamixer_bin/sudo" ] && [ -x "$noamixer_bin/alsactl" ] && [ ! -e "$noamixer_bin/amixer" ]; then
+    ok
+else
+    fail "noamixer-bin must contain sudo and alsactl and omit amixer"
+fi
+: > "$SANDBOX/noamixer-sanity.log"
+assert_success env LC_ALL=C PATH="$noamixer_bin" ALSACTL_LOG="$SANDBOX/noamixer-sanity.log" sudo alsactl store
+assert_contains "store" "$SANDBOX/noamixer-sanity.log" "noamixer-bin sudo alsactl store hits sandbox stub"
+
+# Host-aware /proc/asound/cards check for amixer absent and info fail.
+host_has_ssm=0
+if [ -r /proc/asound/cards ] && LC_ALL=C grep -qE '\[SSM4567[[:space:]]*\]' /proc/asound/cards 2> /dev/null; then
+    host_has_ssm=1
+fi
+cards_unreadable=0
+[ -r /proc/asound/cards ] || cards_unreadable=1
+
+if [ "$host_has_ssm" = "1" ] || [ "$cards_unreadable" = "1" ]; then
+    PATH="$noamixer_bin" run_fix_mixers_case
+    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers amixer absent fails closed when SSM4567 present/unconfirmed"
+    assert_contains "amixer unavailable" "$WARN_LOG" "fix_mixers amixer absent warns"
+    AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 run_fix_mixers_case
+    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers info fail fails closed when SSM4567 present/unconfirmed"
+    assert_contains "SSM4567 present or unconfirmed" "$WARN_LOG" "fix_mixers info fail warns"
+    assert_contains "-cSSM4567 info" "$AMIXER_LOG" "fix_mixers probed -cSSM4567 info"
+    assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 still configured when ssm_safe=0"
+    assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC still configured when ssm_safe=0"
+    assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers skips alsactl store when ssm_safe=0"
+else
+    PATH="$noamixer_bin" run_fix_mixers_case
+    assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers amixer absent succeeds when SSM4567 confirmed absent"
+    assert_not_contains "SSM4567 present or unconfirmed" "$WARN_LOG" "fix_mixers amixer absent does not warn SSM4567"
+    assert_contains "store" "$ALSACTL_LOG" "fix_mixers amixer absent runs alsactl store when SSM4567 confirmed absent"
+    AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 run_fix_mixers_case
+    assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers info fail succeeds when SSM4567 confirmed absent"
+    assert_contains "-cSSM4567 info" "$AMIXER_LOG" "fix_mixers probed -cSSM4567 info (absent branch)"
+    assert_not_contains "SSM4567 present or unconfirmed" "$WARN_LOG" "fix_mixers info fail does not warn when SSM4567 absent"
+    assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 configured when SSM4567 absent"
+    assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC configured when SSM4567 absent"
+    assert_contains "store" "$ALSACTL_LOG" "fix_mixers info fail runs alsactl store when SSM4567 absent"
+fi
+
+# NAU8825 & DMIC still succeed independently when SSM4567 readback fails (ssm_safe=0).
+AMIXER_CARD_PRESENT=1 AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers ssm_safe=0 returns 1"
+assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 runs despite ssm_safe=0"
+assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC runs despite ssm_safe=0"
+assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers ssm_safe=0 skips alsactl store"
+
+# e) Metadata-only fingerprint TOCTOU, ok+MISMATCH TOCTOU, and live-unreadable compare-backup.
+reset_boot_sandbox
+chmod 0644 "$UCM_DST/$BOOT_REL"
+cp -a "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-meta-before.conf"
+meta_toctou_out="$SANDBOX/meta-toctou.out"
+if (
+    backup_file_manifest_aware() {
+        chmod 0640 "$UCM_DST/$BOOT_REL"
+        return 0
+    }
+    DRY_RUN=0 fix_ucm_ssm4567_bootsequence
+) > "$meta_toctou_out" 2>&1; then
+    fail "metadata-only chmod drift during backup must abort replacement"
+else
+    ok
+fi
+assert_contains "changed during backup; aborting replacement" "$meta_toctou_out" "metadata-only TOCTOU logs abort message"
+assert_eq "640" "$(stat -c '%a' "$UCM_DST/$BOOT_REL")" "metadata-only TOCTOU abort keeps chmod 0640"
+assert_cmp_files "$SANDBOX/boot-meta-before.conf" "$UCM_DST/$BOOT_REL" "metadata-only TOCTOU abort leaves bytes untouched"
+assert_eq "0" "$(boot_backup_count)" "metadata-only TOCTOU mock backup left backup count 0"
+assert_no_boot_leftovers "metadata-only TOCTOU"
+
+# ok + MISMATCH refresh TOCTOU: mutate target to 255 or chmod during backup.
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_fixture 191 191
+printf '# v2-native-refresh-toctou\n' >> "$UCM_DST/$BOOT_REL"
+chmod 0644 "$UCM_DST/$BOOT_REL"
+refresh_255_out="$SANDBOX/refresh-toctou-255.out"
+if (
+    backup_file_manifest_aware() {
+        write_boot_fixture 255 255
+        return 0
+    }
+    DRY_RUN=0 fix_ucm_ssm4567_bootsequence
+) > "$refresh_255_out" 2>&1; then
+    fail "ok+MISMATCH refresh TOCTOU (mutated to 255) must fail closed"
+else
+    ok
+fi
+assert_contains "changed during backup baseline refresh" "$refresh_255_out" "ok+MISMATCH refresh TOCTOU (255) logs message"
+assert_contains "Left Master Playback Volume' 255" "$UCM_DST/$BOOT_REL" "ok+MISMATCH refresh TOCTOU (255) preserves concurrent 255"
+assert_eq "1" "$(boot_backup_count)" "ok+MISMATCH refresh TOCTOU (255) mock backup keeps count 1"
+
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_fixture 191 191
+printf '# v2-native-refresh-chmod\n' >> "$UCM_DST/$BOOT_REL"
+chmod 0644 "$UCM_DST/$BOOT_REL"
+refresh_chmod_out="$SANDBOX/refresh-toctou-chmod.out"
+if (
+    backup_file_manifest_aware() {
+        chmod 0640 "$UCM_DST/$BOOT_REL"
+        return 0
+    }
+    DRY_RUN=0 fix_ucm_ssm4567_bootsequence
+) > "$refresh_chmod_out" 2>&1; then
+    fail "ok+MISMATCH refresh TOCTOU (chmod drift) must fail closed"
+else
+    ok
+fi
+assert_contains "changed during backup baseline refresh" "$refresh_chmod_out" "ok+MISMATCH refresh TOCTOU (chmod) logs message"
+assert_eq "640" "$(stat -c '%a' "$UCM_DST/$BOOT_REL")" "ok+MISMATCH refresh TOCTOU (chmod) preserves 0640"
+assert_eq "1" "$(boot_backup_count)" "ok+MISMATCH refresh TOCTOU (chmod) mock backup keeps count 1"
+
+# Live file unreadable (chmod 000 when non-root) in compare-backup -> rc=3 (not 4).
+if [ "$(id -u)" -ne 0 ]; then
+    reset_boot_sandbox
+    DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+    b1="$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)"
+    chmod 000 "$UCM_DST/$BOOT_REL"
+    set +e
+    SUDO_N_TRUE_FAIL=1 ssm4567_bootsequence_compare_backup "$UCM_DST/$BOOT_REL" "$b1"
+    live_unr_rc=$?
+    set -e
+    chmod 644 "$UCM_DST/$BOOT_REL"
+    assert_eq "3" "$live_unr_rc" "compare-backup must return 3 (not 4) when live file is unreadable"
+fi
+
+# f) bootsequence_pkg_id provenance tests (isolated PATH excluding host pkg managers).
+BASE_PKG_BIN="$SANDBOX/base-pkg-bin"
+rm -rf "$BASE_PKG_BIN"
+mkdir -p "$BASE_PKG_BIN"
+_old_ifs="$IFS"
+IFS=:
+for _d in $PATH; do
+    [ -d "$_d" ] || continue
+    for _t in "$_d"/*; do
+        [ -e "$_t" ] || continue
+        _bn="${_t##*/}"
+        case "$_bn" in
+            dpkg-query | rpm | pacman) continue ;;
+        esac
+        [ -e "$BASE_PKG_BIN/$_bn" ] || ln -s "$_t" "$BASE_PKG_BIN/$_bn"
+    done
+done
+IFS="$_old_ifs"
+
+PKG_STUB_BIN="$SANDBOX/pkg-stub-bin"
+rm -rf "$PKG_STUB_BIN"
+mkdir -p "$PKG_STUB_BIN"
+PKG_PATH="$PKG_STUB_BIN:$BASE_PKG_BIN"
+
+make_dpkg_stub() {
+    rm -f "$PKG_STUB_BIN/dpkg-query" "$PKG_STUB_BIN/rpm" "$PKG_STUB_BIN/pacman"
+    cat > "$PKG_STUB_BIN/dpkg-query" << 'EOF'
+#!/bin/sh
+if [ "${DPKG_MODE:-}" = "dberr" ]; then
+    echo "dpkg-query: error: failed to open lock" >&2
+    exit 2
+fi
+if [ "${1:-}" = "-S" ]; then
+    target="${3:-}"
+    case "${DPKG_MODE:-owned}" in
+        unowned)
+            echo "dpkg-query: no path found matching pattern $target" >&2
+            exit 1
+            ;;
+        div_from)
+            echo "diversion by otherpkg from: $target"
+            echo "alsa-ucm-conf: $target"
+            exit 0
+            ;;
+        div_to)
+            echo "diversion by otherpkg to: $target"
+            echo "alsa-ucm-conf: $target"
+            exit 0
+            ;;
+        local_div)
+            echo "local diversion from: $target"
+            echo "alsa-ucm-conf: $target"
+            exit 0
+            ;;
+        local_div_to)
+            echo "local diversion to: $target"
+            echo "alsa-ucm-conf: $target"
+            exit 0
+            ;;
+        *)
+            echo "alsa-ucm-conf: $target"
+            exit 0
+            ;;
+    esac
+fi
+if [ "${1:-}" = "-W" ]; then
+    printf '%s\n' "${DPKG_VER:-1.0}"
+    exit 0
+fi
+exit 2
+EOF
+    chmod +x "$PKG_STUB_BIN/dpkg-query"
+}
+
+make_rpm_stub() {
+    rm -f "$PKG_STUB_BIN/dpkg-query" "$PKG_STUB_BIN/rpm" "$PKG_STUB_BIN/pacman"
+    cat > "$PKG_STUB_BIN/rpm" << 'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-qf" ]; then
+    printf 'alsa-ucm-conf=0:%s-1.fc42.noarch\n' "${RPM_VER:-1.0}"
+    exit 0
+fi
+if [ "${1:-}" = "-Vf" ]; then
+    target="${3:-}"
+    case "${RPM_VF_MODE:-match}" in
+        match)
+            exit 0
+            ;;
+        sibling_suffix)
+            printf 'S.5....T.    /prefix%s\n' "$target"
+            exit 1
+            ;;
+        target5)
+            printf 'S.5....T.    %s\n' "$target"
+            exit 1
+            ;;
+        perm_only)
+            printf '.M.......    %s\n' "$target"
+            exit 1
+            ;;
+        missing)
+            printf 'missing     %s\n' "$target"
+            exit 1
+            ;;
+        *)
+            exit 2
+            ;;
+    esac
+fi
+exit 2
+EOF
+    chmod +x "$PKG_STUB_BIN/rpm"
+}
+
+make_pacman_stub() {
+    rm -f "$PKG_STUB_BIN/dpkg-query" "$PKG_STUB_BIN/rpm" "$PKG_STUB_BIN/pacman"
+    cat > "$PKG_STUB_BIN/pacman" << 'EOF'
+#!/bin/sh
+case "${1:-}" in
+    -Qoq)
+        printf 'alsa-ucm-conf\n'
+        exit 0
+        ;;
+    -Q)
+        printf 'alsa-ucm-conf %s-1\n' "${PAC_VER:-1.0}"
+        exit 0
+        ;;
+    -Qkk)
+        target="${PAC_TARGET:-}"
+        case "${PAC_QKK_MODE:-nomtree}" in
+            nomtree)
+                printf 'warning: alsa-ucm-conf: no mtree file\n'
+                exit 1
+                ;;
+            mtime_and_md5)
+                printf 'warning: alsa-ucm-conf: %s (Modification time mismatch)\n' "$target"
+                printf 'warning: alsa-ucm-conf: %s (MD5 checksum mismatch)\n' "$target"
+                printf 'alsa-ucm-conf: 10 total files, 1 altered file\n'
+                exit 1
+                ;;
+            sibling_bak)
+                printf 'warning: alsa-ucm-conf: %s.bak (MD5 checksum mismatch)\n' "$target"
+                printf 'alsa-ucm-conf: 10 total files, 10 altered files\n'
+                exit 1
+                ;;
+            *)
+                exit 2
+                ;;
+        esac
+        ;;
+esac
+exit 2
+EOF
+    chmod +x "$PKG_STUB_BIN/pacman"
+}
+
+# Fresh install on 255 with dpkg v1 -> records bootsequence_pkg_id=dpkg:alsa-ucm-conf=1.0.
+make_dpkg_stub
+reset_boot_sandbox
+PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "fresh install records dpkg v1 provenance"
+b1_pkg="$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)"
+
+# Idempotent reinstall on same v1 -> keeps B1 and pkg_id=v1 (backup count = 1).
+PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "1" "$(boot_backup_count)" "same pkg v1 reinstall keeps backup count 1"
+assert_eq "$b1_pkg" "$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)" "same pkg v1 keeps B1"
+assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "same pkg v1 keeps pkg_id"
+
+# cur_pkg DB error (rc=2) or unowned (rc=1) with non-empty rec_pkg -> warns and keeps B1 + rec_pkg.
+for bad_pkg_case in "dberr:2" "unowned:1"; do
+    bad_pkg_mode="${bad_pkg_case%%:*}"
+    bad_pkg_rc="${bad_pkg_case#*:}"
+    : > "$WARN_LOG"
+    PATH="$PKG_PATH" DPKG_MODE="$bad_pkg_mode" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+    assert_contains "Cannot verify current package ownership" "$WARN_LOG" "dpkg $bad_pkg_mode warns"
+    assert_contains "rc=$bad_pkg_rc)" "$WARN_LOG" "dpkg $bad_pkg_mode logs rc=$bad_pkg_rc"
+    assert_eq "1" "$(boot_backup_count)" "dpkg $bad_pkg_mode keeps backup count 1"
+    assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "dpkg $bad_pkg_mode keeps rec_pkg"
+done
+
+# dpkg diversion lines -> rc=2.
+for div_mode in div_from div_to local_div local_div_to; do
+    set +e
+    PATH="$PKG_PATH" DPKG_MODE="$div_mode" ssm4567_bootsequence_pkg_id "$UCM_DST/$BOOT_REL" > /dev/null
+    div_rc=$?
+    set -e
+    assert_eq "2" "$div_rc" "dpkg diversion ($div_mode) returns rc=2"
+done
+
+# Byte-identical native-191 upgrade (cur_pkg=v2 != rec_pkg=v1) -> refreshes B2 & updates pkg_id=v2; rollback preserves v2 191.
+cp -a "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-v2-native-identical.conf"
+PATH="$PKG_PATH" DPKG_VER="2.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "2" "$(boot_backup_count)" "byte-identical v2 upgrade creates refreshed baseline B2"
+b2_pkg="$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)"
+if [ "$b2_pkg" != "$b1_pkg" ]; then ok; else fail "v2 upgrade baseline B2 must differ from B1"; fi
+assert_eq "dpkg:alsa-ucm-conf=2.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "v2 upgrade updates pkg_id"
+set +e
+rollback_component "audio" > "$SANDBOX/rollback-pkg-v2.out" 2>&1
+rb_v2_rc=$?
+set -e
+assert_eq "0" "$rb_v2_rc" "rollback after byte-identical v2 upgrade succeeds"
+assert_cmp_files "$SANDBOX/boot-v2-native-identical.conf" "$UCM_DST/$BOOT_REL" "rollback preserves byte-identical v2 191"
+
+# pacman -Qkk edge cases.
+make_pacman_stub
+reset_boot_sandbox
+write_boot_fixture 191 191
+for pac_case in "nomtree:2" "mtime_and_md5:1" "sibling_bak:0"; do
+    pac_mode="${pac_case%%:*}"
+    pac_exp="${pac_case#*:}"
+    set +e
+    PATH="$PKG_PATH" PAC_QKK_MODE="$pac_mode" PAC_TARGET="$UCM_DST/$BOOT_REL" \
+        ssm4567_bootsequence_pkg_matches_shipped "$UCM_DST/$BOOT_REL" "pacman:alsa-ucm-conf=1.0"
+    pac_rc=$?
+    set -e
+    assert_eq "$pac_exp" "$pac_rc" "pacman -Qkk $pac_mode returns rc=$pac_exp"
+done
+
+# rpm -Vf edge cases.
+make_rpm_stub
+reset_boot_sandbox
+write_boot_fixture 191 191
+for rpm_case in "sibling_suffix:0" "target5:1" "perm_only:2" "missing:2"; do
+    rpm_mode="${rpm_case%%:*}"
+    rpm_exp="${rpm_case#*:}"
+    set +e
+    PATH="$PKG_PATH" RPM_VF_MODE="$rpm_mode" \
+        ssm4567_bootsequence_pkg_matches_shipped "$UCM_DST/$BOOT_REL" "rpm:alsa-ucm-conf=1.0"
+    rpm_rc=$?
+    set -e
+    assert_eq "$rpm_exp" "$rpm_rc" "rpm -Vf $rpm_mode returns rc=$rpm_exp"
+done
+
+# atomic force=1 clears stale bootsequence_pkg_id.
+make_dpkg_stub
+reset_boot_sandbox
+PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "before force=1 pkg_id set"
+assert_success backup_file_manifest_aware "$UCM_DST/$BOOT_REL" "audio" 1
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "force=1 clears stale bootsequence_pkg_id atomically"
+
+# Pre-provenance (rec_pkg="") with pkg_matches_shipped via rpm:
+#   rc=0 refreshes baseline; rc=1 keeps B1 and stamps pkg_id; rc=2 leaves pre-provenance.
+make_rpm_stub
+for ship_mode in "match:2:rpm:alsa-ucm-conf=0:1.0-1.fc42.noarch" "target5:1:rpm:alsa-ucm-conf=0:1.0-1.fc42.noarch" "missing:1:"; do
+    IFS=: read -r vf_m exp_cnt exp_pid <<< "$ship_mode"
+    reset_boot_sandbox
+    DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+    assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "pre-provenance ($vf_m) starts with empty pkg_id"
+    PATH="$PKG_PATH" RPM_VER="1.0" RPM_VF_MODE="$vf_m" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+    assert_eq "$exp_cnt" "$(boot_backup_count)" "pre-provenance ($vf_m) backup count"
+    assert_eq "$exp_pid" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "pre-provenance ($vf_m) resulting pkg_id"
+done
+
+# cur_pkg TOCTOU during patch -> aborts rc=1 without stamping wrong pkg_id.
+reset_boot_sandbox
+toctou_pkg_cnt="$SANDBOX/toctou-pkg-cnt"
+printf '0\n' > "$toctou_pkg_cnt"
+patch_pkg_toctou_out="$SANDBOX/patch-pkg-toctou.out"
+if (
+    ssm4567_bootsequence_pkg_id() {
+        local c
+        c="$(cat "$toctou_pkg_cnt")"
+        printf '%s\n' "$((c + 1))" > "$toctou_pkg_cnt"
+        if [ "$c" -eq 0 ]; then
+            printf 'dpkg:alsa-ucm-conf=1.0\n'
+        else
+            printf 'dpkg:alsa-ucm-conf=2.0\n'
+        fi
+        return 0
+    }
+    DRY_RUN=0 fix_ucm_ssm4567_bootsequence
+) > "$patch_pkg_toctou_out" 2>&1; then
+    fail "cur_pkg TOCTOU during patch must abort rc=1"
+else
+    ok
+fi
+assert_contains "Package ownership for" "$patch_pkg_toctou_out" "cur_pkg TOCTOU during patch logs ownership error"
+assert_contains "changed while patching" "$patch_pkg_toctou_out" "cur_pkg TOCTOU during patch mentions changed while patching"
+assert_eq "1" "$(boot_backup_count)" "cur_pkg TOCTOU during patch recorded backup"
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "cur_pkg TOCTOU during patch must not stamp wrong pkg_id"
+
+# cur_pkg TOCTOU during refresh -> aborts rc=1 without stamping wrong pkg_id.
+reset_boot_sandbox
+PATH="$PKG_PATH" RPM_VER="1.0" RPM_VF_MODE="match" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_boot_fixture 191 191
+printf '# refresh-pkg-toctou\n' >> "$UCM_DST/$BOOT_REL"
+printf '0\n' > "$toctou_pkg_cnt"
+refresh_pkg_toctou_out="$SANDBOX/refresh-pkg-toctou.out"
+if (
+    ssm4567_bootsequence_pkg_id() {
+        local c
+        c="$(cat "$toctou_pkg_cnt")"
+        printf '%s\n' "$((c + 1))" > "$toctou_pkg_cnt"
+        if [ "$c" -eq 0 ]; then
+            printf 'rpm:alsa-ucm-conf=2.0\n'
+        else
+            printf 'rpm:alsa-ucm-conf=3.0\n'
+        fi
+        return 0
+    }
+    DRY_RUN=0 fix_ucm_ssm4567_bootsequence
+) > "$refresh_pkg_toctou_out" 2>&1; then
+    fail "cur_pkg TOCTOU during refresh must abort rc=1"
+else
+    ok
+fi
+assert_contains "Package ownership for" "$refresh_pkg_toctou_out" "cur_pkg TOCTOU during refresh logs ownership error"
+assert_contains "changed during backup baseline refresh" "$refresh_pkg_toctou_out" "cur_pkg TOCTOU during refresh mentions changed during refresh"
+assert_eq "2" "$(boot_backup_count)" "cur_pkg TOCTOU during refresh recorded refreshed backup B2"
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "cur_pkg TOCTOU during refresh must not stamp wrong pkg_id"
+
+# DRY_RUN=1 never writes bootsequence_pkg_id on paths that would stamp it under DRY_RUN=0:
+# (a) pre-provenance rpm ship_rc=1 (target5) under DRY_RUN=1 leaves pkg_id empty.
+make_rpm_stub
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "dry-run (a) starts without pkg_id"
+PATH="$PKG_PATH" RPM_VER="1.0" RPM_VF_MODE="target5" DRY_RUN=1 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "DRY_RUN=1 pre-provenance target5 must not stamp pkg_id"
+assert_eq "1" "$(boot_backup_count)" "DRY_RUN=1 pre-provenance target5 keeps backup count 1"
+
+# (b) fresh 255 -> 191 patch with dpkg v1 under DRY_RUN=1 leaves target, backups, and manifest untouched.
+make_dpkg_stub
+reset_boot_sandbox
+cp -a "$UCM_DST/$BOOT_REL" "$SANDBOX/dry-run-fresh-255.before"
+PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=1 assert_success fix_ucm_ssm4567_bootsequence
+assert_cmp_files "$SANDBOX/dry-run-fresh-255.before" "$UCM_DST/$BOOT_REL" "DRY_RUN=1 fresh 255 leaves target untouched"
+assert_eq "0" "$(boot_backup_count)" "DRY_RUN=1 fresh 255 creates 0 backups"
+assert_eq "0" "$(boot_manifest_count)" "DRY_RUN=1 fresh 255 creates 0 manifest entries"
+if [ -f "$SANDBOX/manifest/install-manifest.json" ]; then
+    fail "DRY_RUN=1 fresh 255 must not create manifest"
+else
+    ok
+fi
+
+# Direct DRY_RUN=1 set_pkg_id call is a no-op.
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+DRY_RUN=1 assert_success ssm4567_bootsequence_manifest_set_pkg_id "$UCM_DST/$BOOT_REL" "dpkg:alsa-ucm-conf=9.9"
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "DRY_RUN=1 set_pkg_id is a no-op"
+
+# Non-string pre-existing bootsequence_pkg_id rejected rc=2.
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+python3 - "$SANDBOX/manifest/install-manifest.json" "$UCM_DST/$BOOT_REL" << 'PY'
+import json, sys
+p, target = sys.argv[1], sys.argv[2]
+data = json.load(open(p))
+for r in data["records"]:
+    if r.get("target") == target:
+        r["bootsequence_pkg_id"] = 123
+json.dump(data, open(p, "w"))
+PY
+set +e
+ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL" > /dev/null
+ns_get_rc=$?
+DRY_RUN=0 ssm4567_bootsequence_manifest_set_pkg_id "$UCM_DST/$BOOT_REL" "dpkg:alsa-ucm-conf=1.0" > /dev/null 2> "$SANDBOX/nonstring-set.err"
+ns_set_rc=$?
+set -e
+assert_eq "2" "$ns_get_rc" "non-string bootsequence_pkg_id get returns rc=2"
+assert_eq "2" "$ns_set_rc" "non-string bootsequence_pkg_id set returns rc=2"
+assert_contains '"bootsequence_pkg_id" is not a string' "$SANDBOX/nonstring-set.err" "non-string bootsequence_pkg_id set reports exact error"
+
+# SUDO_PYTHON_FAIL=1 triggers on set_pkg_id (proves direct 'sudo python3 -c', no env wrapper).
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+set +e
+SUDO_PYTHON_FAIL=1 DRY_RUN=0 ssm4567_bootsequence_manifest_set_pkg_id "$UCM_DST/$BOOT_REL" "dpkg:alsa-ucm-conf=1.0" > /dev/null 2>&1
+sudo_py_rc=$?
+set -e
+assert_eq "1" "$sudo_py_rc" "SUDO_PYTHON_FAIL=1 fails set_pkg_id with exact rc=1"
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "SUDO_PYTHON_FAIL=1 leaves bootsequence_pkg_id unchanged"
 
 echo ""
 echo "audio UCM PCM index tests: $PASS passed, $FAIL failed"

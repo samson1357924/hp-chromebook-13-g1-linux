@@ -51,7 +51,7 @@
 
 ## 尚未驗證 / 需修復
 
-* **SSM4567 BootSequence 增益修補（#90，待實機驗證）** — 上述 `2026-10-19` 音訊驗證僅涵蓋 PCM 索引修正與麥克風／喇叭輸出。頂層 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` 的 `BootSequence` `255` -> `191` 增益修補（`2026-12-22` 加入，於 PR #91 強化）目前僅由 hermetic 測試覆蓋、尚待實機驗證（建議分別驗證初始設定／`alsactl init`、帶已儲存狀態的一般重開機，以及重新登入／WirePlumber 重啟）。`alsa-ucm-conf` 套件更新也可能將 `BootSequence` Master 還原為 `255`（+24 dB），更新後請重跑 `sudo ./audio/install-audio.sh --install`。
+* **SSM4567 BootSequence 增益修補（#90，待完整實機驗證）** — 上述 `2026-10-19` 音訊驗證僅涵蓋 PCM 索引修正與麥克風／喇叭輸出。頂層 `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` 的 `BootSequence` `255` -> `191` 增益修補（`2026-12-22` 加入，於 PR #91 強化）已由 hermetic 測試覆蓋；部分實機檢查（`alsactl init 3`［卡號 `3` 為單次 session 動態值］與 `--check`／`diagnose-audio.sh`）追蹤於 PR #91 留言，完整冷開機、帶已儲存狀態的一般重開機、重新登入／WirePlumber 重啟、`obsolete_card_names=1`（`-cSSM4567` 卡 ID 與增益修補）與實際聽感驗證仍待完成。`alsa-ucm-conf` 套件更新也可能將 `BootSequence` Master 還原為 `255`（+24 dB），更新後請重跑 `sudo ./audio/install-audio.sh --install`。
 * **觸控板手勢**、**休眠喚醒（[s2idle] 預設）**、**Type-C DP** 未完整功能測試（驅動已綁定）
 
 詳見 `docs/verification.md` 英文版對照。

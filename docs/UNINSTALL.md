@@ -140,11 +140,19 @@ Removes: (list order is not execution order)
    replaced file) the installer refreshes that backup (force-refresh), so
    rollback then restores the refreshed, newer package version rather than
    the first-install original (for the SSM4567 BootSequence conf this
-   also applies when an external update ships distinct native-`191`
-   content and you re-run `--install` — running `--uninstall` without
-   re-running `--install` first still restores the previously recorded
-   baseline; an unchanged installer-patched file is a no-op keeping the
-   original `255` backup); for a shared file, the last owner restores
+   also applies when an external update ships native-`191` content —
+   including byte-identical upgrades detected via `bootsequence_pkg_id`
+   manifest provenance (`dpkg md5sums`/`rpm -Vf`/`pacman -Qkk` per-file
+   tri-state integrity checks for pre-provenance legacy manifest records
+   lacking `bootsequence_pkg_id`; `force=1` clears it atomically) — and
+   you re-run `--install`;
+   manual/non-packaged byte-identical copies cannot be distinguished,
+   running `--uninstall` without re-running `--install` first still
+   restores the previously recorded baseline, and an unchanged
+   installer-patched file at the same package version is a no-op keeping
+   the original `255` backup; atomic replacement via `mv -fT` does not
+   preserve xattrs, ACLs, or hardlinks); for a shared file, the last
+   owner restores
    that recorded/refreshed baseline. Rollback covers only the recorded
    targets and recorded service states; successful service-state records are
    consumed, while a failed `systemctl` action keeps that service record for
