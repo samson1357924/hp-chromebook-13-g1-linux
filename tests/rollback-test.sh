@@ -4438,6 +4438,7 @@ EOF
         if grep -q "^systemctl" "$sandbox/calls.log" 2> /dev/null; then fail "$mode: services must not restart"; else ok; fi
         if grep -q "AVS audio configuration complete" "$sandbox/out.txt"; then fail "$mode: no completion message"; else ok; fi
     done
+    unset STUB_FAIL_INSTALL
 
     # success control (non-root): legacy configs are backed up and removed
     make_sandbox sandbox
@@ -4445,6 +4446,8 @@ EOF
         "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
     install_sudo_shim "$sandbox"
     ln -s /bin/true "$sandbox/stub/alsactl"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/amixer"
+    chmod +x "$sandbox/stub/amixer"
     printf '#!/usr/bin/env bash\nprintf "systemctl %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\nexit 0\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
     echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"

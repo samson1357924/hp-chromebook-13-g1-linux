@@ -26,20 +26,49 @@ permissions:
 
 # NOTE: the repo no longer mirrors UCM profiles (audio/ucm/ucm2) nor ships
 # kernel patches (audio/patches/) - install-audio.sh patches the distro UCM
-# in place instead. This workflow guards the audio scripts and the UCM PCM
+# in place instead. This workflow guards the audio scripts, the UCM PCM
 # index fix (hw:${CardId},1|,2 -> hw:${CardId},0) that keeps the SSM4567
-# speaker and DMIC capture working on kernels >= 6.16.
+# speaker and DMIC capture working on kernels >= 6.16, and the SSM4567
+# BootSequence gain patch (255 -> 191, +24 dB -> 0 dB).
 jobs:
   audio-scripts-and-ucm:
-    name: Audio Scripts & UCM PCM Index
+    name: Audio Scripts, UCM PCM Index & BootSequence (${{ matrix.locale }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        locale: [C, utf8]
     steps:
       - name: Checkout Current Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      - name: Resolve Locale
+        id: loc
+        env:
+          MATRIX_LOCALE: ${{ matrix.locale }}
+        run: |
+          set -euo pipefail
+          if [ "$MATRIX_LOCALE" = "C" ]; then
+            echo "lc_all=C" >> "$GITHUB_OUTPUT"
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            utf8_locale="$(locale -a 2> /dev/null | LC_ALL=C grep -iE '^(C|en_US)\.(utf8|utf-8)$' | head -n 1 || true)"
+            if [ -n "$utf8_locale" ]; then
+              echo "Selected UTF-8 locale: $utf8_locale"
+              echo "lc_all=$utf8_locale" >> "$GITHUB_OUTPUT"
+              echo "run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::warning::No UTF-8 locale (C.UTF-8/en_US.UTF-8) installed; skipping UTF-8 matrix pass."
+              echo "lc_all=" >> "$GITHUB_OUTPUT"
+              echo "run=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
       - name: Bash Syntax Check (audio scripts)
+        if: matrix.locale == 'C'
         run: |
           set -euo pipefail
           for f in audio/*.sh lib/*.sh; do
@@ -47,11 +76,20 @@ jobs:
             bash -n "$f"
           done
 
-      - name: UCM PCM Index Patch Regression (sandboxed, no root)
+      - name: UCM PCM Index & BootSequence Regression (sandboxed, no root)
+        if: steps.loc.outputs.run == 'true'
+        env:
+          LC_ALL: ${{ steps.loc.outputs.lc_all }}
         run: bash tests/audio-ucm-pcm-index-test.sh
 
       - name: Diagnose Audio Behavior (sandboxed, no root)
+        if: steps.loc.outputs.run == 'true'
+        env:
+          LC_ALL: ${{ steps.loc.outputs.lc_all }}
         run: bash tests/diagnose-audio-test.sh
 
       - name: Audio Uninstall Rollback (sandboxed, no root)
+        if: matrix.locale == 'C'
+        env:
+          LC_ALL: C
         run: bash tests/audio-uninstall-test.sh

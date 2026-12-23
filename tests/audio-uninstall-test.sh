@@ -1460,6 +1460,12 @@ assert_call_before "cp -a $ASOUND_STATE" "alsa-live-preinstall.state store" "E2E
 assert_call_before "alsa-live-preinstall.state store" "alsactl init" "E2E: live alsactl -f store precedes alsactl init (captured before any mutation)"
 assert_call_present "alsactl -f $ALSA_LIVE store" "E2E: live capture passes the explicit -f live snapshot path to alsactl store"
 assert_call_before "cp -a $ASOUND_STATE" "fix_ucm_fallbacks" "E2E: asound snapshot cp precedes the UCM fallback step (snapshot before any mutation)"
+assert_call_before "cp -a $ASOUND_STATE" "fix_ucm_ssm4567_bootsequence" "E2E: asound snapshot cp precedes fix_ucm_ssm4567_bootsequence"
+assert_call_before "wpctl-default-alice.txt" "fix_ucm_ssm4567_bootsequence" "E2E: sidecar is written BEFORE fix_ucm_ssm4567_bootsequence"
+assert_call_before "fix_ucm_pcm_index" "fix_ucm_ssm4567_bootsequence" "E2E: fix_ucm_pcm_index precedes fix_ucm_ssm4567_bootsequence"
+assert_call_before "fix_ucm_ssm4567_bootsequence" "50-avs-chell.conf" "E2E: fix_ucm_ssm4567_bootsequence precedes deploy_wireplumber"
+assert_call_before "fix_ucm_ssm4567_bootsequence" "alsactl init" "E2E: fix_ucm_ssm4567_bootsequence precedes alsactl init"
+assert_call_before "fix_ucm_ssm4567_bootsequence" "amixer" "E2E: fix_ucm_ssm4567_bootsequence precedes amixer"
 assert_call_before "alsactl init" "amixer" "E2E: amixer calls happen after alsactl init"
 assert_call_before "amixer" "alsactl store" "E2E: alsactl store follows the amixer calls"
 assert_call_present "cset name=DSP Volume 1500000000" "E2E: fix_mixers applies the SSM4567 DSP Volume cset"
@@ -1474,6 +1480,12 @@ assert_exact_line "set-default 45" "$SANDBOX/wpctl.log" "E2E: install pins the S
 assert_eq "configured" "$(sed -n '1p' "$SIDECAR")" "E2E: sidecar v2 line 1 captures the pre-install configured state"
 assert_eq "alsa_output.old-analog-stereo" "$(sed -n '2p' "$SIDECAR")" "E2E: sidecar line 2 captures the pre-install configured node name"
 assert_eq "" "$(sed -n '3p' "$SIDECAR")" "E2E: sidecar v2 has no description line"
+assert_contains "Playback test recommendation withheld" "$WARN_LOG" "E2E: step 5 withholds playback recommendation when amixer cget returns empty (rc=2)"
+if grep -qF "speaker-test" "$INFO_LOG" "$SANDBOX/e2e-install.out"; then
+    fail "E2E: step 5 must not print speaker-test when amixer cget returns empty (rc=2)"
+else
+    ok
+fi
 if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "E2E: legacy config removed by install_audio"; fi
 assert_file_cmp "$WP_SRC_AVS" "$WP_DST/50-avs-chell.conf" "E2E: deployed AVS config byte-identical to source"
 assert_file_cmp "$WP_SRC_DISABLE" "$WP_DST/50-disable-suspend.conf" "E2E: deployed disable-suspend config byte-identical to source"
