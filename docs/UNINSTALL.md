@@ -18,10 +18,14 @@ Before uninstalling, inspect what is recorded:
 bash ./scripts/backup-restore.sh --list
 ```
 
-`--list` prints each record's legacy first `component`; it does not list all
-owners of a shared file. For a shared file, inspect its `components` list in
-the manifest (see [Shared Files, Upgrades, and
-Downgrades](#shared-files-upgrades-and-downgrades)).
+`--list` prints the full `components` owner list when non-empty, alongside the
+legacy `component`; records with `components` absent or `[]` remain listable and use the legacy
+`component` as the sole owner. A list whose first owner differs from `component` is labeled
+untrusted because the legacy field controls rollback attribution. A malformed
+`components` value (not a list of non-empty strings) makes `--list` fail with
+no partial listing. The `--list` output is a human-readable diagnostic, not a
+machine-readable format; the manifest JSON is authoritative. See [Shared Files, Upgrades, and
+Downgrades](#shared-files-upgrades-and-downgrades) for details.
 
 Run uninstall as your normal user (the scripts use `sudo` internally) or
 with `sudo bash setup.sh --uninstall` from the same account you installed
@@ -31,6 +35,39 @@ your account still counts as you. In a **root** shell with `SUDO_USER`
 unset (e.g. `su -` or console root), the invoking user is `root`: the
 user-session block still runs (as `root`) instead of being skipped, and
 `plugdev` removal is skipped for `root` (membership is kept).
+
+## Recovering a corrupt manifest or interrupted restore
+
+If rollback reports a corrupt or unreadable manifest, stop other installs and
+uninstalls. Preserve a copy of `/var/lib/cros-enablement/install-manifest.json`
+and the backup tree before investigating. Restore a known-good manifest or
+repair it using verified records, then retry the uninstall. Valid JSON alone
+is not proof that the records or ownership are correct. Deleting the manifest
+forfeits automatic rollback coverage for its recorded files and services. It
+does not restore them. Backups remain under
+`/var/backups/cros-enablement/<timestamp><target>` by default. Inspect and verify them for manual recovery. If custom paths were used, use the manifest
+and backup directories configured at installation.
+
+When a system restore replaces an existing entry and either the backup or the
+existing entry is a directory, it requires Linux `renameat2` with
+`RENAME_EXCHANGE` support in the C library, kernel, and target filesystem. If
+exchange is unavailable or fails, rollback reports an error and retains the
+manifest record for retry. Inspect the destination and restore manually if
+necessary. One combination is deliberately not exchanged: a directory
+backup over an existing non-directory entry (a regular file, symlink, or
+other non-directory entry) is reported as a conflict, the entry is left
+untouched and the record is kept. Remove the conflicting entry and re-run
+the uninstall to restore the directory; exchanging instead would delete
+the displaced entry and consume the record that the retry depends on.
+
+An interrupted system restore can leave `.rollback-*` directories in the
+restored target's parent. On retry, rollback removes only safely identifiable,
+private, inactive marked builds for that target, and only when the parent is
+owned by the restoring user and is not group- or world-writable. It deliberately retains
+unmarked or ambiguous stages, whether the interruption occurred before or
+after the exchange: one may contain displaced data. Stop concurrent operations
+and inspect their contents before moving or removing them. Never sweep all
+matching names blindly.
 
 ## One-Click Full Uninstall
 
@@ -354,8 +391,9 @@ before install. This is order-independent, and the full
 (its sequence runs power before graphics, so graphics is the last owner of
 the modprobe conf). To see all owners, inspect the `components` list of the
 target's record in the manifest file;
-`bash ./scripts/backup-restore.sh --list` prints only the legacy first
-`component`, not the full owner list.
+`bash ./scripts/backup-restore.sh --list` prints the full `components` owner
+list when non-empty. A first-owner mismatch is labeled untrusted; malformed list
+shape aborts the listing without partial output.
 
 The baseline restored by the last owner is the record's recorded backup
 (originally the first-install backup), but a force-refresh rebaseline
@@ -367,9 +405,11 @@ first-install original.
 `scripts/backup-restore.sh` is the lower-level manifest tool:
 `bash ./scripts/backup-restore.sh --list` lists records and backups, and
 `bash ./scripts/backup-restore.sh --rollback [COMP]` rolls back one component
-(`all` when omitted). As noted above, `--list` shows only the legacy first
-`component`; check the manifest `components` field for every owner of a
-shared file.
+(`all` when omitted). As noted above, `--list` shows the `components` owner list when non-empty;
+records with `components` absent or `[]` remain listable with the legacy
+`component` as the sole owner. A
+first-owner mismatch is labeled untrusted, while malformed list shape aborts
+with no partial listing.
 
 **Duplicate or corrupt records are not auto-merged**: two valid records for
 one target are corrupt state. Target lookup, validation, and writers refuse
@@ -391,7 +431,7 @@ A non-empty `components` owner list must start with the legacy `component`
 field; `components` absent or `[]` remains legacy-compatible. A record whose
 first owner contradicts `component` is malformed/corrupt state: validation,
 readers, writers, and the global service/group/remove preflights reject it
-(`backup-restore.sh --list` still lists it like other corrupt records),
+(`backup-restore.sh --list` labels it untrusted because the first owner differs from the legacy field),
 rollback isolates it per record (attributed by its legacy `component` or
 `all`, or kept untouched without failing an unrelated component's rollback),
 and evidence extraction falls back to the legacy `component` rather than
