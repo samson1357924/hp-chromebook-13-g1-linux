@@ -114,10 +114,12 @@ UCM_ZERO_INDEX_RE='hw:\$\{CardId\},0([^0-9]|$)'
 # BootSequence [ ... ] blocks. Runs under `python3 -I` on raw bytes decoded
 # with latin-1 so byte offsets stay 1:1, arbitrary non-UTF-8 comment bytes
 # survive verbatim, and locale (LC_ALL) cannot affect parsing.
-# Note: line-spliced target values (\\\n) are intentionally rejected as
-# malformed, numid= targeting is out of scope (cannot map statically), and
-# symlinked ancestor directories are intentionally allowed (O_NOFOLLOW applies
-# to the target/backup/staged leaf files only).
+# Note: line-spliced target values (\\\n / \\\r\n) are normalized when probing
+# keywords/names and rejected inside quoted cset payloads in top-level
+# BootSequence; numid= targeting and top-level Include (outside BootSequence)
+# are out of scope (cannot resolve statically); symlinked ancestor directories
+# are allowed (O_NOFOLLOW applies to leaf files only); and atomic replacement
+# via mv -fT does not preserve source xattrs, ACLs, or hardlinks.
 read -r -d '' _SSM4567_BOOTSEQUENCE_PY << 'PYEOF' || true
 import errno
 import hashlib
@@ -146,7 +148,10 @@ BARE_NAME_RE = re.compile(
 CSET_NEXT_RE = re.compile(
     r"cset(?:-(?:tlv|bin-file))?(?=[ \t\r\n\f\v#\]\"'=;,]|$)"
 )
-UNESC_RE = re.compile(r"\\x([0-9a-fA-F]{2})|\\([0-7]{1,3})|\\(.)", re.DOTALL)
+LINE_CONT_RE = re.compile(r"(?<!\\)(?:\\\\)*\\\r?\n")
+UNESC_RE = re.compile(
+    r"\\\r?\n|\\x([0-9a-fA-F]{2})|\\([0-7]{1,3})|\\(.)", re.DOTALL
+)
 ESC_WS_MAP = {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v"}
 
 
@@ -221,7 +226,7 @@ def read_regular(path):
 
 def file_fingerprint(fst, data):
     digest = hashlib.sha256(data).hexdigest()
-    return f"{fst.st_dev}:{fst.st_ino}:{fst.st_size}:{digest}"
+    return f"{fst.st_dev}:{fst.st_ino}:{fst.st_size}:{fst.st_uid}:{fst.st_gid}:{stat.S_IMODE(fst.st_mode)}:{digest}"
 
 
 def scan_quoted(text, start):
@@ -255,6 +260,8 @@ def _unescape_match(m):
             return chr(code)
         return m.group(0)
     ch = m.group(3)
+    if ch is None:
+        return ""
     return ESC_WS_MAP.get(ch, ch)
 
 
@@ -427,6 +434,9 @@ def parse_bootsequence(data):
     in_bs = False
     seen_bs = False
     expect_key = True
+    after_eq = False
+    saw_prefix = False
+    key_dot_cont = False
     errors = []
     bad_sides = set()
     stale_sides = set()
@@ -442,13 +452,22 @@ def parse_bootsequence(data):
             continue
         if ch in "\r\n":
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             i += 1
             continue
         if ch in ";,":
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             i += 1
             continue
         if ch == "=":
+            after_eq = True
+            saw_prefix = False
+            key_dot_cont = False
             i += 1
             continue
         if ch == "#":
@@ -456,13 +475,17 @@ def parse_bootsequence(data):
                 i += 1
             continue
         if ch in ('"', "'"):
+            is_key = expect_key or key_dot_cont
             qval, _, end_i = scan_quoted(text, i)
             if end_i < 0:
                 return fail_syntax("unclosed string")
             qval_unesc = UNESC_RE.sub(_unescape_match, qval)
-            if expect_key and qval_unesc in ("BootSequence", "FixedBootSequence"):
-                return fail_syntax(f"quoted {qval_unesc} keyword")
-            if in_bs and expect_key and qval_unesc == "cset":
+            qbase = qval_unesc.lstrip("!+-?~")
+            if is_key and qbase in ("BootSequence", "FixedBootSequence"):
+                return fail_syntax(f"quoted {qbase} keyword")
+            if in_bs and is_key and (
+                qval_unesc == "cset" or (saw_prefix and CSET_NEXT_RE.match(qval_unesc))
+            ):
                 return fail_syntax("quoted cset keyword in BootSequence")
             if in_bs and bracket_depth == 1 and brace_depth == 0:
                 side = bad_target_side(qval)
@@ -471,19 +494,31 @@ def parse_bootsequence(data):
                         f"unexpected target {side} Master Playback Volume in quoted token in BootSequence",
                         side,
                     )
-                if expect_key:
+                if is_key:
                     return fail_syntax("unexpected quoted token in BootSequence")
-            if not expect_key:
-                k_eq = skip_ws_comments(text, end_i)
-                if k_eq >= n or text[k_eq] != "=":
+            next_q_i = skip_ws_comments(text, end_i)
+            if is_key and next_q_i < n and text[next_q_i] == ".":
+                expect_key = False
+                key_dot_cont = True
+            elif not is_key:
+                if next_q_i >= n or text[next_q_i] != "=":
                     expect_key = True
+                key_dot_cont = False
             else:
                 expect_key = False
+                key_dot_cont = False
+            after_eq = False
+            saw_prefix = False
             i = end_i
             continue
         if ch == "{":
+            if in_bs:
+                return fail_syntax("nested '{' block inside BootSequence")
             brace_depth += 1
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             i += 1
             continue
         if ch == "}":
@@ -491,11 +526,19 @@ def parse_bootsequence(data):
             if brace_depth < 0:
                 return fail_syntax("unmatched '}'")
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             i += 1
             continue
         if ch == "[":
+            if in_bs:
+                return fail_syntax("nested '[' block inside BootSequence")
             bracket_depth += 1
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             i += 1
             continue
         if ch == "]":
@@ -505,6 +548,9 @@ def parse_bootsequence(data):
             if in_bs and bracket_depth == 0 and brace_depth == 0:
                 in_bs = False
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             i += 1
             continue
 
@@ -512,8 +558,23 @@ def parse_bootsequence(data):
         while i < n and text[i] not in " \t\r\n\f\v#{}\"'[]=;,":
             i += 1
         word = text[start:i]
+        is_key = expect_key or key_dot_cont or word.startswith(".")
+        base_word = word.lstrip("!+-?~")
+        is_prefixed = base_word != word
 
-        if expect_key and word == "BootSequence":
+        if is_key and is_prefixed and base_word == "":
+            saw_prefix = True
+            continue
+
+        segments = [seg for seg in base_word.split(".") if seg]
+        has_bs_seg = "BootSequence" in segments
+        has_fbs_seg = "FixedBootSequence" in segments
+
+        if is_key and has_bs_seg:
+            if is_prefixed or saw_prefix:
+                return fail_syntax("prefixed BootSequence keyword")
+            if key_dot_cont or base_word != "BootSequence":
+                return fail_syntax(f"dotted {base_word} keyword")
             if in_bs or brace_depth > 0 or bracket_depth > 0:
                 return fail_syntax("nested BootSequence block")
             if seen_bs:
@@ -525,41 +586,65 @@ def parse_bootsequence(data):
             in_bs = True
             bracket_depth = 1
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             i = k + 1
             continue
 
-        if expect_key and word == "FixedBootSequence":
+        if is_key and has_fbs_seg:
+            if is_prefixed or saw_prefix:
+                return fail_syntax("prefixed FixedBootSequence keyword")
+            if key_dot_cont or base_word != "FixedBootSequence":
+                return fail_syntax(f"dotted {base_word} keyword")
             if in_bs:
                 return fail_syntax("FixedBootSequence inside BootSequence")
             k = skip_ws_comments_eq(text, i)
-            if k < n and text[k] == "[":
-                body, end_k = scan_bracket_block(text, k)
-                if end_k < 0:
-                    return fail_syntax("unclosed FixedBootSequence block")
-                hit_side = fixed_bs_target_side(body)
-                if hit_side is not None:
-                    return fail_syntax(
-                        f"target {hit_side} Master Playback Volume inside FixedBootSequence",
-                        hit_side,
-                    )
-                expect_key = True
-                i = end_k
-                continue
+            if k >= n or text[k] != "[":
+                return fail_syntax("FixedBootSequence not followed by '['")
+            body, end_k = scan_bracket_block(text, k)
+            if end_k < 0:
+                return fail_syntax("unclosed FixedBootSequence block")
+            hit_side = fixed_bs_target_side(body)
+            if hit_side is not None:
+                return fail_syntax(
+                    f"target {hit_side} Master Playback Volume inside FixedBootSequence",
+                    hit_side,
+                )
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i = end_k
+            continue
 
-        if in_bs and expect_key and (word == "If" or word.startswith("If.")):
-            return fail_syntax("If block inside BootSequence")
+        if in_bs and (is_key or after_eq):
+            if base_word == "If" or base_word.startswith("If."):
+                return fail_syntax("If block inside BootSequence")
+            if base_word == "Include" or base_word.startswith("Include."):
+                return fail_syntax("Include directive inside BootSequence")
+        if in_bs and is_key and (is_prefixed or saw_prefix) and CSET_NEXT_RE.match(base_word):
+            return fail_syntax("prefixed cset keyword in BootSequence")
 
         if in_bs and bracket_depth == 1 and brace_depth == 0 and word == "cset":
             i = skip_ws_comments_eq(text, i)
             if i >= n or text[i] in "];," or CSET_NEXT_RE.match(text, i):
                 errors.append(("", "cset command missing argument in BootSequence"))
                 expect_key = True
+                after_eq = False
+                saw_prefix = False
+                key_dot_cont = False
                 continue
             if text[i] in ('"', "'"):
                 q = text[i]
                 raw_payload, content_start, end_i = scan_quoted(text, i)
                 if end_i < 0:
                     return fail_syntax("unclosed string in BootSequence")
+                if LINE_CONT_RE.search(raw_payload):
+                    return fail_syntax(
+                        "line continuation inside quoted cset argument in BootSequence",
+                        bad_target_side(raw_payload) or "",
+                    )
                 if end_i < n and text[end_i] not in " \t\r\n\f\v#];,":
                     return fail_syntax(
                         "unexpected trailing characters after quoted cset argument in BootSequence",
@@ -587,6 +672,9 @@ def parse_bootsequence(data):
                             (side or "", "unexpected trailing token after cset argument in BootSequence")
                         )
                 expect_key = True
+                after_eq = False
+                saw_prefix = False
+                key_dot_cont = False
                 i = end_i
                 continue
 
@@ -615,14 +703,26 @@ def parse_bootsequence(data):
                 bad_sides.add(side)
                 errors.append((side, f"unquoted cset argument for {side} Master Playback Volume"))
             expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
             continue
 
-        if not expect_key:
-            k_eq = skip_ws_comments(text, i)
-            if k_eq >= n or text[k_eq] != "=":
+        next_w_i = skip_ws_comments(text, i)
+        if is_key and (
+            word.endswith(".") or (next_w_i < n and text[next_w_i] == ".")
+        ):
+            expect_key = False
+            key_dot_cont = True
+        elif not is_key:
+            if next_w_i >= n or text[next_w_i] != "=":
                 expect_key = True
+            key_dot_cont = False
         else:
             expect_key = False
+            key_dot_cont = False
+        after_eq = False
+        saw_prefix = False
 
     if in_bs:
         return fail_syntax("unclosed BootSequence block")
@@ -747,6 +847,9 @@ def main(argv):
             return 4
         backup_path = argv[3]
         lst_live, live_data = read_regular(path)
+        if lst_live == "unreadable":
+            print("UNREADABLE")
+            return 3
         if lst_live != "readable":
             print("ERROR")
             return 4
@@ -908,7 +1011,7 @@ ssm4567_boot_master_values() {
 #   0: MATCH (live equals transform(backup) or equals ok backup byte-for-byte)
 #   1: MISMATCH (valid ok/stale backup differs from live; baseline should refresh)
 #   2: BAD_PATH (backup missing, symlink, or non-regular file)
-#   3: UNREADABLE (backup permission denied even after sudo -n retry)
+#   3: UNREADABLE (live or backup permission denied even after sudo -n retry)
 #   4: ERROR (python3 unavailable, sudo/wrapper failure, or sentinel mismatch)
 #   5: CORRUPT_BACKUP (backup empty, binary, malformed, or parser error)
 ssm4567_bootsequence_compare_backup() {
@@ -933,6 +1036,469 @@ ssm4567_bootsequence_compare_backup() {
     fi
     [ "$has_py" = "1" ] && return 3
     return 4
+}
+
+# Print "<mgr>:<pkg>=<ver>" when $1 is owned by exactly one distro package
+# (dpkg/rpm/pacman). Exit codes:
+#   0: owned (pkg_id printed on stdout)
+#   1: confirmed unowned by installed package manager(s) (empty stdout)
+#   2: unknown/error/tool missing/DB locked/diversion/multi-owner (empty stdout)
+ssm4567_bootsequence_pkg_id() {
+    local LC_ALL=C f="${1:-}" real_f="" out="" rc=0 line="" pkg="" path_part="" ver="" count=0
+    local any_mgr=0 saw_unowned=0 pac_q=""
+    [ -n "$f" ] || return 2
+    real_f="$(LC_ALL=C realpath -e -- "$f" 2> /dev/null)" || return 2
+    if command -v dpkg-query > /dev/null 2>&1; then
+        any_mgr=1
+        rc=0
+        out="$(LC_ALL=C dpkg-query -S -- "$real_f" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -eq 1 ] && [[ "$out" == *"no path found matching pattern"* ]]; then
+                saw_unowned=1
+            else
+                return 2
+            fi
+        elif [ -n "$out" ]; then
+            count=0
+            pkg=""
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                case "$line" in
+                    "diversion by "*" from: $real_f" | "diversion by "*" to: $real_f" | "local diversion from: $real_f" | "local diversion to: $real_f")
+                        return 2
+                        ;;
+                    "diversion by "* | "local diversion "*)
+                        continue
+                        ;;
+                    *": "*) ;;
+                    *)
+                        return 2
+                        ;;
+                esac
+                path_part="${line#*: }"
+                [ "$path_part" = "$real_f" ] || continue
+                pkg="${line%%: *}"
+                if [ "$pkg" = "$line" ] || [ -z "$pkg" ] || [[ "$pkg" == *[[:space:],]* ]]; then
+                    return 2
+                fi
+                count=$((count + 1))
+                if [ "$count" -gt 1 ]; then
+                    return 2
+                fi
+            done <<< "$out"
+            if [ "$count" -eq 1 ]; then
+                ver="$(LC_ALL=C dpkg-query -W -f='${Version}' -- "$pkg" 2> /dev/null)" || return 2
+                if [ -z "$ver" ] || [[ "$ver" == *[[:space:]]* ]]; then
+                    return 2
+                fi
+                printf 'dpkg:%s=%s\n' "$pkg" "$ver"
+                return 0
+            fi
+            saw_unowned=1
+        else
+            return 2
+        fi
+    fi
+    if command -v rpm > /dev/null 2>&1; then
+        any_mgr=1
+        rc=0
+        out="$(LC_ALL=C rpm -qf --qf '%{NAME}=%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' -- "$real_f" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [[ "$out" == *"is not owned by any package"* ]]; then
+                saw_unowned=1
+            else
+                return 2
+            fi
+        elif [ -n "$out" ]; then
+            local rpm_line=""
+            count=0
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                case "$line" in
+                    *"is not owned by any package"*)
+                        saw_unowned=1
+                        rpm_line=""
+                        count=0
+                        break
+                        ;;
+                esac
+                rpm_line="$line"
+                count=$((count + 1))
+                if [ "$count" -gt 1 ]; then
+                    return 2
+                fi
+            done <<< "$out"
+            if [ "$count" -eq 1 ]; then
+                if [[ "$rpm_line" == *=* ]] && [[ "$rpm_line" != *[[:space:]]* ]]; then
+                    printf 'rpm:%s\n' "$rpm_line"
+                    return 0
+                fi
+                return 2
+            fi
+            [ "$saw_unowned" -eq 1 ] || return 2
+        else
+            return 2
+        fi
+    fi
+    if command -v pacman > /dev/null 2>&1; then
+        any_mgr=1
+        rc=0
+        out="$(LC_ALL=C pacman -Qoq -- "$real_f" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [[ "$out" == *"No package owns"* ]]; then
+                saw_unowned=1
+            else
+                return 2
+            fi
+        elif [ -n "$out" ]; then
+            local pac_pkg=""
+            count=0
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                pac_pkg="$line"
+                count=$((count + 1))
+                if [ "$count" -gt 1 ]; then
+                    return 2
+                fi
+            done <<< "$out"
+            if [ "$count" -eq 1 ] && [[ "$pac_pkg" != *[[:space:]]* ]]; then
+                pac_q="$(LC_ALL=C pacman -Q -- "$pac_pkg" 2> /dev/null)" || return 2
+                ver="$(LC_ALL=C awk 'NR==1 {print $2}' <<< "$pac_q")" || return 2
+                if [ -z "$ver" ] || [[ "$ver" == *[[:space:]]* ]]; then
+                    return 2
+                fi
+                printf 'pacman:%s=%s\n' "$pac_pkg" "$ver"
+                return 0
+            fi
+            return 2
+        else
+            return 2
+        fi
+    fi
+    if [ "$any_mgr" -eq 1 ] && [ "$saw_unowned" -eq 1 ]; then
+        return 1
+    fi
+    return 2
+}
+
+# Compare $1 against distro integrity metadata for $2 (<mgr>:<pkg>=<ver>).
+# Used only for pre-provenance legacy manifest records lacking
+# bootsequence_pkg_id. Exit codes:
+#   0: verified unmodified shipped file
+#   1: verified modified (digest/size/content mismatch on exact path)
+#   2: indeterminate / missing metadata / error (fail closed; never stamp)
+ssm4567_bootsequence_pkg_matches_shipped() {
+    local LC_ALL=C f="${1:-}" pkg_id="${2:-}" mgr="" rest="" pkg=""
+    local real_f="" rel_f="" md5file="" binpkg="" expected="" actual_line="" actual=""
+    local md5_rc=0 rpm_out="" rpm_rc=0 rpm_line="" rpm_flags="" saw_file=0 saw_sibling=0 saw_unknown=0
+    local pac_out="" pac_rc=0 pac_line="" has_summary=0
+    [ -n "$f" ] && [ -n "$pkg_id" ] || return 2
+    mgr="${pkg_id%%:*}"
+    rest="${pkg_id#*:}"
+    pkg="${rest%%=*}"
+    if [ "$mgr" = "$pkg_id" ] || [ -z "$pkg" ] || [[ "$pkg" == */* ]] || [[ "$pkg" == *..* ]]; then
+        return 2
+    fi
+    real_f="$(LC_ALL=C realpath -e -- "$f" 2> /dev/null)" || return 2
+    rel_f="${real_f#/}"
+    [ -n "$rel_f" ] || return 2
+    case "$mgr" in
+        dpkg)
+            md5file="/var/lib/dpkg/info/${pkg}.md5sums"
+            if { [ ! -f "$md5file" ] || [ ! -r "$md5file" ]; } && command -v dpkg-query > /dev/null 2>&1; then
+                binpkg="$(LC_ALL=C dpkg-query -W -f='${binary:Package}' -- "$pkg" 2> /dev/null || true)"
+                if [ -n "$binpkg" ] && [[ "$binpkg" != */* ]] && [[ "$binpkg" != *..* ]] && [ -f "/var/lib/dpkg/info/${binpkg}.md5sums" ] && [ -r "/var/lib/dpkg/info/${binpkg}.md5sums" ]; then
+                    md5file="/var/lib/dpkg/info/${binpkg}.md5sums"
+                fi
+            fi
+            [ -f "$md5file" ] && [ -r "$md5file" ] || return 2
+            command -v md5sum > /dev/null 2>&1 || return 2
+            command -v python3 > /dev/null 2>&1 || return 2
+            expected="$(
+                python3 -I - "$md5file" "$rel_f" << 'PY' 2> /dev/null
+import re, sys
+
+md5file, rel_f = sys.argv[1], sys.argv[2]
+hex_re = re.compile(r"^[0-9a-fA-F]{32}$")
+matches = []
+
+def unescape_gnu(s):
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append("\\" + nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+try:
+    with open(md5file, "r", encoding="latin-1", newline="\n") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            escaped = False
+            if line.startswith("\\"):
+                escaped = True
+                line = line[1:]
+            m = re.match(r"^([0-9a-fA-F]{32})[ \t][ *](.*)$", line)
+            if not m:
+                continue
+            digest, path = m.group(1), m.group(2)
+            if escaped:
+                path = unescape_gnu(path)
+            if path.startswith("./"):
+                path = path[2:]
+            if path == rel_f:
+                matches.append(digest)
+except OSError:
+    sys.exit(2)
+if len(matches) != 1 or not hex_re.match(matches[0]):
+    sys.exit(2)
+print(matches[0].lower())
+PY
+            )" || md5_rc=$?
+            [ "$md5_rc" -eq 0 ] || return 2
+            [[ "$expected" =~ ^[0-9a-fA-F]{32}$ ]] || return 2
+            actual_line="$(LC_ALL=C md5sum -- "$real_f" 2> /dev/null)" || return 2
+            actual="${actual_line#\\}"
+            actual="${actual%%[[:space:]]*}"
+            [[ "$actual" =~ ^[0-9a-fA-F]{32}$ ]] || return 2
+            if [ "${actual,,}" = "${expected,,}" ]; then
+                return 0
+            fi
+            return 1
+            ;;
+        rpm)
+            command -v rpm > /dev/null 2>&1 || return 2
+            rpm_out="$(LC_ALL=C rpm -Vf -- "$real_f" 2>&1)" || rpm_rc=$?
+            if [ "$rpm_rc" -eq 0 ]; then
+                return 0
+            fi
+            if [ -z "$rpm_out" ] || [[ "$rpm_out" == *"is not owned by any package"* ]] || [[ "$rpm_out" == *"error:"* ]] || [[ "$rpm_out" == *"cannot open"* ]]; then
+                return 2
+            fi
+            local rpm_line_lc="" rpm_tail="" rpm_prefix_re='^([SM5DLUGTP.?]{8,9}|missing)[[:space:]]+([cdglr][[:space:]]+)?'
+            while IFS= read -r rpm_line || [ -n "$rpm_line" ]; do
+                [ -n "$rpm_line" ] || continue
+                rpm_line_lc="${rpm_line,,}"
+                if [[ "$rpm_line" =~ $rpm_prefix_re ]] && [[ "$rpm_line" == *" $real_f" ]]; then
+                    rpm_tail="${rpm_line%"$real_f"}"
+                    if [[ "$rpm_tail" =~ ${rpm_prefix_re}$ ]]; then
+                        saw_file=1
+                        rpm_flags="${rpm_line%%[[:space:]]*}"
+                        if [[ "$rpm_flags" =~ ^[SM5DLUGTP.?]{8,9}$ ]] && [[ "$rpm_flags" == *5* ]]; then
+                            return 1
+                        fi
+                        return 2
+                    else
+                        saw_sibling=1
+                    fi
+                elif [[ "$rpm_line" =~ ^([SM5DLUGTP.?]{8,9}|missing)[[:space:]] ]] || [[ "$rpm_line_lc" == "unsatisfied dependencies"* ]]; then
+                    saw_sibling=1
+                else
+                    saw_unknown=1
+                fi
+            done <<< "$rpm_out"
+            if [ "$saw_file" -eq 0 ] && [ "$saw_sibling" -eq 1 ] && [ "$saw_unknown" -eq 0 ]; then
+                return 0
+            fi
+            return 2
+            ;;
+        pacman)
+            command -v pacman > /dev/null 2>&1 || return 2
+            pac_out="$(LC_ALL=C pacman -Qkk -- "$pkg" 2>&1)" || pac_rc=$?
+            if [ "$pac_rc" -ne 0 ] && [ "$pac_rc" -ne 1 ]; then
+                return 2
+            fi
+            local pac_out_lc="${pac_out,,}" pac_rest="" saw_target_mismatch=0 saw_target_other=0
+            if [ -z "$pac_out" ] || [[ "$pac_out_lc" == *"error:"* ]] || [[ "$pac_out_lc" == *"was not found"* ]] || [[ "$pac_out_lc" == *"no mtree"* ]] || [[ "$pac_out_lc" == *"could not open"* ]]; then
+                return 2
+            fi
+            while IFS= read -r pac_line || [ -n "$pac_line" ]; do
+                [ -n "$pac_line" ] || continue
+                if [[ "$pac_line" == "${pkg}: "* ]]; then
+                    pac_rest="${pac_line#"${pkg}: "}"
+                    if [[ "$pac_rest" =~ ^[0-9]+\ total\ files,\ [0-9]+\ altered\ files([[:space:]]|$) ]]; then
+                        has_summary=1
+                    fi
+                fi
+                if [[ "$pac_line" == "warning: ${pkg}: "* ]] && [[ "$pac_line" != "warning: ${pkg}: /"* ]]; then
+                    return 2
+                fi
+                if [[ "$pac_line" == "warning: ${pkg}: ${real_f} ("* ]]; then
+                    if [[ "$pac_line" =~ (Size|MD5\ checksum|SHA256\ checksum|Content)\ mismatch ]]; then
+                        saw_target_mismatch=1
+                    else
+                        saw_target_other=1
+                    fi
+                elif [[ "$pac_line" == "warning: ${pkg}: ${real_f}" ]] || [[ "$pac_line" == "warning: ${pkg}: ${real_f}"[[:space:]:\(]* ]]; then
+                    saw_target_other=1
+                fi
+            done <<< "$pac_out"
+            if [ "$saw_target_mismatch" -eq 1 ]; then
+                return 1
+            fi
+            if [ "$saw_target_other" -eq 1 ]; then
+                return 2
+            fi
+            if [ "$has_summary" -eq 1 ]; then
+                return 0
+            fi
+            return 2
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+}
+
+ssm4567_bootsequence_manifest_get_pkg_id() {
+    local target="${1:-}" out="" rc=0
+    if ! command -v python3 > /dev/null 2>&1; then
+        return 2
+    fi
+    out="$(manifest_python "$_MANIFEST_PY_HELPERS"'
+target = sys.argv[2]
+data = load_or_exit(sys.argv[1])
+reject_non_object_records(data, sys.argv[1], 2)
+query_key = _target_key_safe(target)
+if query_key is None or _path_unusable(target):
+    sys.exit(2)
+matching = [rec for rec in data.get("records", []) if _record_matches_key(rec, query_key)]
+for rec in matching:
+    if components_problem(rec) == "shape":
+        print(f"Error: corrupt install manifest {sys.argv[1]}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+        sys.exit(2)
+    if not valid_record(rec) or _record_drifted(rec):
+        sys.exit(2)
+if len(matching) != 1:
+    sys.exit(2)
+pkg_id = matching[0].get("bootsequence_pkg_id", "")
+if not isinstance(pkg_id, str):
+    sys.exit(2)
+print(pkg_id)
+' "$MANIFEST_FILE" "$target")" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    printf '%s\n' "$out"
+    return 0
+}
+
+ssm4567_bootsequence_manifest_set_pkg_id() {
+    local target="${1:-}" pkg_id="${2:-}"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        return 0
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+mp, target, pkg_id = sys.argv[1], sys.argv[2], sys.argv[3]
+if pkg_id and not re.fullmatch(r"(dpkg|rpm|pacman):[^\s=]+=[\x21-\x7e]+", pkg_id):
+    print(f"Error: invalid bootsequence_pkg_id value: {pkg_id!r}", file=sys.stderr)
+    sys.exit(2)
+data = load_for_write_or_exit(mp)
+query_key = _target_key_safe(target)
+if query_key is None or _path_unusable(target):
+    sys.exit(1)
+matching = [rec for rec in data.get("records", []) if _record_matches_key(rec, query_key)]
+for rec in matching:
+    if components_problem(rec) == "shape":
+        sys.exit(1)
+    if not valid_record(rec) or _record_drifted(rec):
+        sys.exit(1)
+if len(matching) != 1:
+    sys.exit(1)
+rec = matching[0]
+if "bootsequence_pkg_id" in rec and not isinstance(rec["bootsequence_pkg_id"], str):
+    print(f"Error: corrupt install manifest {mp}: \"bootsequence_pkg_id\" is not a string", file=sys.stderr)
+    sys.exit(2)
+if pkg_id:
+    if rec.get("bootsequence_pkg_id") != pkg_id:
+        rec["bootsequence_pkg_id"] = pkg_id
+        save_or_exit(mp, data)
+elif "bootsequence_pkg_id" in rec:
+    rec.pop("bootsequence_pkg_id", None)
+    save_or_exit(mp, data)
+' "$MANIFEST_FILE" "$target" "$pkg_id"
+}
+
+ssm4567_bootsequence_fingerprint() {
+    local f="${1:-}" fp=""
+    if [ -r "$f" ]; then
+        fp="$(python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fingerprint "$f" 2> /dev/null)" || return 1
+    else
+        fp="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fingerprint "$f" 2> /dev/null)" || return 1
+    fi
+    [ -n "$fp" ] || return 1
+    printf '%s\n' "$fp"
+}
+
+ssm4567_bootsequence_refresh_baseline() {
+    local f="$1" cur_pkg="${2:-}" cur_pkg_rc="${3:-1}" reason_msg="${4:-}"
+    local pre_fp="" cur_fp="" post_fp="" post_pkg="" post_pkg_rc=0
+    local chk_out="" chk_status="" chk_sides="" chk_detail="" chk_msg=""
+    log_info "  $reason_msg"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would refresh backup baseline for $(printf '%q' "$f") (current file already at 191)"
+        return 0
+    fi
+    if ! pre_fp="$(ssm4567_bootsequence_fingerprint "$f")" || [ -z "$pre_fp" ]; then
+        log_error "  Failed to fingerprint $f before refreshing backup baseline"
+        return 1
+    fi
+    if [ -r "$f" ]; then
+        chk_out="$(ssm4567_bootsequence_inspect "$f")"
+    else
+        chk_out="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" inspect "$f" 2> /dev/null || printf 'error\n\nunreadable\n')"
+    fi
+    {
+        IFS= read -r chk_status || true
+        IFS= read -r chk_sides || true
+        IFS= read -r chk_detail || true
+    } <<< "$chk_out"
+    if [ "$chk_status" != "ok" ]; then
+        chk_msg="$(ssm4567_bootsequence_message "$chk_status" "$chk_sides" "$chk_detail" "$f")"
+        log_error "  $f is no longer verified ok (191) before backup baseline refresh ($chk_msg); refusing to refresh"
+        return 1
+    fi
+    if ! cur_fp="$(ssm4567_bootsequence_fingerprint "$f")" || [ "$cur_fp" != "$pre_fp" ]; then
+        log_error "  $f changed during backup baseline refresh pre-check; aborting without refreshing backup"
+        return 1
+    fi
+    if ! backup_file_manifest_aware "$f" "audio" 1; then
+        log_error "  Failed to refresh backup baseline for $f"
+        return 1
+    fi
+    if ! post_fp="$(ssm4567_bootsequence_fingerprint "$f")" || [ "$post_fp" != "$pre_fp" ]; then
+        log_error "  $f changed during backup baseline refresh (backup already recorded; stale bootsequence_pkg_id cleared atomically)"
+        return 1
+    fi
+    post_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || post_pkg_rc=$?
+    if [ "$post_pkg_rc" -ne "$cur_pkg_rc" ] || [ "$post_pkg" != "$cur_pkg" ]; then
+        log_error "  Package ownership for $f changed during backup baseline refresh (${cur_pkg:-rc=$cur_pkg_rc} -> ${post_pkg:-rc=$post_pkg_rc}); not recording bootsequence_pkg_id (backup already recorded)"
+        return 1
+    fi
+    if [ "$cur_pkg_rc" -eq 0 ] && [ -n "$cur_pkg" ]; then
+        if ! ssm4567_bootsequence_manifest_set_pkg_id "$f" "$cur_pkg"; then
+            log_error "  Failed to update bootsequence_pkg_id in manifest for $f (backup already recorded)"
+            return 1
+        fi
+    fi
+    return 0
 }
 
 avs_obsolete_override() {
@@ -3846,6 +4412,11 @@ check_ucm_pcm_index() {
     return "$miss"
 }
 
+ssm4567_is_canonical_uint() {
+    local LC_ALL=C
+    [[ "${1:-}" =~ ^(0|[1-9][0-9]*)$ ]]
+}
+
 ssm4567_master_live_value() {
     # Print the live Left/Right Master Playback Volume value on SSM4567.
     # Returns:
@@ -3854,7 +4425,7 @@ ssm4567_master_live_value() {
     #   2: amixer cget failed or returned empty output
     #   3: invalid side, missing/multiple ': values=' lines, or malformed value
     # Stdout is always empty when returning non-zero.
-    local side="${1:-}" cget_out="" cget_rc=0 line="" rhs="" val="" count=0
+    local LC_ALL=C side="${1:-}" cget_out="" cget_rc=0 line="" rhs="" val="" count=0
     case "$side" in
         Left | Right) ;;
         *) return 3 ;;
@@ -3877,7 +4448,7 @@ ssm4567_master_live_value() {
     if [ "$count" -ne 1 ]; then
         return 3
     fi
-    if [[ "$val" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    if ssm4567_is_canonical_uint "$val"; then
         printf '%s\n' "$val"
         return 0
     fi
@@ -3887,7 +4458,7 @@ ssm4567_master_live_value() {
 # Emit paired "<level>\n<message>" lines (level: ok|info|warn) for the live
 # SSM4567 mixer checks so --check and diagnose-audio.sh [5/6] stay aligned.
 ssm4567_live_mixer_report() {
-    local dsp_out="" dsp_rc=0 master_side="" master_val="" master_rc=0
+    local LC_ALL=C dsp_out="" dsp_rc=0 master_side="" master_val="" master_rc=0
     if ! command -v amixer > /dev/null 2>&1; then
         printf '%s\n%s\n' "warn" "amixer not available; cannot verify SSM4567 live mixer values"
         return 0
@@ -3918,7 +4489,7 @@ ssm4567_live_mixer_report() {
                 dsp_bad=1
             fi
             for dsp_elem in "${dsp_elems[@]}"; do
-                if ! [[ "$dsp_elem" =~ ^(0|[1-9][0-9]*)$ ]]; then
+                if ! ssm4567_is_canonical_uint "$dsp_elem"; then
                     dsp_bad=1
                     break
                 fi
@@ -4099,6 +4670,8 @@ fix_ucm_ssm4567_bootsequence() {
     # modes; PCM indices are handled separately by fix_ucm_pcm_index().
     local f inspect_out status="" sides="" detail="" msg=""
     local bpath="" rec_rc=0 track_rc=0 cmp_rc=0
+    local cur_pkg="" cur_pkg_rc=0 pre_pkg="" pre_pkg_rc=0 post_pkg="" post_pkg_rc=0
+    local rec_pkg="" rec_pkg_rc=0 ship_rc=0
     local dir="" base="" tmp="" src_fp="" cur_fp=""
     local staged_out="" staged_status="" staged_sides="" staged_detail="" staged_msg=""
     local post_out="" post_status="" post_sides="" post_detail="" post_msg="" rb="" rb_rc=0
@@ -4143,19 +4716,59 @@ fix_ucm_ssm4567_bootsequence() {
                 ssm4567_bootsequence_compare_backup "$f" "$bpath" || cmp_rc=$?
                 case "$cmp_rc" in
                     0)
+                        cur_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || cur_pkg_rc=$?
+                        rec_pkg="$(ssm4567_bootsequence_manifest_get_pkg_id "$f")" || rec_pkg_rc=$?
+                        if [ "$rec_pkg_rc" -eq 1 ]; then
+                            log_warn "  Install manifest disappeared before package provenance could be verified for $f"
+                            [ "${DRY_RUN:-0}" != "1" ] && return 1
+                            return 0
+                        elif [ "$rec_pkg_rc" -ne 0 ]; then
+                            log_warn "  Cannot verify recorded package provenance for $f (manifest corrupt or unreadable)"
+                            [ "${DRY_RUN:-0}" != "1" ] && return 1
+                            return 0
+                        fi
+                        if [ -n "$rec_pkg" ]; then
+                            if [ "$cur_pkg_rc" -eq 0 ]; then
+                                if [ "$cur_pkg" != "$rec_pkg" ]; then
+                                    ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
+                                        "Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}) while already at 191; refreshing backup baseline so --uninstall preserves the current file instead of restoring an outdated backup" \
+                                        || return 1
+                                    return 0
+                                fi
+                            else
+                                log_warn "  Cannot verify current package ownership for $f (recorded $rec_pkg, rc=$cur_pkg_rc); leaving existing backup baseline and provenance unchanged"
+                            fi
+                        elif [ "$cur_pkg_rc" -eq 0 ] && [ -n "$cur_pkg" ]; then
+                            ship_rc=0
+                            ssm4567_bootsequence_pkg_matches_shipped "$f" "$cur_pkg" || ship_rc=$?
+                            case "$ship_rc" in
+                                0)
+                                    ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
+                                        "Tracked $f matches unmodified distro package file ($cur_pkg) while already at 191 (pre-provenance record); refreshing backup baseline so --uninstall preserves the package file instead of restoring an outdated backup" \
+                                        || return 1
+                                    return 0
+                                    ;;
+                                1)
+                                    if [ "${DRY_RUN:-0}" != "1" ]; then
+                                        if ! ssm4567_bootsequence_manifest_set_pkg_id "$f" "$cur_pkg"; then
+                                            log_error "  Failed to record bootsequence_pkg_id ($cur_pkg) for $f in manifest"
+                                            return 1
+                                        fi
+                                    fi
+                                    ;;
+                                *)
+                                    log_warn "  Could not verify whether tracked $f matches shipped file for $cur_pkg (indeterminate); leaving record pre-provenance"
+                                    ;;
+                            esac
+                        fi
                         log_info "  SSM4567 BootSequence Master Playback Volume already correct (191): $f"
                         return 0
                         ;;
                     1)
-                        log_info "  Tracked $f changed externally while already at 191; refreshing backup baseline so --uninstall preserves the current file instead of restoring an outdated backup"
-                        if [ "${DRY_RUN:-0}" = "1" ]; then
-                            log_dryrun "Would refresh backup baseline for $(printf '%q' "$f") (current file already at 191)"
-                            return 0
-                        fi
-                        if ! backup_file_manifest_aware "$f" "audio" 1; then
-                            log_error "  Failed to refresh backup baseline for $f"
-                            return 1
-                        fi
+                        cur_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || cur_pkg_rc=$?
+                        ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
+                            "Tracked $f changed externally while already at 191; refreshing backup baseline so --uninstall preserves the current file instead of restoring an outdated backup" \
+                            || return 1
                         return 0
                         ;;
                     2)
@@ -4164,7 +4777,7 @@ fix_ucm_ssm4567_bootsequence() {
                         return 0
                         ;;
                     3)
-                        log_warn "  Recorded backup $bpath for $f is unreadable; cannot verify whether $f changed"
+                        log_warn "  $f or its recorded backup $bpath is unreadable; cannot verify whether $f changed"
                         [ "${DRY_RUN:-0}" != "1" ] && return 1
                         return 0
                         ;;
@@ -4207,6 +4820,7 @@ fix_ucm_ssm4567_bootsequence() {
 
     dir="$(dirname -- "$f")"
     base="$(basename -- "$f")"
+    pre_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || pre_pkg_rc=$?
     if ! (
         cleanup_tmp() {
             if [ -n "$tmp" ]; then
@@ -4275,7 +4889,11 @@ fix_ucm_ssm4567_bootsequence() {
         IFS= read -r post_detail || true
     } <<< "$post_out"
     if [ "$post_status" != "ok" ]; then
-        post_msg="$(ssm4567_bootsequence_message "$post_status" "$post_sides" "$post_detail" "$f")"
+        if [ "$post_status" = "stale" ]; then
+            post_msg="SSM4567 UCM BootSequence still sets ${post_sides:-Left/Right} Master Playback Volume to 255 in $f"
+        else
+            post_msg="$(ssm4567_bootsequence_message "$post_status" "$post_sides" "$post_detail" "$f")"
+        fi
         rb="$(manifest_recorded_backup "$f")" || rb_rc=$?
         if [ "$rb_rc" -eq 0 ] && [ -n "$rb" ]; then
             log_error "  Post-write verification failed for $f: $post_msg (backup recorded at $rb; run --uninstall to roll back)"
@@ -4283,6 +4901,17 @@ fix_ucm_ssm4567_bootsequence() {
             log_error "  Post-write verification failed for $f: $post_msg (run --uninstall to roll back)"
         fi
         return 1
+    fi
+    post_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || post_pkg_rc=$?
+    if [ "$post_pkg_rc" -ne "$pre_pkg_rc" ] || [ "$post_pkg" != "$pre_pkg" ]; then
+        log_error "  Package ownership for $f changed while patching (${pre_pkg:-rc=$pre_pkg_rc} -> ${post_pkg:-rc=$post_pkg_rc}); not recording bootsequence_pkg_id (backup already recorded)"
+        return 1
+    fi
+    if [ "$pre_pkg_rc" -eq 0 ] && [ -n "$pre_pkg" ]; then
+        if ! ssm4567_bootsequence_manifest_set_pkg_id "$f" "$pre_pkg"; then
+            log_error "  Failed to update bootsequence_pkg_id in manifest for $f"
+            return 1
+        fi
     fi
     log_success "  Fixed SSM4567 BootSequence Master Playback Volume: $f"
     return 0
@@ -4564,40 +5193,108 @@ snapshot_asound_state() {
 }
 
 fix_mixers() {
-    local mixer_rc=0
+    local mixer_rc=0 ssm_safe=1 ssm_rc=0 ssm_reason="" nau_rc=0 dmic_rc=0
+    local left_ok=1 right_ok=1 live_left="" live_right="" live_left_rc=0 live_right_rc=0
+    local has_amixer=0 cards_readable=0 ssm_listed=0
     log_info "Unmuting & setting ALSA mixers (using ALSA IDs) ..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "amixer -cSSM4567 cset name='DSP Volume' 1500000000 / name='Left Master Playback Volume' 191"
+        log_dryrun "amixer -cSSM4567 cset name='Left/Right Master Playback Volume' 191 (verify <= 191 before DSP Volume / switches)"
         log_dryrun "amixer -cNAU8825 cset name='Headphone Volume' 63,63"
         return 0
     fi
-    # SSM4567 - speakers (use name= syntax; sset fallback for locale)
-    # Note: DSP Volume range is 0..2147483647 (need large value, 120 would be mute)
-    if amixer -cSSM4567 info > /dev/null 2>&1; then
-        sudo -u "$(get_real_user)" amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 sset 'DSP' 80% 2> /dev/null || mixer_rc=1
-        if amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null | grep -q "values=0"; then
-            amixer -cSSM4567 cset name='DSP Volume' 2147483647 2> /dev/null || mixer_rc=1
+    if command -v amixer > /dev/null 2>&1; then
+        has_amixer=1
+    fi
+    if [ -r /proc/asound/cards ]; then
+        cards_readable=1
+        if LC_ALL=C grep -qE '\[SSM4567[[:space:]]*\]' /proc/asound/cards 2> /dev/null; then
+            ssm_listed=1
         fi
-        amixer -cSSM4567 cset name='Left Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Left Master' 80% 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Right Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Right Master' 80% 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Left Speaker Switch' on 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Right Speaker Switch' on 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Left Amplifier Boost Switch' on 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Right Amplifier Boost Switch' on 2> /dev/null || mixer_rc=1
-        if [ "$mixer_rc" = 0 ]; then log_success "  SSM4567 mixer unmuted"; fi
+    fi
+    # SSM4567 - speakers: set and read back Left/Right Master Playback Volume
+    # first so DSP Volume and Speaker/Boost switches are only enabled once both
+    # sides are verified canonical integers <= 191 (0 dB).
+    # Note: DSP Volume range is 0..2147483647 (need large value, 120 would be mute).
+    if [ "$has_amixer" != "1" ]; then
+        if [ "$ssm_listed" = "1" ] || [ "$cards_readable" != "1" ]; then
+            ssm_safe=0
+            log_warn "  amixer unavailable and SSM4567 absence could not be confirmed; cannot verify Master Playback Volume <= 191"
+            mixer_rc=1
+        fi
+    elif LC_ALL=C amixer -cSSM4567 info > /dev/null 2>&1; then
+        ssm_safe=0
+        LC_ALL=C amixer -cSSM4567 cset name='Left Master Playback Volume' 191 2> /dev/null || left_ok=0
+        LC_ALL=C amixer -cSSM4567 cset name='Right Master Playback Volume' 191 2> /dev/null || right_ok=0
+        live_left="$(ssm4567_master_live_value Left)" || live_left_rc=$?
+        live_right="$(ssm4567_master_live_value Right)" || live_right_rc=$?
+        if [ "$left_ok" != "1" ] || [ "$right_ok" != "1" ]; then
+            ssm_reason="failed to set Left/Right Master Playback Volume to 191 (left_ok=$left_ok, right_ok=$right_ok)"
+        elif [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
+            ssm_reason="failed to read back Left/Right Master Playback Volume (rc Left=$live_left_rc, Right=$live_right_rc)"
+        elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
+            ssm_reason="readback Left/Right Master Playback Volume is not a canonical integer"
+        elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then
+            ssm_reason="readback Master Playback Volume exceeds 191 (Left=$live_left, Right=$live_right)"
+        else
+            ssm_safe=1
+        fi
+        if [ "$ssm_safe" = "1" ]; then
+            sudo -u "$(get_real_user)" env LC_ALL=C amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || LC_ALL=C amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || LC_ALL=C amixer -cSSM4567 sset 'DSP' 80% 2> /dev/null || ssm_rc=1
+            if LC_ALL=C amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null | LC_ALL=C grep -qE '^[[:space:]]*:[[:space:]]*values=([0-9]+,)*0(,[0-9]+)*([[:space:]]|$)'; then
+                LC_ALL=C amixer -cSSM4567 cset name='DSP Volume' 2147483647 2> /dev/null || ssm_rc=1
+            fi
+            LC_ALL=C amixer -cSSM4567 cset name='Left Speaker Switch' on 2> /dev/null || ssm_rc=1
+            LC_ALL=C amixer -cSSM4567 cset name='Right Speaker Switch' on 2> /dev/null || ssm_rc=1
+            LC_ALL=C amixer -cSSM4567 cset name='Left Amplifier Boost Switch' on 2> /dev/null || ssm_rc=1
+            LC_ALL=C amixer -cSSM4567 cset name='Right Amplifier Boost Switch' on 2> /dev/null || ssm_rc=1
+            if [ "$ssm_rc" = "0" ]; then
+                if [ "$live_left" = "0" ] && [ "$live_right" = "0" ]; then
+                    log_info "  SSM4567 mixer configured (Master Playback Volume is 0 / muted)"
+                elif [ "$live_left" = "0" ] || [ "$live_right" = "0" ]; then
+                    log_info "  SSM4567 mixer configured (Master Playback Volume Left=$live_left, Right=$live_right)"
+                else
+                    log_success "  SSM4567 mixer unmuted"
+                fi
+            else
+                mixer_rc=1
+            fi
+        else
+            LC_ALL=C amixer -cSSM4567 cset name='Left Speaker Switch' off 2> /dev/null || log_warn "  Failed to mute Left Speaker Switch"
+            LC_ALL=C amixer -cSSM4567 cset name='Right Speaker Switch' off 2> /dev/null || log_warn "  Failed to mute Right Speaker Switch"
+            LC_ALL=C amixer -cSSM4567 cset name='Left Amplifier Boost Switch' off 2> /dev/null || log_warn "  Failed to mute Left Amplifier Boost Switch"
+            LC_ALL=C amixer -cSSM4567 cset name='Right Amplifier Boost Switch' off 2> /dev/null || log_warn "  Failed to mute Right Amplifier Boost Switch"
+            log_warn "  SSM4567 left muted (DSP Volume and Speaker/Boost switches not enabled): $ssm_reason"
+            mixer_rc=1
+        fi
+    elif [ "$ssm_listed" = "1" ] || [ "$cards_readable" != "1" ]; then
+        ssm_safe=0
+        log_warn "  SSM4567 present or unconfirmed in /proc/asound/cards while 'amixer -cSSM4567 info' failed; cannot verify Master Playback Volume <= 191"
+        mixer_rc=1
     fi
     # NAU8825 - headphones
-    if amixer -cNAU8825 info > /dev/null 2>&1; then
-        amixer -cNAU8825 cset name='Headphone Volume' 63,63 2> /dev/null || amixer -cNAU8825 sset 'Headphone' 100% 2> /dev/null || mixer_rc=1
-        amixer -cNAU8825 cset name='Mic Volume' 255 2> /dev/null || amixer -cNAU8825 sset 'Mic' 100% 2> /dev/null || mixer_rc=1
-        if [ "$mixer_rc" = 0 ]; then log_success "  NAU8825 mixer set"; fi
+    if [ "$has_amixer" = "1" ] && amixer -cNAU8825 info > /dev/null 2>&1; then
+        amixer -cNAU8825 cset name='Headphone Volume' 63,63 2> /dev/null || amixer -cNAU8825 sset 'Headphone' 100% 2> /dev/null || nau_rc=1
+        amixer -cNAU8825 cset name='Mic Volume' 255 2> /dev/null || amixer -cNAU8825 sset 'Mic' 100% 2> /dev/null || nau_rc=1
+        if [ "$nau_rc" = "0" ]; then
+            log_success "  NAU8825 mixer set"
+        else
+            mixer_rc=1
+        fi
     fi
     # DMIC (range 0..2147483647, needs large value)
-    if amixer -cDMIC info > /dev/null 2>&1; then
-        amixer -cDMIC cset name='DMIC Volume' 1500000000 2> /dev/null || amixer -cDMIC sset 'DMIC' 80% 2> /dev/null || amixer -cDMIC cset name='DMIC Volume' 2147483647 2> /dev/null || mixer_rc=1
-        if [ "$mixer_rc" = 0 ]; then log_success "  DMIC mixer set"; fi
+    if [ "$has_amixer" = "1" ] && amixer -cDMIC info > /dev/null 2>&1; then
+        amixer -cDMIC cset name='DMIC Volume' 1500000000 2> /dev/null || amixer -cDMIC sset 'DMIC' 80% 2> /dev/null || amixer -cDMIC cset name='DMIC Volume' 2147483647 2> /dev/null || dmic_rc=1
+        if [ "$dmic_rc" = "0" ]; then
+            log_success "  DMIC mixer set"
+        else
+            mixer_rc=1
+        fi
     fi
-    sudo alsactl store 2> /dev/null || mixer_rc=1
+    if [ "$ssm_safe" = "1" ]; then
+        sudo alsactl store 2> /dev/null || mixer_rc=1
+    else
+        log_warn "  Skipping 'alsactl store' because SSM4567 Master Playback Volume was not verified safe (<= 191)"
+    fi
     return "$mixer_rc"
 }
 
@@ -5236,7 +5933,7 @@ install_audio() {
             if [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
                 playback_safe=0
                 playback_reason="could not confirm live Left/Right Master Playback Volume (rc Left=$live_left_rc, Right=$live_right_rc)"
-            elif ! [[ "$live_left" =~ ^(0|[1-9][0-9]*)$ ]] || ! [[ "$live_right" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
                 playback_safe=0
                 playback_reason="live Left/Right Master Playback Volume is not a canonical integer"
             elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then

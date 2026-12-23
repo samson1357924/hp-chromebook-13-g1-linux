@@ -53,17 +53,14 @@ jobs:
           set -euo pipefail
           if [ "$MATRIX_LOCALE" = "C" ]; then
             echo "lc_all=C" >> "$GITHUB_OUTPUT"
-            echo "run=true" >> "$GITHUB_OUTPUT"
           else
             utf8_locale="$(locale -a 2> /dev/null | LC_ALL=C grep -iE '^(C|en_US)\.(utf8|utf-8)$' | head -n 1 || true)"
             if [ -n "$utf8_locale" ]; then
               echo "Selected UTF-8 locale: $utf8_locale"
               echo "lc_all=$utf8_locale" >> "$GITHUB_OUTPUT"
-              echo "run=true" >> "$GITHUB_OUTPUT"
             else
-              echo "::warning::No UTF-8 locale (C.UTF-8/en_US.UTF-8) installed; skipping UTF-8 matrix pass."
-              echo "lc_all=" >> "$GITHUB_OUTPUT"
-              echo "run=false" >> "$GITHUB_OUTPUT"
+              echo "::error::No UTF-8 locale (C.UTF-8/en_US.UTF-8) installed; cannot run UTF-8 matrix pass."
+              exit 1
             fi
           fi
 
@@ -77,13 +74,11 @@ jobs:
           done
 
       - name: UCM PCM Index & BootSequence Regression (sandboxed, no root)
-        if: steps.loc.outputs.run == 'true'
         env:
           LC_ALL: ${{ steps.loc.outputs.lc_all }}
         run: bash tests/audio-ucm-pcm-index-test.sh
 
       - name: Diagnose Audio Behavior (sandboxed, no root)
-        if: steps.loc.outputs.run == 'true'
         env:
           LC_ALL: ${{ steps.loc.outputs.lc_all }}
         run: bash tests/diagnose-audio-test.sh

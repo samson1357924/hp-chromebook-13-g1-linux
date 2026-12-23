@@ -810,7 +810,10 @@ if (
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { :; }
     fix_ucm_pcm_index() { return 1; }
-    fix_ucm_ssm4567_bootsequence() { : > "$SANDBOX/boot-after-pcm-fail"; return 0; }
+    fix_ucm_ssm4567_bootsequence() {
+        : > "$SANDBOX/boot-after-pcm-fail"
+        return 0
+    }
     deploy_wireplumber() { : > "$SANDBOX/deploy-after-pcm-fail"; }
     get_real_user() { id -un; }
     get_real_user_uid() { id -u; }
@@ -840,7 +843,10 @@ if (
     check_avs_firmware_local() { :; }
     fix_ucm_fallbacks() { return 1; }
     fix_ucm_pcm_index() { : > "$SANDBOX/pcm-after-fallback-fail"; }
-    fix_ucm_ssm4567_bootsequence() { : > "$SANDBOX/boot-after-fallback-fail"; return 0; }
+    fix_ucm_ssm4567_bootsequence() {
+        : > "$SANDBOX/boot-after-fallback-fail"
+        return 0
+    }
     deploy_wireplumber() { :; }
     get_real_user() { id -un; }
     get_real_user_uid() { id -u; }
