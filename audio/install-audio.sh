@@ -47,6 +47,21 @@ AVS_CMDLINE_FILE="${CROS_AVS_CMDLINE_FILE:-/proc/cmdline}"
 # by the hermetic tests.
 ASOUND_STATE="${CROS_ASOUND_STATE_FILE:-/var/lib/alsa/asound.state}"
 
+# ALSA sound-card identity files. Pointed at fixtures by hermetic tests.
+# When CROS_ASOUND_CARDS_FILE is explicitly set (non-empty) without
+# CROS_ASOUND_SYSFS_DIR, avs_resolve_card_id skips sysfs cross-checking so
+# real host /sys/class/sound never leaks into synthetic card-table tests.
+ASOUND_CARDS_FILE="${CROS_ASOUND_CARDS_FILE:-/proc/asound/cards}"
+if [ -n "${CROS_ASOUND_SYSFS_DIR:-}" ]; then
+    ASOUND_SYSFS_DIR="$CROS_ASOUND_SYSFS_DIR"
+elif [ -n "${CROS_ASOUND_SYSFS_DIR+x}" ]; then
+    ASOUND_SYSFS_DIR=""
+elif [ -n "${CROS_ASOUND_CARDS_FILE:-}" ]; then
+    ASOUND_SYSFS_DIR=""
+else
+    ASOUND_SYSFS_DIR="/sys/class/sound"
+fi
+
 alsa_live_snapshot_path() {
     # Independent snapshot of the LIVE mixer controls captured with
     # `alsactl -f <this path> store` before install mutates them: the
@@ -97,11 +112,1451 @@ ucm_pcm_files() {
         "$UCM_DST/Intel/avs/avs_dmic/DMIC-4ch-HiFi.conf"
 }
 
+# SSM4567 BootSequence file carrying the Left/Right Master Playback
+# Volume csets. Kept out of ucm_pcm_files() (it has no PCM index);
+# printed as a function so tests can override UCM_DST after sourcing.
+ucm_ssm4567_bootsequence_file() {
+    printf '%s\n' "$UCM_DST/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf"
+}
+
 # Legacy templates ship hw:${CardId},1 (SSM4567/NAU8825 playback and NAU8825
 # capture) and hw:${CardId},2 (DMIC capture). The right boundary keeps
 # multi-digit indices (,10/,12/,20) from matching.
 UCM_STALE_INDEX_RE='hw:\$\{CardId\},[12]([^0-9]|$)'
 UCM_ZERO_INDEX_RE='hw:\$\{CardId\},0([^0-9]|$)'
+
+# Shared strict parser/classifier/transformer for top-level ALSA UCM2
+# BootSequence [ ... ] blocks. Runs under `python3 -I` on raw bytes decoded
+# with latin-1 so byte offsets stay 1:1, arbitrary non-UTF-8 comment bytes
+# survive verbatim, and locale (LC_ALL) cannot affect parsing.
+# Note: line-spliced target values (\\\n / \\\r\n) are normalized when probing
+# keywords/names and rejected inside quoted cset payloads in top-level
+# BootSequence; ALSA native `<...>` include directives are rejected everywhere
+# outside `#` comments and quoted strings; numid= targeting and `Include`
+# directive blocks (outside BootSequence) are out of scope (cannot resolve
+# statically); symlinked ancestor directories
+# are allowed (O_NOFOLLOW applies to leaf files only); and atomic replacement
+# via mv -fT does not preserve source xattrs, ACLs, or hardlinks.
+read -r -d '' _SSM4567_BOOTSEQUENCE_PY << 'PYEOF' || true
+import errno
+import hashlib
+import os
+import re
+import stat
+import sys
+
+SIDE_NAME = r"(Left|Right) Master Playback Volume"
+TARGET_SIDES = ("Left", "Right")
+TARGET_NAMES = ("Left Master Playback Volume", "Right Master Playback Volume")
+
+EXACT_RE = re.compile(r"^name='" + SIDE_NAME + r"'(.*)$", re.DOTALL)
+VAL_RE = re.compile(r"^([ \t]+)([^ \t\r\n]+)(.*)$", re.DOTALL)
+NAME_FIELD_QUOTED_RE = re.compile(
+    r"(?i)(?:^|[,\s'\"])name[ \t]*=[ \t]*(['\"])([^'\"]*)\1"
+)
+NAME_FIELD_LOOSE_RE = re.compile(
+    r"(?i)(?:^|[,\s'\"])name[ \t]*=[ \t]*['\"]?"
+    + SIDE_NAME
+    + r"(?:['\"]|,|$|[ \t\r\n\f\v])"
+)
+BARE_NAME_RE = re.compile(
+    r"^['\"]?" + SIDE_NAME + r"(?:['\"]|,|$|[ \t\r\n\f\v])"
+)
+CSET_NEXT_RE = re.compile(
+    r"cset(?:-(?:tlv|bin-file))?(?=[ \t\r\n\f\v#\]\"'=;,]|$)"
+)
+LINE_CONT_RE = re.compile(r"(?<!\\)(?:\\\\)*\\\r?\n")
+UNESC_RE = re.compile(
+    r"\\\r?\n|\\x([0-9a-fA-F]{2})|\\([0-7]{1,3})|\\(.)", re.DOTALL
+)
+ESC_WS_MAP = {"n": "\n", "r": "\r", "t": "\t", "f": "\f", "v": "\v"}
+
+
+def sanitize(s):
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if 32 <= o <= 126:
+            out.append(ch)
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        else:
+            out.append(f"\\x{o:02x}")
+    return "".join(out)
+
+
+def read_regular_meta(path):
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return "missing", None, None
+    except PermissionError:
+        return "unreadable", None, None
+    except OSError:
+        return "error", None, None
+    if stat.S_ISLNK(lst.st_mode):
+        return "symlink", None, None
+    if not stat.S_ISREG(lst.st_mode):
+        return "non_regular", None, None
+    if lst.st_size == 0:
+        return "empty", None, None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return "missing", None, None
+    except PermissionError:
+        return "unreadable", None, None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return "symlink", None, None
+        return "error", None, None
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            return "non_regular", None, None
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+    except PermissionError:
+        return "unreadable", None, None
+    except OSError:
+        return "error", None, None
+    finally:
+        os.close(fd)
+    if len(data) == 0:
+        return "empty", None, None
+    return "readable", data, fst
+
+
+def read_regular(path):
+    state, data, _ = read_regular_meta(path)
+    return state, data
+
+
+def file_fingerprint(fst, data):
+    digest = hashlib.sha256(data).hexdigest()
+    return f"{fst.st_dev}:{fst.st_ino}:{fst.st_size}:{fst.st_uid}:{fst.st_gid}:{stat.S_IMODE(fst.st_mode)}:{digest}"
+
+
+def scan_quoted(text, start):
+    n = len(text)
+    q = text[start]
+    i = start + 1
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                return None, None, -1
+            if text[i + 1] == "\r" and i + 2 < n and text[i + 2] == "\n":
+                i += 3
+            else:
+                i += 2
+            continue
+        if ch == q:
+            return text[start + 1 : i], start + 1, i + 1
+        i += 1
+    return None, None, -1
+
+
+def _unescape_match(m):
+    hex_val = m.group(1)
+    if hex_val is not None:
+        return chr(int(hex_val, 16))
+    oct_val = m.group(2)
+    if oct_val is not None:
+        code = int(oct_val, 8)
+        if code <= 0xFF:
+            return chr(code)
+        return m.group(0)
+    ch = m.group(3)
+    if ch is None:
+        return ""
+    return ESC_WS_MAP.get(ch, ch)
+
+
+def bad_target_side(raw_text):
+    probe = UNESC_RE.sub(_unescape_match, raw_text).lstrip(" \t\r\n\f\v")
+    quoted_starts = set()
+    for m in NAME_FIELD_QUOTED_RE.finditer(probe):
+        quoted_starts.add(m.start())
+        name = m.group(2)
+        if name in TARGET_NAMES:
+            return name.split(" ", 1)[0]
+    for m in NAME_FIELD_LOOSE_RE.finditer(probe):
+        if m.start() not in quoted_starts:
+            return m.group(1)
+    m = BARE_NAME_RE.match(probe)
+    if m:
+        return m.group(1)
+    return None
+
+
+def classify_cset_payload(raw_payload, quote_char, content_start):
+    if quote_char == '"':
+        m = EXACT_RE.match(raw_payload)
+        if m:
+            side = m.group(1)
+            rest = m.group(2)
+            mv = VAL_RE.match(rest)
+            if not mv:
+                return (
+                    "malformed",
+                    side,
+                    None,
+                    None,
+                    f"missing or improperly separated {side} value",
+                )
+            ws, tok, tail = mv.group(1), mv.group(2), mv.group(3)
+            val_start = content_start + m.start(2) + len(ws)
+            val_end = val_start + len(tok)
+            if tail.strip(" \t") != "":
+                return (
+                    "malformed",
+                    side,
+                    tok,
+                    None,
+                    f"unexpected trailing content after {side} value '{sanitize(tok)}'",
+                )
+            if tok == "255":
+                return "stale", side, tok, (val_start, val_end), ""
+            if tok == "191":
+                return "ok", side, tok, None, ""
+            return (
+                "malformed",
+                side,
+                tok,
+                None,
+                f"unexpected {side} value '{sanitize(tok)}' (expected 255 or 191)",
+            )
+    side = bad_target_side(raw_payload)
+    if side is not None:
+        return (
+            "malformed",
+            side,
+            None,
+            None,
+            f"invalid quoting or spacing for {side} Master Playback Volume",
+        )
+    return "ignore", None, None, None, ""
+
+
+def format_sides(sides):
+    ordered = [s for s in TARGET_SIDES if s in sides]
+    return "/".join(ordered)
+
+
+def skip_ws_comments(text, i):
+    n = len(text)
+    while i < n:
+        if text[i] in " \t\r\n\f\v":
+            i += 1
+            continue
+        if text[i] == "#":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        break
+    return i
+
+
+def skip_ws_comments_eq(text, i):
+    i = skip_ws_comments(text, i)
+    if i < len(text) and text[i] == "=":
+        i = skip_ws_comments(text, i + 1)
+    return i
+
+
+def scan_bracket_block(text, start):
+    n = len(text)
+    i = start + 1
+    depth = 1
+    while i < n and depth > 0:
+        ch = text[i]
+        if ch == "#":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            _, _, end_i = scan_quoted(text, i)
+            if end_i < 0:
+                return None, -1
+            i = end_i
+            continue
+        if ch == "<":
+            return None, -2
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        i += 1
+    if depth != 0:
+        return None, -1
+    return text[start + 1 : i - 1], i
+
+
+def fixed_bs_target_side(body):
+    n = len(body)
+    i = 0
+    while i < n:
+        ch = body[i]
+        if ch in " \t\r\n\f\v;,=[]":
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and body[i] not in "\r\n":
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            payload, _, end_i = scan_quoted(body, i)
+            if end_i < 0:
+                return "Left"
+            side = bad_target_side(payload)
+            if side is not None:
+                return side
+            i = end_i
+            continue
+        start = i
+        while i < n and body[i] not in "\r\n#];,[]":
+            if body[i] in ('"', "'"):
+                payload, _, end_i = scan_quoted(body, i)
+                if end_i < 0:
+                    return "Left"
+                side = bad_target_side(payload)
+                if side is not None:
+                    return side
+                i = end_i
+                continue
+            i += 1
+        side = bad_target_side(body[start:i])
+        if side is not None:
+            return side
+    return None
+
+
+def parse_bootsequence(data):
+    values = {"Left": [], "Right": []}
+    if b"\x00" in data:
+        return "binary", "", "contains NUL byte", values, []
+    text = data.decode("latin-1")
+    n = len(text)
+    i = 0
+    brace_depth = 0
+    bracket_depth = 0
+    in_bs = False
+    seen_bs = False
+    expect_key = True
+    after_eq = False
+    saw_prefix = False
+    key_dot_cont = False
+    errors = []
+    bad_sides = set()
+    stale_sides = set()
+    spans = []
+
+    def fail_syntax(msg, side=""):
+        return "malformed", side, msg, values, []
+
+    while i < n:
+        ch = text[i]
+        if ch in " \t\f\v":
+            i += 1
+            continue
+        if ch in "\r\n":
+            expect_key = True
+            after_eq = False
+            i += 1
+            continue
+        if ch in ";,":
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i += 1
+            continue
+        if ch == "=":
+            after_eq = True
+            saw_prefix = False
+            key_dot_cont = False
+            i += 1
+            continue
+        if ch == "#":
+            while i < n and text[i] not in "\r\n":
+                i += 1
+            continue
+        if ch in ('"', "'"):
+            is_key = expect_key or key_dot_cont
+            qval, _, end_i = scan_quoted(text, i)
+            if end_i < 0:
+                return fail_syntax("unclosed string")
+            qval_unesc = UNESC_RE.sub(_unescape_match, qval)
+            qbase = qval_unesc.lstrip("!+-?~")
+            if is_key and qbase in ("BootSequence", "FixedBootSequence"):
+                return fail_syntax(f"quoted {qbase} keyword")
+            if in_bs and is_key and (
+                qval_unesc == "cset" or (saw_prefix and CSET_NEXT_RE.match(qval_unesc))
+            ):
+                return fail_syntax("quoted cset keyword in BootSequence")
+            if in_bs and bracket_depth == 1 and brace_depth == 0:
+                side = bad_target_side(qval)
+                if side is not None:
+                    return fail_syntax(
+                        f"unexpected target {side} Master Playback Volume in quoted token in BootSequence",
+                        side,
+                    )
+                if is_key:
+                    return fail_syntax("unexpected quoted token in BootSequence")
+            next_q_i = skip_ws_comments(text, end_i)
+            if is_key and next_q_i < n and text[next_q_i] == ".":
+                expect_key = False
+                key_dot_cont = True
+            elif not is_key:
+                if next_q_i >= n or text[next_q_i] != "=":
+                    expect_key = True
+                key_dot_cont = False
+            else:
+                expect_key = False
+                key_dot_cont = False
+            after_eq = False
+            saw_prefix = False
+            i = end_i
+            continue
+        if ch == "{":
+            if in_bs:
+                return fail_syntax("nested '{' block inside BootSequence")
+            brace_depth += 1
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return fail_syntax("unmatched '}'")
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i += 1
+            continue
+        if ch == "[":
+            if in_bs:
+                return fail_syntax("nested '[' block inside BootSequence")
+            bracket_depth += 1
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i += 1
+            continue
+        if ch == "]":
+            if bracket_depth <= 0:
+                return fail_syntax("unmatched ']'")
+            bracket_depth -= 1
+            if in_bs and bracket_depth == 0 and brace_depth == 0:
+                in_bs = False
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i += 1
+            continue
+        if ch == "<":
+            if in_bs:
+                return fail_syntax("ALSA '<...>' include directive inside BootSequence")
+            return fail_syntax("ALSA '<...>' include directive")
+
+        start = i
+        while i < n and text[i] not in " \t\r\n\f\v#{}\"'[]=;,<":
+            i += 1
+        word = text[start:i]
+        is_key = expect_key or key_dot_cont or word.startswith(".")
+        base_word = word.lstrip("!+-?~")
+        seg_prefixed = False
+        segments = []
+        for seg in word.split("."):
+            if not seg:
+                continue
+            stripped = seg.lstrip("!+-?~")
+            if stripped != seg:
+                seg_prefixed = True
+            if stripped:
+                segments.append(stripped)
+        is_prefixed = seg_prefixed
+
+        if is_key and is_prefixed and base_word == "":
+            saw_prefix = True
+            if key_dot_cont:
+                expect_key = False
+            continue
+
+        has_bs_seg = "BootSequence" in segments
+        has_fbs_seg = "FixedBootSequence" in segments
+
+        if is_key and has_bs_seg:
+            if is_prefixed or saw_prefix:
+                return fail_syntax("prefixed BootSequence keyword")
+            if key_dot_cont or base_word != "BootSequence":
+                return fail_syntax(f"dotted {base_word} keyword")
+            if in_bs or brace_depth > 0 or bracket_depth > 0:
+                return fail_syntax("nested BootSequence block")
+            if seen_bs:
+                return fail_syntax("duplicate BootSequence block")
+            k = skip_ws_comments_eq(text, i)
+            if k >= n or text[k] != "[":
+                return fail_syntax("BootSequence not followed by '['")
+            seen_bs = True
+            in_bs = True
+            bracket_depth = 1
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i = k + 1
+            continue
+
+        if is_key and has_fbs_seg:
+            if is_prefixed or saw_prefix:
+                return fail_syntax("prefixed FixedBootSequence keyword")
+            if key_dot_cont or base_word != "FixedBootSequence":
+                return fail_syntax(f"dotted {base_word} keyword")
+            if in_bs:
+                return fail_syntax("FixedBootSequence inside BootSequence")
+            k = skip_ws_comments_eq(text, i)
+            if k >= n or text[k] != "[":
+                return fail_syntax("FixedBootSequence not followed by '['")
+            body, end_k = scan_bracket_block(text, k)
+            if end_k == -2:
+                return fail_syntax("ALSA '<...>' include directive inside FixedBootSequence")
+            if end_k < 0:
+                return fail_syntax("unclosed FixedBootSequence block")
+            hit_side = fixed_bs_target_side(body)
+            if hit_side is not None:
+                return fail_syntax(
+                    f"target {hit_side} Master Playback Volume inside FixedBootSequence",
+                    hit_side,
+                )
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            i = end_k
+            continue
+
+        if in_bs and (is_key or after_eq):
+            if base_word == "If" or base_word.startswith("If."):
+                return fail_syntax("If block inside BootSequence")
+            if base_word == "Include" or base_word.startswith("Include."):
+                return fail_syntax("Include directive inside BootSequence")
+        if in_bs and is_key and (is_prefixed or saw_prefix) and CSET_NEXT_RE.match(base_word):
+            return fail_syntax("prefixed cset keyword in BootSequence")
+
+        if in_bs and bracket_depth == 1 and brace_depth == 0 and word == "cset":
+            i = skip_ws_comments_eq(text, i)
+            if i >= n or text[i] in "];," or CSET_NEXT_RE.match(text, i):
+                errors.append(("", "cset command missing argument in BootSequence"))
+                expect_key = True
+                after_eq = False
+                saw_prefix = False
+                key_dot_cont = False
+                continue
+            if text[i] in ('"', "'"):
+                q = text[i]
+                raw_payload, content_start, end_i = scan_quoted(text, i)
+                if end_i < 0:
+                    return fail_syntax("unclosed string in BootSequence")
+                if LINE_CONT_RE.search(raw_payload):
+                    return fail_syntax(
+                        "line continuation inside quoted cset argument in BootSequence",
+                        bad_target_side(raw_payload) or "",
+                    )
+                if end_i < n and text[end_i] not in " \t\r\n\f\v#];,":
+                    return fail_syntax(
+                        "unexpected trailing characters after quoted cset argument in BootSequence",
+                        bad_target_side(raw_payload) or "",
+                    )
+                kind, side, tok, span, err = classify_cset_payload(raw_payload, q, content_start)
+                if kind != "ignore":
+                    if tok is not None and side in values:
+                        values[side].append(tok)
+                    if kind == "malformed":
+                        if side:
+                            bad_sides.add(side)
+                        errors.append((side or "", err))
+                    elif kind == "stale":
+                        stale_sides.add(side)
+                        spans.append(span)
+                k = end_i
+                while k < n and text[k] in " \t\f\v":
+                    k += 1
+                if k < n and text[k] not in "\r\n#];,":
+                    if not CSET_NEXT_RE.match(text, k):
+                        if side:
+                            bad_sides.add(side)
+                        errors.append(
+                            (side or "", "unexpected trailing token after cset argument in BootSequence")
+                        )
+                expect_key = True
+                after_eq = False
+                saw_prefix = False
+                key_dot_cont = False
+                i = end_i
+                continue
+
+            # Unquoted cset argument: collect up to EOL, '#', ']', ';', or next cset.
+            # Keep commas so iface=MIXER,name='Left Master Playback Volume' 255
+            # is inspected in full rather than truncated at ','.
+            arg_start = i
+            while i < n and text[i] not in "\r\n#];":
+                if text[i] == "<":
+                    return fail_syntax("ALSA '<...>' include directive inside BootSequence")
+                if text[i] in " \t\f\v":
+                    k = i
+                    while k < n and text[k] in " \t\f\v":
+                        k += 1
+                    if k < n and CSET_NEXT_RE.match(text, k):
+                        break
+                    i = k
+                    continue
+                if text[i] in ('"', "'"):
+                    _, _, q_end = scan_quoted(text, i)
+                    if q_end < 0:
+                        return fail_syntax("unclosed string in BootSequence")
+                    i = q_end
+                    continue
+                i += 1
+            side = bad_target_side(text[arg_start:i])
+            if side is not None:
+                bad_sides.add(side)
+                errors.append((side, f"unquoted cset argument for {side} Master Playback Volume"))
+            expect_key = True
+            after_eq = False
+            saw_prefix = False
+            key_dot_cont = False
+            continue
+
+        next_w_i = skip_ws_comments(text, i)
+        if is_key and word.rstrip("!+-?~").endswith("."):
+            expect_key = False
+            key_dot_cont = True
+            saw_prefix = word[-1] in "!+-?~"
+            after_eq = False
+            continue
+        if is_key and (next_w_i < n and text[next_w_i] == "."):
+            expect_key = False
+            key_dot_cont = True
+        elif not is_key:
+            if next_w_i >= n or text[next_w_i] != "=":
+                expect_key = True
+            key_dot_cont = False
+        else:
+            expect_key = False
+            key_dot_cont = False
+        after_eq = False
+        saw_prefix = False
+
+    if in_bs:
+        return fail_syntax("unclosed BootSequence block")
+    if bracket_depth != 0 or brace_depth != 0:
+        return fail_syntax("unclosed block")
+
+    if errors:
+        return "malformed", format_sides(bad_sides), errors[0][1], values, []
+
+    missing = [s for s in TARGET_SIDES if not values[s]]
+    if missing:
+        return "malformed", "/".join(missing), "missing " + " and ".join(missing), values, []
+
+    if spans:
+        sides_str = format_sides(stale_sides)
+        return "stale", sides_str, sides_str, values, spans
+
+    return "ok", "", "", values, []
+
+
+def transform_bytes(data, spans):
+    parts = []
+    pos = 0
+    for start, end in sorted(spans):
+        if data[start:end] != b"255":
+            raise ValueError("internal span mismatch")
+        parts.append(data[pos:start])
+        parts.append(b"191")
+        pos = end
+    parts.append(data[pos:])
+    return b"".join(parts)
+
+
+def main(argv):
+    if len(argv) < 3:
+        return 2
+    mode = argv[1]
+    path = argv[2]
+
+    if mode == "inspect":
+        fst, data = read_regular(path)
+        if fst != "readable":
+            print(f"{fst}\n\n")
+            return 0
+        status, sides, detail, _, _ = parse_bootsequence(data)
+        print(f"{status}\n{sides}\n{detail}")
+        return 0
+
+    if mode == "values":
+        # Emits active raw tokens found even when status == "malformed"
+        # (so callers/tests can inspect malformed tokens like 200, 191,255,
+        # bogus), while suppressing output on binary.
+        if len(argv) < 4 or argv[3] not in TARGET_SIDES:
+            return 0
+        side = argv[3]
+        fst, data = read_regular(path)
+        if fst != "readable":
+            return 0
+        status, _, _, values, _ = parse_bootsequence(data)
+        if status == "binary":
+            return 0
+        for tok in values[side]:
+            print(sanitize(tok))
+        return 0
+
+    if mode == "fingerprint":
+        fst, data, st = read_regular_meta(path)
+        if fst != "readable":
+            return 1
+        print(file_fingerprint(st, data))
+        return 0
+
+    if mode == "fsync-dir":
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return 0
+
+    if mode == "transform":
+        dst = argv[3] if len(argv) >= 4 else "-"
+        fst, data, src_st = read_regular_meta(path)
+        if fst != "readable":
+            return 1
+        status, _, _, _, spans = parse_bootsequence(data)
+        if status != "stale":
+            return 1
+        out = transform_bytes(data, spans)
+        if dst == "-":
+            sys.stdout.buffer.write(out)
+            sys.stdout.buffer.flush()
+            return 0
+        fd = os.open(dst, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            fst_dst = os.fstat(fd)
+            if not stat.S_ISREG(fst_dst.st_mode):
+                return 1
+            os.ftruncate(fd, 0)
+            view = memoryview(out)
+            written = 0
+            while written < len(out):
+                nbytes = os.write(fd, view[written:])
+                if nbytes <= 0:
+                    return 1
+                written += nbytes
+            try:
+                os.fchown(fd, src_st.st_uid, src_st.st_gid)
+            except PermissionError:
+                if os.geteuid() == 0:
+                    return 1
+            os.fchmod(fd, stat.S_IMODE(src_st.st_mode))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        print(file_fingerprint(src_st, data))
+        return 0
+
+    if mode == "compare-backup":
+        if len(argv) < 4:
+            print("ERROR")
+            return 4
+        backup_path = argv[3]
+        lst_live, live_data = read_regular(path)
+        if lst_live == "unreadable":
+            print("UNREADABLE")
+            return 3
+        if lst_live != "readable":
+            print("ERROR")
+            return 4
+        lst_bak, bak_data = read_regular(backup_path)
+        if lst_bak == "unreadable":
+            print("UNREADABLE")
+            return 3
+        if lst_bak in ("missing", "symlink", "non_regular", "error"):
+            print("BAD_PATH")
+            return 2
+        if lst_bak == "empty":
+            print("CORRUPT_BACKUP")
+            return 5
+        b_status, _, _, _, b_spans = parse_bootsequence(bak_data)
+        if b_status in ("binary", "malformed", "error"):
+            print("CORRUPT_BACKUP")
+            return 5
+        if b_status == "ok" and bak_data == live_data:
+            print("MATCH")
+            return 0
+        if b_status == "stale" and transform_bytes(bak_data, b_spans) == live_data:
+            print("MATCH")
+            return 0
+        print("MISMATCH")
+        return 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv))
+    except Exception:
+        if len(sys.argv) >= 2 and sys.argv[1] == "inspect":
+            print("error\n\nBootSequence parser failed")
+            sys.exit(0)
+        if len(sys.argv) >= 2 and sys.argv[1] == "compare-backup":
+            print("ERROR")
+        sys.exit(4)
+PYEOF
+
+# Check BootSequence target file safety without opening symlinks, FIFOs,
+# devices, directories, unreadable files, or empty files.
+ssm4567_bootsequence_file_state() {
+    local f="${1:-}" parent="" prev=""
+    [ -n "$f" ] || {
+        printf '%s\n' "missing"
+        return 0
+    }
+    if [ -L "$f" ]; then
+        printf '%s\n' "symlink"
+        return 0
+    fi
+    parent="$(dirname -- "$f")"
+    while [ "$parent" != "$prev" ]; do
+        if [ -d "$parent" ] && [ ! -x "$parent" ]; then
+            printf '%s\n' "unreadable"
+            return 0
+        fi
+        prev="$parent"
+        parent="$(dirname -- "$parent")"
+    done
+    if [ ! -e "$f" ]; then
+        printf '%s\n' "missing"
+    elif [ ! -f "$f" ]; then
+        printf '%s\n' "non_regular"
+    elif [ ! -r "$f" ]; then
+        printf '%s\n' "unreadable"
+    elif [ ! -s "$f" ]; then
+        printf '%s\n' "empty"
+    else
+        printf '%s\n' "readable"
+    fi
+    return 0
+}
+
+# Print 3 newline-separated fields for the SSM4567 top-level BootSequence file:
+#   line 1: status (ok|stale|symlink|missing|non_regular|unreadable|empty|binary|malformed|error)
+#   line 2: affected side(s) (Left|Right|Left/Right or empty)
+#   line 3: detail (sanitized single-line reason or empty)
+# Always returns 0 and fails closed (status=error) when python3 is missing.
+ssm4567_bootsequence_inspect() {
+    local f="${1:-}" state="" out="" rc=0
+    state="$(ssm4567_bootsequence_file_state "$f")"
+    if [ "$state" != "readable" ]; then
+        printf '%s\n\n\n' "$state"
+        return 0
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        printf '%s\n\n%s\n' "error" "python3 unavailable"
+        return 0
+    fi
+    out="$(python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" inspect "$f" 2> /dev/null)" || rc=$?
+    if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+        printf '%s\n\n%s\n' "error" "BootSequence parser failed"
+        return 0
+    fi
+    printf '%s\n' "$out"
+    return 0
+}
+
+# Format the shared human-readable message for a BootSequence inspect result
+# so --check and diagnose-audio.sh never drift in wording or remedies.
+ssm4567_bootsequence_message() {
+    local status="${1:-error}" sides="${2:-}" detail="${3:-}" f="${4:-}"
+    local reinstall_hint="inspect or reinstall alsa-ucm-conf (sudo apt install --reinstall alsa-ucm-conf) before re-running sudo ./audio/install-audio.sh --install"
+    case "$status" in
+        ok)
+            printf 'SSM4567 UCM BootSequence Master Playback Volume 191 (0 dB): %s\n' "$f"
+            ;;
+        stale)
+            printf 'SSM4567 UCM BootSequence sets %s Master Playback Volume to 255 (+24 dB, near full-scale): %s — re-run sudo ./audio/install-audio.sh --install to patch to 191\n' "${sides:-Left/Right}" "$f"
+            ;;
+        symlink)
+            printf 'SSM4567 top-level UCM conf is a symlink (%s): refusing to follow or rewrite; %s\n' "$f" "$reinstall_hint"
+            ;;
+        missing)
+            printf 'SSM4567 top-level UCM conf missing (%s): cannot verify BootSequence gain — reinstall alsa-ucm-conf (sudo apt install --reinstall alsa-ucm-conf) before re-running sudo ./audio/install-audio.sh --install\n' "$f"
+            ;;
+        non_regular)
+            printf 'SSM4567 top-level UCM conf is not a regular file (%s): cannot verify BootSequence gain — %s\n' "$f" "$reinstall_hint"
+            ;;
+        unreadable)
+            printf 'SSM4567 top-level UCM conf unreadable (%s): cannot verify BootSequence gain — check permissions or reinstall alsa-ucm-conf (sudo apt install --reinstall alsa-ucm-conf) before re-running sudo ./audio/install-audio.sh --install\n' "$f"
+            ;;
+        empty)
+            printf 'SSM4567 top-level UCM conf empty (%s): cannot verify BootSequence gain — reinstall alsa-ucm-conf (sudo apt install --reinstall alsa-ucm-conf) before re-running sudo ./audio/install-audio.sh --install\n' "$f"
+            ;;
+        binary)
+            printf 'SSM4567 top-level UCM conf contains NUL/binary bytes (%s): cannot verify BootSequence gain — %s\n' "$f" "$reinstall_hint"
+            ;;
+        malformed)
+            printf 'SSM4567 UCM BootSequence Master Playback Volume is malformed in %s (%s): %s\n' "$f" "${detail:-invalid BootSequence}" "$reinstall_hint"
+            ;;
+        *)
+            printf 'SSM4567 UCM BootSequence could not be verified in %s (%s): ensure python3 is available and inspect the file before re-running sudo ./audio/install-audio.sh --install\n' "$f" "${detail:-parser error}"
+            ;;
+    esac
+}
+
+# Print every active top-level BootSequence raw token for Left or Right,
+# one per line. Uses the same strict python3 -I parser as inspect/transform.
+# Returns 0 with empty stdout on invalid side, missing/unreadable/symlink/
+# non-regular/empty/binary/no-match; returns non-zero when python3 is
+# unavailable or fails.
+ssm4567_boot_master_values() {
+    local f="${1:-}" side="${2:-}" state=""
+    case "$side" in
+        Left | Right) ;;
+        *) return 0 ;;
+    esac
+    state="$(ssm4567_bootsequence_file_state "$f")"
+    [ "$state" = "readable" ] || return 0
+    command -v python3 > /dev/null 2>&1 || return 1
+    python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" values "$f" "$side" 2> /dev/null
+}
+
+# Compare live target $1 against recorded backup $2:
+#   0: MATCH (live equals transform(backup) or equals ok backup byte-for-byte)
+#   1: MISMATCH (valid ok/stale backup differs from live; baseline should refresh)
+#   2: BAD_PATH (backup missing, symlink, or non-regular file)
+#   3: UNREADABLE (live or backup permission denied even after sudo -n retry)
+#   4: ERROR (python3 unavailable, sudo/wrapper failure, or sentinel mismatch)
+#   5: CORRUPT_BACKUP (backup empty, binary, malformed, or parser error)
+ssm4567_bootsequence_compare_backup() {
+    local live="${1:-}" backup="${2:-}" out="" rc=0 has_py=0
+    if command -v python3 > /dev/null 2>&1; then
+        has_py=1
+        out="$(python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" compare-backup "$live" "$backup" 2> /dev/null)" || rc=$?
+        case "$rc:$out" in
+            0:MATCH | 1:MISMATCH | 2:BAD_PATH | 5:CORRUPT_BACKUP) return "$rc" ;;
+            3:UNREADABLE) ;;
+            *) return 4 ;;
+        esac
+    fi
+    if sudo -n true 2> /dev/null; then
+        out=""
+        rc=0
+        out="$(sudo -n python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" compare-backup "$live" "$backup" 2> /dev/null)" || rc=$?
+        case "$rc:$out" in
+            0:MATCH | 1:MISMATCH | 2:BAD_PATH | 3:UNREADABLE | 5:CORRUPT_BACKUP) return "$rc" ;;
+            *) return 4 ;;
+        esac
+    fi
+    [ "$has_py" = "1" ] && return 3
+    return 4
+}
+
+# Print "<mgr>:<pkg>=<ver>" when $1 is owned by exactly one distro package
+# (dpkg/rpm/pacman). Exit codes:
+#   0: owned (pkg_id printed on stdout)
+#   1: confirmed unowned by installed package manager(s) (empty stdout)
+#   2: unknown/error/tool missing/DB locked/diversion/multi-owner (empty stdout)
+ssm4567_bootsequence_pkg_id() {
+    local LC_ALL=C f="${1:-}" real_f="" out="" rc=0 line="" pkg="" path_part="" ver="" count=0
+    local any_mgr=0 saw_unowned=0 pac_q=""
+    [ -n "$f" ] || return 2
+    real_f="$(LC_ALL=C realpath -e -- "$f" 2> /dev/null)" || return 2
+    if command -v dpkg-query > /dev/null 2>&1; then
+        any_mgr=1
+        rc=0
+        out="$(LC_ALL=C dpkg-query -S -- "$real_f" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [ "$rc" -eq 1 ] && [[ "$out" == *"no path found matching pattern"* ]]; then
+                saw_unowned=1
+            else
+                return 2
+            fi
+        elif [ -n "$out" ]; then
+            count=0
+            pkg=""
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                case "$line" in
+                    "diversion by "*" from: $real_f" | "diversion by "*" to: $real_f" | "local diversion from: $real_f" | "local diversion to: $real_f")
+                        return 2
+                        ;;
+                    "diversion by "* | "local diversion "*)
+                        continue
+                        ;;
+                    *": "*) ;;
+                    *)
+                        return 2
+                        ;;
+                esac
+                path_part="${line#*: }"
+                [ "$path_part" = "$real_f" ] || continue
+                pkg="${line%%: *}"
+                if [ "$pkg" = "$line" ] || [ -z "$pkg" ] || [[ "$pkg" == *[[:space:],]* ]]; then
+                    return 2
+                fi
+                count=$((count + 1))
+                if [ "$count" -gt 1 ]; then
+                    return 2
+                fi
+            done <<< "$out"
+            if [ "$count" -eq 1 ]; then
+                ver="$(LC_ALL=C dpkg-query -W -f='${Version}' -- "$pkg" 2> /dev/null)" || return 2
+                if [ -z "$ver" ] || [[ "$ver" == *[[:space:]]* ]]; then
+                    return 2
+                fi
+                printf 'dpkg:%s=%s\n' "$pkg" "$ver"
+                return 0
+            fi
+            saw_unowned=1
+        else
+            return 2
+        fi
+    fi
+    if command -v rpm > /dev/null 2>&1; then
+        any_mgr=1
+        rc=0
+        out="$(LC_ALL=C rpm -qf --qf '%{NAME}=%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n' -- "$real_f" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [[ "$out" == *"is not owned by any package"* ]]; then
+                saw_unowned=1
+            else
+                return 2
+            fi
+        elif [ -n "$out" ]; then
+            local rpm_line=""
+            count=0
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                case "$line" in
+                    *"is not owned by any package"*)
+                        saw_unowned=1
+                        rpm_line=""
+                        count=0
+                        break
+                        ;;
+                esac
+                rpm_line="$line"
+                count=$((count + 1))
+                if [ "$count" -gt 1 ]; then
+                    return 2
+                fi
+            done <<< "$out"
+            if [ "$count" -eq 1 ]; then
+                if [[ "$rpm_line" == *=* ]] && [[ "$rpm_line" != *[[:space:]]* ]]; then
+                    printf 'rpm:%s\n' "$rpm_line"
+                    return 0
+                fi
+                return 2
+            fi
+            [ "$saw_unowned" -eq 1 ] || return 2
+        else
+            return 2
+        fi
+    fi
+    if command -v pacman > /dev/null 2>&1; then
+        any_mgr=1
+        rc=0
+        out="$(LC_ALL=C pacman -Qoq -- "$real_f" 2>&1)" || rc=$?
+        if [ "$rc" -ne 0 ]; then
+            if [[ "$out" == *"No package owns"* ]]; then
+                saw_unowned=1
+            else
+                return 2
+            fi
+        elif [ -n "$out" ]; then
+            local pac_pkg=""
+            count=0
+            while IFS= read -r line || [ -n "$line" ]; do
+                [ -n "$line" ] || continue
+                pac_pkg="$line"
+                count=$((count + 1))
+                if [ "$count" -gt 1 ]; then
+                    return 2
+                fi
+            done <<< "$out"
+            if [ "$count" -eq 1 ] && [[ "$pac_pkg" != *[[:space:]]* ]]; then
+                pac_q="$(LC_ALL=C pacman -Q -- "$pac_pkg" 2> /dev/null)" || return 2
+                ver="$(LC_ALL=C awk 'NR==1 {print $2}' <<< "$pac_q")" || return 2
+                if [ -z "$ver" ] || [[ "$ver" == *[[:space:]]* ]]; then
+                    return 2
+                fi
+                printf 'pacman:%s=%s\n' "$pac_pkg" "$ver"
+                return 0
+            fi
+            return 2
+        else
+            return 2
+        fi
+    fi
+    if [ "$any_mgr" -eq 1 ] && [ "$saw_unowned" -eq 1 ]; then
+        return 1
+    fi
+    return 2
+}
+
+# Compare $1 against distro integrity metadata for $2 (<mgr>:<pkg>=<ver>).
+# Used for pre-provenance legacy manifest records lacking bootsequence_pkg_id
+# and whenever package provenance changes (rec_pkg != cur_pkg). Exit codes:
+#   0: verified unmodified shipped file
+#   1: verified modified (digest/size/content mismatch on exact path)
+#   2: indeterminate / missing metadata / error (fail closed; never stamp)
+ssm4567_bootsequence_pkg_matches_shipped() {
+    local LC_ALL=C f="${1:-}" pkg_id="${2:-}" mgr="" rest="" pkg=""
+    # Trusted-env test seam; production default is /var/lib/dpkg/info.
+    local dpkg_info_dir="${CROS_DPKG_INFO_DIR:-/var/lib/dpkg/info}"
+    local real_f="" rel_f="" md5file="" binpkg="" expected="" actual_line="" actual=""
+    local md5_rc=0 rpm_out="" rpm_rc=0 rpm_line="" rpm_flags="" saw_file=0 saw_sibling=0 saw_unknown=0
+    local pac_out="" pac_rc=0 pac_line="" has_summary=0
+    [ -n "$f" ] && [ -n "$pkg_id" ] || return 2
+    mgr="${pkg_id%%:*}"
+    rest="${pkg_id#*:}"
+    pkg="${rest%%=*}"
+    if [ "$mgr" = "$pkg_id" ] || [ -z "$pkg" ] || [[ "$pkg" == */* ]] || [[ "$pkg" == *..* ]]; then
+        return 2
+    fi
+    real_f="$(LC_ALL=C realpath -e -- "$f" 2> /dev/null)" || return 2
+    rel_f="${real_f#/}"
+    [ -n "$rel_f" ] || return 2
+    case "$mgr" in
+        dpkg)
+            md5file="${dpkg_info_dir}/${pkg}.md5sums"
+            if { [ ! -f "$md5file" ] || [ ! -r "$md5file" ]; } && command -v dpkg-query > /dev/null 2>&1; then
+                binpkg="$(LC_ALL=C dpkg-query -W -f='${binary:Package}' -- "$pkg" 2> /dev/null || true)"
+                if [ -n "$binpkg" ] && [[ "$binpkg" != */* ]] && [[ "$binpkg" != *..* ]] && [ -f "${dpkg_info_dir}/${binpkg}.md5sums" ] && [ -r "${dpkg_info_dir}/${binpkg}.md5sums" ]; then
+                    md5file="${dpkg_info_dir}/${binpkg}.md5sums"
+                fi
+            fi
+            [ -f "$md5file" ] && [ -r "$md5file" ] || return 2
+            command -v md5sum > /dev/null 2>&1 || return 2
+            command -v python3 > /dev/null 2>&1 || return 2
+            expected="$(
+                python3 -I - "$md5file" "$rel_f" << 'PY' 2> /dev/null
+import re, sys
+
+md5file, rel_f = sys.argv[1], sys.argv[2]
+hex_re = re.compile(r"^[0-9a-fA-F]{32}$")
+matches = []
+
+def unescape_gnu(s):
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "n":
+                out.append("\n")
+            elif nxt == "r":
+                out.append("\r")
+            elif nxt == "\\":
+                out.append("\\")
+            else:
+                out.append("\\" + nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+try:
+    with open(md5file, "r", encoding="latin-1", newline="\n") as fh:
+        for raw in fh:
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            escaped = False
+            if line.startswith("\\"):
+                escaped = True
+                line = line[1:]
+            m = re.match(r"^([0-9a-fA-F]{32})[ \t][ *](.*)$", line)
+            if not m:
+                continue
+            digest, path = m.group(1), m.group(2)
+            if escaped:
+                path = unescape_gnu(path)
+            if path.startswith("./"):
+                path = path[2:]
+            if path == rel_f:
+                matches.append(digest)
+except OSError:
+    sys.exit(2)
+if len(matches) != 1 or not hex_re.match(matches[0]):
+    sys.exit(2)
+print(matches[0].lower())
+PY
+            )" || md5_rc=$?
+            [ "$md5_rc" -eq 0 ] || return 2
+            [[ "$expected" =~ ^[0-9a-fA-F]{32}$ ]] || return 2
+            actual_line="$(LC_ALL=C md5sum -- "$real_f" 2> /dev/null)" || return 2
+            actual="${actual_line#\\}"
+            actual="${actual%%[[:space:]]*}"
+            [[ "$actual" =~ ^[0-9a-fA-F]{32}$ ]] || return 2
+            if [ "${actual,,}" = "${expected,,}" ]; then
+                return 0
+            fi
+            return 1
+            ;;
+        rpm)
+            command -v rpm > /dev/null 2>&1 || return 2
+            rpm_out="$(LC_ALL=C rpm -Vf -- "$real_f" 2>&1)" || rpm_rc=$?
+            if [ "$rpm_rc" -eq 0 ]; then
+                return 0
+            fi
+            if [ -z "$rpm_out" ] || [[ "$rpm_out" == *"is not owned by any package"* ]] || [[ "$rpm_out" == *"error:"* ]] || [[ "$rpm_out" == *"cannot open"* ]]; then
+                return 2
+            fi
+            local rpm_line_lc="" rpm_tail="" rpm_prefix_re='^([SM5DLUGTP.?]{8,9}|missing)[[:space:]]+([cdglr][[:space:]]+)?'
+            while IFS= read -r rpm_line || [ -n "$rpm_line" ]; do
+                [ -n "$rpm_line" ] || continue
+                rpm_line_lc="${rpm_line,,}"
+                if [[ "$rpm_line" =~ $rpm_prefix_re ]] && [[ "$rpm_line" == *" $real_f" ]]; then
+                    rpm_tail="${rpm_line%"$real_f"}"
+                    if [[ "$rpm_tail" =~ ${rpm_prefix_re}$ ]]; then
+                        saw_file=1
+                        rpm_flags="${rpm_line%%[[:space:]]*}"
+                        if [[ "$rpm_flags" =~ ^[SM5DLUGTP.?]{8,9}$ ]] && [[ "$rpm_flags" == *5* ]]; then
+                            return 1
+                        fi
+                        return 2
+                    else
+                        saw_sibling=1
+                    fi
+                elif [[ "$rpm_line" =~ ^([SM5DLUGTP.?]{8,9}|missing)[[:space:]] ]] || [[ "$rpm_line_lc" == "unsatisfied dependencies"* ]]; then
+                    saw_sibling=1
+                else
+                    saw_unknown=1
+                fi
+            done <<< "$rpm_out"
+            if [ "$saw_file" -eq 0 ] && [ "$saw_sibling" -eq 1 ] && [ "$saw_unknown" -eq 0 ]; then
+                return 0
+            fi
+            return 2
+            ;;
+        pacman)
+            command -v pacman > /dev/null 2>&1 || return 2
+            pac_out="$(LC_ALL=C pacman -Qkk -- "$pkg" 2>&1)" || pac_rc=$?
+            if [ "$pac_rc" -ne 0 ] && [ "$pac_rc" -ne 1 ]; then
+                return 2
+            fi
+            local pac_out_lc="${pac_out,,}" pac_rest="" saw_target_mismatch=0 saw_target_other=0
+            if [ -z "$pac_out" ] || [[ "$pac_out_lc" == *"error:"* ]] || [[ "$pac_out_lc" == *"was not found"* ]] || [[ "$pac_out_lc" == *"no mtree"* ]] || [[ "$pac_out_lc" == *"could not open"* ]]; then
+                return 2
+            fi
+            while IFS= read -r pac_line || [ -n "$pac_line" ]; do
+                [ -n "$pac_line" ] || continue
+                if [[ "$pac_line" == "${pkg}: "* ]]; then
+                    pac_rest="${pac_line#"${pkg}: "}"
+                    if [[ "$pac_rest" =~ ^[0-9]+\ total\ files,\ [0-9]+\ altered\ files([[:space:]]|$) ]]; then
+                        has_summary=1
+                    fi
+                fi
+                if [[ "$pac_line" == "warning: ${pkg}: "* ]] && [[ "$pac_line" != "warning: ${pkg}: /"* ]]; then
+                    return 2
+                fi
+                if [[ "$pac_line" == "warning: ${pkg}: ${real_f} ("* ]]; then
+                    if [[ "$pac_line" =~ (Size|MD5\ checksum|SHA256\ checksum|Content)\ mismatch ]]; then
+                        saw_target_mismatch=1
+                    else
+                        saw_target_other=1
+                    fi
+                elif [[ "$pac_line" == "warning: ${pkg}: ${real_f}" ]] || [[ "$pac_line" == "warning: ${pkg}: ${real_f}"[[:space:]:\(]* ]]; then
+                    saw_target_other=1
+                fi
+            done <<< "$pac_out"
+            if [ "$saw_target_mismatch" -eq 1 ]; then
+                return 1
+            fi
+            if [ "$saw_target_other" -eq 1 ]; then
+                return 2
+            fi
+            if [ "$has_summary" -eq 1 ]; then
+                return 0
+            fi
+            return 2
+            ;;
+        *)
+            return 2
+            ;;
+    esac
+}
+
+ssm4567_bootsequence_manifest_get_pkg_id() {
+    local target="${1:-}" out="" rc=0
+    if ! command -v python3 > /dev/null 2>&1; then
+        return 2
+    fi
+    out="$(manifest_python "$_MANIFEST_PY_HELPERS"'
+target = sys.argv[2]
+data = load_or_exit(sys.argv[1])
+reject_non_object_records(data, sys.argv[1], 2)
+query_key = _target_key_safe(target)
+if query_key is None or _path_unusable(target):
+    sys.exit(2)
+matching = [rec for rec in data.get("records", []) if _record_matches_key(rec, query_key)]
+for rec in matching:
+    if components_problem(rec) == "shape":
+        print(f"Error: corrupt install manifest {sys.argv[1]}: \"components\" is not a list of non-empty strings", file=sys.stderr)
+        sys.exit(2)
+    if not valid_record(rec) or _record_drifted(rec):
+        sys.exit(2)
+if len(matching) != 1:
+    sys.exit(2)
+pkg_id = matching[0].get("bootsequence_pkg_id", "")
+if not isinstance(pkg_id, str):
+    sys.exit(2)
+print(pkg_id)
+' "$MANIFEST_FILE" "$target")" || rc=$?
+    [ "$rc" -eq 0 ] || return "$rc"
+    printf '%s\n' "$out"
+    return 0
+}
+
+ssm4567_bootsequence_manifest_set_pkg_id() {
+    local target="${1:-}" pkg_id="${2:-}"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        return 0
+    fi
+    if ! command -v python3 > /dev/null 2>&1; then
+        return 1
+    fi
+    sudo python3 -c "$_MANIFEST_PY_HELPERS"'
+mp, target, pkg_id = sys.argv[1], sys.argv[2], sys.argv[3]
+if pkg_id and not re.fullmatch(r"(dpkg|rpm|pacman):[^\s=]+=[\x21-\x7e]+", pkg_id):
+    print(f"Error: invalid bootsequence_pkg_id value: {pkg_id!r}", file=sys.stderr)
+    sys.exit(2)
+data = load_for_write_or_exit(mp)
+query_key = _target_key_safe(target)
+if query_key is None or _path_unusable(target):
+    sys.exit(1)
+matching = [rec for rec in data.get("records", []) if _record_matches_key(rec, query_key)]
+for rec in matching:
+    if components_problem(rec) == "shape":
+        sys.exit(1)
+    if not valid_record(rec) or _record_drifted(rec):
+        sys.exit(1)
+if len(matching) != 1:
+    sys.exit(1)
+rec = matching[0]
+if "bootsequence_pkg_id" in rec and not isinstance(rec["bootsequence_pkg_id"], str):
+    print(f"Error: corrupt install manifest {mp}: \"bootsequence_pkg_id\" is not a string", file=sys.stderr)
+    sys.exit(2)
+if pkg_id:
+    if rec.get("bootsequence_pkg_id") != pkg_id:
+        rec["bootsequence_pkg_id"] = pkg_id
+        save_or_exit(mp, data)
+elif "bootsequence_pkg_id" in rec:
+    rec.pop("bootsequence_pkg_id", None)
+    save_or_exit(mp, data)
+' "$MANIFEST_FILE" "$target" "$pkg_id"
+}
+
+ssm4567_bootsequence_fingerprint() {
+    local f="${1:-}" fp=""
+    if [ -r "$f" ]; then
+        fp="$(python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fingerprint "$f" 2> /dev/null)" || return 1
+    else
+        fp="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fingerprint "$f" 2> /dev/null)" || return 1
+    fi
+    [ -n "$fp" ] || return 1
+    printf '%s\n' "$fp"
+}
+
+ssm4567_bootsequence_refresh_baseline() {
+    local f="$1" cur_pkg="${2:-}" cur_pkg_rc="${3:-1}" reason_msg="${4:-}" expected_fp="${5:-}"
+    local has_expected_fp=0 pre_fp="" cur_fp="" post_fp="" post_pkg="" post_pkg_rc=0
+    local chk_out="" chk_status="" chk_sides="" chk_detail="" chk_msg=""
+    [ "$#" -ge 5 ] && has_expected_fp=1
+    log_info "  $reason_msg"
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        log_dryrun "Would refresh backup baseline for $(printf '%q' "$f") (current file already at 191)"
+        return 0
+    fi
+    if ! pre_fp="$(ssm4567_bootsequence_fingerprint "$f")" || [ -z "$pre_fp" ]; then
+        log_error "  Failed to fingerprint $f before refreshing backup baseline"
+        return 1
+    fi
+    if [ "$has_expected_fp" -eq 1 ]; then
+        if [ -z "$expected_fp" ]; then
+            log_warn "  Missing pre-check fingerprint for $f; refusing to refresh backup baseline or stamp package provenance"
+            return 1
+        fi
+        if [ "$pre_fp" != "$expected_fp" ]; then
+            log_warn "  $f changed between package-content verification and backup baseline refresh; aborting without refreshing backup or stamping provenance"
+            return 1
+        fi
+    fi
+    if [ -r "$f" ]; then
+        chk_out="$(ssm4567_bootsequence_inspect "$f")"
+    else
+        chk_out="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" inspect "$f" 2> /dev/null || printf 'error\n\nunreadable\n')"
+    fi
+    {
+        IFS= read -r chk_status || true
+        IFS= read -r chk_sides || true
+        IFS= read -r chk_detail || true
+    } <<< "$chk_out"
+    if [ "$chk_status" != "ok" ]; then
+        chk_msg="$(ssm4567_bootsequence_message "$chk_status" "$chk_sides" "$chk_detail" "$f")"
+        log_error "  $f is no longer verified ok (191) before backup baseline refresh ($chk_msg); refusing to refresh"
+        return 1
+    fi
+    if ! cur_fp="$(ssm4567_bootsequence_fingerprint "$f")" || [ "$cur_fp" != "$pre_fp" ]; then
+        log_error "  $f changed during backup baseline refresh pre-check; aborting without refreshing backup"
+        return 1
+    fi
+    if ! backup_file_manifest_aware "$f" "audio" 1; then
+        log_error "  Failed to refresh backup baseline for $f"
+        return 1
+    fi
+    if ! post_fp="$(ssm4567_bootsequence_fingerprint "$f")" || [ "$post_fp" != "$pre_fp" ]; then
+        log_error "  $f changed during backup baseline refresh (backup already recorded; stale bootsequence_pkg_id cleared atomically)"
+        return 1
+    fi
+    post_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || post_pkg_rc=$?
+    if [ "$post_pkg_rc" -ne "$cur_pkg_rc" ] || [ "$post_pkg" != "$cur_pkg" ]; then
+        log_error "  Package ownership for $f changed during backup baseline refresh (${cur_pkg:-rc=$cur_pkg_rc} -> ${post_pkg:-rc=$post_pkg_rc}); not recording bootsequence_pkg_id (backup already recorded)"
+        return 1
+    fi
+    if [ "$cur_pkg_rc" -eq 0 ] && [ -n "$cur_pkg" ]; then
+        if ! ssm4567_bootsequence_manifest_set_pkg_id "$f" "$cur_pkg"; then
+            log_error "  Failed to update bootsequence_pkg_id in manifest for $f (backup already recorded)"
+            return 1
+        fi
+    elif [ "$cur_pkg_rc" -eq 1 ]; then
+        log_warn "  No package currently owns $f; refreshed record left pre-provenance"
+    else
+        log_warn "  Cannot verify package ownership for $f (rc=$cur_pkg_rc); refreshed record left pre-provenance"
+    fi
+    return 0
+}
 
 avs_obsolete_override() {
     # Print legacy/new for the LAST explicit obsolete_card_names= setting in
@@ -202,6 +1657,145 @@ ucm_pcm_index_of() {
     # First stale index in a file, with the same right boundary as the guard.
     grep -oE "$UCM_STALE_INDEX_RE" "$1" 2> /dev/null \
         | head -n 1 | sed -E 's/.*,([12]).*/\1/' || true
+}
+
+avs_is_valid_card_id() {
+    local LC_ALL=C
+    [[ "${1:-}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]
+}
+
+avs_resolve_card_id() {
+    # Pure-bash ALSA card identity resolver for Chell AVS roles. Matches by
+    # exact driver name in /proc/asound/cards and cross-checks sysfs when
+    # enabled (disabled when CROS_ASOUND_CARDS_FILE is explicitly set without
+    # CROS_ASOUND_SYSFS_DIR so real host hardware never leaks into tests).
+    # Roles: ssm4567 (avs_ssm4567), nau8825 (avs_nau8825), dmic (avs_dmic),
+    #        hdmi (avs_hdaudio).
+    # Return codes:
+    #   0: unique, consistent match (prints validated card ID to stdout)
+    #   1: confirmed absent
+    #   2: cards file unreadable
+    #   3: ambiguous, spoofed, inconsistent, or invalid card ID
+    local LC_ALL=C role="${1:-}" expected_driver=""
+    local cards_file="${CROS_ASOUND_CARDS_FILE:-$ASOUND_CARDS_FILE}"
+    local sysfs_dir="" has_readlink=0
+    local line="" idx="" cid="" drv="" short="" cid_lc="" short_uc=""
+    local matched_count=0 matched_idx="" matched_id="" conflict=0
+    local card_path="" s_idx="" s_id="" s_drv_link="" s_drv_target="" s_drv=""
+    case "$role" in
+        ssm4567) expected_driver="avs_ssm4567" ;;
+        nau8825) expected_driver="avs_nau8825" ;;
+        dmic) expected_driver="avs_dmic" ;;
+        hdmi) expected_driver="avs_hdaudio" ;;
+        *) return 3 ;;
+    esac
+    if [ -n "${CROS_ASOUND_SYSFS_DIR:-}" ]; then
+        sysfs_dir="$CROS_ASOUND_SYSFS_DIR"
+    elif [ -n "${CROS_ASOUND_SYSFS_DIR+x}" ]; then
+        sysfs_dir=""
+    elif [ -n "${CROS_ASOUND_CARDS_FILE:-}" ]; then
+        sysfs_dir=""
+    else
+        sysfs_dir="$ASOUND_SYSFS_DIR"
+    fi
+    if [ ! -r "$cards_file" ] || [ -d "$cards_file" ]; then
+        return 2
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*([0-9]+)[[:space:]]+\[([^][:space:]]+)[[:space:]]*\]:[[:space:]]*([^[:space:]]+)[[:space:]]*-[[:space:]]*(.*)$ ]]; then
+            idx="${BASH_REMATCH[1]}"
+            cid="${BASH_REMATCH[2]}"
+            drv="${BASH_REMATCH[3]}"
+            short="${BASH_REMATCH[4]}"
+            if [ "$drv" = "$expected_driver" ]; then
+                if ! avs_is_valid_card_id "$cid"; then
+                    return 3
+                fi
+                matched_count=$((matched_count + 1))
+                if [ "$matched_count" -gt 1 ]; then
+                    return 3
+                fi
+                matched_idx="$idx"
+                matched_id="$cid"
+            elif [ "$role" = "ssm4567" ]; then
+                cid_lc="${cid,,}"
+                short_uc="${short^^}"
+                if [[ "$cid_lc" == *ssm4567* ]] || [[ "$short_uc" == *SSM4567* ]]; then
+                    conflict=1
+                fi
+            fi
+        elif [[ "$line" =~ ^[[:space:]]*[0-9]+[[:space:]]+\[ ]] && [[ "$line" =~ (^|[^A-Za-z0-9_.-])${expected_driver}([^A-Za-z0-9_.-]|$) ]]; then
+            conflict=1
+        fi
+    done < "$cards_file"
+    if [ "$conflict" -ne 0 ]; then
+        return 3
+    fi
+    if [ -n "$sysfs_dir" ] && [ -d "$sysfs_dir" ] && [ -r "$sysfs_dir" ] && [ -x "$sysfs_dir" ]; then
+        command -v readlink > /dev/null 2>&1 && has_readlink=1
+        if [ "$matched_count" -eq 1 ]; then
+            if [ -r "$sysfs_dir/card${matched_idx}/id" ]; then
+                s_id=""
+                IFS= read -r s_id < "$sysfs_dir/card${matched_idx}/id" || true
+                s_id="${s_id%$'\r'}"
+                if [ "$s_id" != "$matched_id" ]; then
+                    return 3
+                fi
+            fi
+            s_drv_link="$sysfs_dir/card${matched_idx}/device/driver"
+            if [ "$has_readlink" -eq 1 ] && { [ -L "$s_drv_link" ] || [ -e "$s_drv_link" ]; }; then
+                s_drv_target="$(readlink -- "$s_drv_link" 2> /dev/null || true)"
+                if [ -n "$s_drv_target" ]; then
+                    s_drv_target="${s_drv_target%/}"
+                    s_drv="${s_drv_target##*/}"
+                    if [ -z "$s_drv" ] || [ "$s_drv" != "$expected_driver" ]; then
+                        return 3
+                    fi
+                fi
+            fi
+        fi
+        for card_path in "$sysfs_dir"/card[0-9]*; do
+            [ -e "$card_path" ] || [ -L "$card_path" ] || continue
+            s_idx="${card_path##*/card}"
+            [[ "$s_idx" =~ ^[0-9]+$ ]] || continue
+            s_drv_link="$card_path/device/driver"
+            if [ "$has_readlink" -eq 1 ] && { [ -L "$s_drv_link" ] || [ -e "$s_drv_link" ]; }; then
+                s_drv_target="$(readlink -- "$s_drv_link" 2> /dev/null || true)"
+                if [ -n "$s_drv_target" ]; then
+                    s_drv_target="${s_drv_target%/}"
+                    s_drv="${s_drv_target##*/}"
+                    if [ "$s_drv" = "$expected_driver" ]; then
+                        if [ "$matched_count" -ne 1 ] || [ "$s_idx" != "$matched_idx" ]; then
+                            return 3
+                        fi
+                        if [ -r "$card_path/id" ]; then
+                            s_id=""
+                            IFS= read -r s_id < "$card_path/id" || true
+                            s_id="${s_id%$'\r'}"
+                            if [ "$s_id" != "$matched_id" ]; then
+                                return 3
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+        done
+    fi
+    if [ "$matched_count" -eq 0 ]; then
+        return 1
+    fi
+    printf '%s\n' "$matched_id"
+    return 0
+}
+
+avs_ssm4567_label() {
+    local cid="${1:-SSM4567}"
+    if [ "$cid" = "SSM4567" ]; then
+        printf '%s\n' "SSM4567"
+    else
+        printf 'SSM4567 (%s)\n' "$cid"
+    fi
 }
 
 wpctl_as_real_user() {
@@ -1521,24 +3115,38 @@ check_audio_status() {
 
     log_info "UCM PCM Index:"
     check_ucm_pcm_index || miss=1
+    log_info "SSM4567 BootSequence:"
+    check_ucm_ssm4567_bootsequence || miss=1
 
     log_info "ALSA Mixers (using ALSA IDs - card numbers are dynamic):"
-    for id in SSM4567 NAU8825 DMIC HDMI; do
-        if amixer -c"$id" info > /dev/null 2>&1; then
-            log_info "  Card $id: $(amixer -c"$id" info 2> /dev/null | head -n1) - $(amixer -c"$id" scontrols 2> /dev/null | head -n 3 | tr '\n' ';')"
-        fi
-    done
-    local dsp_volume
-    dsp_volume="$(amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null || true)"
-    if ! amixer -cSSM4567 info > /dev/null 2>&1; then
-        log_warn "  Card SSM4567 not present; cannot verify DSP Volume"
-    elif [ -z "$dsp_volume" ]; then
-        log_warn "  Cannot verify DSP Volume on SSM4567 (control missing)"
-    elif printf '%s\n' "$dsp_volume" | grep -q "values=0"; then
-        log_warn "  SSM4567 DSP Volume is 0 (muted)!"
-    else
-        log_success "  SSM4567 DSP Volume non-zero"
+    local role="" id="" resolve_rc=0
+    if command -v amixer > /dev/null 2>&1; then
+        for role in ssm4567 nau8825 dmic hdmi; do
+            id=""
+            resolve_rc=0
+            id="$(avs_resolve_card_id "$role")" || resolve_rc=$?
+            case "$resolve_rc" in
+                0)
+                    if LC_ALL=C amixer -c"$id" info > /dev/null 2>&1; then
+                        log_info "  Card $id: $(LC_ALL=C amixer -c"$id" info 2> /dev/null | head -n1) - $(LC_ALL=C amixer -c"$id" scontrols 2> /dev/null | head -n 3 | tr '\n' ';')"
+                    else
+                        log_warn "  Card $id ($role) detected, but 'amixer -c$id info' failed"
+                    fi
+                    ;;
+                1) ;;
+                2) log_warn "  Cannot read ALSA card table for role $role" ;;
+                *) log_warn "  Ambiguous or inconsistent ALSA card identity for role $role" ;;
+            esac
+        done
     fi
+    local live_level="" live_msg=""
+    while IFS= read -r live_level && IFS= read -r live_msg; do
+        case "$live_level" in
+            ok) log_success "  $live_msg" ;;
+            info) log_info "  $live_msg" ;;
+            *) log_warn "  $live_msg" ;;
+        esac
+    done < <(ssm4567_live_mixer_report)
 
     log_info "WirePlumber Configs:"
     local wp_suspend_conf="$WP_DST/50-disable-suspend.conf"
@@ -1579,12 +3187,23 @@ check_audio_status() {
 
     if command -v alsaucm > /dev/null 2>&1; then
         log_info "UCM verb check (using ALSA IDs):"
-        for card in SSM4567 NAU8825 HDMI DMIC; do
-            if alsaucm -c "hw:$card" dump text 2>&1 | grep -q "Verb.HiFi"; then
-                log_success "  hw:$card Verb.HiFi OK"
-            else
-                log_warn "  hw:$card Verb.HiFi missing (UCM not loaded)"
-            fi
+        local ucm_role="" card="" ucm_rc=0
+        for ucm_role in ssm4567 nau8825 hdmi dmic; do
+            card=""
+            ucm_rc=0
+            card="$(avs_resolve_card_id "$ucm_role")" || ucm_rc=$?
+            case "$ucm_rc" in
+                0)
+                    if alsaucm -c "hw:$card" dump text 2>&1 | grep -q "Verb.HiFi"; then
+                        log_success "  hw:$card Verb.HiFi OK"
+                    else
+                        log_warn "  hw:$card Verb.HiFi missing (UCM not loaded)"
+                    fi
+                    ;;
+                1) log_warn "  AVS role $ucm_role not present (no card for Verb.HiFi check)" ;;
+                2) log_warn "  Cannot read ALSA card table for role $ucm_role (Verb.HiFi check skipped)" ;;
+                *) log_warn "  Ambiguous or inconsistent ALSA card identity for role $ucm_role (Verb.HiFi check skipped)" ;;
+            esac
         done
     fi
     return $miss
@@ -3015,6 +4634,205 @@ check_ucm_pcm_index() {
     return "$miss"
 }
 
+ssm4567_is_canonical_uint() {
+    local LC_ALL=C
+    [[ "${1:-}" =~ ^(0|[1-9][0-9]*)$ ]]
+}
+
+ssm4567_master_live_value() {
+    # Print the live Left/Right Master Playback Volume value on SSM4567.
+    # Optional $2 specifies an already-resolved ALSA card ID; when omitted,
+    # resolves via avs_resolve_card_id ssm4567.
+    # Returns:
+    #   0: stdout is a single canonical non-negative integer (0 or [1-9][0-9]*)
+    #   1: amixer unavailable or card SSM4567 confirmed absent
+    #   2: card table unreadable/ambiguous, amixer info/cget failed, or empty output
+    #   3: invalid side/card_id, missing/multiple ': values=' lines, or malformed value
+    # Stdout is always empty when returning non-zero.
+    local LC_ALL=C side="${1:-}" card_id="${2:-}" resolve_rc=0 cget_out="" cget_rc=0 line="" rhs="" val="" count=0
+    case "$side" in
+        Left | Right) ;;
+        *) return 3 ;;
+    esac
+    command -v amixer > /dev/null 2>&1 || return 1
+    if [ -z "$card_id" ]; then
+        card_id="$(avs_resolve_card_id ssm4567)" || resolve_rc=$?
+        case "$resolve_rc" in
+            0) ;;
+            1) return 1 ;;
+            *) return 2 ;;
+        esac
+    elif ! avs_is_valid_card_id "$card_id"; then
+        return 3
+    fi
+    LC_ALL=C amixer -c"$card_id" info > /dev/null 2>&1 || return 2
+    cget_out="$(LC_ALL=C amixer -c"$card_id" cget name="$side Master Playback Volume" 2> /dev/null)" || cget_rc=$?
+    if [ "$cget_rc" -ne 0 ] || [ -z "$cget_out" ]; then
+        return 2
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*:[[:space:]]*values=(.*)$ ]]; then
+            count=$((count + 1))
+            rhs="${BASH_REMATCH[1]}"
+            rhs="${rhs%"${rhs##*[![:space:]]}"}"
+            val="$rhs"
+        fi
+    done <<< "$cget_out"
+    if [ "$count" -ne 1 ]; then
+        return 3
+    fi
+    if ssm4567_is_canonical_uint "$val"; then
+        printf '%s\n' "$val"
+        return 0
+    fi
+    return 3
+}
+
+ssm4567_dsp_parse_values() {
+    # Parse `amixer cget name='DSP Volume'` output strictly.
+    # Returns:
+    #   0: valid, all comma-separated canonical unsigned integers > 0
+    #   1: valid, at least one element is literal 0 (muted)
+    #   2: missing/multiple ': values=' lines, empty, trailing comma, or
+    #      any non-canonical element (e.g. leading zero like 00)
+    local LC_ALL=C raw="${1:-}" line="" rhs="" count=0 bad=0 muted=0 elem=""
+    local -a elems=()
+    [ -n "$raw" ] || return 2
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*:[[:space:]]*values=(.*)$ ]]; then
+            count=$((count + 1))
+            rhs="${BASH_REMATCH[1]}"
+            rhs="${rhs%"${rhs##*[![:space:]]}"}"
+        fi
+    done <<< "$raw"
+    if [ "$count" -ne 1 ] || [ -z "$rhs" ] || [[ "$rhs" == *, ]]; then
+        return 2
+    fi
+    IFS=',' read -r -a elems <<< "$rhs"
+    for elem in "${elems[@]}"; do
+        if ! ssm4567_is_canonical_uint "$elem"; then
+            bad=1
+            break
+        fi
+        if [ "$elem" = "0" ]; then
+            muted=1
+        fi
+    done
+    [ "$bad" -eq 0 ] || return 2
+    [ "$muted" -eq 0 ] || return 1
+    return 0
+}
+
+# Emit paired "<level>\n<message>" lines (level: ok|info|warn) for the live
+# SSM4567 mixer checks so --check and diagnose-audio.sh [5/6] stay aligned.
+# Optional $1 specifies an already-resolved ALSA card ID; when omitted,
+# resolves via avs_resolve_card_id ssm4567.
+ssm4567_live_mixer_report() {
+    local LC_ALL=C card_id="${1:-}" resolve_rc=0 label="SSM4567"
+    local dsp_out="" dsp_rc=0 dsp_parse_rc=0 master_side="" master_val="" master_rc=0
+    if ! command -v amixer > /dev/null 2>&1; then
+        printf '%s\n%s\n' "warn" "amixer not available; cannot verify SSM4567 live mixer values"
+        return 0
+    fi
+    if [ -z "$card_id" ]; then
+        card_id="$(avs_resolve_card_id ssm4567)" || resolve_rc=$?
+        case "$resolve_rc" in
+            0) ;;
+            1)
+                printf '%s\n%s\n' "warn" "Card SSM4567 not present; cannot verify DSP Volume or Master Playback Volume"
+                return 0
+                ;;
+            2)
+                printf '%s\n%s\n' "warn" "Cannot read ALSA card table to identify SSM4567; cannot verify DSP Volume or Master Playback Volume"
+                return 0
+                ;;
+            *)
+                printf '%s\n%s\n' "warn" "Card SSM4567 identity is ambiguous or inconsistent; cannot verify DSP Volume or Master Playback Volume"
+                return 0
+                ;;
+        esac
+    elif ! avs_is_valid_card_id "$card_id"; then
+        printf '%s\n%s\n' "warn" "Card SSM4567 identity is invalid; cannot verify DSP Volume or Master Playback Volume"
+        return 0
+    fi
+    label="$(avs_ssm4567_label "$card_id")"
+    if ! LC_ALL=C amixer -c"$card_id" info > /dev/null 2>&1; then
+        printf '%s\n%s\n' "warn" "Cannot query mixer for $label ('amixer -c$card_id info' failed); cannot verify DSP Volume or Master Playback Volume"
+        return 0
+    fi
+    dsp_out="$(LC_ALL=C amixer -c"$card_id" cget name='DSP Volume' 2> /dev/null)" || dsp_rc=$?
+    if [ "$dsp_rc" -ne 0 ] || [ -z "$dsp_out" ]; then
+        printf '%s\n%s\n' "warn" "Cannot verify DSP Volume on $label (control missing or read failed)"
+    else
+        dsp_parse_rc=0
+        ssm4567_dsp_parse_values "$dsp_out" || dsp_parse_rc=$?
+        case "$dsp_parse_rc" in
+            0) printf '%s\n%s\n' "ok" "$label DSP Volume non-zero" ;;
+            1) printf '%s\n%s\n' "warn" "$label DSP Volume is 0 (muted) - run install-audio.sh to unmute" ;;
+            *) printf '%s\n%s\n' "warn" "Cannot verify DSP Volume on $label (unexpected value format)" ;;
+        esac
+    fi
+    for master_side in Left Right; do
+        master_val=""
+        master_rc=0
+        master_val="$(ssm4567_master_live_value "$master_side" "$card_id")" || master_rc=$?
+        case "$master_rc" in
+            0)
+                if [ "${#master_val}" -gt 9 ] || [ "$master_val" -gt 191 ]; then
+                    if [ "$master_val" = "255" ]; then
+                        printf '%s\n%s\n' "warn" "$label $master_side Master Playback Volume is 255 (+24 dB, near full-scale) — re-run install-audio.sh --install to set 191"
+                    else
+                        printf '%s\n%s\n' "warn" "$label $master_side Master Playback Volume is $master_val (above 191 / 0 dB target)"
+                    fi
+                elif [ "$master_val" = "191" ]; then
+                    printf '%s\n%s\n' "ok" "$label $master_side Master Playback Volume is 191 (0 dB)"
+                elif [ "$master_val" = "0" ]; then
+                    printf '%s\n%s\n' "info" "$label $master_side Master Playback Volume is 0 (muted)"
+                else
+                    printf '%s\n%s\n' "ok" "$label $master_side Master Playback Volume is $master_val (below 191 / 0 dB target)"
+                fi
+                ;;
+            1)
+                printf '%s\n%s\n' "warn" "Card $label not present; cannot verify $master_side Master Playback Volume"
+                ;;
+            2)
+                printf '%s\n%s\n' "warn" "Cannot verify $label $master_side Master Playback Volume (control missing or read failed)"
+                ;;
+            3)
+                printf '%s\n%s\n' "warn" "$label $master_side Master Playback Volume has an unexpected/unparseable value format"
+                ;;
+            *)
+                printf '%s\n%s\n' "warn" "Cannot verify $label $master_side Master Playback Volume (unexpected error)"
+                ;;
+        esac
+    done
+    return 0
+}
+
+check_ucm_ssm4567_bootsequence() {
+    # Returns 0 only when every active top-level Left/Right Master
+    # BootSequence value is strictly 191. Any file guard issue, binary
+    # content, malformed syntax/value, missing side, stale 255, or parser
+    # error returns 1 so --check fails closed.
+    local f inspect_out status="" sides="" detail="" msg=""
+    f="$(ucm_ssm4567_bootsequence_file)"
+    inspect_out="$(ssm4567_bootsequence_inspect "$f")"
+    {
+        IFS= read -r status || true
+        IFS= read -r sides || true
+        IFS= read -r detail || true
+    } <<< "$inspect_out"
+    msg="$(ssm4567_bootsequence_message "$status" "$sides" "$detail" "$f")"
+    if [ "$status" = "ok" ]; then
+        log_success "  $msg"
+        return 0
+    fi
+    log_warn "  $msg"
+    return 1
+}
+
 fix_ucm_pcm_index() {
     local mode f fail=0
     mode="$(avs_numbering_mode)"
@@ -3109,6 +4927,310 @@ fix_ucm_pcm_index() {
         fi
     done < <(ucm_pcm_files)
     return "$fail"
+}
+
+fix_ucm_ssm4567_bootsequence() {
+    # The SSM4567 BootSequence applies Left/Right Master = 255 (+24 dB)
+    # on initial card setup / alsactl init when saved state is absent or
+    # re-initialized (persisted into asound.state), undoing the live 191
+    # set by fix_mixers(). Patch the stock file to 191 persistently with
+    # atomic staging and a manifest-aware backup in both AVS numbering
+    # modes; PCM indices are handled separately by fix_ucm_pcm_index().
+    local f inspect_out status="" sides="" detail="" msg=""
+    local bpath="" rec_rc=0 track_rc=0 cmp_rc=0
+    local cur_pkg="" cur_pkg_rc=0 pre_pkg="" pre_pkg_rc=0 post_pkg="" post_pkg_rc=0
+    local rec_pkg="" rec_pkg_rc=0 ship_rc=0
+    local dir="" base="" tmp="" src_fp="" cur_fp=""
+    local staged_out="" staged_status="" staged_sides="" staged_detail="" staged_msg=""
+    local post_out="" post_status="" post_sides="" post_detail="" post_msg="" rb="" rb_rc=0
+    f="$(ucm_ssm4567_bootsequence_file)"
+    log_info "Fixing SSM4567 BootSequence Master Playback Volume (255 -> 191) ..."
+    inspect_out="$(ssm4567_bootsequence_inspect "$f")"
+    {
+        IFS= read -r status || true
+        IFS= read -r sides || true
+        IFS= read -r detail || true
+    } <<< "$inspect_out"
+    msg="$(ssm4567_bootsequence_message "$status" "$sides" "$detail" "$f")"
+
+    if [ "$status" = "ok" ]; then
+        bpath="$(manifest_recorded_backup "$f" require-original)" || rec_rc=$?
+        case "$rec_rc" in
+            1)
+                manifest_has_target "$f" || track_rc=$?
+                case "$track_rc" in
+                    1)
+                        log_info "  SSM4567 BootSequence Master Playback Volume already correct (191): $f"
+                        return 0
+                        ;;
+                    0)
+                        log_warn "  Legacy manifest record tracks $f without a recorded backup_path; cannot verify whether it was replaced with native 191"
+                        [ "${DRY_RUN:-0}" != "1" ] && return 1
+                        return 0
+                        ;;
+                    *)
+                        log_warn "  Cannot verify manifest tracking state for $f (manifest corrupt or untrusted)"
+                        [ "${DRY_RUN:-0}" != "1" ] && return 1
+                        return 0
+                        ;;
+                esac
+                ;;
+            0)
+                if [ -z "$bpath" ]; then
+                    log_warn "  Manifest returned an empty backup path for $f; refusing to trust it"
+                    [ "${DRY_RUN:-0}" != "1" ] && return 1
+                    return 0
+                fi
+                ssm4567_bootsequence_compare_backup "$f" "$bpath" || cmp_rc=$?
+                case "$cmp_rc" in
+                    0)
+                        rec_pkg="$(ssm4567_bootsequence_manifest_get_pkg_id "$f")" || rec_pkg_rc=$?
+                        if [ "$rec_pkg_rc" -eq 1 ]; then
+                            log_warn "  Install manifest disappeared before package provenance could be verified for $f"
+                            [ "${DRY_RUN:-0}" != "1" ] && return 1
+                            return 0
+                        elif [ "$rec_pkg_rc" -ne 0 ]; then
+                            log_warn "  Cannot verify recorded package provenance for $f (manifest corrupt or unreadable)"
+                            [ "${DRY_RUN:-0}" != "1" ] && return 1
+                            return 0
+                        fi
+                        cur_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || cur_pkg_rc=$?
+                        if [ -n "$rec_pkg" ]; then
+                            if [ "$cur_pkg_rc" -eq 0 ] && [ -n "$cur_pkg" ]; then
+                                if [ "$cur_pkg" != "$rec_pkg" ]; then
+                                    local expected_fp=""
+                                    if [ "${DRY_RUN:-0}" != "1" ]; then
+                                        expected_fp="$(ssm4567_bootsequence_fingerprint "$f")" || expected_fp=""
+                                        if [ -z "$expected_fp" ]; then
+                                            log_warn "  Failed to fingerprint $f before checking shipped package content for $cur_pkg; refusing to refresh backup baseline or stamp provenance"
+                                            return 1
+                                        fi
+                                    fi
+                                    ship_rc=0
+                                    ssm4567_bootsequence_pkg_matches_shipped "$f" "$cur_pkg" || ship_rc=$?
+                                    case "$ship_rc" in
+                                        0)
+                                            ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
+                                                "Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}) and matches shipped package content while already at 191; refreshing backup baseline so --uninstall preserves the current package file instead of restoring an outdated backup" \
+                                                "$expected_fp" \
+                                                || return 1
+                                            return 0
+                                            ;;
+                                        1)
+                                            log_warn "  Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}), but live file does NOT match shipped content for $cur_pkg (e.g., version-only bump or preserved local patch); keeping existing backup baseline and provenance ($rec_pkg) — do NOT run --uninstall directly until you verify or reinstall alsa-ucm-conf"
+                                            return 0
+                                            ;;
+                                        *)
+                                            log_warn "  Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}), but shipped content for $cur_pkg could not be verified (indeterminate); keeping existing backup baseline and provenance ($rec_pkg) — do NOT run --uninstall directly until you verify package integrity or reinstall alsa-ucm-conf"
+                                            return 0
+                                            ;;
+                                    esac
+                                fi
+                            elif [ "$cur_pkg_rc" -eq 1 ]; then
+                                log_warn "  No package currently owns tracked $f (recorded $rec_pkg); leaving existing backup baseline and provenance unchanged — do NOT run --uninstall directly until you verify the file origin or reinstall alsa-ucm-conf"
+                                return 0
+                            else
+                                log_warn "  Cannot verify current package ownership for tracked $f (recorded $rec_pkg, rc=$cur_pkg_rc); leaving existing backup baseline and provenance unchanged — do NOT run --uninstall directly until package database/tooling is healthy and verified"
+                                return 0
+                            fi
+                        elif [ "$cur_pkg_rc" -eq 0 ] && [ -n "$cur_pkg" ]; then
+                            local expected_fp="" stamp_fp=""
+                            if [ "${DRY_RUN:-0}" != "1" ]; then
+                                expected_fp="$(ssm4567_bootsequence_fingerprint "$f")" || expected_fp=""
+                                if [ -z "$expected_fp" ]; then
+                                    log_warn "  Failed to fingerprint $f before checking shipped package content for $cur_pkg; refusing to refresh backup baseline or stamp provenance"
+                                    return 1
+                                fi
+                            fi
+                            ship_rc=0
+                            ssm4567_bootsequence_pkg_matches_shipped "$f" "$cur_pkg" || ship_rc=$?
+                            case "$ship_rc" in
+                                0)
+                                    ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
+                                        "Tracked $f matches unmodified distro package file ($cur_pkg) while already at 191 (pre-provenance record); refreshing backup baseline so --uninstall preserves the package file instead of restoring an outdated backup" \
+                                        "$expected_fp" \
+                                        || return 1
+                                    return 0
+                                    ;;
+                                1)
+                                    if [ "${DRY_RUN:-0}" != "1" ]; then
+                                        stamp_fp="$(ssm4567_bootsequence_fingerprint "$f")" || stamp_fp=""
+                                        if [ -z "$stamp_fp" ] || [ "$stamp_fp" != "$expected_fp" ]; then
+                                            log_warn "  $f changed between package-content verification and provenance stamp; leaving record pre-provenance"
+                                            return 1
+                                        fi
+                                        if ! ssm4567_bootsequence_manifest_set_pkg_id "$f" "$cur_pkg"; then
+                                            log_error "  Failed to record bootsequence_pkg_id ($cur_pkg) for $f in manifest"
+                                            return 1
+                                        fi
+                                    fi
+                                    ;;
+                                *)
+                                    log_warn "  Could not verify whether tracked $f matches shipped file for $cur_pkg (indeterminate); leaving record pre-provenance — do NOT run --uninstall directly until you verify package integrity or reinstall alsa-ucm-conf"
+                                    return 0
+                                    ;;
+                            esac
+                        elif [ "$cur_pkg_rc" -eq 1 ]; then
+                            log_warn "  No package currently owns tracked $f while record is pre-provenance; baseline cannot be confirmed — do NOT run --uninstall directly if this is a native-191 upgrade (verify origin or reinstall alsa-ucm-conf)"
+                            return 0
+                        else
+                            log_warn "  Cannot verify current package ownership for tracked $f while record is pre-provenance (rc=$cur_pkg_rc); baseline cannot be confirmed — do NOT run --uninstall directly until you verify package integrity or reinstall alsa-ucm-conf"
+                            return 0
+                        fi
+                        log_info "  SSM4567 BootSequence Master Playback Volume already correct (191): $f"
+                        return 0
+                        ;;
+                    1)
+                        cur_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || cur_pkg_rc=$?
+                        ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
+                            "Tracked $f changed externally while already at 191; refreshing backup baseline so --uninstall preserves the current file instead of restoring an outdated backup" \
+                            || return 1
+                        return 0
+                        ;;
+                    2)
+                        log_warn "  Recorded backup $bpath for $f is missing, a symlink, or not a regular file; cannot verify whether $f changed"
+                        [ "${DRY_RUN:-0}" != "1" ] && return 1
+                        return 0
+                        ;;
+                    3)
+                        log_warn "  $f or its recorded backup $bpath is unreadable; cannot verify whether $f changed"
+                        [ "${DRY_RUN:-0}" != "1" ] && return 1
+                        return 0
+                        ;;
+                    5)
+                        log_warn "  Recorded backup $bpath for $f is empty, binary, malformed, or corrupt; refusing to re-baseline over it"
+                        [ "${DRY_RUN:-0}" != "1" ] && return 1
+                        return 0
+                        ;;
+                    *)
+                        log_warn "  Failed to compare $f against recorded backup $bpath"
+                        [ "${DRY_RUN:-0}" != "1" ] && return 1
+                        return 0
+                        ;;
+                esac
+                ;;
+            *)
+                log_warn "  Cannot verify manifest backup record for $f (manifest corrupt, untrusted, or legacy record lacks a confined backup)"
+                [ "${DRY_RUN:-0}" != "1" ] && return 1
+                return 0
+                ;;
+        esac
+    fi
+
+    if [ "$status" != "stale" ]; then
+        log_warn "  $msg"
+        log_warn "  Not modifying $f"
+        if [ "${DRY_RUN:-0}" != "1" ]; then
+            return 1
+        fi
+        return 0
+    fi
+
+    if [ "${DRY_RUN:-0}" = "1" ]; then
+        if ! manifest_validate > /dev/null 2>&1; then
+            log_warn "  Install manifest is corrupt or unreadable; dry-run preview only — a real install would abort before rewriting $f"
+        fi
+        log_dryrun "Would rewrite top-level BootSequence ${sides} Master Playback Volume 255 -> 191 in $(printf '%q' "$f") (stage, verify, back up, atomically replace)"
+        return 0
+    fi
+
+    dir="$(dirname -- "$f")"
+    base="$(basename -- "$f")"
+    pre_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || pre_pkg_rc=$?
+    if ! (
+        cleanup_tmp() {
+            if [ -n "$tmp" ]; then
+                sudo rm -f -- "$tmp" || true
+                tmp=""
+            fi
+        }
+        trap cleanup_tmp EXIT
+        trap 'cleanup_tmp; exit 130' INT
+        trap 'cleanup_tmp; exit 143' TERM
+        trap 'cleanup_tmp; exit 129' HUP
+
+        if ! tmp="$(sudo mktemp -- "$dir/.${base}.tmp.XXXXXX")" || [ -z "$tmp" ]; then
+            log_error "  Failed to stage temporary file in $dir for $f; backup and target left untouched"
+            exit 1
+        fi
+        if ! src_fp="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" transform "$f" "$tmp")" || [ -z "$src_fp" ]; then
+            log_error "  Failed to stage patched BootSequence output for $f; backup and target left untouched"
+            exit 1
+        fi
+        if [ -r "$tmp" ]; then
+            staged_out="$(ssm4567_bootsequence_inspect "$tmp")"
+        else
+            staged_out="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" inspect "$tmp" 2> /dev/null || printf 'error\n\nstaged file unreadable\n')"
+        fi
+        {
+            IFS= read -r staged_status || true
+            IFS= read -r staged_sides || true
+            IFS= read -r staged_detail || true
+        } <<< "$staged_out"
+        if [ "$staged_status" != "ok" ]; then
+            staged_msg="$(ssm4567_bootsequence_message "$staged_status" "$staged_sides" "$staged_detail" "$tmp")"
+            log_error "  Staged BootSequence output failed verification ($staged_msg); backup and target left untouched"
+            exit 1
+        fi
+        if ! cur_fp="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fingerprint "$f" 2> /dev/null)" || [ "$cur_fp" != "$src_fp" ]; then
+            log_error "  $f changed while staging; aborting without backup or replacement"
+            exit 1
+        fi
+        if ! backup_file_manifest_aware "$f" "audio" 1; then
+            log_error "  Failed to back up $f; not modifying it"
+            exit 1
+        fi
+        if ! cur_fp="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fingerprint "$f" 2> /dev/null)" || [ "$cur_fp" != "$src_fp" ]; then
+            log_error "  $f changed during backup; aborting replacement (backup already recorded by backup_file_manifest_aware)"
+            exit 1
+        fi
+        if ! sudo mv -fT -- "$tmp" "$f"; then
+            log_error "  Failed to atomically replace $f with staged BootSequence output (backup already recorded by backup_file_manifest_aware)"
+            exit 1
+        fi
+        tmp=""
+        sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" fsync-dir "$dir" 2> /dev/null || true
+    ); then
+        return 1
+    fi
+
+    if [ -r "$f" ]; then
+        post_out="$(ssm4567_bootsequence_inspect "$f")"
+    else
+        post_out="$(sudo python3 -I -c "$_SSM4567_BOOTSEQUENCE_PY" inspect "$f" 2> /dev/null || printf 'error\n\nunreadable\n')"
+    fi
+    {
+        IFS= read -r post_status || true
+        IFS= read -r post_sides || true
+        IFS= read -r post_detail || true
+    } <<< "$post_out"
+    if [ "$post_status" != "ok" ]; then
+        if [ "$post_status" = "stale" ]; then
+            post_msg="SSM4567 UCM BootSequence still sets ${post_sides:-Left/Right} Master Playback Volume to 255 in $f"
+        else
+            post_msg="$(ssm4567_bootsequence_message "$post_status" "$post_sides" "$post_detail" "$f")"
+        fi
+        rb="$(manifest_recorded_backup "$f")" || rb_rc=$?
+        if [ "$rb_rc" -eq 0 ] && [ -n "$rb" ]; then
+            log_error "  Post-write verification failed for $f: $post_msg (backup recorded at $rb; run --uninstall to roll back)"
+        else
+            log_error "  Post-write verification failed for $f: $post_msg (run --uninstall to roll back)"
+        fi
+        return 1
+    fi
+    post_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || post_pkg_rc=$?
+    if [ "$post_pkg_rc" -ne "$pre_pkg_rc" ] || [ "$post_pkg" != "$pre_pkg" ]; then
+        log_error "  Package ownership for $f changed while patching (${pre_pkg:-rc=$pre_pkg_rc} -> ${post_pkg:-rc=$post_pkg_rc}); not recording bootsequence_pkg_id (backup already recorded)"
+        return 1
+    fi
+    if [ "$pre_pkg_rc" -eq 0 ] && [ -n "$pre_pkg" ]; then
+        if ! ssm4567_bootsequence_manifest_set_pkg_id "$f" "$pre_pkg"; then
+            log_error "  Failed to update bootsequence_pkg_id in manifest for $f"
+            return 1
+        fi
+    fi
+    log_success "  Fixed SSM4567 BootSequence Master Playback Volume: $f"
+    return 0
 }
 
 snapshot_alsa_live_state() {
@@ -3386,41 +5508,383 @@ snapshot_asound_state() {
     snapshot_alsa_live_state "$live_pre_state" "$live_pre_attr" || return 1
 }
 
+ssm4567_cget_switch_value() {
+    # Read a boolean switch control on $1 ($2 = control name) via amixer cget.
+    # Returns:
+    #   0: stdout is strictly "off" or "on" (single ': values=' line)
+    #   1: missing/multiple ': values=' lines or unexpected value
+    #   2: invalid args, amixer unavailable, cget failed, or empty output
+    local LC_ALL=C card_id="${1:-}" ctl_name="${2:-}" cget_out="" cget_rc=0
+    local line="" rhs="" val="" count=0
+    if [ -z "$card_id" ] || [ -z "$ctl_name" ] || ! avs_is_valid_card_id "$card_id"; then
+        return 2
+    fi
+    command -v amixer > /dev/null 2>&1 || return 2
+    cget_out="$(LC_ALL=C amixer -c"$card_id" cget name="$ctl_name" 2> /dev/null)" || cget_rc=$?
+    if [ "$cget_rc" -ne 0 ] || [ -z "$cget_out" ]; then
+        return 2
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*:[[:space:]]*values=(.*)$ ]]; then
+            count=$((count + 1))
+            rhs="${BASH_REMATCH[1]}"
+            rhs="${rhs%"${rhs##*[![:space:]]}"}"
+            val="$rhs"
+        fi
+    done <<< "$cget_out"
+    if [ "$count" -ne 1 ]; then
+        return 1
+    fi
+    case "$val" in
+        off | on)
+            printf '%s\n' "$val"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+ssm4567_mute_and_verify() {
+    # Attempt to set all 4 SSM4567 Speaker/Boost switches off, then read back
+    # each one via cget. Returns 0 ONLY when all 4 writes and all 4 readbacks
+    # confirm "off".
+    local LC_ALL=C card_id="${1:-}" ok=1 ctl="" val="" v_rc=0
+    local -a ctls=(
+        "Left Speaker Switch"
+        "Right Speaker Switch"
+        "Left Amplifier Boost Switch"
+        "Right Amplifier Boost Switch"
+    )
+    if [ -z "$card_id" ] || ! avs_is_valid_card_id "$card_id"; then
+        return 1
+    fi
+    command -v amixer > /dev/null 2>&1 || return 1
+    for ctl in "${ctls[@]}"; do
+        if ! LC_ALL=C amixer -c"$card_id" cset name="$ctl" off 2> /dev/null; then
+            log_warn "  Failed to mute $ctl on $card_id"
+            ok=0
+        fi
+    done
+    for ctl in "${ctls[@]}"; do
+        val=""
+        v_rc=0
+        val="$(ssm4567_cget_switch_value "$card_id" "$ctl")" || v_rc=$?
+        if [ "$v_rc" -ne 0 ] || [ "$val" != "off" ]; then
+            log_warn "  Could not confirm $ctl is off on $card_id (rc=$v_rc, value=${val:-unknown})"
+            ok=0
+        fi
+    done
+    [ "$ok" -eq 1 ]
+}
+
+FIX_MIXERS_SSM_PRESENT=0
+FIX_MIXERS_SSM_SAFE=0
+FIX_MIXERS_SSM_CARD=""
+
 fix_mixers() {
-    local mixer_rc=0
+    local ssm_init_failed="${1:-0}"
+    local mixer_rc=0 ssm_rc=0 ssm_reason="" nau_rc=0 dmic_rc=0
+    local left_ok=1 right_ok=1 live_left="" live_right="" live_left_rc=0 live_right_rc=0
+    local pre_mute_ok=0 post_mute_ok=0 master_ok=0 dsp_ok=1
+    local dsp_out="" dsp_rc=0 dsp_parse_rc=0 dsp_fb_out="" dsp_fb_rc=0 dsp_fb_parse_rc=0
+    local has_amixer=0 ssm_card="" ssm_resolve_rc=0 ssm_label="SSM4567"
+    local nau_card="" nau_resolve_rc=0 dmic_card="" dmic_resolve_rc=0
+    local real_user="" ctl="" store_err=""
+    local -a ssm_switch_ctls=(
+        "Left Speaker Switch"
+        "Right Speaker Switch"
+        "Left Amplifier Boost Switch"
+        "Right Amplifier Boost Switch"
+    )
+    FIX_MIXERS_SSM_PRESENT=0
+    FIX_MIXERS_SSM_SAFE=0
+    FIX_MIXERS_SSM_CARD=""
+
     log_info "Unmuting & setting ALSA mixers (using ALSA IDs) ..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "amixer -cSSM4567 cset name='DSP Volume' 1500000000 / name='Left Master Playback Volume' 191"
-        log_dryrun "amixer -cNAU8825 cset name='Headphone Volume' 63,63"
+        ssm_card="$(avs_resolve_card_id ssm4567)" || ssm_resolve_rc=$?
+        case "$ssm_resolve_rc" in
+            0)
+                FIX_MIXERS_SSM_PRESENT=1
+                FIX_MIXERS_SSM_SAFE=1
+                FIX_MIXERS_SSM_CARD="$ssm_card"
+                log_dryrun "amixer -c$ssm_card cset Speaker/Boost switches off (verify off), Master Left/Right 191 (verify <= 191), then DSP Volume / switches on, then sudo alsactl store $ssm_card"
+                ;;
+            1)
+                FIX_MIXERS_SSM_SAFE=1
+                log_dryrun "Card SSM4567 not present; would skip SSM4567 mixer setup"
+                ;;
+            2)
+                log_dryrun "ALSA card table unreadable; real install would fail closed for SSM4567"
+                ;;
+            *)
+                log_dryrun "Card SSM4567 identity ambiguous/inconsistent; real install would fail closed"
+                ;;
+        esac
+        nau_card="$(avs_resolve_card_id nau8825)" || nau_resolve_rc=$?
+        if [ "$nau_resolve_rc" -eq 0 ]; then
+            log_dryrun "amixer -c$nau_card cset name='Headphone Volume' 63,63 && sudo alsactl store $nau_card"
+        fi
+        dmic_card="$(avs_resolve_card_id dmic)" || dmic_resolve_rc=$?
+        if [ "$dmic_resolve_rc" -eq 0 ]; then
+            log_dryrun "amixer -c$dmic_card cset name='DMIC Volume' 1500000000 && sudo alsactl store $dmic_card"
+        fi
         return 0
     fi
-    # SSM4567 - speakers (use name= syntax; sset fallback for locale)
-    # Note: DSP Volume range is 0..2147483647 (need large value, 120 would be mute)
-    if amixer -cSSM4567 info > /dev/null 2>&1; then
-        sudo -u "$(get_real_user)" amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || amixer -cSSM4567 sset 'DSP' 80% 2> /dev/null || mixer_rc=1
-        if amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null | grep -q "values=0"; then
-            amixer -cSSM4567 cset name='DSP Volume' 2147483647 2> /dev/null || mixer_rc=1
-        fi
-        amixer -cSSM4567 cset name='Left Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Left Master' 80% 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Right Master Playback Volume' 191 2> /dev/null || amixer -cSSM4567 sset 'Right Master' 80% 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Left Speaker Switch' on 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Right Speaker Switch' on 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Left Amplifier Boost Switch' on 2> /dev/null || mixer_rc=1
-        amixer -cSSM4567 cset name='Right Amplifier Boost Switch' on 2> /dev/null || mixer_rc=1
-        if [ "$mixer_rc" = 0 ]; then log_success "  SSM4567 mixer unmuted"; fi
+    if command -v amixer > /dev/null 2>&1; then
+        has_amixer=1
     fi
+
+    # SSM4567 - speakers: resolve by exact driver name, defensively mute and
+    # verify all 4 Speaker/Boost switches off FIRST, then set and read back
+    # Left/Right Master Playback Volume <= 191 (0 dB) before touching DSP
+    # Volume or enabling switches. Card-scoped `alsactl store` runs ONLY
+    # when all SSM4567 steps succeed.
+    # Note: DSP Volume range is 0..2147483647 (need large value, 120 would be mute).
+    ssm_card="$(avs_resolve_card_id ssm4567)" || ssm_resolve_rc=$?
+    case "$ssm_resolve_rc" in
+        1)
+            log_info "  Card SSM4567 not present"
+            FIX_MIXERS_SSM_PRESENT=0
+            FIX_MIXERS_SSM_SAFE=1
+            ;;
+        2)
+            FIX_MIXERS_SSM_PRESENT=1
+            FIX_MIXERS_SSM_SAFE=0
+            ssm_rc=1
+            log_warn "  Cannot read ALSA card table to identify SSM4567; skipping SSM4567 mixer changes and alsactl store"
+            ;;
+        3)
+            FIX_MIXERS_SSM_PRESENT=1
+            FIX_MIXERS_SSM_SAFE=0
+            ssm_rc=1
+            log_warn "  Card SSM4567 identity is ambiguous or inconsistent; skipping SSM4567 mixer changes and alsactl store"
+            ;;
+        0)
+            FIX_MIXERS_SSM_PRESENT=1
+            FIX_MIXERS_SSM_CARD="$ssm_card"
+            ssm_label="$(avs_ssm4567_label "$ssm_card")"
+            if [ "$has_amixer" != "1" ]; then
+                ssm_rc=1
+                log_warn "  amixer unavailable while $ssm_label is present; cannot mute or verify Master Playback Volume <= 191"
+            elif ! LC_ALL=C amixer -c"$ssm_card" info > /dev/null 2>&1; then
+                ssm_rc=1
+                log_warn "  $ssm_label present in ALSA card table while 'amixer -c$ssm_card info' failed; cannot mute or verify Master Playback Volume <= 191"
+            elif [ "$ssm_init_failed" = "1" ]; then
+                ssm_rc=1
+                if ssm4567_mute_and_verify "$ssm_card"; then
+                    log_warn "  alsactl init failed for $ssm_label; all 4 Speaker/Boost switches confirmed off (DSP Volume, enable switches, and alsactl store skipped)"
+                else
+                    log_warn "  alsactl init failed for $ssm_label; attempted defensive mute, but could NOT verify all 4 Speaker/Boost switches are off — speaker output may still be enabled (DSP Volume, enable switches, and alsactl store skipped)"
+                fi
+            else
+                if ssm4567_mute_and_verify "$ssm_card"; then
+                    pre_mute_ok=1
+                else
+                    log_warn "  Could not confirm $ssm_label Speaker/Boost switches are off before adjusting Master; attempting to lower Master to 191 without enabling DSP or switches"
+                fi
+                LC_ALL=C amixer -c"$ssm_card" cset name='Left Master Playback Volume' 191 2> /dev/null || left_ok=0
+                LC_ALL=C amixer -c"$ssm_card" cset name='Right Master Playback Volume' 191 2> /dev/null || right_ok=0
+                live_left="$(ssm4567_master_live_value Left "$ssm_card")" || live_left_rc=$?
+                live_right="$(ssm4567_master_live_value Right "$ssm_card")" || live_right_rc=$?
+                if [ "$left_ok" != "1" ] || [ "$right_ok" != "1" ]; then
+                    ssm_reason="failed to set Left/Right Master Playback Volume to 191 (left_ok=$left_ok, right_ok=$right_ok)"
+                elif [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
+                    ssm_reason="failed to read back Left/Right Master Playback Volume (rc Left=$live_left_rc, Right=$live_right_rc)"
+                elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
+                    ssm_reason="readback Left/Right Master Playback Volume is not a canonical integer"
+                elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then
+                    ssm_reason="readback Master Playback Volume exceeds 191 (Left=$live_left, Right=$live_right)"
+                else
+                    master_ok=1
+                fi
+                if [ "$pre_mute_ok" = "1" ] && [ "$master_ok" = "1" ]; then
+                    real_user="$(get_real_user 2> /dev/null || true)"
+                    if { [ -n "$real_user" ] && sudo -u "$real_user" env LC_ALL=C amixer -c"$ssm_card" cset name='DSP Volume' 1500000000 2> /dev/null; } \
+                        || LC_ALL=C amixer -c"$ssm_card" cset name='DSP Volume' 1500000000 2> /dev/null \
+                        || LC_ALL=C amixer -c"$ssm_card" sset 'DSP' 80% 2> /dev/null; then
+                        dsp_rc=0
+                        dsp_out="$(LC_ALL=C amixer -c"$ssm_card" cget name='DSP Volume' 2> /dev/null)" || dsp_rc=$?
+                        if [ "$dsp_rc" -ne 0 ] || [ -z "$dsp_out" ]; then
+                            log_warn "  Could not read back DSP Volume on $ssm_label (rc=$dsp_rc)"
+                            dsp_ok=0
+                        else
+                            dsp_parse_rc=0
+                            ssm4567_dsp_parse_values "$dsp_out" || dsp_parse_rc=$?
+                            case "$dsp_parse_rc" in
+                                0) ;;
+                                1)
+                                    if ! LC_ALL=C amixer -c"$ssm_card" cset name='DSP Volume' 2147483647 2> /dev/null; then
+                                        log_warn "  Failed to raise muted DSP Volume on $ssm_label to 2147483647"
+                                        dsp_ok=0
+                                    else
+                                        dsp_fb_rc=0
+                                        dsp_fb_out="$(LC_ALL=C amixer -c"$ssm_card" cget name='DSP Volume' 2> /dev/null)" || dsp_fb_rc=$?
+                                        if [ "$dsp_fb_rc" -ne 0 ] || [ -z "$dsp_fb_out" ]; then
+                                            log_warn "  DSP Volume on $ssm_label unreadable after fallback to 2147483647 (rc=$dsp_fb_rc)"
+                                            dsp_ok=0
+                                        else
+                                            dsp_fb_parse_rc=0
+                                            ssm4567_dsp_parse_values "$dsp_fb_out" || dsp_fb_parse_rc=$?
+                                            if [ "$dsp_fb_parse_rc" -ne 0 ]; then
+                                                log_warn "  DSP Volume on $ssm_label still muted or malformed after fallback to 2147483647 (parse_rc=$dsp_fb_parse_rc)"
+                                                dsp_ok=0
+                                            fi
+                                        fi
+                                    fi
+                                    ;;
+                                *)
+                                    log_warn "  DSP Volume readback on $ssm_label is malformed or missing values (parse_rc=$dsp_parse_rc)"
+                                    dsp_ok=0
+                                    ;;
+                            esac
+                        fi
+                    else
+                        log_warn "  Failed to set DSP Volume on $ssm_label"
+                        dsp_ok=0
+                    fi
+                    if [ "$dsp_ok" = "1" ]; then
+                        for ctl in "${ssm_switch_ctls[@]}"; do
+                            if ! LC_ALL=C amixer -c"$ssm_card" cset name="$ctl" on 2> /dev/null; then
+                                log_warn "  Failed to enable $ctl on $ssm_label"
+                                ssm_rc=1
+                            fi
+                        done
+                        if [ "$ssm_rc" = "0" ]; then
+                            if ! store_err="$(sudo alsactl store "$ssm_card" 2>&1)"; then
+                                store_err="${store_err%%$'\n'*}"
+                                log_warn "  Failed to store ALSA state for $ssm_label: ${store_err:-unknown error}"
+                                ssm_rc=1
+                            else
+                                # Only mark safe once persisted: a failed store leaves
+                                # install incomplete (partial=1), so step 4 will not
+                                # restart PipeWire/WirePlumber or pin on unpersisted state.
+                                FIX_MIXERS_SSM_SAFE=1
+                                if [ "$live_left" = "0" ] && [ "$live_right" = "0" ]; then
+                                    log_info "  $ssm_label mixer configured (Master Playback Volume is 0 / muted)"
+                                elif [ "$live_left" = "0" ] || [ "$live_right" = "0" ]; then
+                                    log_info "  $ssm_label mixer configured (Master Playback Volume Left=$live_left, Right=$live_right)"
+                                else
+                                    log_success "  $ssm_label mixer unmuted"
+                                fi
+                            fi
+                        elif ssm4567_mute_and_verify "$ssm_card"; then
+                            log_warn "  Skipping 'alsactl store $ssm_card' because enabling Speaker/Boost switches failed on $ssm_label; all 4 Speaker/Boost switches confirmed back off"
+                        else
+                            log_warn "  Skipping 'alsactl store $ssm_card' because enabling Speaker/Boost switches failed on $ssm_label; attempted defensive mute, but could NOT verify all 4 Speaker/Boost switches are back off — speaker output may remain partially enabled"
+                        fi
+                    else
+                        ssm_rc=1
+                        log_warn "  $ssm_label DSP Volume failed; all 4 Speaker/Boost switches were left off (confirmed before Master adjustment) and alsactl store was skipped"
+                    fi
+                else
+                    ssm_rc=1
+                    if [ "$pre_mute_ok" != "1" ]; then
+                        if [ "$master_ok" = "1" ]; then
+                            ssm_reason="could not confirm Speaker/Boost switches were off before lowering Master (Master read back <= 191: Left=$live_left, Right=$live_right)"
+                        else
+                            ssm_reason="could not confirm Speaker/Boost switches were off before lowering Master, and $ssm_reason"
+                        fi
+                    fi
+                    if [ "$master_ok" != "1" ]; then
+                        if ssm4567_mute_and_verify "$ssm_card"; then
+                            post_mute_ok=1
+                        fi
+                    fi
+                    if [ "$post_mute_ok" = "1" ]; then
+                        log_warn "  $ssm_label DSP Volume and Speaker/Boost switches not enabled (all 4 Speaker/Boost switches confirmed off): $ssm_reason"
+                    else
+                        log_warn "  $ssm_label DSP Volume and Speaker/Boost switches not enabled; attempted defensive mute, but could NOT verify all 4 Speaker/Boost switches are off — speaker output may still be enabled: $ssm_reason"
+                    fi
+                fi
+            fi
+            ;;
+    esac
+
     # NAU8825 - headphones
-    if amixer -cNAU8825 info > /dev/null 2>&1; then
-        amixer -cNAU8825 cset name='Headphone Volume' 63,63 2> /dev/null || amixer -cNAU8825 sset 'Headphone' 100% 2> /dev/null || mixer_rc=1
-        amixer -cNAU8825 cset name='Mic Volume' 255 2> /dev/null || amixer -cNAU8825 sset 'Mic' 100% 2> /dev/null || mixer_rc=1
-        if [ "$mixer_rc" = 0 ]; then log_success "  NAU8825 mixer set"; fi
-    fi
+    nau_card="$(avs_resolve_card_id nau8825)" || nau_resolve_rc=$?
+    case "$nau_resolve_rc" in
+        1) ;;
+        2)
+            log_warn "  Cannot read ALSA card table to identify NAU8825; skipping NAU8825 mixer setup and alsactl store"
+            nau_rc=1
+            ;;
+        3)
+            log_warn "  Card NAU8825 identity is ambiguous or inconsistent; skipping NAU8825 mixer setup and alsactl store"
+            nau_rc=1
+            ;;
+        0)
+            if [ "$has_amixer" != "1" ]; then
+                log_warn "  amixer unavailable while NAU8825 ($nau_card) is present; skipping NAU8825 mixer setup"
+                nau_rc=1
+            elif ! LC_ALL=C amixer -c"$nau_card" info > /dev/null 2>&1; then
+                log_warn "  NAU8825 ($nau_card) present while 'amixer -c$nau_card info' failed; skipping NAU8825 mixer setup"
+                nau_rc=1
+            else
+                if ! { LC_ALL=C amixer -c"$nau_card" cset name='Headphone Volume' 63,63 2> /dev/null || LC_ALL=C amixer -c"$nau_card" sset 'Headphone' 100% 2> /dev/null; }; then
+                    log_warn "  Failed to set Headphone Volume on $nau_card"
+                    nau_rc=1
+                fi
+                if ! { LC_ALL=C amixer -c"$nau_card" cset name='Mic Volume' 255 2> /dev/null || LC_ALL=C amixer -c"$nau_card" sset 'Mic' 100% 2> /dev/null; }; then
+                    log_warn "  Failed to set Mic Volume on $nau_card"
+                    nau_rc=1
+                fi
+                if [ "$nau_rc" = "0" ]; then
+                    if store_err="$(sudo alsactl store "$nau_card" 2>&1)"; then
+                        log_success "  NAU8825 mixer set"
+                    else
+                        store_err="${store_err%%$'\n'*}"
+                        log_warn "  Failed to store ALSA state for $nau_card: ${store_err:-unknown error}"
+                        nau_rc=1
+                    fi
+                fi
+            fi
+            ;;
+    esac
+
     # DMIC (range 0..2147483647, needs large value)
-    if amixer -cDMIC info > /dev/null 2>&1; then
-        amixer -cDMIC cset name='DMIC Volume' 1500000000 2> /dev/null || amixer -cDMIC sset 'DMIC' 80% 2> /dev/null || amixer -cDMIC cset name='DMIC Volume' 2147483647 2> /dev/null || mixer_rc=1
-        if [ "$mixer_rc" = 0 ]; then log_success "  DMIC mixer set"; fi
+    dmic_card="$(avs_resolve_card_id dmic)" || dmic_resolve_rc=$?
+    case "$dmic_resolve_rc" in
+        1) ;;
+        2)
+            log_warn "  Cannot read ALSA card table to identify DMIC; skipping DMIC mixer setup and alsactl store"
+            dmic_rc=1
+            ;;
+        3)
+            log_warn "  Card DMIC identity is ambiguous or inconsistent; skipping DMIC mixer setup and alsactl store"
+            dmic_rc=1
+            ;;
+        0)
+            if [ "$has_amixer" != "1" ]; then
+                log_warn "  amixer unavailable while DMIC ($dmic_card) is present; skipping DMIC mixer setup"
+                dmic_rc=1
+            elif ! LC_ALL=C amixer -c"$dmic_card" info > /dev/null 2>&1; then
+                log_warn "  DMIC ($dmic_card) present while 'amixer -c$dmic_card info' failed; skipping DMIC mixer setup"
+                dmic_rc=1
+            else
+                if ! { LC_ALL=C amixer -c"$dmic_card" cset name='DMIC Volume' 1500000000 2> /dev/null || LC_ALL=C amixer -c"$dmic_card" sset 'DMIC' 80% 2> /dev/null || LC_ALL=C amixer -c"$dmic_card" cset name='DMIC Volume' 2147483647 2> /dev/null; }; then
+                    log_warn "  Failed to set DMIC Volume on $dmic_card"
+                    dmic_rc=1
+                fi
+                if [ "$dmic_rc" = "0" ]; then
+                    if store_err="$(sudo alsactl store "$dmic_card" 2>&1)"; then
+                        log_success "  DMIC mixer set"
+                    else
+                        store_err="${store_err%%$'\n'*}"
+                        log_warn "  Failed to store ALSA state for $dmic_card: ${store_err:-unknown error}"
+                        dmic_rc=1
+                    fi
+                fi
+            fi
+            ;;
+    esac
+
+    if [ "$ssm_rc" != "0" ] || [ "$nau_rc" != "0" ] || [ "$dmic_rc" != "0" ]; then
+        mixer_rc=1
     fi
-    sudo alsactl store 2> /dev/null || mixer_rc=1
     return "$mixer_rc"
 }
 
@@ -3888,6 +6352,11 @@ install_audio() {
         wpctl_log_sidecar_retained_for_rollback
         return 1
     fi
+    if ! fix_ucm_ssm4567_bootsequence; then
+        log_error "SSM4567 BootSequence Master Playback Volume is not usable (steps already applied: pre-step snapshots [asound.state/live mixer snapshot, wpctl sidecar], UCM fallback symlinks, PCM index fixes, recorded backups); run --uninstall to roll back (if the stock alsa-ucm-conf file was missing or malformed, reinstall alsa-ucm-conf after rolling back), then retry (or run --check)."
+        wpctl_log_sidecar_retained_for_rollback
+        return 1
+    fi
 
     log_step 2 5 "Deploying WirePlumber configs..."
     if ! deploy_wireplumber; then
@@ -3899,12 +6368,59 @@ install_audio() {
     log_step 3 5 "Initializing ALSA controls..."
     # asound.state was snapshotted before any mutation (top of this
     # function), so uninstall can restore the pre-install mixer state.
+    local ssm_init_failed=0 init_role="" init_card="" init_rc=0
+    FIX_MIXERS_SSM_PRESENT=0
+    FIX_MIXERS_SSM_SAFE=0
+    FIX_MIXERS_SSM_CARD=""
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "sudo alsactl init"
+        for init_role in ssm4567 nau8825 dmic hdmi; do
+            init_card=""
+            init_rc=0
+            init_card="$(avs_resolve_card_id "$init_role")" || init_rc=$?
+            case "$init_rc" in
+                0) log_dryrun "sudo alsactl init $init_card" ;;
+                1) log_dryrun "Card for role $init_role not present (skipping alsactl init)" ;;
+                2) log_dryrun "ALSA card table unreadable for role $init_role (real install would fail closed)" ;;
+                *) log_dryrun "Card identity ambiguous/inconsistent for role $init_role (real install would fail closed)" ;;
+            esac
+        done
+        fix_mixers 0 || true
     else
-        sudo alsactl init 2>&1 | sed -n '1,20p'
-        if [ "${PIPESTATUS[0]}" != 0 ]; then partial=1; fi
-        fix_mixers || partial=1
+        for init_role in ssm4567 nau8825 dmic hdmi; do
+            init_card=""
+            init_rc=0
+            init_card="$(avs_resolve_card_id "$init_role")" || init_rc=$?
+            case "$init_rc" in
+                0)
+                    sudo alsactl init "$init_card" 2>&1 | sed -n '1,20p'
+                    if [ "${PIPESTATUS[0]}" != 0 ]; then
+                        log_warn "alsactl init failed for card $init_card ($init_role)."
+                        partial=1
+                        if [ "$init_role" = "ssm4567" ]; then
+                            ssm_init_failed=1
+                        fi
+                    fi
+                    ;;
+                1)
+                    log_info "Card for role $init_role not present; skipping alsactl init."
+                    ;;
+                2)
+                    log_warn "Cannot read ALSA card table to identify role $init_role; skipping alsactl init."
+                    partial=1
+                    if [ "$init_role" = "ssm4567" ]; then
+                        ssm_init_failed=1
+                    fi
+                    ;;
+                *)
+                    log_warn "Ambiguous or inconsistent ALSA card identity for role $init_role; skipping alsactl init."
+                    partial=1
+                    if [ "$init_role" = "ssm4567" ]; then
+                        ssm_init_failed=1
+                    fi
+                    ;;
+            esac
+        done
+        fix_mixers "$ssm_init_failed" || partial=1
     fi
 
     log_step 4 5 "Restarting PipeWire & WirePlumber..."
@@ -3914,6 +6430,10 @@ install_audio() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would pin SSM4567 sink if found (the configured-default capture is previewed at the top of install)"
         log_dryrun "Restart PipeWire & WirePlumber for user $real_user (UID: $real_uid)"
+    elif [ "$ssm_init_failed" = "1" ] || [ "$FIX_MIXERS_SSM_SAFE" != "1" ]; then
+        partial=1
+        log_warn "Skipping PipeWire/WirePlumber restart and default-sink pin because SSM4567 ALSA initialization or mixer safety verification failed (Master Playback Volume <= 191 not confirmed)."
+        wpctl_discard_just_created_sidecar "SSM4567 mixer safety unverified"
     else
         # ONE strict restart helper (shared with uninstall): explicit
         # users resolve their uid via id -u and require
@@ -3925,17 +6445,10 @@ install_audio() {
                 restarted=1
                 ;;
             1)
-                # Restart was attempted and failed. Warn (previously
-                # the explicit-user branch silently swallowed this).
-                # Pre-existing observable behavior preserved: for an
-                # explicit user restarted was forced to 1 even on
-                # failure (the old `|| true` branch), so the
-                # poll/snapshot/pin below still run best-effort; only
-                # the empty-user fallback keeps its honest 0.
-                log_warn "Could not restart PipeWire/WirePlumber for ${real_user:-the current session}; the audio session may stay down until next login."
-                if [ -n "$real_user" ]; then
-                    restarted=1
-                fi
+                partial=1
+                restarted=0
+                log_warn "Could not restart PipeWire/WirePlumber for ${real_user:-the current session}; skipping default-sink pin (the audio session may stay down until next login)."
+                wpctl_discard_just_created_sidecar "PipeWire/WirePlumber restart failed"
                 ;;
             *)
                 log_warn "No usable PipeWire session for user $real_user (uid unresolved or no /run/user/<uid>); skipping the restart and default-sink pin this run."
@@ -3974,9 +6487,27 @@ install_audio() {
                 # (wpctl_pin_allowed): pinning blind would
                 # irreversibly replace the previous configured
                 # policy with nothing to restore from.
-                local expected_sink
+                local expected_sink pin_safe=1 pin_reason="" pin_left="" pin_right="" pin_left_rc=0 pin_right_rc=0
                 expected_sink="$(wpctl_sink_entries "$wp_names" | awk -F '\t' -v id="$ssm_sink" '$1 == id {print $2}')"
-                if [ "$wpctl_pin_allowed" != "1" ]; then
+                if [ "$FIX_MIXERS_SSM_PRESENT" = "1" ]; then
+                    pin_left="$(ssm4567_master_live_value Left "$FIX_MIXERS_SSM_CARD")" || pin_left_rc=$?
+                    pin_right="$(ssm4567_master_live_value Right "$FIX_MIXERS_SSM_CARD")" || pin_right_rc=$?
+                    if [ "$pin_left_rc" -ne 0 ] || [ "$pin_right_rc" -ne 0 ]; then
+                        pin_safe=0
+                        pin_reason="rc Left=$pin_left_rc, Right=$pin_right_rc"
+                    elif ! ssm4567_is_canonical_uint "$pin_left" || ! ssm4567_is_canonical_uint "$pin_right"; then
+                        pin_safe=0
+                        pin_reason="non-canonical integer"
+                    elif [ "${#pin_left}" -gt 9 ] || [ "${#pin_right}" -gt 9 ] || [ "$pin_left" -gt 191 ] || [ "$pin_right" -gt 191 ]; then
+                        pin_safe=0
+                        pin_reason="Left=$pin_left, Right=$pin_right"
+                    fi
+                fi
+                if [ "$pin_safe" != "1" ]; then
+                    partial=1
+                    log_warn "SSM4567 live Master Playback Volume is no longer verified <= 191 after PipeWire/WirePlumber restart ($pin_reason); refusing to pin default sink."
+                    wpctl_discard_just_created_sidecar "post-restart Master safety check failed"
+                elif [ "$wpctl_pin_allowed" != "1" ]; then
                     log_warn "Could not capture the previous configured default; SSM4567 will NOT be pinned."
                 elif [ -z "$expected_sink" ]; then
                     log_warn "Cannot identify the SSM4567 node. Leaving the default unchanged."
@@ -4009,21 +6540,45 @@ install_audio() {
                 log_info "SSM4567 sink not found, leaving default unchanged."
                 wpctl_discard_just_created_sidecar "SSM4567 sink not found"
             fi
-            if [ "$restart_rc" = "1" ]; then
-                log_warn "PipeWire/WirePlumber restart may have failed; polling existing session."
-            else
-                log_success "PipeWire & WirePlumber restarted."
-            fi
-        else
+            log_success "PipeWire & WirePlumber restarted."
+        elif [ "$restart_rc" != "1" ]; then
             log_info "No active user session; changes will take effect after next login/reboot."
             wpctl_discard_just_created_sidecar "restart refused or unavailable"
         fi
     fi
 
     log_step 5 5 "Verifying..."
+    local playback_safe=1
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        if LC_ALL=C aplay -l 2> /dev/null | grep -q "SSM4567"; then
-            log_success "ALSA card 'SSM4567' present."
+        local step5_card="" step5_resolve_rc=0 step5_label="SSM4567"
+        local aplay_out="" aplay_line="" ssm_aplay_found=0 ssm_pcm_idx="0"
+        step5_card="$(avs_resolve_card_id ssm4567)" || step5_resolve_rc=$?
+        if [ "$step5_resolve_rc" -eq 0 ]; then
+            step5_label="$(avs_ssm4567_label "$step5_card")"
+            if command -v aplay > /dev/null 2>&1; then
+                aplay_out="$(LC_ALL=C aplay -l 2> /dev/null || true)"
+                if ssm_pcm_idx="$(
+                    LC_ALL=C
+                    while IFS= read -r aplay_line; do
+                        if [[ "$aplay_line" =~ ^card[[:space:]]+[0-9]+:[[:space:]]*([^[:space:]]+)[[:space:]]*\[ ]]; then
+                            if [ "${BASH_REMATCH[1]}" = "$step5_card" ]; then
+                                if [[ "$aplay_line" =~ ,[[:space:]]*device[[:space:]]+([0-9]+): ]]; then
+                                    printf '%s\n' "${BASH_REMATCH[1]}"
+                                else
+                                    printf '%s\n' "0"
+                                fi
+                                exit 0
+                            fi
+                        fi
+                    done <<< "$aplay_out"
+                    exit 1
+                )"; then
+                    ssm_aplay_found=1
+                    log_success "ALSA card '$step5_card' present."
+                else
+                    ssm_pcm_idx=""
+                fi
+            fi
         fi
         # NOTE: when run via sudo, bare `wpctl status` sees root's (empty)
         # session; wpctl_as_real_user queries the real user's session.
@@ -4044,17 +6599,87 @@ install_audio() {
         if [ -n "$default_sink" ]; then
             log_info "Default sink: $default_sink"
         fi
-        log_info "Test: speaker-test -D plughw:SSM4567,0 -c2 -l1  (or pw-play /usr/share/sounds/alsa/Front_Left.wav)"
+        # Always perform live Master readback (even when partial != 0) so the
+        # user sees actual speaker safety state.
+        local live_left="" live_right="" live_left_rc=0 live_right_rc=0 playback_reason="" muted_sides=""
+        case "$step5_resolve_rc" in
+            0)
+                if ! command -v amixer > /dev/null 2>&1; then
+                    playback_safe=0
+                    playback_reason="amixer unavailable while $step5_label is present"
+                    partial=1
+                else
+                    live_left="$(ssm4567_master_live_value Left "$step5_card")" || live_left_rc=$?
+                    live_right="$(ssm4567_master_live_value Right "$step5_card")" || live_right_rc=$?
+                    if [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
+                        playback_safe=0
+                        playback_reason="could not confirm live Left/Right Master Playback Volume on $step5_label (rc Left=$live_left_rc, Right=$live_right_rc)"
+                        partial=1
+                    elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
+                        playback_safe=0
+                        playback_reason="live Left/Right Master Playback Volume on $step5_label is not a canonical integer"
+                        partial=1
+                    elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then
+                        playback_safe=0
+                        playback_reason="live Master Playback Volume on $step5_label exceeds 191 (Left=$live_left, Right=$live_right)"
+                        partial=1
+                    fi
+                fi
+                ;;
+            1)
+                playback_safe=0
+                playback_reason="card SSM4567 is absent"
+                ;;
+            2)
+                playback_safe=0
+                playback_reason="cannot read ALSA card table to identify SSM4567"
+                partial=1
+                ;;
+            *)
+                playback_safe=0
+                playback_reason="card SSM4567 identity is ambiguous or inconsistent"
+                partial=1
+                ;;
+        esac
+        if [ "$step5_resolve_rc" -eq 1 ]; then
+            log_info "Playback test skipped: card SSM4567 is absent."
+        elif [ "$playback_safe" = "1" ]; then
+            if [ "$live_left" -eq 0 ] && [ "$live_right" -eq 0 ]; then
+                muted_sides="Left/Right"
+            elif [ "$live_left" -eq 0 ]; then
+                muted_sides="Left"
+            elif [ "$live_right" -eq 0 ]; then
+                muted_sides="Right"
+            fi
+            if [ -n "$muted_sides" ]; then
+                log_info "Note: $step5_label $muted_sides Master Playback Volume is 0 (muted)."
+            fi
+            if [ "$partial" = "0" ]; then
+                if [ "$ssm_aplay_found" = "1" ]; then
+                    log_info "Test: speaker-test -D plughw:${step5_card},${ssm_pcm_idx} -c2 -l1  (or pw-play /usr/share/sounds/alsa/Front_Left.wav)"
+                else
+                    log_info "No matching 'aplay -l' playback device found for $step5_label; verify playback device before running speaker-test (or try pw-play /usr/share/sounds/alsa/Front_Left.wav)"
+                fi
+            else
+                log_warn "Playback test recommendation withheld: install is incomplete (live $step5_label Master Playback Volume verified Left=$live_left, Right=$live_right <= 191)."
+            fi
+        else
+            log_warn "Playback test recommendation withheld: $playback_reason — verify SSM4567 Master Playback Volume is <= 191 before testing speakers."
+        fi
     fi
 
     if [ "${DRY_RUN:-0}" != "1" ] && [ "$pin_done" != "1" ]; then
         log_warn "$(wpctl_pin_skipped_banner_text final "$real_user")"
     fi
     if [ "$partial" != 0 ]; then
-        log_warn "Audio installation incomplete. Check ALSA mixer settings and WirePlumber policy."
+        log_warn "Audio installation incomplete or speaker safety unverified. Check ALSA mixer settings and WirePlumber policy."
         return 1
     fi
-    log_success "AVS audio configuration complete! 🔊"
+    if [ "${DRY_RUN:-0}" = "1" ] || [ "$playback_safe" = "1" ]; then
+        log_success "AVS audio configuration complete! 🔊"
+    else
+        log_info "AVS audio configuration finished without speaker verification (card SSM4567 absent)."
+    fi
 }
 
 # Hold a private advisory lock in the trusted backup directory for the CLI

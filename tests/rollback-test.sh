@@ -4320,6 +4320,7 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo root; }
         get_real_user_uid() { echo 0; }
@@ -4358,6 +4359,7 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo root; }
         get_real_user_uid() { echo 0; }
@@ -4412,6 +4414,7 @@ EOF
             check_avs_firmware_local() { return 0; }
             fix_ucm_fallbacks() { return 0; }
             fix_ucm_pcm_index() { return 0; }
+            fix_ucm_ssm4567_bootsequence() { return 0; }
             fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
             get_real_user() { echo testuser; }
             get_real_user_uid() { echo 1000; }
@@ -4435,6 +4438,7 @@ EOF
         if grep -q "^systemctl" "$sandbox/calls.log" 2> /dev/null; then fail "$mode: services must not restart"; else ok; fi
         if grep -q "AVS audio configuration complete" "$sandbox/out.txt"; then fail "$mode: no completion message"; else ok; fi
     done
+    unset STUB_FAIL_INSTALL
 
     # success control (non-root): legacy configs are backed up and removed
     make_sandbox sandbox
@@ -4442,16 +4446,21 @@ EOF
         "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d"
     install_sudo_shim "$sandbox"
     ln -s /bin/true "$sandbox/stub/alsactl"
+    printf '#!/usr/bin/env bash\nexit 1\n' > "$sandbox/stub/amixer"
+    chmod +x "$sandbox/stub/amixer"
     printf '#!/usr/bin/env bash\nprintf "systemctl %%s\\n" "$*" >> "${STUB_CALL_LOG:-/dev/null}"\nexit 0\n' > "$sandbox/stub/systemctl"
     chmod +x "$sandbox/stub/systemctl"
     echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
     echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
     echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    : > "$sandbox/asound-cards-empty"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         export PATH="$2/stub:$PATH"
         repo="$1"
         sb="$2"
         export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
+        unset CROS_ASOUND_SYSFS_DIR
+        export CROS_ASOUND_CARDS_FILE="$sb/asound-cards-empty"
         set --
         source "$repo/audio/install-audio.sh"
         syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
@@ -4461,7 +4470,13 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
-        fix_mixers() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
+        fix_mixers() {
+            FIX_MIXERS_SSM_PRESENT=0
+            FIX_MIXERS_SSM_SAFE=1
+            FIX_MIXERS_SSM_CARD=""
+            return 0
+        }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
         CROS_RUNTIME_DIR_BASE="$sb/run"
@@ -4505,6 +4520,7 @@ EOF
         check_avs_firmware_local() { return 0; }
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
         fix_mixers() { echo MIXERS-CALLED > "$sb/mixers.marker"; }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }

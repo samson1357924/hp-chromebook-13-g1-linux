@@ -77,7 +77,7 @@ bash setup.sh --uninstall
 
 Removes: (list order is not execution order)
 
-1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest). See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
+1. Audio AVS configs (`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`, `50-disable-suspend.conf` and `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlinks; PCM index fixes are rolled back via manifest, as is the SSM4567 BootSequence `255` -> `191` patch in the top-level `/usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf`). See [Audio Rollback](#audio-rollback) for mixer state, legacy overrides and configured defaults.
 2. Keyboard `hwdb` `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb` (after
    rollback, `systemd-hwdb update` and a udev trigger regenerate the hwdb
    database)
@@ -134,11 +134,40 @@ Removes: (list order is not execution order)
    Rollback restores only the manifest-recorded file backups. A non-force
    reinstall keeps the recorded backup, so rollback restores the version
    recorded when that target was first tracked. **Exception:** before
-   re-patching a changed file (e.g. audio UCM/PCM files or symlink targets
+   re-patching a changed file (e.g. audio UCM/PCM files — including the
+   SSM4567 top-level BootSequence conf — or symlink targets
    after an `alsa-ucm-conf` or other package upgrade, or a package-/user-
    replaced file) the installer refreshes that backup (force-refresh), so
    rollback then restores the refreshed, newer package version rather than
-   the first-install original; for a shared file, the last owner restores
+   the first-install original. For the SSM4567 BootSequence conf, this
+   also applies when an external update ships native-`191` content —
+   including byte-identical upgrades detected via `bootsequence_pkg_id`
+   manifest provenance — and you re-run `--install`. The per-file
+   tri-state shipped-content check
+   (`ssm4567_bootsequence_pkg_matches_shipped`: `dpkg md5sums`/`rpm -Vf`/
+   `pacman -Qkk`) runs for both pre-provenance legacy manifest records
+   lacking `bootsequence_pkg_id` and package version transitions
+   (`rec_pkg != cur_pkg`), so a version-only bump or kept-old conffile
+   will not overwrite the existing backup baseline; an `expected_fp`
+   fingerprint guard aborts without refreshing or stamping provenance if
+   the file changes between content verification and the baseline refresh
+   or provenance stamp, and `force=1` clears `bootsequence_pkg_id`
+   atomically. If shipped content mismatches or is indeterminate on
+   `rec_pkg != cur_pkg`, is indeterminate on a pre-provenance record, or
+   if current package ownership is unowned (`cur_pkg_rc=1`) or
+   indeterminate (`cur_pkg_rc=2`) on either tracked or pre-provenance
+   records, the installer logs distinct warnings, keeps the existing
+   backup baseline and provenance unchanged, and advises **do NOT run
+   `--uninstall` directly** until you verify file origin / package
+   integrity or reinstall `alsa-ucm-conf` (pre-provenance `cur_pkg_rc=0`
+   with `ship_rc=1` silently records `bootsequence_pkg_id = cur_pkg`).
+   Manual/non-packaged byte-identical copies cannot be distinguished,
+   running `--uninstall` without re-running `--install` first still
+   restores the previously recorded baseline, and an unchanged
+   installer-patched file at the same package version is a no-op keeping
+   the original `255` backup; atomic replacement via `mv -fT` does not
+   preserve xattrs, ACLs, or hardlinks. For a shared file, the last
+   owner restores
    that recorded/refreshed baseline. Rollback covers only the recorded
    targets and recorded service states; successful service-state records are
    consumed, while a failed `systemctl` action keeps that service record for
@@ -640,7 +669,9 @@ install changes (and that uninstall therefore has to restore) is:
 
 Uninstall restores, for the records tracked in the manifest:
 
-* the system WirePlumber/UCM configs (files co-owned with other components,
+* the system WirePlumber/UCM configs (including the SSM4567 top-level
+  `Hewlett_Packard-Chell-1.0.conf` BootSequence `255` -> `191` patch,
+  restored from backup; files co-owned with other components,
   e.g. `50-disable-suspend.conf` shared with power, are only released by
   this uninstall and left in place);
 * the invoking (real) user's legacy WirePlumber overrides listed above

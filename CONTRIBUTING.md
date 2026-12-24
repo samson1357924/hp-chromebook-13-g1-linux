@@ -54,18 +54,23 @@ Chell uses **Intel AVS** (`avs_ssm4567` Speakers, `avs_nau8825` Headphones, `avs
 
 #### 3.1 UCM source
 
-* Upstream AVS UCM is in `alsa-ucm-conf` (`Intel/avs/`). This repo **does not mirror** UCM; `audio/install-audio.sh` **patches** distro UCM: creates `conf.d/avs_*/AVS I2S *.conf` fallbacks and rewrites the stale `,1`/`,2` PCM indices to `,0` (kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as device `0` only).
+* Upstream AVS UCM is in `alsa-ucm-conf` (`Intel/avs/`). This repo **does not mirror** UCM; `audio/install-audio.sh` **patches** distro UCM: creates `conf.d/avs_*` fallbacks (incl. `AVS I2S *.conf`, `AVS DMIC.conf`, `AVS HDMI.conf`, and driver/DMI aliases), rewrites the stale `,1`/`,2` PCM indices to `,0` (kernel >= 6.16 exposes SSM4567/NAU8825/DMIC as device `0` only; legacy + stock `,1`/`,2` leaves PCM indices untouched and patches gain, while legacy + `,0` aborts at the PCM step), and patches the SSM4567 BootSequence Left/Right Master `255` -> `191` in the canonical top-level `Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` (never via a `conf.d` symlink; `python3 -I` strict top-level parser, rejects ALSA native `<...>` include directives everywhere outside `#` comments and quoted strings while top-level `Include` blocks remain out of scope, fail-closed on symlink/non-regular/unreadable/empty/binary/malformed files and ALSA dotted/prefixed/nested overrides, any `FixedBootSequence` not followed by `[`, nested `{}`/`[]`, `Include`/`If` in `BootSequence`, prefixed `cset`, and odd-backslash line continuations inside quoted `cset` arguments in top-level `BootSequence`; atomic staging + `mv -fT` [does not preserve xattrs/ACLs/hardlinks] + best-effort directory `fsync` + `dev/ino/size/uid/gid/mode/SHA-256` TOCTOU fingerprint checks incl. `expected_fp` around shipped-content checks; manifest-aware backup with `bootsequence_pkg_id` provenance [`ssm4567_bootsequence_pkg_matches_shipped`: `dpkg md5sums`/`rpm -Vf`/`pacman -Qkk` per-file tri-state shipped-content check for both pre-provenance legacy records lacking `bootsequence_pkg_id` and `rec_pkg != cur_pkg` transitions, atomic clear on `force=1`]). Card IDs resolve by exact driver name (`avs_ssm4567`, etc.) instead of hardcoded `-cSSM4567`. `install_audio()` runs card-scoped `alsactl init <card>` and gates steps 4–5 (PipeWire/WirePlumber restart, default-sink pin, post-restart Master re-verify, and completion banner) on verified safety; `fix_mixers()` pre-mutes and verifies all 4 Speaker/Boost switches `off` before setting/verifying Master `<= 191`, strictly checks `DSP Volume` readback, re-enables switches, runs card-scoped `alsactl store <card>` for SSM4567 only when re-enable succeeds (NAU8825/DMIC store independently), and sets `FIX_MIXERS_SSM_SAFE=1` only after `alsactl store <card>` succeeds or card absence is confirmed. After an `alsa-ucm-conf` update reverts Master to `255`, re-running `--install` force-refreshes the backup baseline before patching; when a newer package ships verified native `191` (incl. byte-identical upgrades detected via `bootsequence_pkg_id` and `ssm4567_bootsequence_pkg_matches_shipped`), re-running `--install` refreshes the baseline so `--uninstall` preserves it (manual/non-packaged byte-identical copies cannot be distinguished; `rec_pkg != cur_pkg` mismatches, indeterminate shipped-content checks on tracked or pre-provenance records, and unowned/indeterminate ownership leave the existing backup baseline intact and warn not to run `--uninstall` directly, whereas pre-provenance `cur_pkg_rc=0` + `ship_rc=1` silently stamps `bootsequence_pkg_id = cur_pkg`; running `--uninstall` without re-running `--install` first still restores the previously recorded baseline); when unchanged at the same package version and exact installer-patched copy, re-running is a no-op keeping the original `255` backup.
 * Rule: **upstream first, patch second**; when upstream adds fallbacks, the patch becomes no-op.
 
 #### 3.2 Verification flow
 
 ```bash
-sudo ./audio/install-audio.sh --install   # patches UCM (PCM indices), deploys 50-avs-chell.conf, mixers
-./audio/diagnose-audio.sh                 # automated checks (PCM index, Dummy Output, volume)
+sudo ./audio/install-audio.sh --install   # patches UCM (PCM indices + SSM4567 BootSequence 255 -> 191), deploys 50-avs-chell.conf, mixers
+./audio/diagnose-audio.sh                 # automated checks (PCM index, Dummy Output, volume, BootSequence/live Master 255)
 alsaucm -c hw:SSM4567 dump text | grep Verb.HiFi # parses OK; NOT proof the PCM opens
 wpctl status                              # sink: Built-in Speakers (SSM4567)
 speaker-test -D plughw:SSM4567,0 -c2 -l1          # speakers (must be plughw + -c2)
+bash tests/audio-ucm-pcm-index-test.sh    # hermetic CI regression: UCM PCM index & BootSequence (no root)
+bash tests/diagnose-audio-test.sh         # hermetic CI regression: diagnose-audio.sh behavior (no root)
+bash tests/audio-uninstall-test.sh        # hermetic CI regression: audio uninstall rollback (no root)
 ```
+
+* In audio CI (`.github/workflows/audio-ci.yml`), `tests/audio-ucm-pcm-index-test.sh` and `tests/diagnose-audio-test.sh` run in both `C` and UTF-8 (`C.UTF-8`/`en_US.UTF-8`) locales (`bash -n` and `tests/audio-uninstall-test.sh` run on `C`), failing closed if neither UTF-8 locale is installed.
 
 * Pitfall: `hw:SSM4567,0` only accepts 2ch; mono `aplay -D hw:SSM4567,0` fails — use `plughw:SSM4567,0`.
 * WirePlumber priority: `50-avs-chell.conf` (2000 Headphones > 1500 Speakers > 500 HDMI).
@@ -77,7 +82,7 @@ See [audio/docs/diagnostics.md](audio/docs/diagnostics.md) for `wpctl`/`pw-dump`
 #### 3.4 Upstream
 
 * Track `alsa-ucm-conf` AVS updates and kernel `CONFIG_SND_SOC_INTEL_AVS`. See [audio/docs/upstream.md](audio/docs/upstream.md).
-* Re-run the installer after `alsa-ucm-conf` package updates: upgrades overwrite the patched HiFi files and reintroduce the failure.
+* Re-run the installer after `alsa-ucm-conf` package updates: upgrades overwrite the patched HiFi files and reintroduce the failure, and may revert the top-level SSM4567 `Hewlett_Packard-Chell-1.0.conf` BootSequence Master to `255` (+24 dB, first step near full-scale) — re-running restores `191`, and `--check`/`diagnose-audio.sh` warn on `255`.
 
 ### 4. Documentation & GitHub Pages
 

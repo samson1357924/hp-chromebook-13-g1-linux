@@ -32,7 +32,7 @@ sudo dnf install -y linux-firmware pipewire wireplumber alsa-ucm alsa-utils pyth
 
 ```bash
 sudo bash ./audio/install-audio.sh --install
-# Verifies AVS modules/firmware, UCM fallbacks + PCM indices (,1/,2 -> ,0), mixer unmute, WirePlumber priority.
+# Checks AVS modules/firmware; applies UCM fallbacks, PCM indices (,1/,2 -> ,0), SSM4567 BootSequence 255 -> 191, mixer unmute, WirePlumber priority.
 bash ./audio/diagnose-audio.sh
 ```
 

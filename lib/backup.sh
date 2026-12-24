@@ -4185,6 +4185,8 @@ if matching:
             rec["ancestors"] = ancestors_list
         else:
             rec.pop("ancestors", None)
+    if refresh:
+        rec.pop("bootsequence_pkg_id", None)
     if rec == original and not svc_name:
         # Ownership-neutral no-op: preserve the manifest byte-for-byte
         # (no temp file, no os.replace).

@@ -64,7 +64,7 @@ bash setup.sh --uninstall
 
 移除項目：（此順序非執行順序）
 
-1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink；PCM 索引修補會經由清單 rollback）。 舊版覆寫、混音器狀態及預設輸出請見下方「音訊還原」。
+1. 移除音訊 AVS 設定（`/etc/wireplumber/wireplumber.conf.d/50-avs-chell.conf`、`50-disable-suspend.conf` 與 `/usr/share/alsa/ucm2/conf.d/avs_*` fallback symlink；PCM 索引修補會經由清單 rollback，頂層 `/usr/share/alsa/ucm2/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0.conf` 的 SSM4567 BootSequence `255` -> `191` 修補亦同）。 舊版覆寫、混音器狀態及預設輸出請見下方「音訊還原」。
 2. 移除 `/etc/udev/hwdb.d/90-chromebook-keyboard.hwdb`，並在 rollback 後以
    `systemd-hwdb update` 與 udev trigger 重新產生 hwdb 資料庫。
 3. 移除電源管理調校（logind 設定）。
@@ -93,10 +93,30 @@ bash setup.sh --uninstall
 
    Rollback 僅還原清單中已記錄的檔案備份。非 force 重裝會保留已記錄的備份，
    因此 rollback 還原該目標首次被追蹤時記錄的版本。**例外：**在重新修補已變更的檔案前
-   （例如 `alsa-ucm-conf` 或其他套件升級後的 audio UCM/PCM 檔案或 symlink 目標、
+   （例如 `alsa-ucm-conf` 或其他套件升級後的 audio UCM/PCM 檔案，含 SSM4567 頂層 BootSequence conf，或 symlink 目標、
    或套件/使用者已取代檔案），安裝器會刷新該備份（force-refresh），rollback
-   改為還原刷新後較新的套件版本，而非首次安裝前的原始檔；對共享檔案而言，
-   最後擁有者還原的就是該已記錄／刷新後的基線。Rollback 僅涵蓋已記錄的
+   改為還原刷新後較新的套件版本，而非首次安裝前的原始檔。對 SSM4567
+   頂層 BootSequence conf 而言，若外部更新直接提供原生 `191`（含透過
+   `bootsequence_pkg_id` manifest 套件來源追蹤偵測到的 byte-identical 升級）
+   且重跑 `--install`，也會刷新基線以便 `--uninstall` 保留新檔。
+   `ssm4567_bootsequence_pkg_matches_shipped`（`dpkg md5sums`/`rpm -Vf`/
+   `pacman -Qkk`）逐檔三態 shipped-content 驗證同時適用於缺乏
+   `bootsequence_pkg_id` 的舊版 pre-provenance manifest 紀錄與套件版本變更
+   `rec_pkg != cur_pkg`，因此僅升版或保留舊 conffile 不會覆寫既有備份基線；
+   若檔案在內容驗證與基線刷新或寫入 provenance 之間發生變更，`expected_fp`
+   TOCTOU 防護會中止且不刷新基線或更新 provenance；`force=1` 時原子清除
+   `bootsequence_pkg_id`。若 `rec_pkg != cur_pkg` 時 shipped content 不符或
+   無法判定、或在 pre-provenance 紀錄上 shipped content 無法判定、或在已追蹤
+   ／pre-provenance 紀錄上出現無套件擁有（`cur_pkg_rc=1`）或無法判定擁有者
+   （`cur_pkg_rc=2`），安裝器會輸出區分明確的警告、保留既有備份基線與
+   provenance，並提醒**切勿直接執行 `--uninstall`**，須先確認檔案來源／套件
+   完整性或重裝 `alsa-ucm-conf`（pre-provenance `cur_pkg_rc=0` 且 `ship_rc=1`
+   則會靜默補記 `bootsequence_pkg_id = cur_pkg`）。手動／非套件提供的
+   byte-identical 檔案無法區分；若未先重跑 `--install` 就直接 `--uninstall`，
+   仍會還原先前紀錄的基線；若套件版本與檔案仍與安裝器修補後的原版完全一致，
+   重跑為 no-op 並保留原始 `255` 備份；以 `mv -fT` 進行的原子置換不保留
+   xattr、ACL 或 hardlink。對共享檔案而言，最後擁有者還原的就是該已記錄／
+   刷新後的基線。Rollback 僅涵蓋已記錄的
    目標與服務狀態；成功的服務狀態記錄會被消耗，若 `systemctl` 動作失敗，
    該服務記錄會保留在 manifest 中供重試，且 rollback 會以非零狀態結束
    （若服務未恢復請手動確認）。它並非
@@ -476,7 +496,7 @@ unit。#42 硬體閘門仍適用於圖形安裝路徑（不適用於 `--uninstal
 
 uninstall 會還原 manifest 中已追蹤記錄的項目：
 
-* 系統的 WirePlumber/UCM 設定（與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
+* 系統的 WirePlumber/UCM 設定（包含 SSM4567 頂層 `Hewlett_Packard-Chell-1.0.conf` BootSequence `255` -> `191` 修補，自備份還原；與其他元件共用的檔案，例如與 power 共用的 `50-disable-suspend.conf`，只會由本次 uninstall 釋放並保留在原處）；
 * 上述正在呼叫的使用者（real user）被移除的舊版 WirePlumber 覆寫（install 確實移除時，依記錄的 owner 還原；若 install 無法移除，uninstall 會保留目前的檔案，而非以記錄的備份覆寫；見下方舊版覆寫限制）；
 * install 前的 ALSA 狀態：若有，優先重新套用 install 前擷取的即時混音器快照（但若該週期的即時擷取已記錄為不可用，則改用持久化基準，殘留的即時快照永遠不會被套用），否則套用持久化的 `/var/lib/alsa/asound.state` 基準（若 install 前該檔案不存在且未擷取到即時快照，則移除 `alsactl` 建立的檔案）；以及
 * 先前的 `wpctl` **已設定（configured）** 預設政策——前提是它已被擷取：已設定的 sink 僅在其 node name 能唯一解析時才會再次釘選；擷取到的 unset 政策則以 `wpctl clear-default 0`（Audio/Sink 的 Settings 索引，絕不用 bare 形式）清除 install 的 pin，且目前已設定的 sink 不必仍存在。還原前，uninstall 會在每個 sidecar 擁有者的 session 中重啟 PipeWire/WirePlumber（細節見下方 `wpctl` 限制）。每位已記錄覆寫檔案的擁有者，在備份目錄中都有 `audio-restart-<user>.pending` 標記；只有該使用者重啟成功或確認其 runtime 目錄不存在後才會清除。正常的重啟標記是空目錄。若該處為檔案、符號連結或非空目錄，請由管理員檢查並移至別處，再以 root 身分於原處重建空目錄，然後重試 `--uninstall`。若已有 wpctl 快照，即使標記已清除，仍需該使用者登入後重試才能完成還原。重啟失敗或無法解析擁有者時會保留標記及該使用者的 wpctl 快照，延後還原其預設政策，並回報復原未完成；修復 session 或帳號查詢後重新執行 `--uninstall`。friendly description 永遠不作為身分依據。舊版 sidecar 若帶有名稱，僅依 node name 還原；僅含 id 的舊版 sidecar 會 fail-closed（永遠不重用儲存的 session-scoped id），並保留以供手動復原（手動釘選：`wpctl set-default <live-node-id>`；清除已設定的 Audio/Sink 預設值：`wpctl clear-default 0`）。
