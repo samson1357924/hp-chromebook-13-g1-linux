@@ -95,17 +95,28 @@ bash setup.sh --uninstall
    因此 rollback 還原該目標首次被追蹤時記錄的版本。**例外：**在重新修補已變更的檔案前
    （例如 `alsa-ucm-conf` 或其他套件升級後的 audio UCM/PCM 檔案，含 SSM4567 頂層 BootSequence conf，或 symlink 目標、
    或套件/使用者已取代檔案），安裝器會刷新該備份（force-refresh），rollback
-   改為還原刷新後較新的套件版本，而非首次安裝前的原始檔（對 SSM4567
+   改為還原刷新後較新的套件版本，而非首次安裝前的原始檔。對 SSM4567
    頂層 BootSequence conf 而言，若外部更新直接提供原生 `191`（含透過
-   `bootsequence_pkg_id` manifest 套件來源追蹤偵測到的 byte-identical 升級；
-   僅針對缺乏 `bootsequence_pkg_id` 的舊版 pre-provenance manifest 紀錄執行
-   `dpkg md5sums`/`rpm -Vf`/`pacman -Qkk` 逐檔三態完整性驗證，`force=1` 時原子清除）
-   且重跑 `--install`，也會刷新基線以便 `--uninstall` 保留新檔——
-   手動／非套件提供的 byte-identical 檔案無法區分，若未先重跑
-   `--install` 就直接 `--uninstall`，仍會還原先前紀錄的基線；若套件版本與
-   檔案仍與安裝器修補後的原版完全一致，重跑為 no-op 並保留原始 `255`
-   備份；以 `mv -fT` 進行的原子置換不保留 xattr、ACL 或 hardlink）；對共享檔案而言，
-   最後擁有者還原的就是該已記錄／刷新後的基線。Rollback 僅涵蓋已記錄的
+   `bootsequence_pkg_id` manifest 套件來源追蹤偵測到的 byte-identical 升級）
+   且重跑 `--install`，也會刷新基線以便 `--uninstall` 保留新檔。
+   `ssm4567_bootsequence_pkg_matches_shipped`（`dpkg md5sums`/`rpm -Vf`/
+   `pacman -Qkk`）逐檔三態 shipped-content 驗證同時適用於缺乏
+   `bootsequence_pkg_id` 的舊版 pre-provenance manifest 紀錄與套件版本變更
+   `rec_pkg != cur_pkg`，因此僅升版或保留舊 conffile 不會覆寫既有備份基線；
+   若檔案在內容驗證與基線刷新或寫入 provenance 之間發生變更，`expected_fp`
+   TOCTOU 防護會中止且不刷新基線或更新 provenance；`force=1` 時原子清除
+   `bootsequence_pkg_id`。若 `rec_pkg != cur_pkg` 時 shipped content 不符或
+   無法判定、或在 pre-provenance 紀錄上 shipped content 無法判定、或在已追蹤
+   ／pre-provenance 紀錄上出現無套件擁有（`cur_pkg_rc=1`）或無法判定擁有者
+   （`cur_pkg_rc=2`），安裝器會輸出區分明確的警告、保留既有備份基線與
+   provenance，並提醒**切勿直接執行 `--uninstall`**，須先確認檔案來源／套件
+   完整性或重裝 `alsa-ucm-conf`（pre-provenance `cur_pkg_rc=0` 且 `ship_rc=1`
+   則會靜默補記 `bootsequence_pkg_id = cur_pkg`）。手動／非套件提供的
+   byte-identical 檔案無法區分；若未先重跑 `--install` 就直接 `--uninstall`，
+   仍會還原先前紀錄的基線；若套件版本與檔案仍與安裝器修補後的原版完全一致，
+   重跑為 no-op 並保留原始 `255` 備份；以 `mv -fT` 進行的原子置換不保留
+   xattr、ACL 或 hardlink。對共享檔案而言，最後擁有者還原的就是該已記錄／
+   刷新後的基線。Rollback 僅涵蓋已記錄的
    目標與服務狀態；成功的服務狀態記錄會被消耗，若 `systemctl` 動作失敗，
    該服務記錄會保留在 manifest 中供重試，且 rollback 會以非零狀態結束
    （若服務未恢復請手動確認）。它並非

@@ -4453,11 +4453,14 @@ EOF
     echo "AVS" > "$sandbox/wp-src/50-avs-chell.conf"
     echo "DISABLE" > "$sandbox/wp-src/50-disable-suspend.conf"
     echo "legacy rules" > "$sandbox/home/testuser/.config/wireplumber/wireplumber.conf.d/50-avs-rules.conf"
+    : > "$sandbox/asound-cards-empty"
     rc="$(run_sandboxed_capture "$sandbox" "$sandbox/out.txt" '
         export PATH="$2/stub:$PATH"
         repo="$1"
         sb="$2"
         export CROS_ENABLEMENT_ALLOWED_PREFIXES="$sb/ $sb/home/testuser/"
+        unset CROS_ASOUND_SYSFS_DIR
+        export CROS_ASOUND_CARDS_FILE="$sb/asound-cards-empty"
         set --
         source "$repo/audio/install-audio.sh"
         syscheck_require_mutation_allowed() { [[ ${1:-} == audio ]]; }
@@ -4468,7 +4471,12 @@ EOF
         fix_ucm_fallbacks() { return 0; }
         fix_ucm_pcm_index() { return 0; }
         fix_ucm_ssm4567_bootsequence() { return 0; }
-        fix_mixers() { return 0; }
+        fix_mixers() {
+            FIX_MIXERS_SSM_PRESENT=0
+            FIX_MIXERS_SSM_SAFE=1
+            FIX_MIXERS_SSM_CARD=""
+            return 0
+        }
         get_real_user() { echo testuser; }
         get_real_user_uid() { echo 1000; }
         CROS_RUNTIME_DIR_BASE="$sb/run"

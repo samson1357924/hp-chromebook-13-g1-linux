@@ -137,6 +137,8 @@ export CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups"
 export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
 export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/home/alice/ $SANDBOX/home/bob/ $SANDBOX/alsa/ $SANDBOX/etc/"
 export CROS_ASOUND_STATE_FILE="$SANDBOX/alsa/asound.state"
+unset CROS_ASOUND_SYSFS_DIR
+export CROS_ASOUND_CARDS_FILE="$SANDBOX/asound-cards"
 # Hermetic per-user runtime dirs: the production seam defaults to
 # /run/user, but tests point it at the sandbox so no real
 # /run/user/<runner-uid> is ever consulted (alice=1000, bob=1001 below).
@@ -360,43 +362,78 @@ case "$action" in
 esac
 exit 0
 EOF
+cat > "$SANDBOX/bin/aplay" << 'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-l" ]; then
+    printf 'card 0: SSM4567 [AVS I2S SSM4567], device 0: Speakers (*)\n'
+fi
+exit 0
+EOF
 cat > "$SANDBOX/bin/amixer" << 'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "$SANDBOX/amixer.log"
 printf 'amixer %s\n' "$*" >> "$CALL_LOG"
-if [ "${2:-}" = "cget" ]; then
-    if [ "$#" -ne 3 ]; then
-        printf 'stub amixer: expected exactly 3 args on cget, got %s: %s\n' "$#" "$*" >&2
-        exit 1
-    fi
-    if [ "${1:-}" != "-cSSM4567" ]; then
-        printf 'stub amixer: expected -cSSM4567 on cget, got: %s\n' "${1:-}" >&2
-        exit 1
-    fi
-    if [ "${AMIXER_EMPTY_CGET:-}" = "1" ]; then
-        exit 0
-    fi
-    case "${3:-}" in
-        "name=Left Master Playback Volume")
-            printf "numid=12,iface=MIXER,name='Left Master Playback Volume'\n"
-            printf "  ; type=INTEGER,access=rw---R--,values=1,min=0,max=255,step=0\n"
-            printf "  : values=%s\n" "${AMIXER_MASTER_LEFT_VALUE:-191}"
-            printf "  | dBscale-min=-71.62dB,step=0.375dB,mute=0\n"
-            ;;
-        "name=Right Master Playback Volume")
-            printf "numid=13,iface=MIXER,name='Right Master Playback Volume'\n"
-            printf "  ; type=INTEGER,access=rw---R--,values=1,min=0,max=255,step=0\n"
-            printf "  : values=%s\n" "${AMIXER_MASTER_RIGHT_VALUE:-191}"
-            printf "  | dBscale-min=-71.62dB,step=0.375dB,mute=0\n"
-            ;;
-        "name=DSP Volume")
-            printf "numid=1,iface=MIXER,name='DSP Volume'\n"
-            printf "  ; type=INTEGER,access=rw---R--,values=2,min=0,max=2147483647,step=0\n"
-            printf "  : values=%s\n" "${AMIXER_DSP_VALUE:-1500000000}"
-            printf "  | dBscale-min=-90.00dB,step=0.01dB,mute=0\n"
-            ;;
-    esac
-fi
+sw_dir="$SANDBOX/amixer-sw"
+mkdir -p "$sw_dir"
+sw_file() {
+    printf '%s/%s\n' "$sw_dir" "$(printf '%s' "$1" | tr ' ' '_')"
+}
+case "${2:-}" in
+    cset)
+        case "${3:-}" in
+            "name=Left Speaker Switch" | "name=Right Speaker Switch" | "name=Left Amplifier Boost Switch" | "name=Right Amplifier Boost Switch")
+                sf="$(sw_file "${3#name=}")"
+                printf '%s\n' "${4:-off}" > "$sf"
+                ;;
+        esac
+        ;;
+    cget)
+        if [ "$#" -ne 3 ]; then
+            printf 'stub amixer: expected exactly 3 args on cget, got %s: %s\n' "$#" "$*" >&2
+            exit 1
+        fi
+        if [ "${1:-}" != "-cSSM4567" ]; then
+            printf 'stub amixer: expected -cSSM4567 on cget, got: %s\n' "${1:-}" >&2
+            exit 1
+        fi
+        if [ "${AMIXER_EMPTY_CGET:-}" = "1" ]; then
+            exit 0
+        fi
+        case "${3:-}" in
+            "name=Left Master Playback Volume")
+                printf "numid=12,iface=MIXER,name='Left Master Playback Volume'\n"
+                printf "  ; type=INTEGER,access=rw---R--,values=1,min=0,max=255,step=0\n"
+                printf "  : values=%s\n" "${AMIXER_MASTER_LEFT_VALUE:-191}"
+                printf "  | dBscale-min=-71.62dB,step=0.375dB,mute=0\n"
+                ;;
+            "name=Right Master Playback Volume")
+                printf "numid=13,iface=MIXER,name='Right Master Playback Volume'\n"
+                printf "  ; type=INTEGER,access=rw---R--,values=1,min=0,max=255,step=0\n"
+                printf "  : values=%s\n" "${AMIXER_MASTER_RIGHT_VALUE:-191}"
+                printf "  | dBscale-min=-71.62dB,step=0.375dB,mute=0\n"
+                ;;
+            "name=DSP Volume")
+                printf "numid=1,iface=MIXER,name='DSP Volume'\n"
+                printf "  ; type=INTEGER,access=rw---R--,values=2,min=0,max=2147483647,step=0\n"
+                printf "  : values=%s\n" "${AMIXER_DSP_VALUE:-1500000000}"
+                printf "  | dBscale-min=-90.00dB,step=0.01dB,mute=0\n"
+                ;;
+            "name=Left Speaker Switch" | "name=Right Speaker Switch" | "name=Left Amplifier Boost Switch" | "name=Right Amplifier Boost Switch")
+                sf="$(sw_file "${3#name=}")"
+                sw_val="on"
+                [ -f "$sf" ] && sw_val="$(cat "$sf")"
+                printf "numid=20,iface=MIXER,name='%s'\n" "${3#name=}"
+                printf "  ; type=BOOLEAN,access=rw------,values=1\n"
+                printf "  : values=%s\n" "$sw_val"
+                printf "  | container\n"
+                ;;
+            *)
+                printf 'stub amixer: unexpected cget args: %s\n' "$*" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+esac
 exit 0
 EOF
 cat > "$SANDBOX/bin/sleep" << 'EOF'
@@ -722,7 +759,7 @@ exit 0
 EOF
 chmod +x "$SANDBOX/bin/sudo" \
     "$SANDBOX/bin/systemctl" "$SANDBOX/bin/alsactl" "$SANDBOX/bin/wpctl" \
-    "$SANDBOX/bin/amixer" "$SANDBOX/bin/sleep"
+    "$SANDBOX/bin/aplay" "$SANDBOX/bin/amixer" "$SANDBOX/bin/sleep"
 export SANDBOX
 export PATH="$SANDBOX/bin:$PATH"
 
@@ -823,10 +860,15 @@ LEGACY_RULES_BOB="$LEGACY_DIR_BOB/50-avs-rules.conf"
 reset_sandbox() {
     rm -rf "${SANDBOX:?}/backups" "${SANDBOX:?}/manifest" "${SANDBOX:?}/home" \
         "${SANDBOX:?}/alsa" "${SANDBOX:?}/etc" "${SANDBOX:?}/ucm" \
-        "${SANDBOX:?}/run-user"
+        "${SANDBOX:?}/run-user" "${SANDBOX:?}/amixer-sw"
     mkdir -p "$SANDBOX/backups" "$SANDBOX/manifest" "$SANDBOX/alsa" "$WP_DST" "$UCM_DST" \
+        "$SANDBOX/amixer-sw" \
         "$CROS_RUNTIME_DIR_BASE/1000" "$CROS_RUNTIME_DIR_BASE/1001" "$CROS_RUNTIME_DIR_BASE/0"
     chmod 755 "$SANDBOX/backups"
+    cat > "$CROS_ASOUND_CARDS_FILE" << 'CARDS_EOF'
+ 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+CARDS_EOF
     rm -f "$SANDBOX/wpctl-status.txt" "$SANDBOX/wpctl-status-n.txt"
     clear_wpctl_stub_state
     rm -f "$SANDBOX/show-environment-queried"
@@ -841,6 +883,7 @@ reset_sandbox() {
     : > "$CALL_LOG"
     # Failure-mode / user-override env must never leak between scenarios.
     unset ALSACTL_FAIL ALSACTL_FAIL_STORE ALSACTL_FAIL_STORE_PARTIAL ALSACTL_FAIL_RESTORE \
+        AMIXER_EMPTY_CGET CROS_ASOUND_SYSFS_DIR \
         STUB_LIVE_STATE STUB_APPLIED_STATE WPCTL_FAIL_SET_DEFAULT WPCTL_FAIL_CLEAR_DEFAULT \
         WPCTL_CONFIGURED_NAME WPCTL_CONFIGURED_UNSET WPCTL_CONFIGURED_ABSENT \
         WPCTL_STATUS_EMPTY \
@@ -1499,33 +1542,59 @@ assert_call_before "fix_ucm_pcm_index" "fix_ucm_ssm4567_bootsequence" "E2E: fix_
 assert_call_before "fix_ucm_ssm4567_bootsequence" "50-avs-chell.conf" "E2E: fix_ucm_ssm4567_bootsequence precedes deploy_wireplumber"
 assert_call_before "fix_ucm_ssm4567_bootsequence" "alsactl init" "E2E: fix_ucm_ssm4567_bootsequence precedes alsactl init"
 assert_call_before "fix_ucm_ssm4567_bootsequence" "amixer" "E2E: fix_ucm_ssm4567_bootsequence precedes amixer"
-assert_call_before "alsactl init" "amixer" "E2E: amixer calls happen after alsactl init"
-assert_call_before "amixer" "alsactl store" "E2E: alsactl store follows the amixer calls"
+assert_call_before "alsactl init SSM4567" "amixer" "E2E: amixer calls happen after card-scoped alsactl init"
+assert_call_before "amixer" "alsactl store SSM4567" "E2E: card-scoped alsactl store follows the amixer calls"
 assert_call_present "cset name=DSP Volume 1500000000" "E2E: fix_mixers applies the SSM4567 DSP Volume cset"
+assert_call_before "cset name=Left Speaker Switch off" "cget name=Left Speaker Switch" "E2E: pre-mute Left Speaker off precedes readback"
+assert_call_before "cset name=Right Speaker Switch off" "cget name=Right Speaker Switch" "E2E: pre-mute Right Speaker off precedes readback"
+assert_call_before "cset name=Left Amplifier Boost Switch off" "cget name=Left Amplifier Boost Switch" "E2E: pre-mute Left Boost off precedes readback"
+assert_call_before "cset name=Right Amplifier Boost Switch off" "cget name=Right Amplifier Boost Switch" "E2E: pre-mute Right Boost off precedes readback"
+assert_call_before "cget name=Left Speaker Switch" "cset name=Left Master Playback Volume 191" "E2E: pre-mute Left Speaker readback precedes Master cset"
+assert_call_before "cget name=Right Speaker Switch" "cset name=Left Master Playback Volume 191" "E2E: pre-mute Right Speaker readback precedes Master cset"
+assert_call_before "cget name=Left Amplifier Boost Switch" "cset name=Left Master Playback Volume 191" "E2E: pre-mute Left Boost readback precedes Master cset"
+assert_call_before "cget name=Right Amplifier Boost Switch" "cset name=Left Master Playback Volume 191" "E2E: pre-mute Right Boost readback precedes Master cset"
 assert_call_before "cset name=Left Master Playback Volume 191" "cget name=Left Master Playback Volume" "E2E: fix_mixers reads back Left Master after setting 191"
 assert_call_before "cset name=Right Master Playback Volume 191" "cget name=Right Master Playback Volume" "E2E: fix_mixers reads back Right Master after setting 191"
 assert_call_before "cget name=Left Master Playback Volume" "cset name=DSP Volume 1500000000" "E2E: Left Master readback precedes DSP Volume raise"
 assert_call_before "cget name=Right Master Playback Volume" "cset name=DSP Volume 1500000000" "E2E: Right Master readback precedes DSP Volume raise"
-assert_call_before "cset name=DSP Volume 1500000000" "cset name=Left Speaker Switch on" "E2E: DSP Volume raise precedes Left Speaker Switch on"
-assert_call_before "cset name=DSP Volume 1500000000" "cset name=Right Speaker Switch on" "E2E: DSP Volume raise precedes Right Speaker Switch on"
-assert_call_before "cset name=DSP Volume 1500000000" "cset name=Left Amplifier Boost Switch on" "E2E: DSP Volume raise precedes Left Amplifier Boost Switch on"
-assert_call_before "cset name=DSP Volume 1500000000" "cset name=Right Amplifier Boost Switch on" "E2E: DSP Volume raise precedes Right Amplifier Boost Switch on"
-assert_call_before "cset name=Left Speaker Switch on" "alsactl store" "E2E: Left Speaker Switch on precedes alsactl store"
-assert_call_before "cset name=Right Speaker Switch on" "alsactl store" "E2E: Right Speaker Switch on precedes alsactl store"
-assert_call_before "cset name=Left Amplifier Boost Switch on" "alsactl store" "E2E: Left Amplifier Boost Switch on precedes alsactl store"
-assert_call_before "cset name=Right Amplifier Boost Switch on" "alsactl store" "E2E: Right Amplifier Boost Switch on precedes alsactl store"
+assert_call_before "cset name=DSP Volume 1500000000" "cget name=DSP Volume" "E2E: DSP Volume raise precedes DSP readback"
+assert_call_before "cget name=DSP Volume" "cset name=Left Speaker Switch on" "E2E: DSP Volume readback precedes Left Speaker Switch on"
+assert_call_before "cget name=DSP Volume" "cset name=Right Speaker Switch on" "E2E: DSP Volume readback precedes Right Speaker Switch on"
+assert_call_before "cget name=DSP Volume" "cset name=Left Amplifier Boost Switch on" "E2E: DSP Volume readback precedes Left Amplifier Boost Switch on"
+assert_call_before "cget name=DSP Volume" "cset name=Right Amplifier Boost Switch on" "E2E: DSP Volume readback precedes Right Amplifier Boost Switch on"
+assert_call_before "cset name=Left Speaker Switch on" "alsactl store SSM4567" "E2E: Left Speaker Switch on precedes alsactl store SSM4567"
+assert_call_before "cset name=Right Speaker Switch on" "alsactl store SSM4567" "E2E: Right Speaker Switch on precedes alsactl store SSM4567"
+assert_call_before "cset name=Left Amplifier Boost Switch on" "alsactl store SSM4567" "E2E: Left Amplifier Boost Switch on precedes alsactl store SSM4567"
+assert_call_before "cset name=Right Amplifier Boost Switch on" "alsactl store SSM4567" "E2E: Right Amplifier Boost Switch on precedes alsactl store SSM4567"
+assert_call_before "alsactl store SSM4567" "systemctl --user restart pipewire wireplumber" "E2E: alsactl store SSM4567 precedes PipeWire/WirePlumber restart"
 assert_call_before "status -n" "set-default 45" "E2E: wpctl status snapshot precedes the set-default pin"
 assert_call_before "wpctl-default-alice.txt" "set-default 45" "E2E: sidecar snapshot write (sudo mv to wpctl-default-alice.txt) precedes the set-default pin"
 assert_call_before "wpctl XDG_RUNTIME_DIR=$CROS_RUNTIME_DIR_BASE/1000 status" "fix_ucm_fallbacks" "E2E: configured-default capture status read happens BEFORE the UCM fallback step (capture at install top)"
 assert_call_before "wpctl-default-alice.txt" "fix_ucm_fallbacks" "E2E: sidecar is written BEFORE the UCM fallback step (capture at install top)"
 assert_call_present "systemctl --user restart pipewire wireplumber" "E2E: install restarts PipeWire/WirePlumber for the real user via restart_pw_for_user"
-assert_call_before "alsactl store" "set-default 45" "E2E: pin happens after mixer store"
+e2e_restart_line="$(call_first_line "systemctl --user restart pipewire wireplumber")"
+e2e_pin_line="$(call_first_line "set-default 45")"
+if [ -n "$e2e_restart_line" ] && [ -n "$e2e_pin_line" ]; then
+    e2e_post_reverify_left="$(awk -v start="$e2e_restart_line" 'NR > start && index($0, "cget name=Left Master Playback Volume") { print NR; exit }' "$CALL_LOG")"
+    e2e_post_reverify_right="$(awk -v start="$e2e_restart_line" 'NR > start && index($0, "cget name=Right Master Playback Volume") { print NR; exit }' "$CALL_LOG")"
+else
+    e2e_post_reverify_left=""
+    e2e_post_reverify_right=""
+fi
+if [ -n "$e2e_restart_line" ] && [ -n "$e2e_pin_line" ] \
+    && [ -n "$e2e_post_reverify_left" ] && [ "$e2e_post_reverify_left" -lt "$e2e_pin_line" ] \
+    && [ -n "$e2e_post_reverify_right" ] && [ "$e2e_post_reverify_right" -lt "$e2e_pin_line" ]; then
+    ok
+else
+    fail "E2E: post-restart Left and Right Master re-verify must run between restart@${e2e_restart_line:-none} and set-default@${e2e_pin_line:-none} (got Left=${e2e_post_reverify_left:-none}, Right=${e2e_post_reverify_right:-none})"
+fi
+assert_call_before "alsactl store SSM4567" "set-default 45" "E2E: pin happens after mixer store"
 assert_call_present "wpctl XDG_RUNTIME_DIR=$CROS_RUNTIME_DIR_BASE/1000 set-default 45" "E2E: pin ran in alice's sandbox runtime session"
 assert_exact_line "set-default 45" "$SANDBOX/wpctl.log" "E2E: install pins the SSM4567 sink"
 assert_eq "configured" "$(sed -n '1p' "$SIDECAR")" "E2E: sidecar v2 line 1 captures the pre-install configured state"
 assert_eq "alsa_output.old-analog-stereo" "$(sed -n '2p' "$SIDECAR")" "E2E: sidecar line 2 captures the pre-install configured node name"
 assert_eq "" "$(sed -n '3p' "$SIDECAR")" "E2E: sidecar v2 has no description line"
-assert_contains "speaker-test" "$INFO_LOG" "E2E: step 5 prints speaker-test when Master readback is 191 and install succeeds"
+assert_contains "speaker-test -D plughw:SSM4567,0" "$INFO_LOG" "E2E: step 5 prints speaker-test -D plughw:SSM4567,0 when Master readback is 191 and install succeeds"
 if [ ! -e "$LEGACY_CHELL" ]; then ok; else fail "E2E: legacy config removed by install_audio"; fi
 assert_file_cmp "$WP_SRC_AVS" "$WP_DST/50-avs-chell.conf" "E2E: deployed AVS config byte-identical to source"
 assert_file_cmp "$WP_SRC_DISABLE" "$WP_DST/50-disable-suspend.conf" "E2E: deployed disable-suspend config byte-identical to source"
@@ -1551,6 +1620,8 @@ assert_call_present "cset name=Right Speaker Switch off" "E2E-empty-cget: Right 
 assert_call_present "cset name=Left Amplifier Boost Switch off" "E2E-empty-cget: Left Amplifier Boost Switch defensively muted"
 assert_call_present "cset name=Right Amplifier Boost Switch off" "E2E-empty-cget: Right Amplifier Boost Switch defensively muted"
 assert_no_call "alsactl store" "E2E-empty-cget: alsactl store must be skipped when SSM4567 Master readback is unsafe"
+assert_no_call "systemctl --user restart" "E2E-empty-cget: PipeWire/WirePlumber restart must be skipped when SSM4567 safety is unverified"
+assert_no_call "set-default" "E2E-empty-cget: wpctl set-default pin must be skipped when SSM4567 safety is unverified"
 assert_contains "Playback test recommendation withheld" "$WARN_LOG" "E2E-empty-cget: step 5 withholds playback recommendation when amixer cget returns empty (rc=2)"
 if grep -qF "speaker-test" "$INFO_LOG" "$SANDBOX/e2e-empty-cget.out"; then
     fail "E2E-empty-cget: step 5 must not print speaker-test when amixer cget returns empty (rc=2)"

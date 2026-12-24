@@ -79,13 +79,19 @@ export CROS_ENABLEMENT_BACKUP_DIR="$SANDBOX/backups"
 export CROS_ENABLEMENT_MANIFEST_DIR="$SANDBOX/manifest"
 export CROS_ENABLEMENT_ALLOWED_PREFIXES="$SANDBOX/ucm/ $SANDBOX/conf.d/"
 export CROS_RUNTIME_DIR_BASE="$SANDBOX/run"
+unset CROS_ASOUND_SYSFS_DIR
+export CROS_ASOUND_CARDS_FILE="$SANDBOX/asound-cards-empty"
+export CROS_DPKG_INFO_DIR="$SANDBOX/dpkg-info"
+export AMIXER_SW_STATE_DIR="$SANDBOX/amixer-sw"
 export HOME="$SANDBOX/home"
 export LOG_FILE="$SANDBOX/test.log"
 export MV_LOG="$SANDBOX/mv.log"
 export SUDO_ORDER_LOG="$SANDBOX/order.log"
 REAL_MV="$(command -v mv)"
 export REAL_MV
-mkdir -p "$SANDBOX/bin" "$SANDBOX/backups" "$SANDBOX/manifest" "$SANDBOX/run" "$SANDBOX/home"
+mkdir -p "$SANDBOX/bin" "$SANDBOX/backups" "$SANDBOX/manifest" "$SANDBOX/run" "$SANDBOX/home" \
+    "$CROS_DPKG_INFO_DIR" "$AMIXER_SW_STATE_DIR"
+: > "$CROS_ASOUND_CARDS_FILE"
 
 cat > "$SANDBOX/bin/sudo" << 'EOF'
 #!/bin/sh
@@ -169,11 +175,39 @@ cat > "$SANDBOX/bin/alsactl" << 'EOF'
 #!/bin/sh
 printf '%s\n' "$*" >> "${ALSACTL_LOG:-/dev/null}"
 printf 'alsactl %s\n' "$*" >> "${MIXER_ORDER_LOG:-/dev/null}"
+case "${1:-}" in
+    init)
+        if [ "${ALSACTL_INIT_FAIL:-}" = "1" ]; then
+            exit 1
+        fi
+        if [ -n "${ALSACTL_INIT_FAIL_CARD:-}" ] && [ "${2:-}" = "$ALSACTL_INIT_FAIL_CARD" ]; then
+            exit 1
+        fi
+        ;;
+    store)
+        if [ "${ALSACTL_STORE_FAIL:-}" = "1" ]; then
+            echo "simulated alsactl store failure" >&2
+            exit 1
+        fi
+        if [ -n "${ALSACTL_STORE_FAIL_CARD:-}" ] && [ "${2:-}" = "$ALSACTL_STORE_FAIL_CARD" ]; then
+            echo "simulated alsactl store failure for $2" >&2
+            exit 1
+        fi
+        ;;
+esac
 exit 0
 EOF
 cat > "$SANDBOX/bin/aplay" << 'EOF'
 #!/bin/sh
-[ "${1:-}" = "-l" ] && printf 'card 0: SSM4567 [AVS I2S SSM4567]\n'
+if [ "${1:-}" = "-l" ]; then
+    if [ "${APLAY_NO_SSM:-}" = "1" ]; then
+        printf 'card 1: HDMI [AVS HDMI], device 0: HDMI 0 (*)\n'
+    else
+        _id="${APLAY_SSM_ID:-SSM4567}"
+        _dev="${APLAY_SSM_DEV:-0}"
+        printf 'card 0: %s [AVS I2S %s], device %s: Speakers (*)\n' "$_id" "$_id" "$_dev"
+    fi
+fi
 exit 0
 EOF
 cat > "$SANDBOX/bin/arecord" << 'EOF'
@@ -183,14 +217,33 @@ exit 0
 EOF
 cat > "$SANDBOX/bin/amixer" << 'EOF'
 #!/bin/sh
-# Realistic 4-line ALSA amixer stub for the SSM4567 live-value helper (#90).
-# The card is absent (info fails) unless AMIXER_CARD_PRESENT=1, so unrelated
-# sections keep the hermetic no-card behavior. Enforces -cSSM4567 on cget
-# and valid -c<card> on info so missing/wrong card flags fail loudly.
+# Realistic 4-line ALSA amixer stub for SSM4567/NAU8825/DMIC/HDMI (#90).
+# Tracks boolean Speaker/Boost switch state in $AMIXER_SW_STATE_DIR and
+# supports configurable card IDs plus Round 3 fault injection.
 printf '%s\n' "$*" >> "${AMIXER_LOG:-/dev/null}"
 printf 'amixer %s\n' "$*" >> "${MIXER_ORDER_LOG:-/dev/null}"
 card_arg="${1:-}"
 subcmd="${2:-}"
+ssm_id="${AMIXER_CARD_ID:-SSM4567}"
+nau_id="${AMIXER_NAU_ID:-NAU8825}"
+dmic_id="${AMIXER_DMIC_ID:-DMIC}"
+hdmi_id="${AMIXER_HDMI_ID:-HDMI}"
+if [ -n "${AMIXER_SW_STATE_DIR:-}" ]; then
+    sw_dir="$AMIXER_SW_STATE_DIR"
+elif [ -n "${SANDBOX:-}" ]; then
+    sw_dir="$SANDBOX/amixer-sw-unused"
+else
+    printf 'stub amixer: AMIXER_SW_STATE_DIR and SANDBOX are unset\n' >&2
+    exit 1
+fi
+mkdir -p "$sw_dir"
+sw_file() {
+    printf '%s/%s\n' "$sw_dir" "$(printf '%s' "$1" | tr ' ' '_')"
+}
+match_ctl() {
+    # $1=pattern ("", "all", or exact control name) $2=control name
+    [ -n "$1" ] && { [ "$1" = "all" ] || [ "$1" = "$2" ]; }
+}
 emit_4line() {
     # $1=numid $2=name $3=header_values $4=max $5=value
     printf "numid=%s,iface=MIXER,name='%s'\n" "$1" "$2"
@@ -198,45 +251,89 @@ emit_4line() {
     printf "  : values=%s\n" "$5"
     printf "  | dBscale-min=-71.62dB,step=0.375dB,mute=0\n"
 }
+emit_bool_4line() {
+    # $1=numid $2=name $3=off|on
+    printf "numid=%s,iface=MIXER,name='%s'\n" "$1" "$2"
+    printf "  ; type=BOOLEAN,access=rw------,values=1\n"
+    printf "  : values=%s\n" "$3"
+    printf "  | container\n"
+}
+is_known_card_arg() {
+    case "$1" in
+        "-c$ssm_id" | "-c$nau_id" | "-c$dmic_id" | "-c$hdmi_id") return 0 ;;
+        *) return 1 ;;
+    esac
+}
 case "$subcmd" in
     info)
-        case "$card_arg" in
-            -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
-            *)
-                printf 'stub amixer: missing or invalid card flag on info: %s\n' "$card_arg" >&2
-                exit 1
-                ;;
-        esac
+        if ! is_known_card_arg "$card_arg"; then
+            printf 'stub amixer: missing or invalid card flag on info: %s\n' "$card_arg" >&2
+            exit 1
+        fi
         if [ "${AMIXER_INFO_FAIL:-}" = "1" ]; then exit 1; fi
-        if [ "${AMIXER_CARD_PRESENT:-}" = "1" ] && [ "$card_arg" = "-cSSM4567" ]; then
-            printf "Card hw:0 'SSM4567'/'SSM4567'\n"
+        if [ "${AMIXER_CARD_PRESENT:-}" = "1" ] && [ "$card_arg" = "-c$ssm_id" ]; then
+            printf "Card hw:0 '%s'/'%s'\n" "$ssm_id" "$ssm_id"
             exit 0
         fi
-        if [ "${AMIXER_NAU_PRESENT:-}" = "1" ] && [ "$card_arg" = "-cNAU8825" ]; then
-            printf "Card hw:1 'NAU8825'/'NAU8825'\n"
+        if [ "${AMIXER_NAU_PRESENT:-}" = "1" ] && [ "$card_arg" = "-c$nau_id" ]; then
+            printf "Card hw:1 '%s'/'%s'\n" "$nau_id" "$nau_id"
             exit 0
         fi
-        if [ "${AMIXER_DMIC_PRESENT:-}" = "1" ] && [ "$card_arg" = "-cDMIC" ]; then
-            printf "Card hw:2 'DMIC'/'DMIC'\n"
+        if [ "${AMIXER_DMIC_PRESENT:-}" = "1" ] && [ "$card_arg" = "-c$dmic_id" ]; then
+            printf "Card hw:2 '%s'/'%s'\n" "$dmic_id" "$dmic_id"
             exit 0
         fi
         exit 1
         ;;
     scontrols)
-        case "$card_arg" in
-            -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
-            *) exit 1 ;;
-        esac
+        if ! is_known_card_arg "$card_arg"; then exit 1; fi
         printf "Simple mixer control 'DSP',0\n"
         exit 0
         ;;
+    sset)
+        if [ "${3:-}" = "DSP" ] && [ "${AMIXER_DSP_CSET_FAIL:-}" = "1" ]; then
+            exit 1
+        fi
+        exit 0
+        ;;
     cset)
+        ctl="${3#name=}"
+        val="${4:-}"
         case "${3:-}" in
             "name=Left Master Playback Volume")
                 [ "${AMIXER_LEFT_CSET_FAIL:-}" = "1" ] && exit 1
                 ;;
             "name=Right Master Playback Volume")
                 [ "${AMIXER_RIGHT_CSET_FAIL:-}" = "1" ] && exit 1
+                ;;
+            "name=DSP Volume")
+                [ "${AMIXER_DSP_CSET_FAIL:-}" = "1" ] && exit 1
+                if [ "$val" = "2147483647" ]; then
+                    [ "${AMIXER_DSP_FB_CSET_FAIL:-}" = "1" ] && exit 1
+                    : > "$sw_dir/dsp-fb-set"
+                fi
+                ;;
+            "name=Left Speaker Switch" | "name=Right Speaker Switch" | "name=Left Amplifier Boost Switch" | "name=Right Amplifier Boost Switch")
+                if [ "$val" = "off" ]; then
+                    if match_ctl "${AMIXER_SW_CSET_OFF_FAIL:-}" "$ctl"; then
+                        exit 1
+                    fi
+                    if [ -f "$sw_dir/on-failed" ] && match_ctl "${AMIXER_SW_STUCK_ON_AFTER_ON_FAIL:-}" "$ctl"; then
+                        printf 'on\n' > "$(sw_file "$ctl")"
+                        exit 0
+                    fi
+                    if match_ctl "${AMIXER_SW_STUCK_ON:-}" "$ctl"; then
+                        printf 'on\n' > "$(sw_file "$ctl")"
+                        exit 0
+                    fi
+                    printf 'off\n' > "$(sw_file "$ctl")"
+                elif [ "$val" = "on" ]; then
+                    if match_ctl "${AMIXER_SW_CSET_ON_FAIL:-}" "$ctl"; then
+                        : > "$sw_dir/on-failed"
+                        exit 1
+                    fi
+                    printf 'on\n' > "$(sw_file "$ctl")"
+                fi
                 ;;
         esac
         exit 0
@@ -246,8 +343,8 @@ case "$subcmd" in
             printf 'stub amixer: expected exactly 3 args on cget, got %s: %s\n' "$#" "$*" >&2
             exit 1
         fi
-        if [ "$card_arg" != "-cSSM4567" ]; then
-            printf 'stub amixer: expected -cSSM4567 on cget, got: %s\n' "$card_arg" >&2
+        if [ "$card_arg" != "-c$ssm_id" ]; then
+            printf 'stub amixer: expected -c%s on cget, got: %s\n' "$ssm_id" "$card_arg" >&2
             exit 1
         fi
         if [ "${AMIXER_CGET_FAIL:-}" = "1" ]; then exit 1; fi
@@ -256,7 +353,9 @@ case "$subcmd" in
             "name=Left Master Playback Volume")
                 if [ "${AMIXER_LEFT_CGET_FAIL:-}" = "1" ]; then exit 1; fi
                 if [ "${AMIXER_LEFT_CGET_EMPTY:-}" = "1" ]; then exit 0; fi
-                if [ -n "${AMIXER_MASTER_LEFT_RAW+x}" ]; then
+                if [ -n "${AMIXER_POST_RESTART_MARKER:-}" ] && [ -f "$AMIXER_POST_RESTART_MARKER" ] && [ -n "${AMIXER_POST_RESTART_LEFT+x}" ]; then
+                    emit_4line 12 "Left Master Playback Volume" 1 255 "$AMIXER_POST_RESTART_LEFT"
+                elif [ -n "${AMIXER_MASTER_LEFT_RAW+x}" ]; then
                     printf '%s' "$AMIXER_MASTER_LEFT_RAW"
                 else
                     emit_4line 12 "Left Master Playback Volume" 1 255 "${AMIXER_MASTER_LEFT_VALUE:-191}"
@@ -265,20 +364,44 @@ case "$subcmd" in
             "name=Right Master Playback Volume")
                 if [ "${AMIXER_RIGHT_CGET_FAIL:-}" = "1" ]; then exit 1; fi
                 if [ "${AMIXER_RIGHT_CGET_EMPTY:-}" = "1" ]; then exit 0; fi
-                if [ -n "${AMIXER_MASTER_RIGHT_RAW+x}" ]; then
+                if [ -n "${AMIXER_POST_RESTART_MARKER:-}" ] && [ -f "$AMIXER_POST_RESTART_MARKER" ] && [ -n "${AMIXER_POST_RESTART_RIGHT+x}" ]; then
+                    emit_4line 13 "Right Master Playback Volume" 1 255 "$AMIXER_POST_RESTART_RIGHT"
+                elif [ -n "${AMIXER_MASTER_RIGHT_RAW+x}" ]; then
                     printf '%s' "$AMIXER_MASTER_RIGHT_RAW"
                 else
                     emit_4line 13 "Right Master Playback Volume" 1 255 "${AMIXER_MASTER_RIGHT_VALUE:-191}"
                 fi
                 ;;
             "name=DSP Volume")
-                if [ "${AMIXER_DSP_CGET_FAIL:-}" = "1" ]; then exit 1; fi
-                if [ "${AMIXER_DSP_CGET_EMPTY:-}" = "1" ]; then exit 0; fi
-                if [ -n "${AMIXER_DSP_RAW+x}" ]; then
-                    printf '%s' "$AMIXER_DSP_RAW"
+                if [ -f "$sw_dir/dsp-fb-set" ]; then
+                    if [ "${AMIXER_DSP_FB_CGET_FAIL:-}" = "1" ]; then exit 1; fi
+                    if [ "${AMIXER_DSP_FB_CGET_EMPTY:-}" = "1" ]; then exit 0; fi
+                    if [ -n "${AMIXER_DSP_FALLBACK_RAW+x}" ]; then
+                        printf '%s' "$AMIXER_DSP_FALLBACK_RAW"
+                    elif [ -n "${AMIXER_DSP_FALLBACK_VALUE+x}" ]; then
+                        emit_4line 1 "DSP Volume" 2 2147483647 "$AMIXER_DSP_FALLBACK_VALUE"
+                    else
+                        emit_4line 1 "DSP Volume" 2 2147483647 "2147483647"
+                    fi
                 else
-                    emit_4line 1 "DSP Volume" 2 2147483647 "${AMIXER_DSP_VALUE:-1500000000}"
+                    if [ "${AMIXER_DSP_CGET_FAIL:-}" = "1" ]; then exit 1; fi
+                    if [ "${AMIXER_DSP_CGET_EMPTY:-}" = "1" ]; then exit 0; fi
+                    if [ -n "${AMIXER_DSP_RAW+x}" ]; then
+                        printf '%s' "$AMIXER_DSP_RAW"
+                    else
+                        emit_4line 1 "DSP Volume" 2 2147483647 "${AMIXER_DSP_VALUE:-1500000000}"
+                    fi
                 fi
+                ;;
+            "name=Left Speaker Switch" | "name=Right Speaker Switch" | "name=Left Amplifier Boost Switch" | "name=Right Amplifier Boost Switch")
+                ctl="${3#name=}"
+                if match_ctl "${AMIXER_SW_CGET_FAIL:-}" "$ctl"; then
+                    exit 1
+                fi
+                sf="$(sw_file "$ctl")"
+                sw_val="on"
+                [ -f "$sf" ] && sw_val="$(cat "$sf")"
+                emit_bool_4line 20 "$ctl" "$sw_val"
                 ;;
             *)
                 printf 'stub amixer: unexpected cget args: %s\n' "$*" >&2
@@ -2355,11 +2478,51 @@ run_live_case() {
     assert_eq "$3" "$out" "$1 stdout"
 }
 
+CARDS_EMPTY="$SANDBOX/asound-cards-empty"
+CARDS_SSM="$SANDBOX/asound-cards-ssm"
+CARDS_LEGACY="$SANDBOX/asound-cards-legacy"
+CARDS_ALL="$SANDBOX/asound-cards-all"
+CARDS_NAU_DMIC_ONLY="$SANDBOX/asound-cards-nau-dmic"
+CARDS_AMBIG="$SANDBOX/asound-cards-ambig"
+: > "$CARDS_EMPTY"
+cat > "$CARDS_SSM" << 'CARDS_EOF'
+ 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+CARDS_EOF
+cat > "$CARDS_LEGACY" << 'CARDS_EOF'
+ 0 [avsssm4567     ]: avs_ssm4567 - avs_ssm4567
+                      avs_ssm4567
+CARDS_EOF
+cat > "$CARDS_ALL" << 'CARDS_EOF'
+ 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+ 1 [NAU8825        ]: avs_nau8825 - AVS I2S NAU8825
+                      AVS I2S NAU8825
+ 2 [DMIC           ]: avs_dmic - AVS DMIC
+                      AVS DMIC
+ 3 [HDMI           ]: avs_hdaudio - AVS HDMI
+                      AVS HDMI
+CARDS_EOF
+cat > "$CARDS_NAU_DMIC_ONLY" << 'CARDS_EOF'
+ 1 [NAU8825        ]: avs_nau8825 - AVS I2S NAU8825
+                      AVS I2S NAU8825
+ 2 [DMIC           ]: avs_dmic - AVS DMIC
+                      AVS DMIC
+CARDS_EOF
+cat > "$CARDS_AMBIG" << 'CARDS_EOF'
+ 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+ 1 [SSM4567_1      ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+CARDS_EOF
+export CROS_ASOUND_CARDS_FILE="$CARDS_SSM"
+
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=255 run_live_case "live Left 255" 0 "255" Left
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_RIGHT_VALUE=1910 run_live_case "live Right 1910" 0 "1910" Right
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=0 run_live_case "live Left 0" 0 "0" Left
 AMIXER_CARD_PRESENT=1 run_live_case "live invalid side" 3 "" Invalid
-AMIXER_CARD_PRESENT=1 AMIXER_INFO_FAIL=1 run_live_case "live card absent" 1 "" Left
+AMIXER_CARD_PRESENT=1 AMIXER_INFO_FAIL=1 run_live_case "live info fail w/ card present" 2 "" Left
+CROS_ASOUND_CARDS_FILE="$CARDS_EMPTY" run_live_case "live card absent" 1 "" Left
 PATH="$nopybin" run_live_case "live amixer absent" 1 "" Left
 AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 run_live_case "live cget fail" 2 "" Left
 AMIXER_CARD_PRESENT=1 AMIXER_RIGHT_CGET_EMPTY=1 run_live_case "live cget empty" 2 "" Right
@@ -2407,7 +2570,8 @@ run_mixer_report_case() {
     fi
 }
 PATH="$nopybin" run_mixer_report_case "report amixer absent" 1 warn "amixer not available"
-AMIXER_CARD_PRESENT=1 AMIXER_INFO_FAIL=1 run_mixer_report_case "report card absent" 1 warn "Card SSM4567 not present"
+AMIXER_CARD_PRESENT=1 AMIXER_INFO_FAIL=1 run_mixer_report_case "report info fail w/ card present" 1 warn "Cannot query mixer for SSM4567 ('amixer -cSSM4567 info' failed)"
+CROS_ASOUND_CARDS_FILE="$CARDS_EMPTY" run_mixer_report_case "report card absent" 1 warn "Card SSM4567 not present"
 AMIXER_CARD_PRESENT=1 AMIXER_DSP_CGET_FAIL=1 run_mixer_report_case "report DSP cget fail" 3 warn "Cannot verify DSP Volume on SSM4567 (control missing or read failed)"
 AMIXER_CARD_PRESENT=1 AMIXER_DSP_CGET_EMPTY=1 run_mixer_report_case "report DSP cget empty" 3 warn "Cannot verify DSP Volume on SSM4567 (control missing or read failed)"
 AMIXER_CARD_PRESENT=1 AMIXER_DSP_VALUE="0" run_mixer_report_case "report DSP 0" 3 warn "SSM4567 DSP Volume is 0 (muted)"
@@ -2510,13 +2674,23 @@ else
 fi
 
 run_install_gate_case() {
-    # $1=label $2=expect_rc $3=expect_speaker_test(0|1) $4=fix_mixers_rc (env overrides set by caller)
-    local label="$1" expect_rc="$2" expect_spk="$3" fm_rc="$4" rc=0
+    # $1=label $2=expect_rc $3=expect_speaker_test(0|1) $4=fix_mixers_rc [$5=expect_banner(0|1)]
+    local label="$1" expect_rc="$2" expect_spk="$3" fm_rc="$4" expect_banner="${5:-}" rc=0
+    local gate_out="$SANDBOX/install-gate.out"
+    if [ -z "$expect_banner" ]; then
+        if [ "$expect_rc" = "0" ] && [ "$expect_spk" = "1" ]; then
+            expect_banner=1
+        else
+            expect_banner=0
+        fi
+    fi
     : > "$INFO_LOG"
     : > "$WARN_LOG"
+    : > "$gate_out"
     set +e
     (
         log_info() { printf '%s\n' "$*" >> "$INFO_LOG"; }
+        log_success() { printf '%s\n' "$*"; }
         check_dmi_board() { :; }
         syscheck_require_mutation_allowed() { :; }
         check_avs_modules_local() { :; }
@@ -2527,13 +2701,28 @@ run_install_gate_case() {
         fix_ucm_pcm_index() { return 0; }
         fix_ucm_ssm4567_bootsequence() { return 0; }
         deploy_wireplumber() { return 0; }
-        fix_mixers() { return "$fm_rc"; }
+        fix_mixers() {
+            local grc=0
+            FIX_MIXERS_SSM_CARD="$(avs_resolve_card_id ssm4567)" || grc=$?
+            if [ "$grc" -eq 0 ]; then
+                FIX_MIXERS_SSM_PRESENT=1
+            else
+                FIX_MIXERS_SSM_PRESENT=0
+                FIX_MIXERS_SSM_CARD=""
+            fi
+            if [ "$fm_rc" = "0" ]; then
+                FIX_MIXERS_SSM_SAFE=1
+            else
+                FIX_MIXERS_SSM_SAFE=0
+            fi
+            return "$fm_rc"
+        }
         restart_pw_for_user() { return 3; }
         wpctl_as_real_user() { return 1; }
         get_real_user() { id -un; }
         get_real_user_uid() { id -u; }
         DRY_RUN=0 install_audio
-    ) > /dev/null 2>&1
+    ) > "$gate_out" 2>&1
     rc=$?
     set -e
     assert_eq "$expect_rc" "$rc" "$label rc"
@@ -2541,23 +2730,32 @@ run_install_gate_case() {
         assert_contains "speaker-test" "$INFO_LOG" "$label should print speaker-test"
     else
         assert_not_contains "speaker-test" "$INFO_LOG" "$label must withhold speaker-test"
-        assert_contains "Playback test recommendation withheld" "$WARN_LOG" "$label should warn why withheld"
+        if [ "${GATE_EXPECT_ABSENT:-0}" != "1" ]; then
+            assert_contains "Playback test recommendation withheld" "$WARN_LOG" "$label should warn why withheld"
+        fi
+    fi
+    if [ "$expect_banner" = "1" ]; then
+        assert_contains "AVS audio configuration complete!" "$gate_out" "$label should print completion banner"
+    else
+        assert_not_contains "AVS audio configuration complete!" "$gate_out" "$label must not print completion banner"
     fi
 }
 
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate ok 191/191" 0 1 0
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate partial=1" 1 0 1
 assert_contains "install is incomplete" "$WARN_LOG" "gate partial=1 should state install is incomplete"
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=255 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left 255" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=255 run_install_gate_case "gate live Right 255" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=200 run_install_gate_case "gate live Right 200" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=10000000000000000000 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left >9 digits" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=10000000000000000000 run_install_gate_case "gate live Right >9 digits" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left rc=2" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE="191,255" AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left rc=3" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_RIGHT_CGET_FAIL=1 run_install_gate_case "gate live Right rc=2" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE="191,255" run_install_gate_case "gate live Right rc=3" 0 0 0
-AMIXER_CARD_PRESENT=1 AMIXER_INFO_FAIL=1 run_install_gate_case "gate card absent rc=1" 0 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=255 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left 255" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=255 run_install_gate_case "gate live Right 255" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=200 run_install_gate_case "gate live Right 200" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=10000000000000000000 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left >9 digits" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=10000000000000000000 run_install_gate_case "gate live Right >9 digits" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left rc=2" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE="191,255" AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live Left rc=3" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_RIGHT_CGET_FAIL=1 run_install_gate_case "gate live Right rc=2" 1 0 0
+AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE="191,255" run_install_gate_case "gate live Right rc=3" 1 0 0
+CROS_ASOUND_CARDS_FILE="$CARDS_EMPTY" GATE_EXPECT_ABSENT=1 run_install_gate_case "gate card absent rc=1" 0 0 0 0
+assert_contains "Playback test skipped: card SSM4567 is absent." "$INFO_LOG" "gate card absent logs skip"
+assert_contains "AVS audio configuration finished without speaker verification (card SSM4567 absent)." "$INFO_LOG" "gate card absent logs absent finish"
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=0 AMIXER_MASTER_RIGHT_VALUE=0 run_install_gate_case "gate live 0/0 muted" 0 1 0
 assert_contains "Note: SSM4567 Left/Right Master Playback Volume is 0 (muted)." "$INFO_LOG" "gate 0/0 should print muted info note"
 AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=0 AMIXER_MASTER_RIGHT_VALUE=191 run_install_gate_case "gate live 0/191 muted" 0 1 0
@@ -2822,7 +3020,9 @@ assert_all_switches_off() {
 }
 
 run_fix_mixers_case() {
-    # Runs fix_mixers() with clean logs and DRY_RUN=0; captures rc in FIX_MIXERS_RC.
+    # Runs fix_mixers() with clean logs/switch state and DRY_RUN=0; captures rc in FIX_MIXERS_RC.
+    rm -rf "$AMIXER_SW_STATE_DIR"
+    mkdir -p "$AMIXER_SW_STATE_DIR"
     : > "$AMIXER_LOG"
     : > "$ALSACTL_LOG"
     : > "$MIXER_ORDER_LOG"
@@ -2830,15 +3030,18 @@ run_fix_mixers_case() {
     : > "$WARN_LOG"
     : > "$SUCCESS_LOG"
     FIX_MIXERS_RC=0
+    FIX_MIXERS_SSM_PRESENT=0
+    FIX_MIXERS_SSM_SAFE=0
+    FIX_MIXERS_SSM_CARD=""
     set +e
-    (
-        log_info() { printf '%s\n' "$*" >> "$INFO_LOG"; }
-        log_success() { printf '%s\n' "$*" >> "$SUCCESS_LOG"; }
-        get_real_user() { id -un; }
-        DRY_RUN=0 fix_mixers
-    )
+    log_info() { printf '%s\n' "$*" >> "$INFO_LOG"; }
+    log_success() { printf '%s\n' "$*" >> "$SUCCESS_LOG"; }
+    get_real_user() { id -un; }
+    DRY_RUN=0 fix_mixers "${FIX_MIXERS_INIT_FAILED:-0}"
     FIX_MIXERS_RC=$?
     set -e
+    log_info() { :; }
+    log_success() { :; }
 }
 
 # Master write + readback 191 -> DSP raised, switches on, alsactl store called, rc 0.
@@ -2948,45 +3151,60 @@ fi
 assert_success env LC_ALL=C PATH="$noamixer_bin" ALSACTL_LOG="$SANDBOX/noamixer-sanity.log" sudo alsactl store
 assert_contains "store" "$SANDBOX/noamixer-sanity.log" "noamixer-bin sudo alsactl store hits sandbox stub"
 
-# Host-aware /proc/asound/cards check for amixer absent and info fail.
-host_has_ssm=0
-if [ -r /proc/asound/cards ] && LC_ALL=C grep -qE '\[SSM4567[[:space:]]*\]' /proc/asound/cards 2> /dev/null; then
-    host_has_ssm=1
-fi
-cards_unreadable=0
-[ -r /proc/asound/cards ] || cards_unreadable=1
+# Deterministic CROS_ASOUND_CARDS_FILE tests (100% host-independent).
+# (1) SSM4567 present: amixer absent and info fail both fail closed.
+PATH="$noamixer_bin" CROS_ASOUND_CARDS_FILE="$CARDS_SSM" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers amixer absent fails closed when SSM4567 present"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "fix_mixers amixer absent leaves SAFE=0"
+assert_contains "amixer unavailable" "$WARN_LOG" "fix_mixers amixer absent warns"
+assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers amixer absent skips alsactl store"
 
-if [ "$host_has_ssm" = "1" ] || [ "$cards_unreadable" = "1" ]; then
-    PATH="$noamixer_bin" run_fix_mixers_case
-    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers amixer absent fails closed when SSM4567 present/unconfirmed"
-    assert_contains "amixer unavailable" "$WARN_LOG" "fix_mixers amixer absent warns"
-    AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 run_fix_mixers_case
-    assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers info fail fails closed when SSM4567 present/unconfirmed"
-    assert_contains "SSM4567 present or unconfirmed" "$WARN_LOG" "fix_mixers info fail warns"
-    assert_contains "-cSSM4567 info" "$AMIXER_LOG" "fix_mixers probed -cSSM4567 info"
-    assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 still configured when ssm_safe=0"
-    assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC still configured when ssm_safe=0"
-    assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers skips alsactl store when ssm_safe=0"
-else
-    PATH="$noamixer_bin" run_fix_mixers_case
-    assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers amixer absent succeeds when SSM4567 confirmed absent"
-    assert_not_contains "SSM4567 present or unconfirmed" "$WARN_LOG" "fix_mixers amixer absent does not warn SSM4567"
-    assert_contains "store" "$ALSACTL_LOG" "fix_mixers amixer absent runs alsactl store when SSM4567 confirmed absent"
-    AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 run_fix_mixers_case
-    assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers info fail succeeds when SSM4567 confirmed absent"
-    assert_contains "-cSSM4567 info" "$AMIXER_LOG" "fix_mixers probed -cSSM4567 info (absent branch)"
-    assert_not_contains "SSM4567 present or unconfirmed" "$WARN_LOG" "fix_mixers info fail does not warn when SSM4567 absent"
-    assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 configured when SSM4567 absent"
-    assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC configured when SSM4567 absent"
-    assert_contains "store" "$ALSACTL_LOG" "fix_mixers info fail runs alsactl store when SSM4567 absent"
-fi
+CROS_ASOUND_CARDS_FILE="$CARDS_ALL" AMIXER_INFO_FAIL=1 run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers info fail fails closed when SSM4567 present"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "fix_mixers info fail leaves SAFE=0"
+assert_contains "present in ALSA card table while 'amixer -cSSM4567 info' failed" "$WARN_LOG" "fix_mixers info fail warns"
+assert_contains "-cSSM4567 info" "$AMIXER_LOG" "fix_mixers probed -cSSM4567 info"
+assert_not_contains "store SSM4567" "$ALSACTL_LOG" "fix_mixers info fail skips alsactl store SSM4567"
 
-# NAU8825 & DMIC still succeed independently when SSM4567 readback fails (ssm_safe=0).
-AMIXER_CARD_PRESENT=1 AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 run_fix_mixers_case
-assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers ssm_safe=0 returns 1"
-assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 runs despite ssm_safe=0"
-assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC runs despite ssm_safe=0"
-assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers ssm_safe=0 skips alsactl store"
+# (2) SSM4567 confirmed absent: amixer absent succeeds; NAU8825/DMIC still configure & store.
+PATH="$noamixer_bin" CROS_ASOUND_CARDS_FILE="$CARDS_EMPTY" run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers amixer absent succeeds when SSM4567 confirmed absent"
+assert_eq "1" "$FIX_MIXERS_SSM_SAFE" "fix_mixers absent sets SAFE=1"
+assert_eq "0" "$FIX_MIXERS_SSM_PRESENT" "fix_mixers absent sets PRESENT=0"
+assert_not_contains "store SSM4567" "$ALSACTL_LOG" "fix_mixers absent skips store SSM4567"
+
+CROS_ASOUND_CARDS_FILE="$CARDS_NAU_DMIC_ONLY" AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers succeeds when SSM4567 absent and NAU/DMIC present"
+assert_not_contains "-cSSM4567 info" "$AMIXER_LOG" "fix_mixers does not probe absent SSM4567"
+assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 configured when SSM4567 absent"
+assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC configured when SSM4567 absent"
+assert_contains "store NAU8825" "$ALSACTL_LOG" "fix_mixers NAU8825 card-scoped store"
+assert_contains "store DMIC" "$ALSACTL_LOG" "fix_mixers DMIC card-scoped store"
+assert_not_contains "store SSM4567" "$ALSACTL_LOG" "fix_mixers skips store SSM4567 when absent"
+
+# (3) Unreadable cards file: fails closed, no alsactl store.
+PATH="$noamixer_bin" CROS_ASOUND_CARDS_FILE="$SANDBOX/nonexistent-cards" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers unreadable cards fails closed"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "fix_mixers unreadable cards sets SAFE=0"
+assert_contains "Cannot read ALSA card table" "$WARN_LOG" "fix_mixers unreadable cards warns"
+assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers unreadable cards skips alsactl store"
+
+# (4) Ambiguous cards file: fails closed, no alsactl store.
+CROS_ASOUND_CARDS_FILE="$CARDS_AMBIG" AMIXER_CARD_PRESENT=1 run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers ambiguous cards fails closed"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "fix_mixers ambiguous cards sets SAFE=0"
+assert_contains "ambiguous or inconsistent" "$WARN_LOG" "fix_mixers ambiguous cards warns"
+assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers ambiguous cards skips alsactl store"
+
+# NAU8825 & DMIC still succeed with isolated card-scoped stores when SSM4567 readback fails (SAFE=0).
+CROS_ASOUND_CARDS_FILE="$CARDS_ALL" AMIXER_CARD_PRESENT=1 AMIXER_NAU_PRESENT=1 AMIXER_DMIC_PRESENT=1 AMIXER_LEFT_CGET_FAIL=1 run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers SAFE=0 returns 1"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "fix_mixers SAFE=0 leaves FIX_MIXERS_SSM_SAFE=0"
+assert_contains "cset name=Headphone Volume 63,63" "$AMIXER_LOG" "fix_mixers NAU8825 runs despite SAFE=0"
+assert_contains "cset name=DMIC Volume 1500000000" "$AMIXER_LOG" "fix_mixers DMIC runs despite SAFE=0"
+assert_contains "store NAU8825" "$ALSACTL_LOG" "fix_mixers NAU8825 card-scoped store succeeds despite SSM4567 SAFE=0"
+assert_contains "store DMIC" "$ALSACTL_LOG" "fix_mixers DMIC card-scoped store succeeds despite SSM4567 SAFE=0"
+assert_not_contains "store SSM4567" "$ALSACTL_LOG" "fix_mixers SAFE=0 skips alsactl store SSM4567"
 
 # e) Metadata-only fingerprint TOCTOU, ok+MISMATCH TOCTOU, and live-unreadable compare-backup.
 reset_boot_sandbox
@@ -3236,14 +3454,16 @@ assert_eq "1" "$(boot_backup_count)" "same pkg v1 reinstall keeps backup count 1
 assert_eq "$b1_pkg" "$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)" "same pkg v1 keeps B1"
 assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "same pkg v1 keeps pkg_id"
 
-# cur_pkg DB error (rc=2) or unowned (rc=1) with non-empty rec_pkg -> warns and keeps B1 + rec_pkg.
-for bad_pkg_case in "dberr:2" "unowned:1"; do
-    bad_pkg_mode="${bad_pkg_case%%:*}"
-    bad_pkg_rc="${bad_pkg_case#*:}"
+# cur_pkg DB error (rc=2) or unowned (rc=1) with non-empty rec_pkg -> distinct warnings, --uninstall guidance, keeps B1 + rec_pkg.
+for bad_pkg_case in "dberr:2:Cannot verify current package ownership for tracked" "unowned:1:No package currently owns tracked"; do
+    IFS=: read -r bad_pkg_mode bad_pkg_rc bad_pkg_msg <<< "$bad_pkg_case"
     : > "$WARN_LOG"
     PATH="$PKG_PATH" DPKG_MODE="$bad_pkg_mode" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
-    assert_contains "Cannot verify current package ownership" "$WARN_LOG" "dpkg $bad_pkg_mode warns"
-    assert_contains "rc=$bad_pkg_rc)" "$WARN_LOG" "dpkg $bad_pkg_mode logs rc=$bad_pkg_rc"
+    assert_contains "$bad_pkg_msg" "$WARN_LOG" "dpkg $bad_pkg_mode warns distinctly"
+    assert_contains "do NOT run --uninstall directly" "$WARN_LOG" "dpkg $bad_pkg_mode warns not to run --uninstall directly"
+    if [ "$bad_pkg_rc" = "2" ]; then
+        assert_contains "rc=$bad_pkg_rc)" "$WARN_LOG" "dpkg $bad_pkg_mode logs rc=$bad_pkg_rc"
+    fi
     assert_eq "1" "$(boot_backup_count)" "dpkg $bad_pkg_mode keeps backup count 1"
     assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "dpkg $bad_pkg_mode keeps rec_pkg"
 done
@@ -3257,10 +3477,16 @@ for div_mode in div_from div_to local_div local_div_to; do
     assert_eq "2" "$div_rc" "dpkg diversion ($div_mode) returns rc=2"
 done
 
-# Byte-identical native-191 upgrade (cur_pkg=v2 != rec_pkg=v1) -> refreshes B2 & updates pkg_id=v2; rollback preserves v2 191.
+# Byte-identical native-191 upgrade (cur_pkg=v2 != rec_pkg=v1) WITH matching md5sums -> refreshes B2 & updates pkg_id=v2; rollback preserves v2 191.
 cp -a "$UCM_DST/$BOOT_REL" "$SANDBOX/boot-v2-native-identical.conf"
+rm -rf "$CROS_DPKG_INFO_DIR"
+mkdir -p "$CROS_DPKG_INFO_DIR"
+v2_real_path="$(readlink -f "$UCM_DST/$BOOT_REL")"
+v2_rel_path="${v2_real_path#/}"
+v2_md5="$(md5sum "$UCM_DST/$BOOT_REL" | awk '{print $1}')"
+printf '%s  %s\n' "$v2_md5" "$v2_rel_path" > "$CROS_DPKG_INFO_DIR/alsa-ucm-conf.md5sums"
 PATH="$PKG_PATH" DPKG_VER="2.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
-assert_eq "2" "$(boot_backup_count)" "byte-identical v2 upgrade creates refreshed baseline B2"
+assert_eq "2" "$(boot_backup_count)" "byte-identical v2 upgrade (ship_rc=0) creates refreshed baseline B2"
 b2_pkg="$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)"
 if [ "$b2_pkg" != "$b1_pkg" ]; then ok; else fail "v2 upgrade baseline B2 must differ from B1"; fi
 assert_eq "dpkg:alsa-ucm-conf=2.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "v2 upgrade updates pkg_id"
@@ -3440,6 +3666,656 @@ sudo_py_rc=$?
 set -e
 assert_eq "1" "$sudo_py_rc" "SUDO_PYTHON_FAIL=1 fails set_pkg_id with exact rc=1"
 assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "SUDO_PYTHON_FAIL=1 leaves bootsequence_pkg_id unchanged"
+
+echo ""
+# ---------------------------------------------------------------------------
+# 14. Round 3 tests: R3-01 (<...> includes), R3-02 (card-ID resolution),
+#     Dot P2/P3 (pre-mute, DSP readback, step 3/4/5 gating, R3-03 pkg checks)
+# ---------------------------------------------------------------------------
+
+# 14a) R3-01: ALSA native '<...>' include directives rejected everywhere
+#      outside '#' comments and quoted strings.
+for r3_inc_case in \
+    'bare:<inc.conf>\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'confdir:<confdir:x.conf>\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'spaced:< inc.conf >\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'newline:<\ninc.conf>\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'after_comment:# comment\n<inc.conf>\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'after_splice:\\\n<inc.conf>\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'mid_dotted:a.<inc.conf>BootSequence\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'double_angle:<<inc.conf>>\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'unclosed:<inc.conf\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n'; do
+    r3_lbl="${r3_inc_case%%:*}"
+    r3_body="${r3_inc_case#*:}"
+    run_r2_reject "r3:$r3_lbl" "$r3_body" "ALSA '<...>' include directive"
+done
+for r3_fbs_case in \
+    'fixed_bs_bracket:FixedBootSequence [ <inc.conf> ]\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'fixed_bs_rbracket:FixedBootSequence [ <a]b.conf> ]\nBootSequence [\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n'; do
+    r3_lbl="${r3_fbs_case%%:*}"
+    r3_body="${r3_fbs_case#*:}"
+    run_r2_reject "r3:$r3_lbl" "$r3_body" "ALSA '<...>' include directive inside FixedBootSequence"
+done
+for r3_bs_case in \
+    'cset_inc:BootSequence [\n\tcset <inc.conf>\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n' \
+    'cset_eq_inc:BootSequence [\n\tcset=<inc.conf>\n\tcset "name='\''Left Master Playback Volume'\'' 191"\n\tcset "name='\''Right Master Playback Volume'\'' 191"\n]\n'; do
+    r3_lbl="${r3_bs_case%%:*}"
+    r3_body="${r3_bs_case#*:}"
+    run_r2_reject "r3:$r3_lbl" "$r3_body" "ALSA '<...>' include directive inside BootSequence"
+done
+run_r2_reject "r3:attached_bs" "BootSequence<inc.conf>\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "BootSequence not followed by '['"
+run_r2_reject "r3:bs_eq" "BootSequence=<inc.conf>\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "BootSequence not followed by '['"
+run_r2_reject "r3:cset_quoted_inc" "BootSequence [\n\tcset \"x\"<inc.conf>\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "unexpected trailing characters after quoted cset argument in BootSequence"
+run_r2_reject "r3:fixed_bs_brace" "FixedBootSequence { <inc.conf> }\nBootSequence [\n\tcset \"name='Left Master Playback Volume' 191\"\n\tcset \"name='Right Master Playback Volume' 191\"\n]\n" "FixedBootSequence not followed by '['"
+
+# Allow cases: '<...>' inside '#' comment and inside quoted cset string.
+reset_boot_sandbox
+cat > "$UCM_DST/$BOOT_REL" << 'EOF'
+Syntax 6
+# Contact <email@example.com>
+BootSequence [
+	cset "name='Aux <foo>' 0"
+	cset "name='Left Master Playback Volume' 191"
+	cset "name='Right Master Playback Volume' 191"
+]
+EOF
+: > "$WARN_LOG"
+assert_success check_ucm_ssm4567_bootsequence
+assert_eq "0" "$(wc -l < "$WARN_LOG")" "r3: comment <email@example.com> and quoted Aux <foo> accepted"
+
+# 14b) R3-02: avs_is_valid_card_id and avs_resolve_card_id unit tests.
+for bad_cid in "" "-h" "--help" "-I" "." ".." "bad/id" "bad id"; do
+    if avs_is_valid_card_id "$bad_cid"; then
+        fail "avs_is_valid_card_id must reject '$bad_cid'"
+    else
+        ok
+    fi
+done
+for good_cid in "SSM4567" "avsssm4567" "my.card-1"; do
+    if avs_is_valid_card_id "$good_cid"; then
+        ok
+    else
+        fail "avs_is_valid_card_id must accept '$good_cid'"
+    fi
+done
+
+run_resolve_case() {
+    # $1=label $2=role $3=cards_file $4=expected_rc $5=expected_out [$6=sysfs_dir]
+    local label="$1" role="$2" cfile="$3" exp_rc="$4" exp_out="$5" sdir="${6:-}"
+    local out="" rc=0
+    set +e
+    if [ -n "$sdir" ]; then
+        out="$(CROS_ASOUND_CARDS_FILE="$cfile" CROS_ASOUND_SYSFS_DIR="$sdir" avs_resolve_card_id "$role")"
+    else
+        out="$(CROS_ASOUND_CARDS_FILE="$cfile" CROS_ASOUND_SYSFS_DIR="" avs_resolve_card_id "$role")"
+    fi
+    rc=$?
+    set -e
+    assert_eq "$exp_rc" "$rc" "resolve($label) rc"
+    assert_eq "$exp_out" "$out" "resolve($label) stdout"
+}
+
+cards_r3="$SANDBOX/r3-cards"
+printf ' 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567\n' > "$cards_r3"
+run_resolve_case "modern" ssm4567 "$cards_r3" 0 "SSM4567"
+run_resolve_case "legacy" ssm4567 "$CARDS_LEGACY" 0 "avsssm4567"
+printf ' 0 [SSM4567_1      ]: avs_ssm4567 - AVS I2S SSM4567\n' > "$cards_r3"
+run_resolve_case "collision" ssm4567 "$cards_r3" 0 "SSM4567_1"
+printf ' 0 [speakers       ]: avs_ssm4567 - Custom Speakers\n' > "$cards_r3"
+run_resolve_case "custom ID" ssm4567 "$cards_r3" 0 "speakers"
+printf ' 0 [SSM4567        ]: snd_dummy - Dummy\n' > "$cards_r3"
+run_resolve_case "spoofed SSM4567" ssm4567 "$cards_r3" 3 ""
+printf ' 0 [my_ssm4567_x   ]: snd_dummy - Dummy\n' > "$cards_r3"
+run_resolve_case "spoofed *ssm4567*" ssm4567 "$cards_r3" 3 ""
+printf ' 0 [bad line avs_ssm4567\n' > "$cards_r3"
+run_resolve_case "malformed w/ avs_ssm4567" ssm4567 "$cards_r3" 3 ""
+printf ' 0 [bad line avs_ssm4567_foo\n' > "$cards_r3"
+run_resolve_case "malformed w/ avs_ssm4567_foo" ssm4567 "$cards_r3" 1 ""
+printf ' 0 [PCH            ]: HDA-Intel - HDA Intel PCH [HDMI]\n' > "$cards_r3"
+run_resolve_case "HDA-Intel [HDMI] not false-positived" hdmi "$cards_r3" 1 ""
+run_resolve_case "unreadable" ssm4567 "$SANDBOX/does-not-exist-cards" 2 ""
+mkdir -p "$SANDBOX/cards-is-dir"
+run_resolve_case "dir as cards file" ssm4567 "$SANDBOX/cards-is-dir" 2 ""
+run_resolve_case ">1 match" ssm4567 "$CARDS_AMBIG" 3 ""
+run_resolve_case "absent" ssm4567 "$CARDS_EMPTY" 1 ""
+
+# sysfs cross-checks (id mismatch, driver mismatch, extra card, matching, missing readlink).
+sysfs_r3="$SANDBOX/r3-sysfs"
+rm -rf "$sysfs_r3"
+mkdir -p "$sysfs_r3/card0/device" "$sysfs_r3/drivers/avs_ssm4567" "$sysfs_r3/drivers/other_drv"
+printf ' 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567\n' > "$cards_r3"
+printf 'SSM4567\n' > "$sysfs_r3/card0/id"
+ln -s "$sysfs_r3/drivers/avs_ssm4567" "$sysfs_r3/card0/device/driver"
+run_resolve_case "sysfs matching" ssm4567 "$cards_r3" 0 "SSM4567" "$sysfs_r3"
+
+printf 'WRONGID\n' > "$sysfs_r3/card0/id"
+run_resolve_case "sysfs id mismatch" ssm4567 "$cards_r3" 3 "" "$sysfs_r3"
+
+printf 'SSM4567\n' > "$sysfs_r3/card0/id"
+rm -f "$sysfs_r3/card0/device/driver"
+ln -s "$sysfs_r3/drivers/other_drv" "$sysfs_r3/card0/device/driver"
+run_resolve_case "sysfs driver mismatch" ssm4567 "$cards_r3" 3 "" "$sysfs_r3"
+
+# Missing readlink skips driver symlink check (id still matches -> rc 0).
+noreadlink_bin="$SANDBOX/noreadlink-bin"
+rm -rf "$noreadlink_bin"
+mkdir -p "$noreadlink_bin"
+_old_ifs="$IFS"
+IFS=:
+for _d in $PATH; do
+    [ -d "$_d" ] || continue
+    for _t in "$_d"/*; do
+        [ -e "$_t" ] || continue
+        _bn="${_t##*/}"
+        [ "$_bn" = "readlink" ] && continue
+        [ -e "$noreadlink_bin/$_bn" ] || ln -s "$_t" "$noreadlink_bin/$_bn"
+    done
+done
+IFS="$_old_ifs"
+PATH="$noreadlink_bin" run_resolve_case "missing readlink skips driver check" ssm4567 "$cards_r3" 0 "SSM4567" "$sysfs_r3"
+
+# sysfs extra card with avs_ssm4567 driver -> rc 3.
+rm -f "$sysfs_r3/card0/device/driver"
+ln -s "$sysfs_r3/drivers/avs_ssm4567" "$sysfs_r3/card0/device/driver"
+mkdir -p "$sysfs_r3/card1/device"
+printf 'SSM4567_1\n' > "$sysfs_r3/card1/id"
+ln -s "$sysfs_r3/drivers/avs_ssm4567" "$sysfs_r3/card1/device/driver"
+run_resolve_case "sysfs extra card" ssm4567 "$cards_r3" 3 "" "$sysfs_r3"
+
+# Source-time CROS_ASOUND_SYSFS_DIR="" sets ASOUND_SYSFS_DIR to empty.
+sysfs_src_val="$(env -u CROS_ASOUND_CARDS_FILE CROS_ASOUND_SYSFS_DIR="" bash -c 'source "$1"; printf "<%s>\n" "$ASOUND_SYSFS_DIR"' _ "$INSTALLER")"
+assert_eq "<>" "$sysfs_src_val" "source-time CROS_ASOUND_SYSFS_DIR=\"\" disables sysfs"
+
+# Legacy avsssm4567 through fix_mixers and install_audio (safe 191 vs unsafe 255).
+CROS_ASOUND_CARDS_FILE="$CARDS_LEGACY" AMIXER_CARD_ID="avsssm4567" AMIXER_CARD_PRESENT=1 \
+    AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers legacy avsssm4567 191 rc"
+assert_eq "1" "$FIX_MIXERS_SSM_SAFE" "fix_mixers legacy avsssm4567 191 SAFE=1"
+assert_eq "avsssm4567" "$FIX_MIXERS_SSM_CARD" "fix_mixers legacy card captured"
+assert_contains "-cavsssm4567 cset name=Left Master Playback Volume 191" "$AMIXER_LOG" "fix_mixers uses -cavsssm4567"
+assert_contains "store avsssm4567" "$ALSACTL_LOG" "fix_mixers stores avsssm4567"
+
+CROS_ASOUND_CARDS_FILE="$CARDS_LEGACY" AMIXER_CARD_ID="avsssm4567" AMIXER_CARD_PRESENT=1 \
+    AMIXER_MASTER_LEFT_VALUE=255 AMIXER_MASTER_RIGHT_VALUE=191 run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "fix_mixers legacy avsssm4567 unsafe 255 rc"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "fix_mixers legacy avsssm4567 unsafe 255 SAFE=0"
+assert_not_contains "store" "$ALSACTL_LOG" "fix_mixers legacy unsafe skips store"
+
+# 14c) Dot P2 / Dot #2 P2: full pre-mute ordering + fault injection.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE=1500000000 run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers full order rc"
+assert_eq "1" "$FIX_MIXERS_SSM_SAFE" "fix_mixers full order SAFE=1"
+assert_log_before "cset name=Left Speaker Switch off" "cget name=Left Speaker Switch" "$MIXER_ORDER_LOG" "order: Left Speaker off before readback"
+assert_log_before "cset name=Right Speaker Switch off" "cget name=Right Speaker Switch" "$MIXER_ORDER_LOG" "order: Right Speaker off before readback"
+assert_log_before "cset name=Left Amplifier Boost Switch off" "cget name=Left Amplifier Boost Switch" "$MIXER_ORDER_LOG" "order: Left Boost off before readback"
+assert_log_before "cset name=Right Amplifier Boost Switch off" "cget name=Right Amplifier Boost Switch" "$MIXER_ORDER_LOG" "order: Right Boost off before readback"
+assert_log_before "cget name=Right Amplifier Boost Switch" "cset name=Left Master Playback Volume 191" "$MIXER_ORDER_LOG" "order: pre-mute readback before Master cset"
+assert_log_before "cset name=DSP Volume 1500000000" "cget name=DSP Volume" "$MIXER_ORDER_LOG" "order: DSP cset before DSP cget"
+assert_log_before "cget name=DSP Volume" "cset name=Left Speaker Switch on" "$MIXER_ORDER_LOG" "order: DSP cget before Left Speaker on"
+assert_log_before "cset name=Right Amplifier Boost Switch on" "alsactl store SSM4567" "$MIXER_ORDER_LOG" "order: switches on before card-scoped store"
+
+# Fallback ordering: DSP 0,100 -> 2147483647 -> post-fallback cget -> switches on -> store SSM4567.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE="0,100" AMIXER_DSP_FALLBACK_VALUE="2147483647,2147483647" run_fix_mixers_case
+assert_eq "0" "$FIX_MIXERS_RC" "fix_mixers DSP fallback ok rc"
+assert_log_before "cset name=DSP Volume 2147483647" "cset name=Left Speaker Switch on" "$MIXER_ORDER_LOG" "order: DSP fallback before switch on"
+assert_eq "2" "$(grep -cF 'cget name=DSP Volume' "$MIXER_ORDER_LOG")" "DSP fallback performs post-fallback cget"
+dsp_fb_cget2_line="$(grep -n -F -- 'cget name=DSP Volume' "$MIXER_ORDER_LOG" | sed -n '2p' | cut -d: -f1)"
+dsp_fb_sw_on_line="$(grep -n -F -- 'cset name=Left Speaker Switch on' "$MIXER_ORDER_LOG" | head -n 1 | cut -d: -f1)"
+dsp_fb_store_line="$(grep -n -F -- 'alsactl store SSM4567' "$MIXER_ORDER_LOG" | head -n 1 | cut -d: -f1)"
+if [ -n "$dsp_fb_cget2_line" ] && [ -n "$dsp_fb_sw_on_line" ] && [ -n "$dsp_fb_store_line" ] \
+    && [ "$dsp_fb_cget2_line" -lt "$dsp_fb_sw_on_line" ] && [ "$dsp_fb_sw_on_line" -lt "$dsp_fb_store_line" ]; then
+    ok
+else
+    fail "DSP fallback 2nd cget must precede Left Speaker Switch on and alsactl store SSM4567 (got lines $dsp_fb_cget2_line / $dsp_fb_sw_on_line / $dsp_fb_store_line)"
+fi
+
+# pre_mute fail: lowers Master to 191, skips DSP/enable/store, SAFE=0, rc=1, never says 'confirmed off'/'left muted'.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 \
+    AMIXER_SW_CSET_OFF_FAIL="Left Speaker Switch" AMIXER_SW_STUCK_ON="Right Speaker Switch" \
+    AMIXER_SW_CGET_FAIL="Left Amplifier Boost Switch" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "pre_mute fail rc"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "pre_mute fail SAFE=0"
+assert_contains "cset name=Left Master Playback Volume 191" "$AMIXER_LOG" "pre_mute fail still lowers Left Master to 191"
+assert_contains "cset name=Right Master Playback Volume 191" "$AMIXER_LOG" "pre_mute fail still lowers Right Master to 191"
+assert_not_contains "cset name=DSP Volume" "$AMIXER_LOG" "pre_mute fail skips DSP"
+assert_not_contains "Switch on" "$AMIXER_LOG" "pre_mute fail skips switch on"
+assert_not_contains "store" "$ALSACTL_LOG" "pre_mute fail skips alsactl store"
+assert_contains "could NOT verify all 4 Speaker/Boost switches are off" "$WARN_LOG" "pre_mute fail states mute unverified"
+assert_not_contains "confirmed off" "$WARN_LOG" "pre_mute fail must never claim confirmed off"
+assert_not_contains "left muted" "$WARN_LOG" "pre_mute fail must never claim left muted"
+
+# master_ok=0: confirmed off vs unverified mute distinct messages.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CSET_FAIL=1 run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "master_ok=0 confirmed off rc"
+assert_contains "all 4 Speaker/Boost switches confirmed off" "$WARN_LOG" "master_ok=0 confirmed off message"
+
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_LEFT_CSET_FAIL=1 \
+    AMIXER_SW_CGET_FAIL="Left Speaker Switch" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "master_ok=0 unverified mute rc"
+assert_contains "could NOT verify all 4 Speaker/Boost switches are off" "$WARN_LOG" "master_ok=0 unverified mute message"
+assert_not_contains "confirmed off" "$WARN_LOG" "master_ok=0 unverified mute must not claim confirmed off"
+
+# DSP Volume faults: fail / missing / multiple / malformed / 00 / post-fallback 0 / fb cset fail / fb cget fail.
+for dsp_fault_case in \
+    "cset_fail|Failed to set DSP Volume on SSM4567" \
+    "missing|Could not read back DSP Volume on SSM4567" \
+    "multiple|DSP Volume readback on SSM4567 is malformed or missing values (parse_rc=2)" \
+    "malformed|DSP Volume readback on SSM4567 is malformed or missing values (parse_rc=2)" \
+    "leading_zero|DSP Volume readback on SSM4567 is malformed or missing values (parse_rc=2)" \
+    "fb_still_zero|DSP Volume on SSM4567 still muted or malformed after fallback to 2147483647 (parse_rc=1)" \
+    "fb_cset_fail|Failed to raise muted DSP Volume on SSM4567 to 2147483647" \
+    "fb_cget_fail|DSP Volume on SSM4567 unreadable after fallback to 2147483647"; do
+    df_name="${dsp_fault_case%%|*}"
+    df_warn="${dsp_fault_case#*|}"
+    case "$df_name" in
+        fb_still_zero)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE=0 AMIXER_DSP_FALLBACK_VALUE=0 run_fix_mixers_case
+            assert_contains "cset name=DSP Volume 2147483647" "$AMIXER_LOG" "DSP fault $df_name invoked fallback"
+            assert_eq "2" "$(grep -cF 'cget name=DSP Volume' "$AMIXER_LOG")" "DSP fault $df_name performed 2nd DSP cget"
+            ;;
+        fb_cset_fail)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE=0 AMIXER_DSP_FB_CSET_FAIL=1 run_fix_mixers_case
+            assert_contains "cset name=DSP Volume 2147483647" "$AMIXER_LOG" "DSP fault $df_name attempted fallback"
+            assert_eq "1" "$(grep -cF 'cget name=DSP Volume' "$AMIXER_LOG")" "DSP fault $df_name skipped 2nd DSP cget after fallback cset fail"
+            ;;
+        fb_cget_fail)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE=0 AMIXER_DSP_FB_CGET_FAIL=1 run_fix_mixers_case
+            assert_contains "cset name=DSP Volume 2147483647" "$AMIXER_LOG" "DSP fault $df_name invoked fallback"
+            assert_eq "2" "$(grep -cF 'cget name=DSP Volume' "$AMIXER_LOG")" "DSP fault $df_name attempted 2nd DSP cget"
+            ;;
+        cset_fail)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_CSET_FAIL=1 run_fix_mixers_case
+            assert_contains "cset name=DSP Volume 1500000000" "$AMIXER_LOG" "DSP fault $df_name attempted DSP cset"
+            assert_not_contains "cget name=DSP Volume" "$AMIXER_LOG" "DSP fault $df_name skipped DSP cget"
+            ;;
+        missing)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_CGET_FAIL=1 run_fix_mixers_case
+            assert_eq "1" "$(grep -cF 'cget name=DSP Volume' "$AMIXER_LOG")" "DSP fault $df_name attempted DSP cget"
+            ;;
+        multiple)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_RAW=$'numid=1\n  : values=1500\n  : values=1500\n' run_fix_mixers_case
+            assert_eq "1" "$(grep -cF 'cget name=DSP Volume' "$AMIXER_LOG")" "DSP fault $df_name read DSP once"
+            ;;
+        malformed)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE="bad" run_fix_mixers_case
+            assert_eq "1" "$(grep -cF 'cget name=DSP Volume' "$AMIXER_LOG")" "DSP fault $df_name read DSP once"
+            ;;
+        leading_zero)
+            CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+                AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_DSP_VALUE="00" run_fix_mixers_case
+            assert_eq "1" "$(grep -cF 'cget name=DSP Volume' "$AMIXER_LOG")" "DSP fault $df_name read DSP once"
+            ;;
+    esac
+    assert_eq "1" "$FIX_MIXERS_RC" "DSP fault $df_name rc"
+    assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "DSP fault $df_name SAFE=0"
+    assert_contains "$df_warn" "$WARN_LOG" "DSP fault $df_name distinct warning"
+    assert_not_contains "Switch on" "$AMIXER_LOG" "DSP fault $df_name leaves switches off"
+    assert_not_contains "store" "$ALSACTL_LOG" "DSP fault $df_name skips alsactl store"
+done
+
+# switch on #2 fail: re-mutes + verifies, skips store, SAFE=0, rc=1.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_SW_CSET_ON_FAIL="Right Speaker Switch" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "switch on #2 fail rc"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "switch on #2 fail SAFE=0"
+assert_not_contains "store" "$ALSACTL_LOG" "switch on #2 fail skips alsactl store"
+assert_contains "confirmed back off" "$WARN_LOG" "switch on #2 fail confirms back off"
+sw_on2_line="$(grep -n -F -- 'cset name=Right Speaker Switch on' "$MIXER_ORDER_LOG" | head -n 1 | cut -d: -f1)"
+sw_remute_line="$(awk -v start="${sw_on2_line:-0}" 'NR > start && index($0, "cset name=Right Speaker Switch off") { print NR; exit }' "$MIXER_ORDER_LOG")"
+if [ -n "$sw_on2_line" ] && [ -n "$sw_remute_line" ] && [ "$sw_remute_line" -gt "$sw_on2_line" ]; then
+    ok
+else
+    fail "switch on #2 fail must attempt Right Speaker Switch on before re-mute off (got $sw_on2_line vs $sw_remute_line)"
+fi
+
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 AMIXER_SW_CSET_ON_FAIL="Right Speaker Switch" \
+    AMIXER_SW_STUCK_ON_AFTER_ON_FAIL="Left Speaker Switch" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "switch on #2 fail + re-mute unverified rc"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "switch on #2 fail + re-mute unverified SAFE=0"
+assert_contains "could NOT verify all 4 Speaker/Boost switches are back off" "$WARN_LOG" "switch on #2 fail unverified message"
+
+# alsactl store fail -> SAFE=0, rc=1.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 ALSACTL_STORE_FAIL_CARD="SSM4567" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "alsactl store fail rc"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "alsactl store fail SAFE=0"
+assert_contains "store SSM4567" "$ALSACTL_LOG" "alsactl store fail attempted card-scoped store"
+assert_contains "Failed to store ALSA state for SSM4567" "$WARN_LOG" "alsactl store fail warns explicitly"
+
+# ssm_init_failed=1 -> skips Master/DSP/enable/store, attempts defensive mute (confirmed vs unverified).
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 FIX_MIXERS_INIT_FAILED=1 run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "ssm_init_failed=1 rc"
+assert_eq "0" "$FIX_MIXERS_SSM_SAFE" "ssm_init_failed=1 SAFE=0"
+assert_not_contains "Master Playback Volume" "$AMIXER_LOG" "ssm_init_failed=1 skips Master cset"
+assert_not_contains "DSP Volume" "$AMIXER_LOG" "ssm_init_failed=1 skips DSP"
+assert_not_contains "Switch on" "$AMIXER_LOG" "ssm_init_failed=1 skips switch on"
+assert_not_contains "store" "$ALSACTL_LOG" "ssm_init_failed=1 skips store"
+assert_contains "all 4 Speaker/Boost switches confirmed off" "$WARN_LOG" "ssm_init_failed=1 confirms switches off"
+
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 FIX_MIXERS_INIT_FAILED=1 \
+    AMIXER_SW_CGET_FAIL="Right Amplifier Boost Switch" run_fix_mixers_case
+assert_eq "1" "$FIX_MIXERS_RC" "ssm_init_failed=1 unverified mute rc"
+assert_contains "could NOT verify all 4 Speaker/Boost switches are off" "$WARN_LOG" "ssm_init_failed=1 unverified mute warning"
+
+# 14d) Step 3/4/5 real install_audio flow tests.
+run_step345_case() {
+    # $1=label $2=restart_rc (caller sets env)
+    local label="$1" r_rc="$2"
+    rm -rf "$AMIXER_SW_STATE_DIR"
+    mkdir -p "$AMIXER_SW_STATE_DIR"
+    : > "$AMIXER_LOG"
+    : > "$ALSACTL_LOG"
+    : > "$MIXER_ORDER_LOG"
+    : > "$INFO_LOG"
+    : > "$WARN_LOG"
+    rm -f "$SANDBOX/restart-called" "$SANDBOX/pin-called" "$SANDBOX/post-restart-marker"
+    STEP_OUT="$SANDBOX/step345.out"
+    STEP_RC=0
+    set +e
+    (
+        log_info() { printf '%s\n' "$*" >> "$INFO_LOG"; }
+        log_success() { printf '%s\n' "$*"; }
+        check_dmi_board() { :; }
+        syscheck_require_mutation_allowed() { :; }
+        check_avs_modules_local() { :; }
+        check_avs_firmware_local() { :; }
+        snapshot_asound_state() { return 0; }
+        capture_wpctl_configured() {
+            if [ -e "$SANDBOX/pin-called" ]; then
+                printf 'configured\nalsa_output.platform-avs_ssm4567.0.auto.HiFi__Speaker__sink\n'
+            else
+                printf 'unset\n\n'
+            fi
+        }
+        snapshot_wpctl_default() { return 0; }
+        fix_ucm_fallbacks() { return 0; }
+        fix_ucm_pcm_index() { return 0; }
+        fix_ucm_ssm4567_bootsequence() { return 0; }
+        deploy_wireplumber() { return 0; }
+        restart_pw_for_user() {
+            : > "$SANDBOX/restart-called"
+            if [ "${WRITE_POST_RESTART_MARKER:-0}" = "1" ]; then
+                : > "$SANDBOX/post-restart-marker"
+            fi
+            return "$r_rc"
+        }
+        wpctl_as_real_user() {
+            if [ "${2:-}" = "status" ] && [ "${3:-}" = "-n" ]; then
+                printf 'Audio\n ├─ Sinks:\n │  *   45. alsa_output.platform-avs_ssm4567.0.auto.HiFi__Speaker__sink [vol: 0.50]\n'
+                return 0
+            fi
+            if [ "${2:-}" = "set-default" ]; then
+                : > "$SANDBOX/pin-called"
+                return 0
+            fi
+            return 1
+        }
+        wpctl_set_default_for_user() {
+            : > "$SANDBOX/pin-called"
+            return 0
+        }
+        get_real_user() { id -un; }
+        get_real_user_uid() { id -u; }
+        DRY_RUN=0 install_audio
+    ) > "$STEP_OUT" 2>&1
+    STEP_RC=$?
+    set -e
+}
+
+# Unrelated avs_probe_mb card untouched by card-scoped alsactl init.
+cards_with_probe="$SANDBOX/cards-with-probe"
+cat > "$cards_with_probe" << 'CARDS_EOF'
+ 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+ 1 [PROBE          ]: avs_probe_mb - AVS Probe
+                      AVS Probe
+CARDS_EOF
+CROS_ASOUND_CARDS_FILE="$cards_with_probe" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 run_step345_case "probe untouched" 0
+assert_eq "0" "$STEP_RC" "step345 probe untouched rc"
+assert_contains "init SSM4567" "$ALSACTL_LOG" "step345 inits SSM4567 card-scoped"
+assert_not_contains "PROBE" "$ALSACTL_LOG" "step345 does not touch avs_probe_mb"
+assert_not_contains "avs_probe_mb" "$ALSACTL_LOG" "step345 does not touch avs_probe_mb driver"
+assert_contains "AVS audio configuration complete!" "$STEP_OUT" "step345 ok prints banner"
+assert_contains "speaker-test -D plughw:SSM4567,0" "$INFO_LOG" "step345 ok prints plughw:SSM4567,0"
+
+# Legacy avsssm4567 end-to-end install_audio: safe 191 vs unsafe 255.
+CROS_ASOUND_CARDS_FILE="$CARDS_LEGACY" AMIXER_CARD_ID="avsssm4567" APLAY_SSM_ID="avsssm4567" \
+    AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 \
+    run_step345_case "legacy install 191" 0
+assert_eq "0" "$STEP_RC" "legacy install 191 rc"
+assert_contains "init avsssm4567" "$ALSACTL_LOG" "legacy install 191 inits avsssm4567"
+assert_contains "store avsssm4567" "$ALSACTL_LOG" "legacy install 191 stores avsssm4567"
+assert_contains "speaker-test -D plughw:avsssm4567,0" "$INFO_LOG" "legacy install prints plughw:avsssm4567,0"
+assert_contains "AVS audio configuration complete!" "$STEP_OUT" "legacy install 191 prints banner"
+
+CROS_ASOUND_CARDS_FILE="$CARDS_LEGACY" AMIXER_CARD_ID="avsssm4567" APLAY_SSM_ID="avsssm4567" \
+    AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=255 AMIXER_MASTER_RIGHT_VALUE=191 \
+    run_step345_case "legacy install 255" 0
+assert_eq "1" "$STEP_RC" "legacy install 255 rc"
+assert_not_contains "store" "$ALSACTL_LOG" "legacy install 255 skips store"
+if [ ! -e "$SANDBOX/restart-called" ]; then ok; else fail "legacy install 255 must skip restart"; fi
+if [ ! -e "$SANDBOX/pin-called" ]; then ok; else fail "legacy install 255 must skip pin"; fi
+assert_not_contains "speaker-test" "$INFO_LOG" "legacy install 255 withholds speaker-test"
+assert_not_contains "AVS audio configuration complete!" "$STEP_OUT" "legacy install 255 no banner"
+
+# alsactl init SSM4567 fail -> no DSP/enable/store, no restart, no pin, step 5 still reads live Master.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 ALSACTL_INIT_FAIL_CARD="SSM4567" \
+    AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 run_step345_case "init fail" 0
+assert_eq "1" "$STEP_RC" "step345 init fail rc"
+assert_not_contains "DSP Volume" "$AMIXER_LOG" "step345 init fail skips DSP"
+assert_not_contains "Switch on" "$AMIXER_LOG" "step345 init fail skips switch on"
+assert_not_contains "store" "$ALSACTL_LOG" "step345 init fail skips store"
+if [ ! -e "$SANDBOX/restart-called" ]; then ok; else fail "step345 init fail must skip restart"; fi
+if [ ! -e "$SANDBOX/pin-called" ]; then ok; else fail "step345 init fail must skip pin"; fi
+assert_contains "verified Left=191, Right=191 <= 191" "$WARN_LOG" "step345 init fail still runs step 5 live readback"
+assert_not_contains "speaker-test" "$INFO_LOG" "step345 init fail withholds speaker-test"
+assert_not_contains "AVS audio configuration complete!" "$STEP_OUT" "step345 init fail no banner"
+
+# fix_mixers fail -> no store, no restart, no pin, no speaker-test, no banner.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=255 \
+    AMIXER_MASTER_RIGHT_VALUE=191 run_step345_case "fix_mixers fail" 0
+assert_eq "1" "$STEP_RC" "step345 fix_mixers fail rc"
+assert_not_contains "store" "$ALSACTL_LOG" "step345 fix_mixers fail skips store"
+if [ ! -e "$SANDBOX/restart-called" ]; then ok; else fail "step345 fix_mixers fail must skip restart"; fi
+if [ ! -e "$SANDBOX/pin-called" ]; then ok; else fail "step345 fix_mixers fail must skip pin"; fi
+assert_not_contains "speaker-test" "$INFO_LOG" "step345 fix_mixers fail withholds speaker-test"
+assert_not_contains "AVS audio configuration complete!" "$STEP_OUT" "step345 fix_mixers fail no banner"
+
+# restart_rc=1 -> partial=1, no pin, step 5 still runs live readback.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 run_step345_case "restart_rc=1" 1
+assert_eq "1" "$STEP_RC" "step345 restart_rc=1 rc"
+if [ -e "$SANDBOX/restart-called" ]; then ok; else fail "step345 restart_rc=1 attempted restart"; fi
+if [ ! -e "$SANDBOX/pin-called" ]; then ok; else fail "step345 restart_rc=1 must skip pin"; fi
+assert_contains "verified Left=191, Right=191 <= 191" "$WARN_LOG" "step345 restart_rc=1 still runs step 5 live readback"
+assert_not_contains "speaker-test" "$INFO_LOG" "step345 restart_rc=1 withholds speaker-test"
+assert_not_contains "AVS audio configuration complete!" "$STEP_OUT" "step345 restart_rc=1 no banner"
+
+# Post-restart Master jump to 255 -> no pin, partial=1, rc=1, no banner.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" AMIXER_CARD_PRESENT=1 AMIXER_MASTER_LEFT_VALUE=191 \
+    AMIXER_MASTER_RIGHT_VALUE=191 WRITE_POST_RESTART_MARKER=1 \
+    AMIXER_POST_RESTART_MARKER="$SANDBOX/post-restart-marker" AMIXER_POST_RESTART_LEFT=255 \
+    run_step345_case "post-restart jump 255" 0
+assert_eq "1" "$STEP_RC" "step345 post-restart jump 255 rc"
+if [ ! -e "$SANDBOX/pin-called" ]; then ok; else fail "step345 post-restart jump 255 must refuse pin"; fi
+assert_contains "exceeds 191 (Left=255, Right=191)" "$WARN_LOG" "step345 post-restart jump 255 reports live 255 in step 5"
+assert_not_contains "AVS audio configuration complete!" "$STEP_OUT" "step345 post-restart jump 255 no banner"
+
+# ssm_aplay_found=0 omits speculative plughw:<card>,0.
+CROS_ASOUND_CARDS_FILE="$CARDS_SSM" APLAY_NO_SSM=1 AMIXER_CARD_PRESENT=1 \
+    AMIXER_MASTER_LEFT_VALUE=191 AMIXER_MASTER_RIGHT_VALUE=191 run_step345_case "aplay missing ssm" 0
+assert_eq "0" "$STEP_RC" "step345 aplay missing ssm rc"
+assert_not_contains "plughw:SSM4567,0" "$INFO_LOG" "step345 aplay missing ssm omits speculative plughw"
+assert_contains "No matching 'aplay -l' playback device found" "$INFO_LOG" "step345 aplay missing ssm logs guidance"
+
+# 14e) Dot P3 + R3-03: rec_pkg=v1 -> cur_pkg=v2 shipped checks, cur_pkg_rc=1 vs 2,
+#      expected_fp TOCTOU guards, and DRY_RUN=1 skipping fingerprint.
+make_dpkg_stub
+write_dpkg_md5() {
+    # $1=file $2=md5hex (optional; default actual md5)
+    local f="$1" hex="${2:-}" rp="" rel=""
+    rm -rf "$CROS_DPKG_INFO_DIR"
+    mkdir -p "$CROS_DPKG_INFO_DIR"
+    rp="$(readlink -f "$f")"
+    rel="${rp#/}"
+    [ -n "$hex" ] || hex="$(md5sum "$f" | awk '{print $1}')"
+    printf '%s  %s\n' "$hex" "$rel" > "$CROS_DPKG_INFO_DIR/alsa-ucm-conf.md5sums"
+}
+
+# rec_pkg=v1 -> cur_pkg=v2: ship_rc=1 (mismatch / kept-old 191) keeps B1 + v1 + warns NOT to run --uninstall directly.
+reset_boot_sandbox
+PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+b1_r3="$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)"
+write_dpkg_md5 "$UCM_DST/$BOOT_REL" "00000000000000000000000000000000"
+: > "$WARN_LOG"
+PATH="$PKG_PATH" DPKG_VER="2.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "1" "$(boot_backup_count)" "r3 v1->v2 ship_rc=1 keeps backup count 1"
+assert_eq "$b1_r3" "$(manifest_recorded_backup "$UCM_DST/$BOOT_REL" require-original)" "r3 v1->v2 ship_rc=1 keeps B1"
+assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "r3 v1->v2 ship_rc=1 keeps v1"
+assert_contains "does NOT match shipped content" "$WARN_LOG" "r3 v1->v2 ship_rc=1 warns mismatch"
+assert_contains "do NOT run --uninstall directly" "$WARN_LOG" "r3 v1->v2 ship_rc=1 warns against direct uninstall"
+
+# rec_pkg=v1 -> cur_pkg=v2: ship_rc=2 (missing .md5sums) keeps B1 + v1 + warns NOT to run --uninstall directly.
+rm -f "$CROS_DPKG_INFO_DIR/alsa-ucm-conf.md5sums"
+: > "$WARN_LOG"
+PATH="$PKG_PATH" DPKG_VER="2.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+assert_eq "1" "$(boot_backup_count)" "r3 v1->v2 ship_rc=2 keeps backup count 1"
+assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "r3 v1->v2 ship_rc=2 keeps v1"
+assert_contains "indeterminate" "$WARN_LOG" "r3 v1->v2 ship_rc=2 warns indeterminate"
+assert_contains "do NOT run --uninstall directly" "$WARN_LOG" "r3 v1->v2 ship_rc=2 warns against direct uninstall"
+
+# pre-provenance (rec_pkg="") with cur_pkg_rc=1 (unowned) vs rc=2 (indeterminate): distinct warnings, keeps B1 + empty pkg_id.
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+for pp_case in "unowned:No package currently owns tracked" "dberr:Cannot verify current package ownership for tracked"; do
+    pp_mode="${pp_case%%:*}"
+    pp_msg="${pp_case#*:}"
+    : > "$WARN_LOG"
+    PATH="$PKG_PATH" DPKG_MODE="$pp_mode" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+    assert_contains "$pp_msg" "$WARN_LOG" "r3 pre-provenance $pp_mode distinct warning"
+    assert_contains "do NOT run --uninstall directly" "$WARN_LOG" "r3 pre-provenance $pp_mode uninstall guidance"
+    if [ "$pp_mode" = "dberr" ]; then
+        assert_contains "rc=2)" "$WARN_LOG" "r3 pre-provenance dberr logs rc=2)"
+    fi
+    assert_eq "1" "$(boot_backup_count)" "r3 pre-provenance $pp_mode keeps backup count 1"
+    assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "r3 pre-provenance $pp_mode keeps pkg_id empty"
+done
+
+# expected_fp TOCTOU guard: (a) refresh_baseline (rec_pkg=v1 -> cur_pkg=v2, ship_rc=0) fails closed when file changes.
+reset_boot_sandbox
+PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+toctou_r3_out="$SANDBOX/r3-refresh-expected-fp.out"
+: > "$WARN_LOG"
+if (
+    ssm4567_bootsequence_pkg_id() {
+        printf 'dpkg:alsa-ucm-conf=2.0\n'
+        return 0
+    }
+    ssm4567_bootsequence_pkg_matches_shipped() {
+        printf '# concurrent-edit\n' >> "$UCM_DST/$BOOT_REL"
+        return 0
+    }
+    DRY_RUN=0 fix_ucm_ssm4567_bootsequence
+) > "$toctou_r3_out" 2>&1; then
+    fail "r3 expected_fp TOCTOU in refresh_baseline must fail closed"
+else
+    ok
+fi
+assert_contains "changed between package-content verification and backup baseline refresh" "$WARN_LOG" "r3 refresh_baseline expected_fp TOCTOU message"
+assert_eq "1" "$(boot_backup_count)" "r3 refresh_baseline expected_fp TOCTOU keeps backup count 1"
+assert_eq "dpkg:alsa-ucm-conf=1.0" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "r3 refresh_baseline expected_fp TOCTOU keeps v1"
+
+# expected_fp TOCTOU guard: (b) pre-provenance ship_rc=1 stamp_fp fails closed when file changes.
+reset_boot_sandbox
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+stamp_toctou_out="$SANDBOX/r3-stamp-fp.out"
+: > "$WARN_LOG"
+if (
+    ssm4567_bootsequence_pkg_id() {
+        printf 'rpm:alsa-ucm-conf=1.0\n'
+        return 0
+    }
+    ssm4567_bootsequence_pkg_matches_shipped() {
+        printf '# concurrent-stamp-edit\n' >> "$UCM_DST/$BOOT_REL"
+        return 1
+    }
+    DRY_RUN=0 fix_ucm_ssm4567_bootsequence
+) > "$stamp_toctou_out" 2>&1; then
+    fail "r3 stamp_fp TOCTOU on pre-provenance ship_rc=1 must fail closed"
+else
+    ok
+fi
+assert_contains "changed between package-content verification and provenance stamp" "$WARN_LOG" "r3 stamp_fp TOCTOU message"
+assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "r3 stamp_fp TOCTOU leaves record pre-provenance"
+
+# refresh_baseline (cmp_rc=1) distinct warnings for cur_pkg_rc=1 vs cur_pkg_rc=2.
+for rb_case in "unowned:No package currently owns" "dberr:Cannot verify package ownership for"; do
+    rb_mode="${rb_case%%:*}"
+    rb_msg="${rb_case#*:}"
+    reset_boot_sandbox
+    DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+    printf '# distinct-191-refresh\n' >> "$UCM_DST/$BOOT_REL"
+    : > "$WARN_LOG"
+    PATH="$PKG_PATH" DPKG_MODE="$rb_mode" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+    assert_contains "$rb_msg" "$WARN_LOG" "r3 refresh_baseline cmp_rc=1 $rb_mode distinct warning"
+    if [ "$rb_mode" = "dberr" ]; then
+        assert_contains "rc=2)" "$WARN_LOG" "r3 refresh_baseline cmp_rc=1 dberr logs rc=2)"
+    fi
+    assert_eq "2" "$(boot_backup_count)" "r3 refresh_baseline cmp_rc=1 $rb_mode refreshed backup"
+    assert_eq "" "$(ssm4567_bootsequence_manifest_get_pkg_id "$UCM_DST/$BOOT_REL")" "r3 refresh_baseline cmp_rc=1 $rb_mode left pre-provenance"
+done
+
+# DRY_RUN=1 does not call ssm4567_bootsequence_fingerprint (both rec_pkg v1->v2 and pre-provenance).
+make_dpkg_stub
+reset_boot_sandbox
+PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+write_dpkg_md5 "$UCM_DST/$BOOT_REL"
+: > "$DRYRUN_LOG"
+: > "$WARN_LOG"
+if (
+    ssm4567_bootsequence_fingerprint() {
+        echo "BUG: fingerprint called during DRY_RUN=1" >&2
+        return 99
+    }
+    PATH="$PKG_PATH" DPKG_VER="2.0" DRY_RUN=1 fix_ucm_ssm4567_bootsequence
+) > "$SANDBOX/r3-dry-fp-v2.out" 2>&1; then
+    ok
+else
+    fail "DRY_RUN=1 v1->v2 must not call ssm4567_bootsequence_fingerprint"
+fi
+assert_not_contains "BUG: fingerprint called" "$SANDBOX/r3-dry-fp-v2.out" "DRY_RUN=1 v1->v2 skipped fingerprint"
+assert_contains "Would refresh backup baseline" "$DRYRUN_LOG" "DRY_RUN=1 v1->v2 entered refresh branch"
+
+reset_boot_sandbox
+rm -rf "$CROS_DPKG_INFO_DIR"
+mkdir -p "$CROS_DPKG_INFO_DIR"
+DRY_RUN=0 assert_success fix_ucm_ssm4567_bootsequence
+: > "$DRYRUN_LOG"
+: > "$WARN_LOG"
+if (
+    ssm4567_bootsequence_fingerprint() {
+        echo "BUG: fingerprint called during DRY_RUN=1" >&2
+        return 99
+    }
+    PATH="$PKG_PATH" DPKG_VER="1.0" DRY_RUN=1 fix_ucm_ssm4567_bootsequence
+) > "$SANDBOX/r3-dry-fp-pp.out" 2>&1; then
+    ok
+else
+    fail "DRY_RUN=1 pre-provenance must not call ssm4567_bootsequence_fingerprint"
+fi
+assert_not_contains "BUG: fingerprint called" "$SANDBOX/r3-dry-fp-pp.out" "DRY_RUN=1 pre-provenance skipped fingerprint"
+assert_contains "leaving record pre-provenance" "$WARN_LOG" "DRY_RUN=1 pre-provenance entered shipped-check branch"
 
 echo ""
 echo "audio UCM PCM index tests: $PASS passed, $FAIL failed"

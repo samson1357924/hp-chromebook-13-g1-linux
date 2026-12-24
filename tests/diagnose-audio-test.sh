@@ -126,7 +126,7 @@ case "$subcmd" in
             exit 1
         fi
         case "$card_arg" in
-            -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
+            "-c${AMIXER_SSM_CARD:-SSM4567}" | -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
             *)
                 printf 'stub amixer: missing or invalid card flag on info: %s\n' "$card_arg" >&2
                 exit 1
@@ -138,7 +138,7 @@ case "$subcmd" in
         ;;
     scontrols)
         case "$card_arg" in
-            -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
+            "-c${AMIXER_SSM_CARD:-SSM4567}" | -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
             *) exit 1 ;;
         esac
         printf "Simple mixer control 'DSP',0\n"
@@ -146,7 +146,7 @@ case "$subcmd" in
         ;;
     contents)
         case "$card_arg" in
-            -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
+            "-c${AMIXER_SSM_CARD:-SSM4567}" | -cSSM4567 | -cNAU8825 | -cDMIC | -cHDMI) ;;
             *) exit 1 ;;
         esac
         emit_4line 1 "DSP Volume" 2147483647 "${AMIXER_DSP_VALUE:-1500000000}"
@@ -157,8 +157,8 @@ case "$subcmd" in
             printf 'stub amixer: expected exactly 3 args on cget, got %s: %s\n' "$#" "$*" >&2
             exit 1
         fi
-        if [ "$card_arg" != "-cSSM4567" ]; then
-            printf 'stub amixer: expected -cSSM4567 on cget, got: %s\n' "$card_arg" >&2
+        if [ "$card_arg" != "-c${AMIXER_SSM_CARD:-SSM4567}" ]; then
+            printf 'stub amixer: expected -c%s on cget, got: %s\n' "${AMIXER_SSM_CARD:-SSM4567}" "$card_arg" >&2
             exit 1
         fi
         if [ "${AMIXER_CGET_FAIL:-}" = "1" ]; then exit 1; fi
@@ -205,6 +205,7 @@ esac
 EOF
 cat > "$SANDBOX/bin/alsaucm" << 'EOF'
 #!/bin/sh
+printf '%s\n' "$*" >> "${ALSAUCM_LOG:-/dev/null}"
 echo "  Verb.HiFi"
 EOF
 cat > "$SANDBOX/bin/lsmod" << 'EOF'
@@ -251,11 +252,24 @@ EOF
 reset_diag_sandbox() {
     chmod -R u+rwx "$SANDBOX/ucm" 2> /dev/null || true
     rm -rf "$SANDBOX/ucm" "$SANDBOX/boot-target.conf" "$SANDBOX"/*.out
-    rm -f "$SANDBOX"/amixer-* "$SANDBOX"/wp-* "$SANDBOX"/obsolete "$SANDBOX/amixer.log"
+    rm -f "$SANDBOX"/amixer-* "$SANDBOX"/wp-* "$SANDBOX"/obsolete "$SANDBOX/amixer.log" \
+        "$SANDBOX/alsaucm.log" "$SANDBOX/asound-cards"
     rm -rf "$SANDBOX/modprobe"
     mkdir -p "$SANDBOX/modprobe" "$SANDBOX/ucm/Intel/avs/avs_ssm4567" "$SANDBOX/ucm/Intel/avs/avs_dmic"
     : > "$SANDBOX/cmdline"
     : > "$SANDBOX/amixer.log"
+    : > "$SANDBOX/alsaucm.log"
+    cat > "$SANDBOX/asound-cards" << 'EOF'
+ 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+ 1 [NAU8825        ]: avs_nau8825 - AVS I2S NAU8825
+                      AVS I2S NAU8825
+ 2 [DMIC           ]: avs_dmic - AVS DMIC
+                      AVS DMIC
+ 3 [HDMI           ]: avs_hdaudio - AVS HDMI
+                      AVS HDMI
+EOF
+    unset CROS_ASOUND_CARDS_FILE CROS_ASOUND_SYSFS_DIR CROS_DPKG_INFO_DIR
     printf 'PlaybackPCM "hw:${CardId},0"\n' > "$SANDBOX/ucm/Intel/avs/avs_ssm4567/Hewlett_Packard-Chell-1.0-HiFi.conf"
     printf 'CapturePCM "hw:${CardId},0"\n' > "$SANDBOX/ucm/Intel/avs/avs_dmic/DMIC-2ch-HiFi.conf"
     write_boot_diag_fixture 191 191
@@ -263,6 +277,10 @@ reset_diag_sandbox() {
 
 run_diag() {
     local -a env_args=(
+        -u CROS_ASOUND_CARDS_FILE
+        -u CROS_ASOUND_SYSFS_DIR
+        -u CROS_DPKG_INFO_DIR
+        -u AMIXER_SSM_CARD
         -u AMIXER_INFO_FAIL
         -u AMIXER_CGET_FAIL
         -u AMIXER_LEFT_CGET_FAIL
@@ -282,6 +300,7 @@ run_diag() {
         -u PWP_DUMP_FILE
         -u PW_LINK_FILE
         "CROS_UCM_DIR=$SANDBOX/ucm"
+        "CROS_ASOUND_CARDS_FILE=$SANDBOX/asound-cards"
         "CROS_AVS_OBSOLETE_PARAM_FILE=$SANDBOX/obsolete"
         "CROS_AVS_KERNEL_RELEASE=${FAKE_KERNEL:-7.0.0-38-generic}"
         "CROS_AVS_MODPROBE_DIR=$SANDBOX/modprobe"
@@ -289,9 +308,11 @@ run_diag() {
         "WPCTL_STATUS_FILE=$SANDBOX/wp-status"
         "WPCTL_NAMES_FILE=$SANDBOX/wp-names"
         "AMIXER_LOG=$SANDBOX/amixer.log"
+        "ALSAUCM_LOG=$SANDBOX/alsaucm.log"
         "FAKE_KERNEL=${FAKE_KERNEL:-7.0.0-38-generic}"
         "PATH=$PATH"
     )
+    [ -f "$SANDBOX/amixer-ssm-card" ] && env_args+=("AMIXER_SSM_CARD=$(cat "$SANDBOX/amixer-ssm-card")")
     [ -f "$SANDBOX/wp-volume" ] && env_args+=("WPCTL_VOLUME=$(cat "$SANDBOX/wp-volume")")
     [ -f "$SANDBOX/amixer-dsp" ] && env_args+=("AMIXER_DSP_VALUE=$(cat "$SANDBOX/amixer-dsp")")
     [ -f "$SANDBOX/amixer-dsp-raw" ] && env_args+=("AMIXER_DSP_RAW=$(cat "$SANDBOX/amixer-dsp-raw")")
@@ -465,6 +486,8 @@ reset_diag_sandbox
 set +e
 PATH="$SANDBOX/minbin" \
     CROS_UCM_DIR="$SANDBOX/ucm" \
+    CROS_ASOUND_CARDS_FILE="$SANDBOX/asound-cards" \
+    CROS_ASOUND_SYSFS_DIR="" \
     CROS_AVS_OBSOLETE_PARAM_FILE="$SANDBOX/obsolete" \
     CROS_AVS_KERNEL_RELEASE="7.0.0-38-generic" \
     CROS_AVS_MODPROBE_DIR="$SANDBOX/modprobe" \
@@ -485,6 +508,8 @@ reset_diag_sandbox
 set +e
 PATH="$SANDBOX/nopybin" \
     CROS_UCM_DIR="$SANDBOX/ucm" \
+    CROS_ASOUND_CARDS_FILE="$SANDBOX/asound-cards" \
+    CROS_ASOUND_SYSFS_DIR="" \
     CROS_AVS_OBSOLETE_PARAM_FILE="$SANDBOX/obsolete" \
     CROS_AVS_KERNEL_RELEASE="7.0.0-38-generic" \
     CROS_AVS_MODPROBE_DIR="$SANDBOX/modprobe" \
@@ -778,12 +803,23 @@ printf '1\n' > "$SANDBOX/amixer-dsp-cget-empty"
 run_diag_checked "DSP cget empty"
 assert_contains "[WARN] Cannot verify DSP Volume on SSM4567 (control missing or read failed)" "$out" "DSP cget empty should warn"
 
-# (5) Card absent (amixer info fails): single warning, no cget calls, no DSP/Master lines, rc 0.
+# (5) Card present with amixer info fail vs confirmed absent: single warning, no cget calls, rc 0.
 reset_diag_sandbox
 printf '255\n' > "$SANDBOX/amixer-master-left"
 printf '255\n' > "$SANDBOX/amixer-master-right"
 printf '1\n' > "$SANDBOX/amixer-info-fail"
-run_diag_checked "card absent"
+run_diag_checked "card present but amixer info fails"
+assert_count 1 "Cannot query mixer for SSM4567 ('amixer -cSSM4567 info' failed)" "$out" "info fail with card present should emit one query warning"
+assert_not_contains "Card SSM4567 not present" "$out" "info fail with card present must not claim absent"
+assert_not_contains "SSM4567 DSP Volume" "$out" "info fail must not emit DSP Volume line"
+assert_not_contains "SSM4567 Left Master Playback Volume" "$out" "info fail must not emit Left Master line"
+assert_not_contains "SSM4567 Right Master Playback Volume" "$out" "info fail must not emit Right Master line"
+assert_not_contains "cget" "$(cat "$SANDBOX/amixer.log")" "info fail must not invoke amixer cget"
+assert_contains "[OK] SSM4567 UCM BootSequence Master Playback Volume 191 (0 dB)" "$out" "info fail run should still complete the file BootSequence check"
+
+reset_diag_sandbox
+: > "$SANDBOX/asound-cards"
+run_diag_checked "card confirmed absent"
 assert_count 1 "Card SSM4567 not present; cannot verify DSP Volume or Master Playback Volume" "$out" "card absent should emit exactly one warning"
 assert_not_contains "SSM4567 DSP Volume" "$out" "card absent must not emit DSP Volume line"
 assert_not_contains "SSM4567 Left Master Playback Volume" "$out" "card absent must not emit Left Master line"
@@ -862,6 +898,56 @@ run_diag_checked "binary NUL BootSequence file"
 assert_contains "[WARN] SSM4567 top-level UCM conf contains NUL/binary bytes" "$out" "binary BootSequence file should warn"
 assert_contains "alsa-ucm-conf" "$out" "binary BootSequence warning should advise reinstalling alsa-ucm-conf"
 assert_not_contains "[OK] SSM4567 UCM BootSequence" "$out" "binary BootSequence file must not report OK"
+
+# ---------------------------------------------------------------------------
+# 10. Round 3: legacy card ID resolution, unreadable/ambiguous card table,
+#     and ALSA '<...>' include directive warning
+# ---------------------------------------------------------------------------
+reset_diag_sandbox
+cat > "$SANDBOX/asound-cards" << 'EOF'
+ 0 [avsssm4567     ]: avs_ssm4567 - avs_ssm4567
+                      avs_ssm4567
+ 1 [NAU8825        ]: avs_nau8825 - AVS I2S NAU8825
+                      AVS I2S NAU8825
+ 2 [DMIC           ]: avs_dmic - AVS DMIC
+                      AVS DMIC
+EOF
+printf 'avsssm4567\n' > "$SANDBOX/amixer-ssm-card"
+run_diag_checked "legacy avsssm4567 card ID"
+assert_contains "[OK] hw:avsssm4567 Verb.HiFi" "$out" "legacy card ID should pass hw:avsssm4567 to alsaucm"
+assert_exact_line "-c hw:avsssm4567 dump text" "$(cat "$SANDBOX/alsaucm.log")" "alsaucm stub must receive -c hw:avsssm4567"
+assert_exact_line "LC_ALL=C -cavsssm4567 info" "$(cat "$SANDBOX/amixer.log")" "amixer must receive -cavsssm4567 info"
+assert_exact_line "LC_ALL=C -cavsssm4567 cget name=Left Master Playback Volume" "$(cat "$SANDBOX/amixer.log")" "amixer must receive -cavsssm4567 Left cget"
+assert_exact_line "LC_ALL=C -cavsssm4567 cget name=Right Master Playback Volume" "$(cat "$SANDBOX/amixer.log")" "amixer must receive -cavsssm4567 Right cget"
+assert_exact_line "LC_ALL=C -cavsssm4567 cget name=DSP Volume" "$(cat "$SANDBOX/amixer.log")" "amixer must receive -cavsssm4567 DSP cget"
+assert_contains "[OK] SSM4567 (avsssm4567) DSP Volume non-zero" "$out" "legacy card ID should use SSM4567 (avsssm4567) label for DSP"
+assert_contains "[OK] SSM4567 (avsssm4567) Left Master Playback Volume is 191 (0 dB)" "$out" "legacy card ID should use SSM4567 (avsssm4567) label for Left Master"
+
+reset_diag_sandbox
+rm -f "$SANDBOX/asound-cards"
+run_diag_checked "unreadable card table"
+assert_contains "Cannot read ALSA card table to identify SSM4567" "$out" "unreadable card table should warn explicitly"
+assert_not_contains "Card SSM4567 not present" "$out" "unreadable card table must not claim card absent"
+assert_not_contains "SSM4567" "$(cat "$SANDBOX/alsaucm.log")" "unreadable card table must not invoke alsaucm for SSM4567"
+assert_not_contains "SSM4567" "$(cat "$SANDBOX/amixer.log")" "unreadable card table must not invoke amixer for SSM4567"
+
+reset_diag_sandbox
+cat > "$SANDBOX/asound-cards" << 'EOF'
+ 0 [SSM4567        ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+ 1 [SSM4567_1      ]: avs_ssm4567 - AVS I2S SSM4567
+                      AVS I2S SSM4567
+EOF
+run_diag_checked "ambiguous card table"
+assert_contains "Card SSM4567 identity is ambiguous or inconsistent" "$out" "ambiguous card table should warn explicitly"
+assert_not_contains "Card SSM4567 not present" "$out" "ambiguous card table must not claim card absent"
+assert_not_contains "SSM4567" "$(cat "$SANDBOX/alsaucm.log")" "ambiguous card table must not invoke alsaucm for SSM4567"
+assert_not_contains "SSM4567" "$(cat "$SANDBOX/amixer.log")" "ambiguous card table must not invoke amixer for SSM4567"
+
+reset_diag_sandbox
+printf '<inc.conf>\nBootSequence [\n    cset "name='\''Left Master Playback Volume'\'' 191"\n    cset "name='\''Right Master Playback Volume'\'' 191"\n]\n' > "$BOOT_DIAG_FILE"
+run_diag_checked "R3-01 <inc.conf> include directive"
+assert_boot_diag_malformed "R3-01 <inc.conf>" "ALSA '<...>' include directive"
 
 echo ""
 echo "diagnose audio tests: $PASS passed, $FAIL failed"

@@ -139,19 +139,34 @@ Removes: (list order is not execution order)
    after an `alsa-ucm-conf` or other package upgrade, or a package-/user-
    replaced file) the installer refreshes that backup (force-refresh), so
    rollback then restores the refreshed, newer package version rather than
-   the first-install original (for the SSM4567 BootSequence conf this
+   the first-install original. For the SSM4567 BootSequence conf, this
    also applies when an external update ships native-`191` content —
    including byte-identical upgrades detected via `bootsequence_pkg_id`
-   manifest provenance (`dpkg md5sums`/`rpm -Vf`/`pacman -Qkk` per-file
-   tri-state integrity checks for pre-provenance legacy manifest records
-   lacking `bootsequence_pkg_id`; `force=1` clears it atomically) — and
-   you re-run `--install`;
-   manual/non-packaged byte-identical copies cannot be distinguished,
+   manifest provenance — and you re-run `--install`. The per-file
+   tri-state shipped-content check
+   (`ssm4567_bootsequence_pkg_matches_shipped`: `dpkg md5sums`/`rpm -Vf`/
+   `pacman -Qkk`) runs for both pre-provenance legacy manifest records
+   lacking `bootsequence_pkg_id` and package version transitions
+   (`rec_pkg != cur_pkg`), so a version-only bump or kept-old conffile
+   will not overwrite the existing backup baseline; an `expected_fp`
+   fingerprint guard aborts without refreshing or stamping provenance if
+   the file changes between content verification and the baseline refresh
+   or provenance stamp, and `force=1` clears `bootsequence_pkg_id`
+   atomically. If shipped content mismatches or is indeterminate on
+   `rec_pkg != cur_pkg`, is indeterminate on a pre-provenance record, or
+   if current package ownership is unowned (`cur_pkg_rc=1`) or
+   indeterminate (`cur_pkg_rc=2`) on either tracked or pre-provenance
+   records, the installer logs distinct warnings, keeps the existing
+   backup baseline and provenance unchanged, and advises **do NOT run
+   `--uninstall` directly** until you verify file origin / package
+   integrity or reinstall `alsa-ucm-conf` (pre-provenance `cur_pkg_rc=0`
+   with `ship_rc=1` silently records `bootsequence_pkg_id = cur_pkg`).
+   Manual/non-packaged byte-identical copies cannot be distinguished,
    running `--uninstall` without re-running `--install` first still
    restores the previously recorded baseline, and an unchanged
    installer-patched file at the same package version is a no-op keeping
    the original `255` backup; atomic replacement via `mv -fT` does not
-   preserve xattrs, ACLs, or hardlinks); for a shared file, the last
+   preserve xattrs, ACLs, or hardlinks. For a shared file, the last
    owner restores
    that recorded/refreshed baseline. Rollback covers only the recorded
    targets and recorded service states; successful service-state records are
