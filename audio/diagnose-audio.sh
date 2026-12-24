@@ -170,24 +170,55 @@ else
 fi
 if command -v alsaucm > /dev/null 2>&1; then
     echo "  alsaucm verb check (using ALSA IDs - card numbers are dynamic):"
-    for c in SSM4567 NAU8825 HDMI DMIC; do
-        if alsaucm -c "hw:$c" dump text 2>&1 | grep -q "Verb.HiFi"; then
-            echo "    [OK] hw:$c Verb.HiFi"
-        else
-            echo "    [FAIL] hw:$c no Verb.HiFi ($(alsaucm -c "hw:$c" dump text 2>&1 | head -n1 | cut -c1-80))"
-        fi
+    for ucm_role in ssm4567 nau8825 hdmi dmic; do
+        c=""
+        ucm_rc=0
+        c="$(avs_resolve_card_id "$ucm_role")" || ucm_rc=$?
+        case "$ucm_rc" in
+            0)
+                ucm_out="$(alsaucm -c "hw:$c" dump text 2>&1 || true)"
+                if printf '%s\n' "$ucm_out" | grep -q "Verb.HiFi"; then
+                    echo "    [OK] hw:$c Verb.HiFi"
+                else
+                    echo "    [FAIL] hw:$c no Verb.HiFi ($(printf '%s\n' "$ucm_out" | head -n1 | cut -c1-80))"
+                fi
+                ;;
+            1)
+                echo "    [WARN] AVS role $ucm_role not present (skipping Verb.HiFi check)"
+                ;;
+            2)
+                echo "    [WARN] Cannot read ALSA card table for role $ucm_role (skipping Verb.HiFi check)"
+                ;;
+            *)
+                echo "    [WARN] Ambiguous or inconsistent ALSA card identity for role $ucm_role (skipping Verb.HiFi check)"
+                ;;
+        esac
     done
 fi
 echo ""
 
 echo "--- [5/6] ALSA Mixers (using ALSA IDs) ---"
-for card in SSM4567 NAU8825 DMIC; do
-    if LC_ALL=C amixer -c"$card" info > /dev/null 2>&1; then
-        echo "  Card $card:"
-        LC_ALL=C amixer -c"$card" scontrols 2> /dev/null | sed 's/^/    /' || true
-        LC_ALL=C amixer -c"$card" contents 2> /dev/null | grep -E "values=" | head -n 20 | sed 's/^/    /' || true
-    fi
-done
+if command -v amixer > /dev/null 2>&1; then
+    for role in ssm4567 nau8825 dmic; do
+        card=""
+        role_rc=0
+        card="$(avs_resolve_card_id "$role")" || role_rc=$?
+        case "$role_rc" in
+            0)
+                if LC_ALL=C amixer -c"$card" info > /dev/null 2>&1; then
+                    echo "  Card $card:"
+                    LC_ALL=C amixer -c"$card" scontrols 2> /dev/null | sed 's/^/    /' || true
+                    LC_ALL=C amixer -c"$card" contents 2> /dev/null | grep -E "values=" | head -n 20 | sed 's/^/    /' || true
+                else
+                    echo "  [WARN] Card $card ($role) detected, but 'amixer -c$card info' failed"
+                fi
+                ;;
+            1) ;;
+            2) echo "  [WARN] Cannot read ALSA card table for role $role" ;;
+            *) echo "  [WARN] Ambiguous or inconsistent ALSA card identity for role $role" ;;
+        esac
+    done
+fi
 live_level=""
 live_msg=""
 while IFS= read -r live_level && IFS= read -r live_msg; do

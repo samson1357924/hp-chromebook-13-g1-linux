@@ -47,6 +47,21 @@ AVS_CMDLINE_FILE="${CROS_AVS_CMDLINE_FILE:-/proc/cmdline}"
 # by the hermetic tests.
 ASOUND_STATE="${CROS_ASOUND_STATE_FILE:-/var/lib/alsa/asound.state}"
 
+# ALSA sound-card identity files. Pointed at fixtures by hermetic tests.
+# When CROS_ASOUND_CARDS_FILE is explicitly set (non-empty) without
+# CROS_ASOUND_SYSFS_DIR, avs_resolve_card_id skips sysfs cross-checking so
+# real host /sys/class/sound never leaks into synthetic card-table tests.
+ASOUND_CARDS_FILE="${CROS_ASOUND_CARDS_FILE:-/proc/asound/cards}"
+if [ -n "${CROS_ASOUND_SYSFS_DIR:-}" ]; then
+    ASOUND_SYSFS_DIR="$CROS_ASOUND_SYSFS_DIR"
+elif [ -n "${CROS_ASOUND_SYSFS_DIR+x}" ]; then
+    ASOUND_SYSFS_DIR=""
+elif [ -n "${CROS_ASOUND_CARDS_FILE:-}" ]; then
+    ASOUND_SYSFS_DIR=""
+else
+    ASOUND_SYSFS_DIR="/sys/class/sound"
+fi
+
 alsa_live_snapshot_path() {
     # Independent snapshot of the LIVE mixer controls captured with
     # `alsactl -f <this path> store` before install mutates them: the
@@ -116,8 +131,10 @@ UCM_ZERO_INDEX_RE='hw:\$\{CardId\},0([^0-9]|$)'
 # survive verbatim, and locale (LC_ALL) cannot affect parsing.
 # Note: line-spliced target values (\\\n / \\\r\n) are normalized when probing
 # keywords/names and rejected inside quoted cset payloads in top-level
-# BootSequence; numid= targeting and top-level Include (outside BootSequence)
-# are out of scope (cannot resolve statically); symlinked ancestor directories
+# BootSequence; ALSA native `<...>` include directives are rejected everywhere
+# outside `#` comments and quoted strings; numid= targeting and `Include`
+# directive blocks (outside BootSequence) are out of scope (cannot resolve
+# statically); symlinked ancestor directories
 # are allowed (O_NOFOLLOW applies to leaf files only); and atomic replacement
 # via mv -fT does not preserve source xattrs, ACLs, or hardlinks.
 read -r -d '' _SSM4567_BOOTSEQUENCE_PY << 'PYEOF' || true
@@ -373,6 +390,8 @@ def scan_bracket_block(text, start):
                 return None, -1
             i = end_i
             continue
+        if ch == "<":
+            return None, -2
         if ch == "[":
             depth += 1
         elif ch == "]":
@@ -551,9 +570,13 @@ def parse_bootsequence(data):
             key_dot_cont = False
             i += 1
             continue
+        if ch == "<":
+            if in_bs:
+                return fail_syntax("ALSA '<...>' include directive inside BootSequence")
+            return fail_syntax("ALSA '<...>' include directive")
 
         start = i
-        while i < n and text[i] not in " \t\r\n\f\v#{}\"'[]=;,":
+        while i < n and text[i] not in " \t\r\n\f\v#{}\"'[]=;,<":
             i += 1
         word = text[start:i]
         is_key = expect_key or key_dot_cont or word.startswith(".")
@@ -612,6 +635,8 @@ def parse_bootsequence(data):
             if k >= n or text[k] != "[":
                 return fail_syntax("FixedBootSequence not followed by '['")
             body, end_k = scan_bracket_block(text, k)
+            if end_k == -2:
+                return fail_syntax("ALSA '<...>' include directive inside FixedBootSequence")
             if end_k < 0:
                 return fail_syntax("unclosed FixedBootSequence block")
             hit_side = fixed_bs_target_side(body)
@@ -692,6 +717,8 @@ def parse_bootsequence(data):
             # is inspected in full rather than truncated at ','.
             arg_start = i
             while i < n and text[i] not in "\r\n#];":
+                if text[i] == "<":
+                    return fail_syntax("ALSA '<...>' include directive inside BootSequence")
                 if text[i] in " \t\f\v":
                     k = i
                     while k < n and text[k] in " \t\f\v":
@@ -1195,13 +1222,15 @@ ssm4567_bootsequence_pkg_id() {
 }
 
 # Compare $1 against distro integrity metadata for $2 (<mgr>:<pkg>=<ver>).
-# Used only for pre-provenance legacy manifest records lacking
-# bootsequence_pkg_id. Exit codes:
+# Used for pre-provenance legacy manifest records lacking bootsequence_pkg_id
+# and whenever package provenance changes (rec_pkg != cur_pkg). Exit codes:
 #   0: verified unmodified shipped file
 #   1: verified modified (digest/size/content mismatch on exact path)
 #   2: indeterminate / missing metadata / error (fail closed; never stamp)
 ssm4567_bootsequence_pkg_matches_shipped() {
     local LC_ALL=C f="${1:-}" pkg_id="${2:-}" mgr="" rest="" pkg=""
+    # Trusted-env test seam; production default is /var/lib/dpkg/info.
+    local dpkg_info_dir="${CROS_DPKG_INFO_DIR:-/var/lib/dpkg/info}"
     local real_f="" rel_f="" md5file="" binpkg="" expected="" actual_line="" actual=""
     local md5_rc=0 rpm_out="" rpm_rc=0 rpm_line="" rpm_flags="" saw_file=0 saw_sibling=0 saw_unknown=0
     local pac_out="" pac_rc=0 pac_line="" has_summary=0
@@ -1217,11 +1246,11 @@ ssm4567_bootsequence_pkg_matches_shipped() {
     [ -n "$rel_f" ] || return 2
     case "$mgr" in
         dpkg)
-            md5file="/var/lib/dpkg/info/${pkg}.md5sums"
+            md5file="${dpkg_info_dir}/${pkg}.md5sums"
             if { [ ! -f "$md5file" ] || [ ! -r "$md5file" ]; } && command -v dpkg-query > /dev/null 2>&1; then
                 binpkg="$(LC_ALL=C dpkg-query -W -f='${binary:Package}' -- "$pkg" 2> /dev/null || true)"
-                if [ -n "$binpkg" ] && [[ "$binpkg" != */* ]] && [[ "$binpkg" != *..* ]] && [ -f "/var/lib/dpkg/info/${binpkg}.md5sums" ] && [ -r "/var/lib/dpkg/info/${binpkg}.md5sums" ]; then
-                    md5file="/var/lib/dpkg/info/${binpkg}.md5sums"
+                if [ -n "$binpkg" ] && [[ "$binpkg" != */* ]] && [[ "$binpkg" != *..* ]] && [ -f "${dpkg_info_dir}/${binpkg}.md5sums" ] && [ -r "${dpkg_info_dir}/${binpkg}.md5sums" ]; then
+                    md5file="${dpkg_info_dir}/${binpkg}.md5sums"
                 fi
             fi
             [ -f "$md5file" ] && [ -r "$md5file" ] || return 2
@@ -1461,9 +1490,10 @@ ssm4567_bootsequence_fingerprint() {
 }
 
 ssm4567_bootsequence_refresh_baseline() {
-    local f="$1" cur_pkg="${2:-}" cur_pkg_rc="${3:-1}" reason_msg="${4:-}"
-    local pre_fp="" cur_fp="" post_fp="" post_pkg="" post_pkg_rc=0
+    local f="$1" cur_pkg="${2:-}" cur_pkg_rc="${3:-1}" reason_msg="${4:-}" expected_fp="${5:-}"
+    local has_expected_fp=0 pre_fp="" cur_fp="" post_fp="" post_pkg="" post_pkg_rc=0
     local chk_out="" chk_status="" chk_sides="" chk_detail="" chk_msg=""
+    [ "$#" -ge 5 ] && has_expected_fp=1
     log_info "  $reason_msg"
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would refresh backup baseline for $(printf '%q' "$f") (current file already at 191)"
@@ -1472,6 +1502,16 @@ ssm4567_bootsequence_refresh_baseline() {
     if ! pre_fp="$(ssm4567_bootsequence_fingerprint "$f")" || [ -z "$pre_fp" ]; then
         log_error "  Failed to fingerprint $f before refreshing backup baseline"
         return 1
+    fi
+    if [ "$has_expected_fp" -eq 1 ]; then
+        if [ -z "$expected_fp" ]; then
+            log_warn "  Missing pre-check fingerprint for $f; refusing to refresh backup baseline or stamp package provenance"
+            return 1
+        fi
+        if [ "$pre_fp" != "$expected_fp" ]; then
+            log_warn "  $f changed between package-content verification and backup baseline refresh; aborting without refreshing backup or stamping provenance"
+            return 1
+        fi
     fi
     if [ -r "$f" ]; then
         chk_out="$(ssm4567_bootsequence_inspect "$f")"
@@ -1510,6 +1550,10 @@ ssm4567_bootsequence_refresh_baseline() {
             log_error "  Failed to update bootsequence_pkg_id in manifest for $f (backup already recorded)"
             return 1
         fi
+    elif [ "$cur_pkg_rc" -eq 1 ]; then
+        log_warn "  No package currently owns $f; refreshed record left pre-provenance"
+    else
+        log_warn "  Cannot verify package ownership for $f (rc=$cur_pkg_rc); refreshed record left pre-provenance"
     fi
     return 0
 }
@@ -1613,6 +1657,145 @@ ucm_pcm_index_of() {
     # First stale index in a file, with the same right boundary as the guard.
     grep -oE "$UCM_STALE_INDEX_RE" "$1" 2> /dev/null \
         | head -n 1 | sed -E 's/.*,([12]).*/\1/' || true
+}
+
+avs_is_valid_card_id() {
+    local LC_ALL=C
+    [[ "${1:-}" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]
+}
+
+avs_resolve_card_id() {
+    # Pure-bash ALSA card identity resolver for Chell AVS roles. Matches by
+    # exact driver name in /proc/asound/cards and cross-checks sysfs when
+    # enabled (disabled when CROS_ASOUND_CARDS_FILE is explicitly set without
+    # CROS_ASOUND_SYSFS_DIR so real host hardware never leaks into tests).
+    # Roles: ssm4567 (avs_ssm4567), nau8825 (avs_nau8825), dmic (avs_dmic),
+    #        hdmi (avs_hdaudio).
+    # Return codes:
+    #   0: unique, consistent match (prints validated card ID to stdout)
+    #   1: confirmed absent
+    #   2: cards file unreadable
+    #   3: ambiguous, spoofed, inconsistent, or invalid card ID
+    local LC_ALL=C role="${1:-}" expected_driver=""
+    local cards_file="${CROS_ASOUND_CARDS_FILE:-$ASOUND_CARDS_FILE}"
+    local sysfs_dir="" has_readlink=0
+    local line="" idx="" cid="" drv="" short="" cid_lc="" short_uc=""
+    local matched_count=0 matched_idx="" matched_id="" conflict=0
+    local card_path="" s_idx="" s_id="" s_drv_link="" s_drv_target="" s_drv=""
+    case "$role" in
+        ssm4567) expected_driver="avs_ssm4567" ;;
+        nau8825) expected_driver="avs_nau8825" ;;
+        dmic) expected_driver="avs_dmic" ;;
+        hdmi) expected_driver="avs_hdaudio" ;;
+        *) return 3 ;;
+    esac
+    if [ -n "${CROS_ASOUND_SYSFS_DIR:-}" ]; then
+        sysfs_dir="$CROS_ASOUND_SYSFS_DIR"
+    elif [ -n "${CROS_ASOUND_SYSFS_DIR+x}" ]; then
+        sysfs_dir=""
+    elif [ -n "${CROS_ASOUND_CARDS_FILE:-}" ]; then
+        sysfs_dir=""
+    else
+        sysfs_dir="$ASOUND_SYSFS_DIR"
+    fi
+    if [ ! -r "$cards_file" ] || [ -d "$cards_file" ]; then
+        return 2
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*([0-9]+)[[:space:]]+\[([^][:space:]]+)[[:space:]]*\]:[[:space:]]*([^[:space:]]+)[[:space:]]*-[[:space:]]*(.*)$ ]]; then
+            idx="${BASH_REMATCH[1]}"
+            cid="${BASH_REMATCH[2]}"
+            drv="${BASH_REMATCH[3]}"
+            short="${BASH_REMATCH[4]}"
+            if [ "$drv" = "$expected_driver" ]; then
+                if ! avs_is_valid_card_id "$cid"; then
+                    return 3
+                fi
+                matched_count=$((matched_count + 1))
+                if [ "$matched_count" -gt 1 ]; then
+                    return 3
+                fi
+                matched_idx="$idx"
+                matched_id="$cid"
+            elif [ "$role" = "ssm4567" ]; then
+                cid_lc="${cid,,}"
+                short_uc="${short^^}"
+                if [[ "$cid_lc" == *ssm4567* ]] || [[ "$short_uc" == *SSM4567* ]]; then
+                    conflict=1
+                fi
+            fi
+        elif [[ "$line" =~ ^[[:space:]]*[0-9]+[[:space:]]+\[ ]] && [[ "$line" =~ (^|[^A-Za-z0-9_.-])${expected_driver}([^A-Za-z0-9_.-]|$) ]]; then
+            conflict=1
+        fi
+    done < "$cards_file"
+    if [ "$conflict" -ne 0 ]; then
+        return 3
+    fi
+    if [ -n "$sysfs_dir" ] && [ -d "$sysfs_dir" ] && [ -r "$sysfs_dir" ] && [ -x "$sysfs_dir" ]; then
+        command -v readlink > /dev/null 2>&1 && has_readlink=1
+        if [ "$matched_count" -eq 1 ]; then
+            if [ -r "$sysfs_dir/card${matched_idx}/id" ]; then
+                s_id=""
+                IFS= read -r s_id < "$sysfs_dir/card${matched_idx}/id" || true
+                s_id="${s_id%$'\r'}"
+                if [ "$s_id" != "$matched_id" ]; then
+                    return 3
+                fi
+            fi
+            s_drv_link="$sysfs_dir/card${matched_idx}/device/driver"
+            if [ "$has_readlink" -eq 1 ] && { [ -L "$s_drv_link" ] || [ -e "$s_drv_link" ]; }; then
+                s_drv_target="$(readlink -- "$s_drv_link" 2> /dev/null || true)"
+                if [ -n "$s_drv_target" ]; then
+                    s_drv_target="${s_drv_target%/}"
+                    s_drv="${s_drv_target##*/}"
+                    if [ -z "$s_drv" ] || [ "$s_drv" != "$expected_driver" ]; then
+                        return 3
+                    fi
+                fi
+            fi
+        fi
+        for card_path in "$sysfs_dir"/card[0-9]*; do
+            [ -e "$card_path" ] || [ -L "$card_path" ] || continue
+            s_idx="${card_path##*/card}"
+            [[ "$s_idx" =~ ^[0-9]+$ ]] || continue
+            s_drv_link="$card_path/device/driver"
+            if [ "$has_readlink" -eq 1 ] && { [ -L "$s_drv_link" ] || [ -e "$s_drv_link" ]; }; then
+                s_drv_target="$(readlink -- "$s_drv_link" 2> /dev/null || true)"
+                if [ -n "$s_drv_target" ]; then
+                    s_drv_target="${s_drv_target%/}"
+                    s_drv="${s_drv_target##*/}"
+                    if [ "$s_drv" = "$expected_driver" ]; then
+                        if [ "$matched_count" -ne 1 ] || [ "$s_idx" != "$matched_idx" ]; then
+                            return 3
+                        fi
+                        if [ -r "$card_path/id" ]; then
+                            s_id=""
+                            IFS= read -r s_id < "$card_path/id" || true
+                            s_id="${s_id%$'\r'}"
+                            if [ "$s_id" != "$matched_id" ]; then
+                                return 3
+                            fi
+                        fi
+                    fi
+                fi
+            fi
+        done
+    fi
+    if [ "$matched_count" -eq 0 ]; then
+        return 1
+    fi
+    printf '%s\n' "$matched_id"
+    return 0
+}
+
+avs_ssm4567_label() {
+    local cid="${1:-SSM4567}"
+    if [ "$cid" = "SSM4567" ]; then
+        printf '%s\n' "SSM4567"
+    else
+        printf 'SSM4567 (%s)\n' "$cid"
+    fi
 }
 
 wpctl_as_real_user() {
@@ -2936,11 +3119,26 @@ check_audio_status() {
     check_ucm_ssm4567_bootsequence || miss=1
 
     log_info "ALSA Mixers (using ALSA IDs - card numbers are dynamic):"
-    for id in SSM4567 NAU8825 DMIC HDMI; do
-        if LC_ALL=C amixer -c"$id" info > /dev/null 2>&1; then
-            log_info "  Card $id: $(LC_ALL=C amixer -c"$id" info 2> /dev/null | head -n1) - $(LC_ALL=C amixer -c"$id" scontrols 2> /dev/null | head -n 3 | tr '\n' ';')"
-        fi
-    done
+    local role="" id="" resolve_rc=0
+    if command -v amixer > /dev/null 2>&1; then
+        for role in ssm4567 nau8825 dmic hdmi; do
+            id=""
+            resolve_rc=0
+            id="$(avs_resolve_card_id "$role")" || resolve_rc=$?
+            case "$resolve_rc" in
+                0)
+                    if LC_ALL=C amixer -c"$id" info > /dev/null 2>&1; then
+                        log_info "  Card $id: $(LC_ALL=C amixer -c"$id" info 2> /dev/null | head -n1) - $(LC_ALL=C amixer -c"$id" scontrols 2> /dev/null | head -n 3 | tr '\n' ';')"
+                    else
+                        log_warn "  Card $id ($role) detected, but 'amixer -c$id info' failed"
+                    fi
+                    ;;
+                1) ;;
+                2) log_warn "  Cannot read ALSA card table for role $role" ;;
+                *) log_warn "  Ambiguous or inconsistent ALSA card identity for role $role" ;;
+            esac
+        done
+    fi
     local live_level="" live_msg=""
     while IFS= read -r live_level && IFS= read -r live_msg; do
         case "$live_level" in
@@ -2989,12 +3187,23 @@ check_audio_status() {
 
     if command -v alsaucm > /dev/null 2>&1; then
         log_info "UCM verb check (using ALSA IDs):"
-        for card in SSM4567 NAU8825 HDMI DMIC; do
-            if alsaucm -c "hw:$card" dump text 2>&1 | grep -q "Verb.HiFi"; then
-                log_success "  hw:$card Verb.HiFi OK"
-            else
-                log_warn "  hw:$card Verb.HiFi missing (UCM not loaded)"
-            fi
+        local ucm_role="" card="" ucm_rc=0
+        for ucm_role in ssm4567 nau8825 hdmi dmic; do
+            card=""
+            ucm_rc=0
+            card="$(avs_resolve_card_id "$ucm_role")" || ucm_rc=$?
+            case "$ucm_rc" in
+                0)
+                    if alsaucm -c "hw:$card" dump text 2>&1 | grep -q "Verb.HiFi"; then
+                        log_success "  hw:$card Verb.HiFi OK"
+                    else
+                        log_warn "  hw:$card Verb.HiFi missing (UCM not loaded)"
+                    fi
+                    ;;
+                1) log_warn "  AVS role $ucm_role not present (no card for Verb.HiFi check)" ;;
+                2) log_warn "  Cannot read ALSA card table for role $ucm_role (Verb.HiFi check skipped)" ;;
+                *) log_warn "  Ambiguous or inconsistent ALSA card identity for role $ucm_role (Verb.HiFi check skipped)" ;;
+            esac
         done
     fi
     return $miss
@@ -4432,20 +4641,32 @@ ssm4567_is_canonical_uint() {
 
 ssm4567_master_live_value() {
     # Print the live Left/Right Master Playback Volume value on SSM4567.
+    # Optional $2 specifies an already-resolved ALSA card ID; when omitted,
+    # resolves via avs_resolve_card_id ssm4567.
     # Returns:
     #   0: stdout is a single canonical non-negative integer (0 or [1-9][0-9]*)
-    #   1: amixer unavailable or card SSM4567 absent
-    #   2: amixer cget failed or returned empty output
-    #   3: invalid side, missing/multiple ': values=' lines, or malformed value
+    #   1: amixer unavailable or card SSM4567 confirmed absent
+    #   2: card table unreadable/ambiguous, amixer info/cget failed, or empty output
+    #   3: invalid side/card_id, missing/multiple ': values=' lines, or malformed value
     # Stdout is always empty when returning non-zero.
-    local LC_ALL=C side="${1:-}" cget_out="" cget_rc=0 line="" rhs="" val="" count=0
+    local LC_ALL=C side="${1:-}" card_id="${2:-}" resolve_rc=0 cget_out="" cget_rc=0 line="" rhs="" val="" count=0
     case "$side" in
         Left | Right) ;;
         *) return 3 ;;
     esac
     command -v amixer > /dev/null 2>&1 || return 1
-    LC_ALL=C amixer -cSSM4567 info > /dev/null 2>&1 || return 1
-    cget_out="$(LC_ALL=C amixer -cSSM4567 cget name="$side Master Playback Volume" 2> /dev/null)" || cget_rc=$?
+    if [ -z "$card_id" ]; then
+        card_id="$(avs_resolve_card_id ssm4567)" || resolve_rc=$?
+        case "$resolve_rc" in
+            0) ;;
+            1) return 1 ;;
+            *) return 2 ;;
+        esac
+    elif ! avs_is_valid_card_id "$card_id"; then
+        return 3
+    fi
+    LC_ALL=C amixer -c"$card_id" info > /dev/null 2>&1 || return 2
+    cget_out="$(LC_ALL=C amixer -c"$card_id" cget name="$side Master Playback Volume" 2> /dev/null)" || cget_rc=$?
     if [ "$cget_rc" -ne 0 ] || [ -z "$cget_out" ]; then
         return 2
     fi
@@ -4468,88 +4689,122 @@ ssm4567_master_live_value() {
     return 3
 }
 
+ssm4567_dsp_parse_values() {
+    # Parse `amixer cget name='DSP Volume'` output strictly.
+    # Returns:
+    #   0: valid, all comma-separated canonical unsigned integers > 0
+    #   1: valid, at least one element is literal 0 (muted)
+    #   2: missing/multiple ': values=' lines, empty, trailing comma, or
+    #      any non-canonical element (e.g. leading zero like 00)
+    local LC_ALL=C raw="${1:-}" line="" rhs="" count=0 bad=0 muted=0 elem=""
+    local -a elems=()
+    [ -n "$raw" ] || return 2
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*:[[:space:]]*values=(.*)$ ]]; then
+            count=$((count + 1))
+            rhs="${BASH_REMATCH[1]}"
+            rhs="${rhs%"${rhs##*[![:space:]]}"}"
+        fi
+    done <<< "$raw"
+    if [ "$count" -ne 1 ] || [ -z "$rhs" ] || [[ "$rhs" == *, ]]; then
+        return 2
+    fi
+    IFS=',' read -r -a elems <<< "$rhs"
+    for elem in "${elems[@]}"; do
+        if ! ssm4567_is_canonical_uint "$elem"; then
+            bad=1
+            break
+        fi
+        if [ "$elem" = "0" ]; then
+            muted=1
+        fi
+    done
+    [ "$bad" -eq 0 ] || return 2
+    [ "$muted" -eq 0 ] || return 1
+    return 0
+}
+
 # Emit paired "<level>\n<message>" lines (level: ok|info|warn) for the live
 # SSM4567 mixer checks so --check and diagnose-audio.sh [5/6] stay aligned.
+# Optional $1 specifies an already-resolved ALSA card ID; when omitted,
+# resolves via avs_resolve_card_id ssm4567.
 ssm4567_live_mixer_report() {
-    local LC_ALL=C dsp_out="" dsp_rc=0 master_side="" master_val="" master_rc=0
+    local LC_ALL=C card_id="${1:-}" resolve_rc=0 label="SSM4567"
+    local dsp_out="" dsp_rc=0 dsp_parse_rc=0 master_side="" master_val="" master_rc=0
     if ! command -v amixer > /dev/null 2>&1; then
         printf '%s\n%s\n' "warn" "amixer not available; cannot verify SSM4567 live mixer values"
         return 0
     fi
-    if ! LC_ALL=C amixer -cSSM4567 info > /dev/null 2>&1; then
-        printf '%s\n%s\n' "warn" "Card SSM4567 not present; cannot verify DSP Volume or Master Playback Volume"
+    if [ -z "$card_id" ]; then
+        card_id="$(avs_resolve_card_id ssm4567)" || resolve_rc=$?
+        case "$resolve_rc" in
+            0) ;;
+            1)
+                printf '%s\n%s\n' "warn" "Card SSM4567 not present; cannot verify DSP Volume or Master Playback Volume"
+                return 0
+                ;;
+            2)
+                printf '%s\n%s\n' "warn" "Cannot read ALSA card table to identify SSM4567; cannot verify DSP Volume or Master Playback Volume"
+                return 0
+                ;;
+            *)
+                printf '%s\n%s\n' "warn" "Card SSM4567 identity is ambiguous or inconsistent; cannot verify DSP Volume or Master Playback Volume"
+                return 0
+                ;;
+        esac
+    elif ! avs_is_valid_card_id "$card_id"; then
+        printf '%s\n%s\n' "warn" "Card SSM4567 identity is invalid; cannot verify DSP Volume or Master Playback Volume"
         return 0
     fi
-    dsp_out="$(LC_ALL=C amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null)" || dsp_rc=$?
+    label="$(avs_ssm4567_label "$card_id")"
+    if ! LC_ALL=C amixer -c"$card_id" info > /dev/null 2>&1; then
+        printf '%s\n%s\n' "warn" "Cannot query mixer for $label ('amixer -c$card_id info' failed); cannot verify DSP Volume or Master Playback Volume"
+        return 0
+    fi
+    dsp_out="$(LC_ALL=C amixer -c"$card_id" cget name='DSP Volume' 2> /dev/null)" || dsp_rc=$?
     if [ "$dsp_rc" -ne 0 ] || [ -z "$dsp_out" ]; then
-        printf '%s\n%s\n' "warn" "Cannot verify DSP Volume on SSM4567 (control missing or read failed)"
+        printf '%s\n%s\n' "warn" "Cannot verify DSP Volume on $label (control missing or read failed)"
     else
-        local dsp_line="" dsp_rhs="" dsp_count=0 dsp_bad=0 dsp_muted=0 dsp_elem=""
-        local -a dsp_elems=()
-        while IFS= read -r dsp_line || [ -n "$dsp_line" ]; do
-            dsp_line="${dsp_line%$'\r'}"
-            if [[ "$dsp_line" =~ ^[[:space:]]*:[[:space:]]*values=(.*)$ ]]; then
-                dsp_count=$((dsp_count + 1))
-                dsp_rhs="${BASH_REMATCH[1]}"
-                dsp_rhs="${dsp_rhs%"${dsp_rhs##*[![:space:]]}"}"
-            fi
-        done <<< "$dsp_out"
-        if [ "$dsp_count" -ne 1 ] || [ -z "$dsp_rhs" ]; then
-            printf '%s\n%s\n' "warn" "Cannot verify DSP Volume on SSM4567 (unexpected value format)"
-        else
-            IFS=',' read -r -a dsp_elems <<< "$dsp_rhs"
-            if [[ "$dsp_rhs" == *, ]]; then
-                dsp_bad=1
-            fi
-            for dsp_elem in "${dsp_elems[@]}"; do
-                if ! ssm4567_is_canonical_uint "$dsp_elem"; then
-                    dsp_bad=1
-                    break
-                fi
-                if [ "$dsp_elem" = "0" ]; then
-                    dsp_muted=1
-                fi
-            done
-            if [ "$dsp_bad" -ne 0 ]; then
-                printf '%s\n%s\n' "warn" "Cannot verify DSP Volume on SSM4567 (unexpected value format)"
-            elif [ "$dsp_muted" -ne 0 ]; then
-                printf '%s\n%s\n' "warn" "SSM4567 DSP Volume is 0 (muted) - run install-audio.sh to unmute"
-            else
-                printf '%s\n%s\n' "ok" "SSM4567 DSP Volume non-zero"
-            fi
-        fi
+        dsp_parse_rc=0
+        ssm4567_dsp_parse_values "$dsp_out" || dsp_parse_rc=$?
+        case "$dsp_parse_rc" in
+            0) printf '%s\n%s\n' "ok" "$label DSP Volume non-zero" ;;
+            1) printf '%s\n%s\n' "warn" "$label DSP Volume is 0 (muted) - run install-audio.sh to unmute" ;;
+            *) printf '%s\n%s\n' "warn" "Cannot verify DSP Volume on $label (unexpected value format)" ;;
+        esac
     fi
     for master_side in Left Right; do
         master_val=""
         master_rc=0
-        master_val="$(ssm4567_master_live_value "$master_side")" || master_rc=$?
+        master_val="$(ssm4567_master_live_value "$master_side" "$card_id")" || master_rc=$?
         case "$master_rc" in
             0)
                 if [ "${#master_val}" -gt 9 ] || [ "$master_val" -gt 191 ]; then
                     if [ "$master_val" = "255" ]; then
-                        printf '%s\n%s\n' "warn" "SSM4567 $master_side Master Playback Volume is 255 (+24 dB, near full-scale) — re-run install-audio.sh --install to set 191"
+                        printf '%s\n%s\n' "warn" "$label $master_side Master Playback Volume is 255 (+24 dB, near full-scale) — re-run install-audio.sh --install to set 191"
                     else
-                        printf '%s\n%s\n' "warn" "SSM4567 $master_side Master Playback Volume is $master_val (above 191 / 0 dB target)"
+                        printf '%s\n%s\n' "warn" "$label $master_side Master Playback Volume is $master_val (above 191 / 0 dB target)"
                     fi
                 elif [ "$master_val" = "191" ]; then
-                    printf '%s\n%s\n' "ok" "SSM4567 $master_side Master Playback Volume is 191 (0 dB)"
+                    printf '%s\n%s\n' "ok" "$label $master_side Master Playback Volume is 191 (0 dB)"
                 elif [ "$master_val" = "0" ]; then
-                    printf '%s\n%s\n' "info" "SSM4567 $master_side Master Playback Volume is 0 (muted)"
+                    printf '%s\n%s\n' "info" "$label $master_side Master Playback Volume is 0 (muted)"
                 else
-                    printf '%s\n%s\n' "ok" "SSM4567 $master_side Master Playback Volume is $master_val (below 191 / 0 dB target)"
+                    printf '%s\n%s\n' "ok" "$label $master_side Master Playback Volume is $master_val (below 191 / 0 dB target)"
                 fi
                 ;;
             1)
-                printf '%s\n%s\n' "warn" "Card SSM4567 not present; cannot verify $master_side Master Playback Volume"
+                printf '%s\n%s\n' "warn" "Card $label not present; cannot verify $master_side Master Playback Volume"
                 ;;
             2)
-                printf '%s\n%s\n' "warn" "Cannot verify SSM4567 $master_side Master Playback Volume (control missing or read failed)"
+                printf '%s\n%s\n' "warn" "Cannot verify $label $master_side Master Playback Volume (control missing or read failed)"
                 ;;
             3)
-                printf '%s\n%s\n' "warn" "SSM4567 $master_side Master Playback Volume has an unexpected/unparseable value format"
+                printf '%s\n%s\n' "warn" "$label $master_side Master Playback Volume has an unexpected/unparseable value format"
                 ;;
             *)
-                printf '%s\n%s\n' "warn" "Cannot verify SSM4567 $master_side Master Playback Volume (unexpected error)"
+                printf '%s\n%s\n' "warn" "Cannot verify $label $master_side Master Playback Volume (unexpected error)"
                 ;;
         esac
     done
@@ -4729,7 +4984,6 @@ fix_ucm_ssm4567_bootsequence() {
                 ssm4567_bootsequence_compare_backup "$f" "$bpath" || cmp_rc=$?
                 case "$cmp_rc" in
                     0)
-                        cur_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || cur_pkg_rc=$?
                         rec_pkg="$(ssm4567_bootsequence_manifest_get_pkg_id "$f")" || rec_pkg_rc=$?
                         if [ "$rec_pkg_rc" -eq 1 ]; then
                             log_warn "  Install manifest disappeared before package provenance could be verified for $f"
@@ -4740,29 +4994,71 @@ fix_ucm_ssm4567_bootsequence() {
                             [ "${DRY_RUN:-0}" != "1" ] && return 1
                             return 0
                         fi
+                        cur_pkg="$(ssm4567_bootsequence_pkg_id "$f")" || cur_pkg_rc=$?
                         if [ -n "$rec_pkg" ]; then
-                            if [ "$cur_pkg_rc" -eq 0 ]; then
+                            if [ "$cur_pkg_rc" -eq 0 ] && [ -n "$cur_pkg" ]; then
                                 if [ "$cur_pkg" != "$rec_pkg" ]; then
-                                    ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
-                                        "Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}) while already at 191; refreshing backup baseline so --uninstall preserves the current file instead of restoring an outdated backup" \
-                                        || return 1
-                                    return 0
+                                    local expected_fp=""
+                                    if [ "${DRY_RUN:-0}" != "1" ]; then
+                                        expected_fp="$(ssm4567_bootsequence_fingerprint "$f")" || expected_fp=""
+                                        if [ -z "$expected_fp" ]; then
+                                            log_warn "  Failed to fingerprint $f before checking shipped package content for $cur_pkg; refusing to refresh backup baseline or stamp provenance"
+                                            return 1
+                                        fi
+                                    fi
+                                    ship_rc=0
+                                    ssm4567_bootsequence_pkg_matches_shipped "$f" "$cur_pkg" || ship_rc=$?
+                                    case "$ship_rc" in
+                                        0)
+                                            ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
+                                                "Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}) and matches shipped package content while already at 191; refreshing backup baseline so --uninstall preserves the current package file instead of restoring an outdated backup" \
+                                                "$expected_fp" \
+                                                || return 1
+                                            return 0
+                                            ;;
+                                        1)
+                                            log_warn "  Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}), but live file does NOT match shipped content for $cur_pkg (e.g., version-only bump or preserved local patch); keeping existing backup baseline and provenance ($rec_pkg) — do NOT run --uninstall directly until you verify or reinstall alsa-ucm-conf"
+                                            return 0
+                                            ;;
+                                        *)
+                                            log_warn "  Tracked $f package provenance changed (${rec_pkg} -> ${cur_pkg}), but shipped content for $cur_pkg could not be verified (indeterminate); keeping existing backup baseline and provenance ($rec_pkg) — do NOT run --uninstall directly until you verify package integrity or reinstall alsa-ucm-conf"
+                                            return 0
+                                            ;;
+                                    esac
                                 fi
+                            elif [ "$cur_pkg_rc" -eq 1 ]; then
+                                log_warn "  No package currently owns tracked $f (recorded $rec_pkg); leaving existing backup baseline and provenance unchanged — do NOT run --uninstall directly until you verify the file origin or reinstall alsa-ucm-conf"
+                                return 0
                             else
-                                log_warn "  Cannot verify current package ownership for $f (recorded $rec_pkg, rc=$cur_pkg_rc); leaving existing backup baseline and provenance unchanged"
+                                log_warn "  Cannot verify current package ownership for tracked $f (recorded $rec_pkg, rc=$cur_pkg_rc); leaving existing backup baseline and provenance unchanged — do NOT run --uninstall directly until package database/tooling is healthy and verified"
+                                return 0
                             fi
                         elif [ "$cur_pkg_rc" -eq 0 ] && [ -n "$cur_pkg" ]; then
+                            local expected_fp="" stamp_fp=""
+                            if [ "${DRY_RUN:-0}" != "1" ]; then
+                                expected_fp="$(ssm4567_bootsequence_fingerprint "$f")" || expected_fp=""
+                                if [ -z "$expected_fp" ]; then
+                                    log_warn "  Failed to fingerprint $f before checking shipped package content for $cur_pkg; refusing to refresh backup baseline or stamp provenance"
+                                    return 1
+                                fi
+                            fi
                             ship_rc=0
                             ssm4567_bootsequence_pkg_matches_shipped "$f" "$cur_pkg" || ship_rc=$?
                             case "$ship_rc" in
                                 0)
                                     ssm4567_bootsequence_refresh_baseline "$f" "$cur_pkg" "$cur_pkg_rc" \
                                         "Tracked $f matches unmodified distro package file ($cur_pkg) while already at 191 (pre-provenance record); refreshing backup baseline so --uninstall preserves the package file instead of restoring an outdated backup" \
+                                        "$expected_fp" \
                                         || return 1
                                     return 0
                                     ;;
                                 1)
                                     if [ "${DRY_RUN:-0}" != "1" ]; then
+                                        stamp_fp="$(ssm4567_bootsequence_fingerprint "$f")" || stamp_fp=""
+                                        if [ -z "$stamp_fp" ] || [ "$stamp_fp" != "$expected_fp" ]; then
+                                            log_warn "  $f changed between package-content verification and provenance stamp; leaving record pre-provenance"
+                                            return 1
+                                        fi
                                         if ! ssm4567_bootsequence_manifest_set_pkg_id "$f" "$cur_pkg"; then
                                             log_error "  Failed to record bootsequence_pkg_id ($cur_pkg) for $f in manifest"
                                             return 1
@@ -4770,9 +5066,16 @@ fix_ucm_ssm4567_bootsequence() {
                                     fi
                                     ;;
                                 *)
-                                    log_warn "  Could not verify whether tracked $f matches shipped file for $cur_pkg (indeterminate); leaving record pre-provenance"
+                                    log_warn "  Could not verify whether tracked $f matches shipped file for $cur_pkg (indeterminate); leaving record pre-provenance — do NOT run --uninstall directly until you verify package integrity or reinstall alsa-ucm-conf"
+                                    return 0
                                     ;;
                             esac
+                        elif [ "$cur_pkg_rc" -eq 1 ]; then
+                            log_warn "  No package currently owns tracked $f while record is pre-provenance; baseline cannot be confirmed — do NOT run --uninstall directly if this is a native-191 upgrade (verify origin or reinstall alsa-ucm-conf)"
+                            return 0
+                        else
+                            log_warn "  Cannot verify current package ownership for tracked $f while record is pre-provenance (rc=$cur_pkg_rc); baseline cannot be confirmed — do NOT run --uninstall directly until you verify package integrity or reinstall alsa-ucm-conf"
+                            return 0
                         fi
                         log_info "  SSM4567 BootSequence Master Playback Volume already correct (191): $f"
                         return 0
@@ -5205,108 +5508,382 @@ snapshot_asound_state() {
     snapshot_alsa_live_state "$live_pre_state" "$live_pre_attr" || return 1
 }
 
+ssm4567_cget_switch_value() {
+    # Read a boolean switch control on $1 ($2 = control name) via amixer cget.
+    # Returns:
+    #   0: stdout is strictly "off" or "on" (single ': values=' line)
+    #   1: missing/multiple ': values=' lines or unexpected value
+    #   2: invalid args, amixer unavailable, cget failed, or empty output
+    local LC_ALL=C card_id="${1:-}" ctl_name="${2:-}" cget_out="" cget_rc=0
+    local line="" rhs="" val="" count=0
+    if [ -z "$card_id" ] || [ -z "$ctl_name" ] || ! avs_is_valid_card_id "$card_id"; then
+        return 2
+    fi
+    command -v amixer > /dev/null 2>&1 || return 2
+    cget_out="$(LC_ALL=C amixer -c"$card_id" cget name="$ctl_name" 2> /dev/null)" || cget_rc=$?
+    if [ "$cget_rc" -ne 0 ] || [ -z "$cget_out" ]; then
+        return 2
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        if [[ "$line" =~ ^[[:space:]]*:[[:space:]]*values=(.*)$ ]]; then
+            count=$((count + 1))
+            rhs="${BASH_REMATCH[1]}"
+            rhs="${rhs%"${rhs##*[![:space:]]}"}"
+            val="$rhs"
+        fi
+    done <<< "$cget_out"
+    if [ "$count" -ne 1 ]; then
+        return 1
+    fi
+    case "$val" in
+        off | on)
+            printf '%s\n' "$val"
+            return 0
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+ssm4567_mute_and_verify() {
+    # Attempt to set all 4 SSM4567 Speaker/Boost switches off, then read back
+    # each one via cget. Returns 0 ONLY when all 4 writes and all 4 readbacks
+    # confirm "off".
+    local LC_ALL=C card_id="${1:-}" ok=1 ctl="" val="" v_rc=0
+    local -a ctls=(
+        "Left Speaker Switch"
+        "Right Speaker Switch"
+        "Left Amplifier Boost Switch"
+        "Right Amplifier Boost Switch"
+    )
+    if [ -z "$card_id" ] || ! avs_is_valid_card_id "$card_id"; then
+        return 1
+    fi
+    command -v amixer > /dev/null 2>&1 || return 1
+    for ctl in "${ctls[@]}"; do
+        if ! LC_ALL=C amixer -c"$card_id" cset name="$ctl" off 2> /dev/null; then
+            log_warn "  Failed to mute $ctl on $card_id"
+            ok=0
+        fi
+    done
+    for ctl in "${ctls[@]}"; do
+        val=""
+        v_rc=0
+        val="$(ssm4567_cget_switch_value "$card_id" "$ctl")" || v_rc=$?
+        if [ "$v_rc" -ne 0 ] || [ "$val" != "off" ]; then
+            log_warn "  Could not confirm $ctl is off on $card_id (rc=$v_rc, value=${val:-unknown})"
+            ok=0
+        fi
+    done
+    [ "$ok" -eq 1 ]
+}
+
+FIX_MIXERS_SSM_PRESENT=0
+FIX_MIXERS_SSM_SAFE=0
+FIX_MIXERS_SSM_CARD=""
+
 fix_mixers() {
-    local mixer_rc=0 ssm_safe=1 ssm_rc=0 ssm_reason="" nau_rc=0 dmic_rc=0
+    local ssm_init_failed="${1:-0}"
+    local mixer_rc=0 ssm_rc=0 ssm_reason="" nau_rc=0 dmic_rc=0
     local left_ok=1 right_ok=1 live_left="" live_right="" live_left_rc=0 live_right_rc=0
-    local has_amixer=0 cards_readable=0 ssm_listed=0
+    local pre_mute_ok=0 post_mute_ok=0 master_ok=0 dsp_ok=1
+    local dsp_out="" dsp_rc=0 dsp_parse_rc=0 dsp_fb_out="" dsp_fb_rc=0 dsp_fb_parse_rc=0
+    local has_amixer=0 ssm_card="" ssm_resolve_rc=0 ssm_label="SSM4567"
+    local nau_card="" nau_resolve_rc=0 dmic_card="" dmic_resolve_rc=0
+    local real_user="" ctl="" store_err=""
+    local -a ssm_switch_ctls=(
+        "Left Speaker Switch"
+        "Right Speaker Switch"
+        "Left Amplifier Boost Switch"
+        "Right Amplifier Boost Switch"
+    )
+    FIX_MIXERS_SSM_PRESENT=0
+    FIX_MIXERS_SSM_SAFE=0
+    FIX_MIXERS_SSM_CARD=""
+
     log_info "Unmuting & setting ALSA mixers (using ALSA IDs) ..."
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "amixer -cSSM4567 cset name='Left/Right Master Playback Volume' 191 (verify <= 191 before DSP Volume / switches)"
-        log_dryrun "amixer -cNAU8825 cset name='Headphone Volume' 63,63"
+        ssm_card="$(avs_resolve_card_id ssm4567)" || ssm_resolve_rc=$?
+        case "$ssm_resolve_rc" in
+            0)
+                FIX_MIXERS_SSM_PRESENT=1
+                FIX_MIXERS_SSM_SAFE=1
+                FIX_MIXERS_SSM_CARD="$ssm_card"
+                log_dryrun "amixer -c$ssm_card cset Speaker/Boost switches off (verify off), Master Left/Right 191 (verify <= 191), then DSP Volume / switches on, then sudo alsactl store $ssm_card"
+                ;;
+            1)
+                FIX_MIXERS_SSM_SAFE=1
+                log_dryrun "Card SSM4567 not present; would skip SSM4567 mixer setup"
+                ;;
+            2)
+                log_dryrun "ALSA card table unreadable; real install would fail closed for SSM4567"
+                ;;
+            *)
+                log_dryrun "Card SSM4567 identity ambiguous/inconsistent; real install would fail closed"
+                ;;
+        esac
+        nau_card="$(avs_resolve_card_id nau8825)" || nau_resolve_rc=$?
+        if [ "$nau_resolve_rc" -eq 0 ]; then
+            log_dryrun "amixer -c$nau_card cset name='Headphone Volume' 63,63 && sudo alsactl store $nau_card"
+        fi
+        dmic_card="$(avs_resolve_card_id dmic)" || dmic_resolve_rc=$?
+        if [ "$dmic_resolve_rc" -eq 0 ]; then
+            log_dryrun "amixer -c$dmic_card cset name='DMIC Volume' 1500000000 && sudo alsactl store $dmic_card"
+        fi
         return 0
     fi
     if command -v amixer > /dev/null 2>&1; then
         has_amixer=1
     fi
-    if [ -r /proc/asound/cards ]; then
-        cards_readable=1
-        if LC_ALL=C grep -qE '\[SSM4567[[:space:]]*\]' /proc/asound/cards 2> /dev/null; then
-            ssm_listed=1
-        fi
-    fi
-    # SSM4567 - speakers: set and read back Left/Right Master Playback Volume
-    # first so DSP Volume and Speaker/Boost switches are only enabled once both
-    # sides are verified canonical integers <= 191 (0 dB).
+
+    # SSM4567 - speakers: resolve by exact driver name, defensively mute and
+    # verify all 4 Speaker/Boost switches off FIRST, then set and read back
+    # Left/Right Master Playback Volume <= 191 (0 dB) before touching DSP
+    # Volume or enabling switches. Card-scoped `alsactl store` runs ONLY
+    # when all SSM4567 steps succeed.
     # Note: DSP Volume range is 0..2147483647 (need large value, 120 would be mute).
-    if [ "$has_amixer" != "1" ]; then
-        if [ "$ssm_listed" = "1" ] || [ "$cards_readable" != "1" ]; then
-            ssm_safe=0
-            log_warn "  amixer unavailable and SSM4567 absence could not be confirmed; cannot verify Master Playback Volume <= 191"
-            mixer_rc=1
-        fi
-    elif LC_ALL=C amixer -cSSM4567 info > /dev/null 2>&1; then
-        ssm_safe=0
-        LC_ALL=C amixer -cSSM4567 cset name='Left Master Playback Volume' 191 2> /dev/null || left_ok=0
-        LC_ALL=C amixer -cSSM4567 cset name='Right Master Playback Volume' 191 2> /dev/null || right_ok=0
-        live_left="$(ssm4567_master_live_value Left)" || live_left_rc=$?
-        live_right="$(ssm4567_master_live_value Right)" || live_right_rc=$?
-        if [ "$left_ok" != "1" ] || [ "$right_ok" != "1" ]; then
-            ssm_reason="failed to set Left/Right Master Playback Volume to 191 (left_ok=$left_ok, right_ok=$right_ok)"
-        elif [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
-            ssm_reason="failed to read back Left/Right Master Playback Volume (rc Left=$live_left_rc, Right=$live_right_rc)"
-        elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
-            ssm_reason="readback Left/Right Master Playback Volume is not a canonical integer"
-        elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then
-            ssm_reason="readback Master Playback Volume exceeds 191 (Left=$live_left, Right=$live_right)"
-        else
-            ssm_safe=1
-        fi
-        if [ "$ssm_safe" = "1" ]; then
-            sudo -u "$(get_real_user)" env LC_ALL=C amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || LC_ALL=C amixer -cSSM4567 cset name='DSP Volume' 1500000000 2> /dev/null || LC_ALL=C amixer -cSSM4567 sset 'DSP' 80% 2> /dev/null || ssm_rc=1
-            if LC_ALL=C amixer -cSSM4567 cget name='DSP Volume' 2> /dev/null | LC_ALL=C grep -qE '^[[:space:]]*:[[:space:]]*values=([0-9]+,)*0(,[0-9]+)*([[:space:]]|$)'; then
-                LC_ALL=C amixer -cSSM4567 cset name='DSP Volume' 2147483647 2> /dev/null || ssm_rc=1
-            fi
-            LC_ALL=C amixer -cSSM4567 cset name='Left Speaker Switch' on 2> /dev/null || ssm_rc=1
-            LC_ALL=C amixer -cSSM4567 cset name='Right Speaker Switch' on 2> /dev/null || ssm_rc=1
-            LC_ALL=C amixer -cSSM4567 cset name='Left Amplifier Boost Switch' on 2> /dev/null || ssm_rc=1
-            LC_ALL=C amixer -cSSM4567 cset name='Right Amplifier Boost Switch' on 2> /dev/null || ssm_rc=1
-            if [ "$ssm_rc" = "0" ]; then
-                if [ "$live_left" = "0" ] && [ "$live_right" = "0" ]; then
-                    log_info "  SSM4567 mixer configured (Master Playback Volume is 0 / muted)"
-                elif [ "$live_left" = "0" ] || [ "$live_right" = "0" ]; then
-                    log_info "  SSM4567 mixer configured (Master Playback Volume Left=$live_left, Right=$live_right)"
+    ssm_card="$(avs_resolve_card_id ssm4567)" || ssm_resolve_rc=$?
+    case "$ssm_resolve_rc" in
+        1)
+            log_info "  Card SSM4567 not present"
+            FIX_MIXERS_SSM_PRESENT=0
+            FIX_MIXERS_SSM_SAFE=1
+            ;;
+        2)
+            FIX_MIXERS_SSM_PRESENT=1
+            FIX_MIXERS_SSM_SAFE=0
+            ssm_rc=1
+            log_warn "  Cannot read ALSA card table to identify SSM4567; skipping SSM4567 mixer changes and alsactl store"
+            ;;
+        3)
+            FIX_MIXERS_SSM_PRESENT=1
+            FIX_MIXERS_SSM_SAFE=0
+            ssm_rc=1
+            log_warn "  Card SSM4567 identity is ambiguous or inconsistent; skipping SSM4567 mixer changes and alsactl store"
+            ;;
+        0)
+            FIX_MIXERS_SSM_PRESENT=1
+            FIX_MIXERS_SSM_CARD="$ssm_card"
+            ssm_label="$(avs_ssm4567_label "$ssm_card")"
+            if [ "$has_amixer" != "1" ]; then
+                ssm_rc=1
+                log_warn "  amixer unavailable while $ssm_label is present; cannot mute or verify Master Playback Volume <= 191"
+            elif ! LC_ALL=C amixer -c"$ssm_card" info > /dev/null 2>&1; then
+                ssm_rc=1
+                log_warn "  $ssm_label present in ALSA card table while 'amixer -c$ssm_card info' failed; cannot mute or verify Master Playback Volume <= 191"
+            elif [ "$ssm_init_failed" = "1" ]; then
+                ssm_rc=1
+                if ssm4567_mute_and_verify "$ssm_card"; then
+                    log_warn "  alsactl init failed for $ssm_label; all 4 Speaker/Boost switches confirmed off (DSP Volume, enable switches, and alsactl store skipped)"
                 else
-                    log_success "  SSM4567 mixer unmuted"
+                    log_warn "  alsactl init failed for $ssm_label; attempted defensive mute, but could NOT verify all 4 Speaker/Boost switches are off — speaker output may still be enabled (DSP Volume, enable switches, and alsactl store skipped)"
                 fi
             else
-                mixer_rc=1
+                if ssm4567_mute_and_verify "$ssm_card"; then
+                    pre_mute_ok=1
+                else
+                    log_warn "  Could not confirm $ssm_label Speaker/Boost switches are off before adjusting Master; attempting to lower Master to 191 without enabling DSP or switches"
+                fi
+                LC_ALL=C amixer -c"$ssm_card" cset name='Left Master Playback Volume' 191 2> /dev/null || left_ok=0
+                LC_ALL=C amixer -c"$ssm_card" cset name='Right Master Playback Volume' 191 2> /dev/null || right_ok=0
+                live_left="$(ssm4567_master_live_value Left "$ssm_card")" || live_left_rc=$?
+                live_right="$(ssm4567_master_live_value Right "$ssm_card")" || live_right_rc=$?
+                if [ "$left_ok" != "1" ] || [ "$right_ok" != "1" ]; then
+                    ssm_reason="failed to set Left/Right Master Playback Volume to 191 (left_ok=$left_ok, right_ok=$right_ok)"
+                elif [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
+                    ssm_reason="failed to read back Left/Right Master Playback Volume (rc Left=$live_left_rc, Right=$live_right_rc)"
+                elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
+                    ssm_reason="readback Left/Right Master Playback Volume is not a canonical integer"
+                elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then
+                    ssm_reason="readback Master Playback Volume exceeds 191 (Left=$live_left, Right=$live_right)"
+                else
+                    master_ok=1
+                fi
+                if [ "$pre_mute_ok" = "1" ] && [ "$master_ok" = "1" ]; then
+                    real_user="$(get_real_user 2> /dev/null || true)"
+                    if { [ -n "$real_user" ] && sudo -u "$real_user" env LC_ALL=C amixer -c"$ssm_card" cset name='DSP Volume' 1500000000 2> /dev/null; } \
+                        || LC_ALL=C amixer -c"$ssm_card" cset name='DSP Volume' 1500000000 2> /dev/null \
+                        || LC_ALL=C amixer -c"$ssm_card" sset 'DSP' 80% 2> /dev/null; then
+                        dsp_rc=0
+                        dsp_out="$(LC_ALL=C amixer -c"$ssm_card" cget name='DSP Volume' 2> /dev/null)" || dsp_rc=$?
+                        if [ "$dsp_rc" -ne 0 ] || [ -z "$dsp_out" ]; then
+                            log_warn "  Could not read back DSP Volume on $ssm_label (rc=$dsp_rc)"
+                            dsp_ok=0
+                        else
+                            dsp_parse_rc=0
+                            ssm4567_dsp_parse_values "$dsp_out" || dsp_parse_rc=$?
+                            case "$dsp_parse_rc" in
+                                0) ;;
+                                1)
+                                    if ! LC_ALL=C amixer -c"$ssm_card" cset name='DSP Volume' 2147483647 2> /dev/null; then
+                                        log_warn "  Failed to raise muted DSP Volume on $ssm_label to 2147483647"
+                                        dsp_ok=0
+                                    else
+                                        dsp_fb_rc=0
+                                        dsp_fb_out="$(LC_ALL=C amixer -c"$ssm_card" cget name='DSP Volume' 2> /dev/null)" || dsp_fb_rc=$?
+                                        if [ "$dsp_fb_rc" -ne 0 ] || [ -z "$dsp_fb_out" ]; then
+                                            log_warn "  DSP Volume on $ssm_label unreadable after fallback to 2147483647 (rc=$dsp_fb_rc)"
+                                            dsp_ok=0
+                                        else
+                                            dsp_fb_parse_rc=0
+                                            ssm4567_dsp_parse_values "$dsp_fb_out" || dsp_fb_parse_rc=$?
+                                            if [ "$dsp_fb_parse_rc" -ne 0 ]; then
+                                                log_warn "  DSP Volume on $ssm_label still muted or malformed after fallback to 2147483647 (parse_rc=$dsp_fb_parse_rc)"
+                                                dsp_ok=0
+                                            fi
+                                        fi
+                                    fi
+                                    ;;
+                                *)
+                                    log_warn "  DSP Volume readback on $ssm_label is malformed or missing values (parse_rc=$dsp_parse_rc)"
+                                    dsp_ok=0
+                                    ;;
+                            esac
+                        fi
+                    else
+                        log_warn "  Failed to set DSP Volume on $ssm_label"
+                        dsp_ok=0
+                    fi
+                    if [ "$dsp_ok" = "1" ]; then
+                        for ctl in "${ssm_switch_ctls[@]}"; do
+                            if ! LC_ALL=C amixer -c"$ssm_card" cset name="$ctl" on 2> /dev/null; then
+                                log_warn "  Failed to enable $ctl on $ssm_label"
+                                ssm_rc=1
+                            fi
+                        done
+                        if [ "$ssm_rc" = "0" ]; then
+                            if ! store_err="$(sudo alsactl store "$ssm_card" 2>&1)"; then
+                                store_err="${store_err%%$'\n'*}"
+                                log_warn "  Failed to store ALSA state for $ssm_label: ${store_err:-unknown error}"
+                                ssm_rc=1
+                            else
+                                # Only mark safe once persisted: a failed store leaves
+                                # install incomplete (partial=1), so step 4 will not
+                                # restart PipeWire/WirePlumber or pin on unpersisted state.
+                                FIX_MIXERS_SSM_SAFE=1
+                                if [ "$live_left" = "0" ] && [ "$live_right" = "0" ]; then
+                                    log_info "  $ssm_label mixer configured (Master Playback Volume is 0 / muted)"
+                                elif [ "$live_left" = "0" ] || [ "$live_right" = "0" ]; then
+                                    log_info "  $ssm_label mixer configured (Master Playback Volume Left=$live_left, Right=$live_right)"
+                                else
+                                    log_success "  $ssm_label mixer unmuted"
+                                fi
+                            fi
+                        elif ssm4567_mute_and_verify "$ssm_card"; then
+                            log_warn "  Skipping 'alsactl store $ssm_card' because enabling Speaker/Boost switches failed on $ssm_label; all 4 Speaker/Boost switches confirmed back off"
+                        else
+                            log_warn "  Skipping 'alsactl store $ssm_card' because enabling Speaker/Boost switches failed on $ssm_label; attempted defensive mute, but could NOT verify all 4 Speaker/Boost switches are back off — speaker output may remain partially enabled"
+                        fi
+                    else
+                        ssm_rc=1
+                        log_warn "  $ssm_label DSP Volume failed; all 4 Speaker/Boost switches were left off (confirmed before Master adjustment) and alsactl store was skipped"
+                    fi
+                else
+                    ssm_rc=1
+                    if [ "$pre_mute_ok" != "1" ]; then
+                        if [ "$master_ok" = "1" ]; then
+                            ssm_reason="could not confirm Speaker/Boost switches were off before lowering Master (Master read back <= 191: Left=$live_left, Right=$live_right)"
+                        else
+                            ssm_reason="could not confirm Speaker/Boost switches were off before lowering Master, and $ssm_reason"
+                        fi
+                    fi
+                    if [ "$master_ok" != "1" ]; then
+                        if ssm4567_mute_and_verify "$ssm_card"; then
+                            post_mute_ok=1
+                        fi
+                    fi
+                    if [ "$post_mute_ok" = "1" ]; then
+                        log_warn "  $ssm_label DSP Volume and Speaker/Boost switches not enabled (all 4 Speaker/Boost switches confirmed off): $ssm_reason"
+                    else
+                        log_warn "  $ssm_label DSP Volume and Speaker/Boost switches not enabled; attempted defensive mute, but could NOT verify all 4 Speaker/Boost switches are off — speaker output may still be enabled: $ssm_reason"
+                    fi
+                fi
             fi
-        else
-            LC_ALL=C amixer -cSSM4567 cset name='Left Speaker Switch' off 2> /dev/null || log_warn "  Failed to mute Left Speaker Switch"
-            LC_ALL=C amixer -cSSM4567 cset name='Right Speaker Switch' off 2> /dev/null || log_warn "  Failed to mute Right Speaker Switch"
-            LC_ALL=C amixer -cSSM4567 cset name='Left Amplifier Boost Switch' off 2> /dev/null || log_warn "  Failed to mute Left Amplifier Boost Switch"
-            LC_ALL=C amixer -cSSM4567 cset name='Right Amplifier Boost Switch' off 2> /dev/null || log_warn "  Failed to mute Right Amplifier Boost Switch"
-            log_warn "  SSM4567 left muted (DSP Volume and Speaker/Boost switches not enabled): $ssm_reason"
-            mixer_rc=1
-        fi
-    elif [ "$ssm_listed" = "1" ] || [ "$cards_readable" != "1" ]; then
-        ssm_safe=0
-        log_warn "  SSM4567 present or unconfirmed in /proc/asound/cards while 'amixer -cSSM4567 info' failed; cannot verify Master Playback Volume <= 191"
-        mixer_rc=1
-    fi
+            ;;
+    esac
+
     # NAU8825 - headphones
-    if [ "$has_amixer" = "1" ] && amixer -cNAU8825 info > /dev/null 2>&1; then
-        amixer -cNAU8825 cset name='Headphone Volume' 63,63 2> /dev/null || amixer -cNAU8825 sset 'Headphone' 100% 2> /dev/null || nau_rc=1
-        amixer -cNAU8825 cset name='Mic Volume' 255 2> /dev/null || amixer -cNAU8825 sset 'Mic' 100% 2> /dev/null || nau_rc=1
-        if [ "$nau_rc" = "0" ]; then
-            log_success "  NAU8825 mixer set"
-        else
-            mixer_rc=1
-        fi
-    fi
+    nau_card="$(avs_resolve_card_id nau8825)" || nau_resolve_rc=$?
+    case "$nau_resolve_rc" in
+        1) ;;
+        2)
+            log_warn "  Cannot read ALSA card table to identify NAU8825; skipping NAU8825 mixer setup and alsactl store"
+            nau_rc=1
+            ;;
+        3)
+            log_warn "  Card NAU8825 identity is ambiguous or inconsistent; skipping NAU8825 mixer setup and alsactl store"
+            nau_rc=1
+            ;;
+        0)
+            if [ "$has_amixer" != "1" ]; then
+                log_warn "  amixer unavailable while NAU8825 ($nau_card) is present; skipping NAU8825 mixer setup"
+                nau_rc=1
+            elif ! LC_ALL=C amixer -c"$nau_card" info > /dev/null 2>&1; then
+                log_warn "  NAU8825 ($nau_card) present while 'amixer -c$nau_card info' failed; skipping NAU8825 mixer setup"
+                nau_rc=1
+            else
+                if ! { LC_ALL=C amixer -c"$nau_card" cset name='Headphone Volume' 63,63 2> /dev/null || LC_ALL=C amixer -c"$nau_card" sset 'Headphone' 100% 2> /dev/null; }; then
+                    log_warn "  Failed to set Headphone Volume on $nau_card"
+                    nau_rc=1
+                fi
+                if ! { LC_ALL=C amixer -c"$nau_card" cset name='Mic Volume' 255 2> /dev/null || LC_ALL=C amixer -c"$nau_card" sset 'Mic' 100% 2> /dev/null; }; then
+                    log_warn "  Failed to set Mic Volume on $nau_card"
+                    nau_rc=1
+                fi
+                if [ "$nau_rc" = "0" ]; then
+                    if store_err="$(sudo alsactl store "$nau_card" 2>&1)"; then
+                        log_success "  NAU8825 mixer set"
+                    else
+                        store_err="${store_err%%$'\n'*}"
+                        log_warn "  Failed to store ALSA state for $nau_card: ${store_err:-unknown error}"
+                        nau_rc=1
+                    fi
+                fi
+            fi
+            ;;
+    esac
+
     # DMIC (range 0..2147483647, needs large value)
-    if [ "$has_amixer" = "1" ] && amixer -cDMIC info > /dev/null 2>&1; then
-        amixer -cDMIC cset name='DMIC Volume' 1500000000 2> /dev/null || amixer -cDMIC sset 'DMIC' 80% 2> /dev/null || amixer -cDMIC cset name='DMIC Volume' 2147483647 2> /dev/null || dmic_rc=1
-        if [ "$dmic_rc" = "0" ]; then
-            log_success "  DMIC mixer set"
-        else
-            mixer_rc=1
-        fi
-    fi
-    if [ "$ssm_safe" = "1" ]; then
-        sudo alsactl store 2> /dev/null || mixer_rc=1
-    else
-        log_warn "  Skipping 'alsactl store' because SSM4567 Master Playback Volume was not verified safe (<= 191)"
+    dmic_card="$(avs_resolve_card_id dmic)" || dmic_resolve_rc=$?
+    case "$dmic_resolve_rc" in
+        1) ;;
+        2)
+            log_warn "  Cannot read ALSA card table to identify DMIC; skipping DMIC mixer setup and alsactl store"
+            dmic_rc=1
+            ;;
+        3)
+            log_warn "  Card DMIC identity is ambiguous or inconsistent; skipping DMIC mixer setup and alsactl store"
+            dmic_rc=1
+            ;;
+        0)
+            if [ "$has_amixer" != "1" ]; then
+                log_warn "  amixer unavailable while DMIC ($dmic_card) is present; skipping DMIC mixer setup"
+                dmic_rc=1
+            elif ! LC_ALL=C amixer -c"$dmic_card" info > /dev/null 2>&1; then
+                log_warn "  DMIC ($dmic_card) present while 'amixer -c$dmic_card info' failed; skipping DMIC mixer setup"
+                dmic_rc=1
+            else
+                if ! { LC_ALL=C amixer -c"$dmic_card" cset name='DMIC Volume' 1500000000 2> /dev/null || LC_ALL=C amixer -c"$dmic_card" sset 'DMIC' 80% 2> /dev/null || LC_ALL=C amixer -c"$dmic_card" cset name='DMIC Volume' 2147483647 2> /dev/null; }; then
+                    log_warn "  Failed to set DMIC Volume on $dmic_card"
+                    dmic_rc=1
+                fi
+                if [ "$dmic_rc" = "0" ]; then
+                    if store_err="$(sudo alsactl store "$dmic_card" 2>&1)"; then
+                        log_success "  DMIC mixer set"
+                    else
+                        store_err="${store_err%%$'\n'*}"
+                        log_warn "  Failed to store ALSA state for $dmic_card: ${store_err:-unknown error}"
+                        dmic_rc=1
+                    fi
+                fi
+            fi
+            ;;
+    esac
+
+    if [ "$ssm_rc" != "0" ] || [ "$nau_rc" != "0" ] || [ "$dmic_rc" != "0" ]; then
+        mixer_rc=1
     fi
     return "$mixer_rc"
 }
@@ -5791,12 +6368,59 @@ install_audio() {
     log_step 3 5 "Initializing ALSA controls..."
     # asound.state was snapshotted before any mutation (top of this
     # function), so uninstall can restore the pre-install mixer state.
+    local ssm_init_failed=0 init_role="" init_card="" init_rc=0
+    FIX_MIXERS_SSM_PRESENT=0
+    FIX_MIXERS_SSM_SAFE=0
+    FIX_MIXERS_SSM_CARD=""
     if [ "${DRY_RUN:-0}" = "1" ]; then
-        log_dryrun "sudo alsactl init"
+        for init_role in ssm4567 nau8825 dmic hdmi; do
+            init_card=""
+            init_rc=0
+            init_card="$(avs_resolve_card_id "$init_role")" || init_rc=$?
+            case "$init_rc" in
+                0) log_dryrun "sudo alsactl init $init_card" ;;
+                1) log_dryrun "Card for role $init_role not present (skipping alsactl init)" ;;
+                2) log_dryrun "ALSA card table unreadable for role $init_role (real install would fail closed)" ;;
+                *) log_dryrun "Card identity ambiguous/inconsistent for role $init_role (real install would fail closed)" ;;
+            esac
+        done
+        fix_mixers 0 || true
     else
-        sudo alsactl init 2>&1 | sed -n '1,20p'
-        if [ "${PIPESTATUS[0]}" != 0 ]; then partial=1; fi
-        fix_mixers || partial=1
+        for init_role in ssm4567 nau8825 dmic hdmi; do
+            init_card=""
+            init_rc=0
+            init_card="$(avs_resolve_card_id "$init_role")" || init_rc=$?
+            case "$init_rc" in
+                0)
+                    sudo alsactl init "$init_card" 2>&1 | sed -n '1,20p'
+                    if [ "${PIPESTATUS[0]}" != 0 ]; then
+                        log_warn "alsactl init failed for card $init_card ($init_role)."
+                        partial=1
+                        if [ "$init_role" = "ssm4567" ]; then
+                            ssm_init_failed=1
+                        fi
+                    fi
+                    ;;
+                1)
+                    log_info "Card for role $init_role not present; skipping alsactl init."
+                    ;;
+                2)
+                    log_warn "Cannot read ALSA card table to identify role $init_role; skipping alsactl init."
+                    partial=1
+                    if [ "$init_role" = "ssm4567" ]; then
+                        ssm_init_failed=1
+                    fi
+                    ;;
+                *)
+                    log_warn "Ambiguous or inconsistent ALSA card identity for role $init_role; skipping alsactl init."
+                    partial=1
+                    if [ "$init_role" = "ssm4567" ]; then
+                        ssm_init_failed=1
+                    fi
+                    ;;
+            esac
+        done
+        fix_mixers "$ssm_init_failed" || partial=1
     fi
 
     log_step 4 5 "Restarting PipeWire & WirePlumber..."
@@ -5806,6 +6430,10 @@ install_audio() {
     if [ "${DRY_RUN:-0}" = "1" ]; then
         log_dryrun "Would pin SSM4567 sink if found (the configured-default capture is previewed at the top of install)"
         log_dryrun "Restart PipeWire & WirePlumber for user $real_user (UID: $real_uid)"
+    elif [ "$ssm_init_failed" = "1" ] || [ "$FIX_MIXERS_SSM_SAFE" != "1" ]; then
+        partial=1
+        log_warn "Skipping PipeWire/WirePlumber restart and default-sink pin because SSM4567 ALSA initialization or mixer safety verification failed (Master Playback Volume <= 191 not confirmed)."
+        wpctl_discard_just_created_sidecar "SSM4567 mixer safety unverified"
     else
         # ONE strict restart helper (shared with uninstall): explicit
         # users resolve their uid via id -u and require
@@ -5817,17 +6445,10 @@ install_audio() {
                 restarted=1
                 ;;
             1)
-                # Restart was attempted and failed. Warn (previously
-                # the explicit-user branch silently swallowed this).
-                # Pre-existing observable behavior preserved: for an
-                # explicit user restarted was forced to 1 even on
-                # failure (the old `|| true` branch), so the
-                # poll/snapshot/pin below still run best-effort; only
-                # the empty-user fallback keeps its honest 0.
-                log_warn "Could not restart PipeWire/WirePlumber for ${real_user:-the current session}; the audio session may stay down until next login."
-                if [ -n "$real_user" ]; then
-                    restarted=1
-                fi
+                partial=1
+                restarted=0
+                log_warn "Could not restart PipeWire/WirePlumber for ${real_user:-the current session}; skipping default-sink pin (the audio session may stay down until next login)."
+                wpctl_discard_just_created_sidecar "PipeWire/WirePlumber restart failed"
                 ;;
             *)
                 log_warn "No usable PipeWire session for user $real_user (uid unresolved or no /run/user/<uid>); skipping the restart and default-sink pin this run."
@@ -5866,9 +6487,27 @@ install_audio() {
                 # (wpctl_pin_allowed): pinning blind would
                 # irreversibly replace the previous configured
                 # policy with nothing to restore from.
-                local expected_sink
+                local expected_sink pin_safe=1 pin_reason="" pin_left="" pin_right="" pin_left_rc=0 pin_right_rc=0
                 expected_sink="$(wpctl_sink_entries "$wp_names" | awk -F '\t' -v id="$ssm_sink" '$1 == id {print $2}')"
-                if [ "$wpctl_pin_allowed" != "1" ]; then
+                if [ "$FIX_MIXERS_SSM_PRESENT" = "1" ]; then
+                    pin_left="$(ssm4567_master_live_value Left "$FIX_MIXERS_SSM_CARD")" || pin_left_rc=$?
+                    pin_right="$(ssm4567_master_live_value Right "$FIX_MIXERS_SSM_CARD")" || pin_right_rc=$?
+                    if [ "$pin_left_rc" -ne 0 ] || [ "$pin_right_rc" -ne 0 ]; then
+                        pin_safe=0
+                        pin_reason="rc Left=$pin_left_rc, Right=$pin_right_rc"
+                    elif ! ssm4567_is_canonical_uint "$pin_left" || ! ssm4567_is_canonical_uint "$pin_right"; then
+                        pin_safe=0
+                        pin_reason="non-canonical integer"
+                    elif [ "${#pin_left}" -gt 9 ] || [ "${#pin_right}" -gt 9 ] || [ "$pin_left" -gt 191 ] || [ "$pin_right" -gt 191 ]; then
+                        pin_safe=0
+                        pin_reason="Left=$pin_left, Right=$pin_right"
+                    fi
+                fi
+                if [ "$pin_safe" != "1" ]; then
+                    partial=1
+                    log_warn "SSM4567 live Master Playback Volume is no longer verified <= 191 after PipeWire/WirePlumber restart ($pin_reason); refusing to pin default sink."
+                    wpctl_discard_just_created_sidecar "post-restart Master safety check failed"
+                elif [ "$wpctl_pin_allowed" != "1" ]; then
                     log_warn "Could not capture the previous configured default; SSM4567 will NOT be pinned."
                 elif [ -z "$expected_sink" ]; then
                     log_warn "Cannot identify the SSM4567 node. Leaving the default unchanged."
@@ -5901,21 +6540,45 @@ install_audio() {
                 log_info "SSM4567 sink not found, leaving default unchanged."
                 wpctl_discard_just_created_sidecar "SSM4567 sink not found"
             fi
-            if [ "$restart_rc" = "1" ]; then
-                log_warn "PipeWire/WirePlumber restart may have failed; polling existing session."
-            else
-                log_success "PipeWire & WirePlumber restarted."
-            fi
-        else
+            log_success "PipeWire & WirePlumber restarted."
+        elif [ "$restart_rc" != "1" ]; then
             log_info "No active user session; changes will take effect after next login/reboot."
             wpctl_discard_just_created_sidecar "restart refused or unavailable"
         fi
     fi
 
     log_step 5 5 "Verifying..."
+    local playback_safe=1
     if [ "${DRY_RUN:-0}" != "1" ]; then
-        if LC_ALL=C aplay -l 2> /dev/null | grep -q "SSM4567"; then
-            log_success "ALSA card 'SSM4567' present."
+        local step5_card="" step5_resolve_rc=0 step5_label="SSM4567"
+        local aplay_out="" aplay_line="" ssm_aplay_found=0 ssm_pcm_idx="0"
+        step5_card="$(avs_resolve_card_id ssm4567)" || step5_resolve_rc=$?
+        if [ "$step5_resolve_rc" -eq 0 ]; then
+            step5_label="$(avs_ssm4567_label "$step5_card")"
+            if command -v aplay > /dev/null 2>&1; then
+                aplay_out="$(LC_ALL=C aplay -l 2> /dev/null || true)"
+                if ssm_pcm_idx="$(
+                    LC_ALL=C
+                    while IFS= read -r aplay_line; do
+                        if [[ "$aplay_line" =~ ^card[[:space:]]+[0-9]+:[[:space:]]*([^[:space:]]+)[[:space:]]*\[ ]]; then
+                            if [ "${BASH_REMATCH[1]}" = "$step5_card" ]; then
+                                if [[ "$aplay_line" =~ ,[[:space:]]*device[[:space:]]+([0-9]+): ]]; then
+                                    printf '%s\n' "${BASH_REMATCH[1]}"
+                                else
+                                    printf '%s\n' "0"
+                                fi
+                                exit 0
+                            fi
+                        fi
+                    done <<< "$aplay_out"
+                    exit 1
+                )"; then
+                    ssm_aplay_found=1
+                    log_success "ALSA card '$step5_card' present."
+                else
+                    ssm_pcm_idx=""
+                fi
+            fi
         fi
         # NOTE: when run via sudo, bare `wpctl status` sees root's (empty)
         # session; wpctl_as_real_user queries the real user's session.
@@ -5936,25 +6599,51 @@ install_audio() {
         if [ -n "$default_sink" ]; then
             log_info "Default sink: $default_sink"
         fi
-        local live_left="" live_right="" live_left_rc=0 live_right_rc=0 playback_safe=1 playback_reason="" muted_sides=""
-        if [ "$partial" != 0 ]; then
-            playback_safe=0
-            playback_reason="install is incomplete"
-        else
-            live_left="$(ssm4567_master_live_value Left)" || live_left_rc=$?
-            live_right="$(ssm4567_master_live_value Right)" || live_right_rc=$?
-            if [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
+        # Always perform live Master readback (even when partial != 0) so the
+        # user sees actual speaker safety state.
+        local live_left="" live_right="" live_left_rc=0 live_right_rc=0 playback_reason="" muted_sides=""
+        case "$step5_resolve_rc" in
+            0)
+                if ! command -v amixer > /dev/null 2>&1; then
+                    playback_safe=0
+                    playback_reason="amixer unavailable while $step5_label is present"
+                    partial=1
+                else
+                    live_left="$(ssm4567_master_live_value Left "$step5_card")" || live_left_rc=$?
+                    live_right="$(ssm4567_master_live_value Right "$step5_card")" || live_right_rc=$?
+                    if [ "$live_left_rc" -ne 0 ] || [ "$live_right_rc" -ne 0 ]; then
+                        playback_safe=0
+                        playback_reason="could not confirm live Left/Right Master Playback Volume on $step5_label (rc Left=$live_left_rc, Right=$live_right_rc)"
+                        partial=1
+                    elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
+                        playback_safe=0
+                        playback_reason="live Left/Right Master Playback Volume on $step5_label is not a canonical integer"
+                        partial=1
+                    elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then
+                        playback_safe=0
+                        playback_reason="live Master Playback Volume on $step5_label exceeds 191 (Left=$live_left, Right=$live_right)"
+                        partial=1
+                    fi
+                fi
+                ;;
+            1)
                 playback_safe=0
-                playback_reason="could not confirm live Left/Right Master Playback Volume (rc Left=$live_left_rc, Right=$live_right_rc)"
-            elif ! ssm4567_is_canonical_uint "$live_left" || ! ssm4567_is_canonical_uint "$live_right"; then
+                playback_reason="card SSM4567 is absent"
+                ;;
+            2)
                 playback_safe=0
-                playback_reason="live Left/Right Master Playback Volume is not a canonical integer"
-            elif [ "${#live_left}" -gt 9 ] || [ "${#live_right}" -gt 9 ] || [ "$live_left" -gt 191 ] || [ "$live_right" -gt 191 ]; then
+                playback_reason="cannot read ALSA card table to identify SSM4567"
+                partial=1
+                ;;
+            *)
                 playback_safe=0
-                playback_reason="live Master Playback Volume exceeds 191 (Left=$live_left, Right=$live_right)"
-            fi
-        fi
-        if [ "$playback_safe" = "1" ]; then
+                playback_reason="card SSM4567 identity is ambiguous or inconsistent"
+                partial=1
+                ;;
+        esac
+        if [ "$step5_resolve_rc" -eq 1 ]; then
+            log_info "Playback test skipped: card SSM4567 is absent."
+        elif [ "$playback_safe" = "1" ]; then
             if [ "$live_left" -eq 0 ] && [ "$live_right" -eq 0 ]; then
                 muted_sides="Left/Right"
             elif [ "$live_left" -eq 0 ]; then
@@ -5963,9 +6652,17 @@ install_audio() {
                 muted_sides="Right"
             fi
             if [ -n "$muted_sides" ]; then
-                log_info "Note: SSM4567 $muted_sides Master Playback Volume is 0 (muted)."
+                log_info "Note: $step5_label $muted_sides Master Playback Volume is 0 (muted)."
             fi
-            log_info "Test: speaker-test -D plughw:SSM4567,0 -c2 -l1  (or pw-play /usr/share/sounds/alsa/Front_Left.wav)"
+            if [ "$partial" = "0" ]; then
+                if [ "$ssm_aplay_found" = "1" ]; then
+                    log_info "Test: speaker-test -D plughw:${step5_card},${ssm_pcm_idx} -c2 -l1  (or pw-play /usr/share/sounds/alsa/Front_Left.wav)"
+                else
+                    log_info "No matching 'aplay -l' playback device found for $step5_label; verify playback device before running speaker-test (or try pw-play /usr/share/sounds/alsa/Front_Left.wav)"
+                fi
+            else
+                log_warn "Playback test recommendation withheld: install is incomplete (live $step5_label Master Playback Volume verified Left=$live_left, Right=$live_right <= 191)."
+            fi
         else
             log_warn "Playback test recommendation withheld: $playback_reason — verify SSM4567 Master Playback Volume is <= 191 before testing speakers."
         fi
@@ -5975,10 +6672,14 @@ install_audio() {
         log_warn "$(wpctl_pin_skipped_banner_text final "$real_user")"
     fi
     if [ "$partial" != 0 ]; then
-        log_warn "Audio installation incomplete. Check ALSA mixer settings and WirePlumber policy."
+        log_warn "Audio installation incomplete or speaker safety unverified. Check ALSA mixer settings and WirePlumber policy."
         return 1
     fi
-    log_success "AVS audio configuration complete! 🔊"
+    if [ "${DRY_RUN:-0}" = "1" ] || [ "$playback_safe" = "1" ]; then
+        log_success "AVS audio configuration complete! 🔊"
+    else
+        log_info "AVS audio configuration finished without speaker verification (card SSM4567 absent)."
+    fi
 }
 
 # Hold a private advisory lock in the trusted backup directory for the CLI
